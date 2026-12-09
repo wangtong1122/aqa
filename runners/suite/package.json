@@ -1,0 +1,30 @@
+{
+  "name": "@aqa/runners",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aqa/shared-types": "workspace:*",
+    "@aqa/test-dsl": "workspace:*",
+    "@aqa/dsl-compiler": "workspace:*",
+    "@aqa/runner-sdk": "workspace:*",
+    "@aqa/evidence-sdk": "workspace:*",
+    "@aqa/browser-runner": "workspace:*",
+    "@aqa/api-runner": "workspace:*",
+    "@aqa/database-runner": "workspace:*",
+    "@aqa/property-runner": "workspace:*",
+    "@aqa/state-runner": "workspace:*",
+    "@aqa/fuzz-runner": "workspace:*",
+    "@aqa/concurrency-runner": "workspace:*",
+    "@aqa/chaos-runner": "workspace:*",
+    "@aqa/security-runner": "workspace:*",
+    "@aqa/mutation-runner": "workspace:*",
+    "@aqa/ai-eval-runner": "workspace:*"
+  }
+}

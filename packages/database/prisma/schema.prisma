@@ -1,0 +1,812 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// 1. Project
+model Project {
+  id          String   @id @default(cuid())
+  slug        String   @unique
+  name        String
+  description String?
+  domain      String?
+  profileYaml String?  @db.Text
+  profileJson Json?
+  tagsJson    Json?
+  version     Int      @default(1)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  versions           ProjectVersion[]
+  repositories       Repository[]
+  environments       Environment[]
+  requirements       Requirement[]
+  knowledgeNodes     KnowledgeNode[]
+  knowledgeEdges     KnowledgeEdge[]
+  businessEntities   BusinessEntity[]
+  businessRules      BusinessRule[]
+  stateMachines      StateMachine[]
+  permissionPolicies PermissionPolicy[]
+  features           Feature[]
+  testScenarios      TestScenario[]
+  testCases          TestCase[]
+  testPlans          TestPlan[]
+  testRuns           TestRun[]
+  evidences          Evidence[]
+  coverageSnapshots  CoverageSnapshot[]
+  defects            Defect[]
+  defectPatterns     DefectPattern[]
+  mutationRuns            MutationRun[]
+  benchmarkRuns           BenchmarkRun[]
+  releaseDecisions        ReleaseDecision[]
+  securityComplianceRules SecurityComplianceRule[]
+  securityAuditRuns       SecurityAuditRun[]
+}
+
+// 2. ProjectVersion
+model ProjectVersion {
+  id            String   @id @default(cuid())
+  projectId     String
+  versionTag    String
+  commitSha     String?
+  branch        String?
+  changeSummary String?  @db.Text
+  diffFilesJson Json?
+  metadataJson  Json?
+  createdAt     DateTime @default(now())
+
+  project           Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  testPlans         TestPlan[]
+  testRuns          TestRun[]
+  coverageSnapshots CoverageSnapshot[]
+  releaseDecisions  ReleaseDecision[]
+
+  @@unique([projectId, versionTag])
+  @@index([projectId])
+}
+
+// 3. Repository
+model Repository {
+  id               String    @id @default(cuid())
+  projectId        String
+  name             String
+  localPath        String
+  remoteUrl        String?
+  branch           String    @default("main")
+  language         String?
+  framework        String?
+  scanPathsJson    Json?
+  excludePathsJson Json?
+  lastScannedAt    DateTime?
+  lastCommitSha    String?
+  version          Int       @default(1)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, name])
+  @@index([projectId])
+}
+
+// 4. Environment
+model Environment {
+  id             String   @id @default(cuid())
+  projectId      String
+  name           String
+  description    String?
+  baseUrl        String?
+  apiBaseUrl     String?
+  readOnly       Boolean  @default(false)
+  headersJson    Json?
+  variablesJson  Json?
+  authConfigJson Json?
+  dbConfigJson   Json?
+  isActive       Boolean  @default(true)
+  version        Int      @default(1)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  project   Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  testPlans TestPlan[]
+  testRuns  TestRun[]
+
+  @@unique([projectId, name])
+  @@index([projectId])
+}
+
+// 5. Requirement
+model Requirement {
+  id                     String   @id @default(cuid())
+  projectId              String
+  code                   String
+  title                  String
+  description            String?  @db.Text
+  sourceType             String   @default("REQUIREMENT_DOC")
+  sourceUri              String?
+  priority               String   @default("P1")
+  status                 String   @default("ACTIVE")
+  acceptanceCriteriaJson Json?
+  metadataJson           Json?
+  version                Int      @default(1)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  project       Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  businessRules BusinessRule[]
+  testScenarios TestScenario[]
+
+  @@unique([projectId, code])
+  @@index([projectId])
+}
+
+// 6. KnowledgeNode (with embedding Float[])
+model KnowledgeNode {
+  id             String   @id @default(cuid())
+  projectId      String
+  nodeType       String
+  key            String
+  label          String
+  summary        String?  @db.Text
+  filePath       String?
+  symbolName     String?
+  propertiesJson Json?
+  embedding      Float[]
+  version        Int      @default(1)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  project       Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  outgoingEdges KnowledgeEdge[] @relation("KnowledgeEdgeFrom")
+  incomingEdges KnowledgeEdge[] @relation("KnowledgeEdgeTo")
+
+  @@unique([projectId, nodeType, key])
+  @@index([projectId, nodeType])
+}
+
+// 7. KnowledgeEdge
+model KnowledgeEdge {
+  id             String   @id @default(cuid())
+  projectId      String
+  fromNodeId     String
+  toNodeId       String
+  edgeType       String
+  weight         Float    @default(1.0)
+  propertiesJson Json?
+  createdAt      DateTime @default(now())
+
+  project  Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  fromNode KnowledgeNode @relation("KnowledgeEdgeFrom", fields: [fromNodeId], references: [id], onDelete: Cascade)
+  toNode   KnowledgeNode @relation("KnowledgeEdgeTo", fields: [toNodeId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, edgeType])
+  @@index([fromNodeId])
+  @@index([toNodeId])
+}
+
+// 8. BusinessEntity
+model BusinessEntity {
+  id             String   @id @default(cuid())
+  projectId      String
+  name           String
+  description    String?  @db.Text
+  schemaJson     Json?
+  invariantsJson Json?
+  sourceType     String   @default("CODE_STATIC")
+  modelSide      String   @default("EXPECTED")
+  version        Int      @default(1)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  project       Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  businessRules BusinessRule[]
+  stateMachines StateMachine[]
+
+  @@unique([projectId, name, modelSide])
+  @@index([projectId])
+}
+
+// 9. BusinessRule
+model BusinessRule {
+  id                String   @id @default(cuid())
+  projectId         String
+  requirementId     String?
+  entityId          String?
+  code              String
+  name              String
+  description       String?  @db.Text
+  expression        String?  @db.Text
+  sourceType        String   @default("REQUIREMENT_DOC")
+  trustLevel        String   @default("MEDIUM")
+  modelSide         String   @default("EXPECTED") // EXPECTED | ACTUAL
+  approvalStatus    String   @default("DRAFT")
+  driftStatus       String   @default("IN_SYNC")
+  counterpartRuleId String?
+  confidence        Float    @default(0.8)
+  metadataJson      Json?
+  version           Int      @default(1)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  project         Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  requirement     Requirement?    @relation(fields: [requirementId], references: [id], onDelete: SetNull)
+  entity          BusinessEntity? @relation(fields: [entityId], references: [id], onDelete: SetNull)
+  counterpartRule BusinessRule?   @relation("BusinessRuleCounterpart", fields: [counterpartRuleId], references: [id], onDelete: SetNull)
+  linkedByRules   BusinessRule[]  @relation("BusinessRuleCounterpart")
+
+  @@unique([projectId, code, modelSide, version])
+  @@index([projectId, modelSide])
+  @@index([projectId, driftStatus])
+}
+
+// 10. StateMachine
+model StateMachine {
+  id              String   @id @default(cuid())
+  projectId       String
+  entityId        String?
+  name            String
+  description     String?  @db.Text
+  initialState    String
+  statesJson      Json
+  transitionsJson Json
+  invariantsJson  Json?
+  modelSide       String   @default("EXPECTED")
+  version         Int      @default(1)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  project Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  entity  BusinessEntity? @relation(fields: [entityId], references: [id], onDelete: SetNull)
+
+  @@unique([projectId, name, modelSide])
+  @@index([projectId])
+}
+
+// 11. PermissionPolicy
+model PermissionPolicy {
+  id             String   @id @default(cuid())
+  projectId      String
+  name           String
+  role           String
+  resource       String
+  actionsJson    Json
+  effect         String   @default("ALLOW")
+  conditionsJson Json?
+  tenantScoped   Boolean  @default(true)
+  modelSide      String   @default("EXPECTED")
+  version        Int      @default(1)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, role, resource])
+}
+
+// 12. Feature
+model Feature {
+  id            String   @id @default(cuid())
+  projectId     String
+  name          String
+  slug          String
+  description   String?  @db.Text
+  owner         String?
+  riskScore     Float    @default(0.5)
+  criticality   String   @default("P1")
+  routesJson    Json?
+  endpointsJson Json?
+  version       Int      @default(1)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  project       Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  testScenarios TestScenario[]
+  testCases     TestCase[]
+
+  @@unique([projectId, slug])
+  @@index([projectId])
+}
+
+// 13. TestScenario
+model TestScenario {
+  id               String   @id @default(cuid())
+  projectId        String
+  featureId        String?
+  requirementId    String?
+  title            String
+  description      String?  @db.Text
+  persona          String?
+  priority         String   @default("P1")
+  tagsJson         Json?
+  stepsOutlineJson Json?
+  version          Int      @default(1)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  project     Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  feature     Feature?     @relation(fields: [featureId], references: [id], onDelete: SetNull)
+  requirement Requirement? @relation(fields: [requirementId], references: [id], onDelete: SetNull)
+  testCases   TestCase[]
+
+  @@index([projectId])
+}
+
+// 14. TestCase
+model TestCase {
+  id                    String   @id @default(cuid())
+  projectId             String
+  featureId             String?
+  scenarioId            String?
+  code                  String
+  name                  String
+  description           String?  @db.Text
+  dslYaml               String   @db.Text
+  dslJson               Json
+  compiledPlanJson      Json?
+  frozenExpectationHash String
+  strategy              String   @default("WORKFLOW_JOURNEY")
+  priority              String   @default("P1")
+  tagsJson              Json?
+  requirementsJson      Json?
+  rulesJson             Json?
+  isRegression          Boolean  @default(false)
+  status                String   @default("ACTIVE")
+  version               Int      @default(1)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  project                Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  feature                Feature?        @relation(fields: [featureId], references: [id], onDelete: SetNull)
+  scenario               TestScenario?   @relation(fields: [scenarioId], references: [id], onDelete: SetNull)
+  assertions             TestAssertion[]
+  executions             TestExecution[]
+  regressionForDefects   Defect[]        @relation("DefectRegressionCase")
+
+  @@unique([projectId, code, version])
+  @@index([projectId, strategy])
+  @@index([projectId, priority])
+}
+
+// 15. TestAssertion
+model TestAssertion {
+  id            String   @id @default(cuid())
+  testCaseId    String
+  assertionKey  String
+  name          String?
+  type          String
+  priority      String   @default("P1") // P0 | P1 | P2
+  layer         String   @default("API")
+  target        String
+  expectedJson  Json?
+  ruleId        String?
+  requirementId String?
+  hardFail      Boolean  @default(true)
+  configJson    Json?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  testCase TestCase @relation(fields: [testCaseId], references: [id], onDelete: Cascade)
+
+  @@unique([testCaseId, assertionKey])
+  @@index([testCaseId, priority])
+  @@index([testCaseId, layer])
+}
+
+// 16. TestPlan
+model TestPlan {
+  id               String   @id @default(cuid())
+  projectId        String
+  projectVersionId String?
+  environmentId    String?
+  name             String
+  description      String?  @db.Text
+  mode             String   @default("REGRESSION")
+  testCaseIdsJson  Json
+  budgetJson       Json?
+  scheduleCron     String?
+  status           String   @default("ACTIVE")
+  version          Int      @default(1)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  project        Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectVersion ProjectVersion? @relation(fields: [projectVersionId], references: [id], onDelete: SetNull)
+  environment    Environment?    @relation(fields: [environmentId], references: [id], onDelete: SetNull)
+  testRuns       TestRun[]
+
+  @@index([projectId])
+}
+
+// 17. TestRun
+model TestRun {
+  id               String    @id @default(cuid())
+  projectId        String
+  projectVersionId String?
+  testPlanId       String?
+  environmentId    String?
+  mode             String    @default("FULL")
+  prompt           String?   @db.Text
+  budgetJson       Json?
+  status           String    @default("PENDING")
+  summaryJson      Json?
+  triggeredBy      String?
+  startedAt        DateTime?
+  finishedAt       DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  project           Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectVersion    ProjectVersion?    @relation(fields: [projectVersionId], references: [id], onDelete: SetNull)
+  testPlan          TestPlan?          @relation(fields: [testPlanId], references: [id], onDelete: SetNull)
+  environment       Environment?       @relation(fields: [environmentId], references: [id], onDelete: SetNull)
+  executions        TestExecution[]
+  events            ExecutionEvent[]
+  evidences         Evidence[]
+  coverageSnapshots CoverageSnapshot[]
+  defects           Defect[]
+  mutationRuns      MutationRun[]
+  releaseDecisions  ReleaseDecision[]
+
+  @@index([projectId, status])
+  @@index([projectId, createdAt])
+}
+
+// 18. TestExecution
+model TestExecution {
+  id                    String    @id @default(cuid())
+  testRunId             String
+  testCaseId            String
+  verdict               String    @default("INCONCLUSIVE")
+  runnerName            String?
+  frozenExpectationHash String?
+  frozenHashVerified    Boolean   @default(false)
+  durationMs            Int?
+  retries               Int       @default(0)
+  variablesJson         Json?
+  oracleSummaryJson     Json?
+  errorMessage          String?   @db.Text
+  startedAt             DateTime?
+  finishedAt            DateTime?
+  createdAt             DateTime  @default(now())
+
+  testRun        TestRun          @relation(fields: [testRunId], references: [id], onDelete: Cascade)
+  testCase       TestCase         @relation(fields: [testCaseId], references: [id], onDelete: Cascade)
+  stepExecutions StepExecution[]
+  events         ExecutionEvent[]
+  evidences      Evidence[]
+  defects        Defect[]
+
+  @@index([testRunId])
+  @@index([testCaseId])
+  @@index([verdict])
+}
+
+// 19. StepExecution
+model StepExecution {
+  id              String    @id @default(cuid())
+  testExecutionId String
+  stepIndex       Int
+  stepId          String
+  action          String
+  runnerName      String?
+  verdict         String    @default("INCONCLUSIVE")
+  inputJson       Json?
+  outputJson      Json?
+  errorJson       Json?
+  durationMs      Int?
+  startedAt       DateTime?
+  finishedAt      DateTime?
+  createdAt       DateTime  @default(now())
+
+  testExecution TestExecution @relation(fields: [testExecutionId], references: [id], onDelete: Cascade)
+  evidences     Evidence[]
+
+  @@index([testExecutionId, stepIndex])
+}
+
+// 20. ExecutionEvent
+model ExecutionEvent {
+  id              String   @id @default(cuid())
+  testRunId       String
+  testExecutionId String?
+  eventType       String
+  source          String
+  level           String   @default("INFO")
+  message         String   @db.Text
+  payloadJson     Json?
+  timestamp       DateTime @default(now())
+
+  testRun       TestRun        @relation(fields: [testRunId], references: [id], onDelete: Cascade)
+  testExecution TestExecution? @relation(fields: [testExecutionId], references: [id], onDelete: SetNull)
+
+  @@index([testRunId, timestamp])
+  @@index([testExecutionId])
+}
+
+// 21. Evidence
+model Evidence {
+  id              String   @id @default(cuid())
+  projectId       String
+  testRunId       String?
+  testExecutionId String?
+  stepExecutionId String?
+  defectId        String?
+  kind            String
+  uri             String?
+  mimeType        String?
+  sha256          String?
+  sizeBytes       Int?
+  summary         String?  @db.Text
+  contentJson     Json?
+  createdAt       DateTime @default(now())
+
+  project       Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  testRun       TestRun?       @relation(fields: [testRunId], references: [id], onDelete: SetNull)
+  testExecution TestExecution? @relation(fields: [testExecutionId], references: [id], onDelete: SetNull)
+  stepExecution StepExecution? @relation(fields: [stepExecutionId], references: [id], onDelete: SetNull)
+  defect        Defect?        @relation(fields: [defectId], references: [id], onDelete: SetNull)
+
+  @@index([projectId, kind])
+  @@index([testRunId])
+  @@index([defectId])
+}
+
+// 22. CoverageSnapshot (all 14 coverage metrics + blindSpotsJson)
+model CoverageSnapshot {
+  id                          String   @id @default(cuid())
+  projectId                   String
+  projectVersionId            String?
+  testRunId                   String?
+  requirementCoverage         Float    @default(0)
+  businessRuleCoverage        Float    @default(0)
+  entityCoverage              Float    @default(0)
+  stateTransitionCoverage     Float    @default(0)
+  permissionPolicyCoverage    Float    @default(0)
+  apiEndpointCoverage         Float    @default(0)
+  uiRouteCoverage             Float    @default(0)
+  uiInteractionCoverage       Float    @default(0)
+  dataBoundaryCoverage        Float    @default(0)
+  errorPathCoverage           Float    @default(0)
+  concurrencyScenarioCoverage Float    @default(0)
+  securityCheckCoverage       Float    @default(0)
+  codeChangeImpactCoverage    Float    @default(0)
+  mutationScore               Float    @default(0)
+  overallScore                Float    @default(0)
+  blindSpotsJson              Json?
+  detailsJson                 Json?
+  createdAt                   DateTime @default(now())
+
+  project        Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectVersion ProjectVersion? @relation(fields: [projectVersionId], references: [id], onDelete: SetNull)
+  testRun        TestRun?        @relation(fields: [testRunId], references: [id], onDelete: SetNull)
+
+  @@index([projectId, createdAt])
+  @@index([testRunId])
+}
+
+// 23. Defect (all 18+ evidence-chain fields)
+model Defect {
+  id                   String   @id @default(cuid())
+  projectId            String
+  testRunId            String?
+  testExecutionId      String?
+  defectPatternId      String?
+  fingerprint          String
+  title                String
+  description          String?  @db.Text
+  category             String   @default("FUNCTIONAL")
+  severity             String   @default("HIGH")
+  status               String   @default("OPEN")
+  oracleLayer          String?
+  expectedBehavior     String?  @db.Text
+  actualBehavior       String?  @db.Text
+  rawStepsJson         Json?
+  shrunkReproDsl       String?  @db.Text
+  screenshotUri        String?
+  videoUri             String?
+  apiTraceJson         Json?
+  dbDiffJson           Json?
+  serverLogSnippet     String?  @db.Text
+  traceId              String?
+  suspectedCodeJson    Json?
+  rootCause            String?  @db.Text
+  confidence           Float    @default(0.5)
+  regressionTestCaseId String?
+  reproducedVerified   Boolean  @default(false)
+  reproCommand         String?
+  affectedActorsJson   Json?
+  evidenceUrisJson     Json?
+  source               String    @default("AUTO") // AUTO | MANUAL | IMPORTED
+  reportedBy           String?
+  preventionRule       String?   @db.Text
+  affectedModule       String?
+  occurredAt           DateTime?
+  version              Int       @default(1)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  project            Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  testRun            TestRun?       @relation(fields: [testRunId], references: [id], onDelete: SetNull)
+  testExecution      TestExecution? @relation(fields: [testExecutionId], references: [id], onDelete: SetNull)
+  defectPattern      DefectPattern? @relation(fields: [defectPatternId], references: [id], onDelete: SetNull)
+  regressionTestCase TestCase?      @relation("DefectRegressionCase", fields: [regressionTestCaseId], references: [id], onDelete: SetNull)
+  evidences          Evidence[]
+
+  @@index([projectId, fingerprint])
+  @@index([projectId, severity, status])
+  @@index([projectId, source])
+  @@index([testRunId])
+}
+
+// 24. DefectPattern
+model DefectPattern {
+  id                String    @id @default(cuid())
+  projectId         String
+  name              String
+  signature         String
+  category          String    @default("FUNCTIONAL")
+  description       String?   @db.Text
+  rootCauseTemplate String?   @db.Text
+  preventionRule    String?   @db.Text
+  occurrenceCount   Int       @default(1)
+  lastSeenAt        DateTime?
+  source            String    @default("CANONICAL") // CANONICAL | MANUAL | LEARNED
+  enabled           Boolean   @default(true)
+  metadataJson      Json?
+  version           Int       @default(1)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  project Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  defects Defect[]
+
+  @@unique([projectId, signature])
+  @@index([projectId])
+  @@index([projectId, source, enabled])
+}
+
+// 25. MutationRun
+model MutationRun {
+  id                String    @id @default(cuid())
+  projectId         String
+  testRunId         String?
+  targetScope       String
+  totalMutants      Int       @default(0)
+  killedMutants     Int       @default(0)
+  survivedMutants   Int       @default(0)
+  timeoutMutants    Int       @default(0)
+  equivalentMutants Int       @default(0)
+  mutationScore     Float     @default(0)
+  mutantsJson       Json?
+  status            String    @default("COMPLETED")
+  startedAt         DateTime?
+  finishedAt        DateTime?
+  createdAt         DateTime  @default(now())
+
+  project Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  testRun TestRun? @relation(fields: [testRunId], references: [id], onDelete: SetNull)
+
+  @@index([projectId, createdAt])
+}
+
+// 26. BenchmarkRun
+model BenchmarkRun {
+  id            String   @id @default(cuid())
+  projectId     String
+  name          String
+  suite         String
+  baselineScore Float?
+  currentScore  Float
+  metricsJson   Json
+  passed        Boolean  @default(true)
+  notes         String?  @db.Text
+  createdAt     DateTime @default(now())
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, suite])
+}
+
+// 27. ReleaseDecision
+model ReleaseDecision {
+  id                   String   @id @default(cuid())
+  projectId            String
+  projectVersionId     String?
+  testRunId            String?
+  verdict              String   // ALLOW | WARN | BLOCK
+  riskScore            Float    @default(0)
+  reasonsJson          Json
+  blockingDefectsJson  Json?
+  coverageSummaryJson  Json?
+  ruleDriftSummaryJson Json?
+  decidedBy            String   @default("aqa-release-gate")
+  decidedAt            DateTime @default(now())
+  createdAt            DateTime @default(now())
+
+  project        Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectVersion ProjectVersion? @relation(fields: [projectVersionId], references: [id], onDelete: SetNull)
+  testRun        TestRun?        @relation(fields: [testRunId], references: [id], onDelete: SetNull)
+
+  @@index([projectId, createdAt])
+  @@index([testRunId])
+}
+
+// 28. SecurityComplianceRule (extensible corporate security & compliance rule catalog)
+model SecurityComplianceRule {
+  id          String   @id @default(cuid())
+  projectId   String
+  code        String
+  name        String
+  domain      String   // PRIVILEGE_ESCALATION | CRYPTO_STANDARD | DATA_PRIVACY | CORPORATE_GOVERNANCE | API_SECURITY | AI_SECURITY
+  checkKind   String   // RBAC_MATRIX | CRYPTO_STATIC | CRYPTO_RUNTIME | PII_SCAN | SQL_SCHEMA | HTTP_HEADER_RUNTIME | CODE_REGEX | CUSTOM
+  severity    String   @default("HIGH") // CRITICAL | HIGH | MEDIUM | LOW
+  standardRef String?
+  description String?  @db.Text
+  configJson  Json
+  remediation String?  @db.Text
+  builtIn     Boolean  @default(false)
+  enabled     Boolean  @default(true)
+  version     Int      @default(1)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, code])
+  @@index([projectId, domain, enabled])
+}
+
+// 29. SecurityAuditRun (security & compliance audit execution snapshots and findings)
+model SecurityAuditRun {
+  id              String    @id @default(cuid())
+  projectId       String
+  testRunId       String?
+  domainsJson     Json
+  totalChecks     Int       @default(0)
+  passedChecks    Int       @default(0)
+  failedChecks    Int       @default(0)
+  warningChecks   Int       @default(0)
+  complianceScore Float     @default(0)
+  verdict         String    @default("PASS") // PASS | WARN | FAIL
+  findingsJson    Json
+  summaryJson     Json?
+  startedAt       DateTime  @default(now())
+  finishedAt      DateTime?
+  createdAt       DateTime  @default(now())
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, createdAt])
+  @@index([testRunId])
+}
+
+// 30. ModelProviderConfig (database-backed encrypted LLM & OpenAI-compatible runtime configuration)
+model ModelProviderConfig {
+  id                String    @id @default(cuid())
+  name              String
+  providerKind      String    @default("openai") // openai | anthropic | gemini | local-heuristic
+  baseUrl           String
+  apiKeyEncrypted   String?   @db.Text
+  apiKeyMasked      String?
+  reasoningModel    String
+  economicalModel   String
+  visionModel       String
+  extraHeadersJson  Json?
+  timeoutMs         Int       @default(30000)
+  maxTotalTokens    Int       @default(200000)
+  fallbackToLocal   Boolean   @default(true)
+  enabled           Boolean   @default(true)
+  isActive          Boolean   @default(false)
+  lastTestedAt      DateTime?
+  lastTestStatus    String?   // SUCCESS | FAILED
+  lastTestLatencyMs Int?
+  lastTestMessage   String?   @db.Text
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([isActive, enabled])
+}

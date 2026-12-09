@@ -1,0 +1,22 @@
+{
+  "id": "defect-investigation",
+  "name": "Defect Shrinking, Root Cause & Homologous Risk Investigation",
+  "version": "1.0.0",
+  "description": "Minimizes failing reproduction steps via delta debugging, correlates multi-layer evidence into an 18-field defect chain, generates permanent regression DSL, and scans homologous risks.",
+  "applicableRoles": [
+    "qa-supervisor",
+    "test-verifier",
+    "bug-investigator",
+    "evolution-agent"
+  ],
+  "strategies": ["WORKFLOW_JOURNEY", "SECURITY_ABUSE", "CONTRACT_SCHEMA"],
+  "oracleLayers": ["UI", "API", "DATABASE", "BUSINESS_INVARIANT", "SECURITY_PERMISSION"],
+  "checklist": [
+    "Apply delta-debugging step minimization to obtain minimal shrunkReproDsl",
+    "Collect full 18-field evidence chain (expected vs actual, screenshot, API trace, DB diff, server logs, traceId)",
+    "Correlate failing route/API with Knowledge Graph nodes to identify suspectedCodeJson and rootCause",
+    "Persist permanent regression TestCase linked via Defect.regressionTestCaseId",
+    "Scan Knowledge Graph for homologous endpoints/forms sharing the same DefectPattern"
+  ],
+  "tags": ["defect", "triage", "delta-debugging", "root-cause", "regression"]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "consistency-testing",
+  "name": "Cross-Layer & Accounting Consistency Testing",
+  "version": "1.0.0",
+  "description": "Verifies Expected-vs-Actual model alignment, UI-vs-API-vs-DB numerical parity, financial accounting identities, and metamorphic query invariants.",
+  "applicableRoles": [
+    "requirement-analyst",
+    "code-analyst",
+    "business-modeler",
+    "test-designer",
+    "scenario-explorer",
+    "test-verifier",
+    "bug-investigator"
+  ],
+  "strategies": ["PROPERTY_BASED", "CONTRACT_SCHEMA", "WORKFLOW_JOURNEY"],
+  "oracleLayers": ["UI", "API", "DATABASE", "EVENT_CACHE", "BUSINESS_INVARIANT"],
+  "checklist": [
+    "Compare Expected rules (docs/specs) against Actual code/DB behavior and flag drift",
+    "Verify accounting identities (e.g., revenue - cost == grossProfit within decimal tolerance)",
+    "Check metamorphic relations (filtered subset <= superset; sorted order preserves cardinality)",
+    "Cross-verify UI displayed KPI totals against API payload and read-only DB aggregate views"
+  ],
+  "tags": ["consistency", "accounting", "metamorphic", "drift"]
+}

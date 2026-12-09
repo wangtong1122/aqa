@@ -1,0 +1,21 @@
+{
+  "id": "permission-testing",
+  "name": "RBAC & Multi-Tenant Isolation Testing",
+  "version": "1.0.0",
+  "description": "Tests role-based access control, vertical privilege escalation, horizontal IDOR/cross-tenant leakage, and anonymous access denial.",
+  "applicableRoles": [
+    "business-modeler",
+    "risk-analyst",
+    "test-designer",
+    "adversarial-tester"
+  ],
+  "strategies": ["SECURITY_ABUSE", "DECISION_TABLE"],
+  "oracleLayers": ["SECURITY_PERMISSION", "API", "UI"],
+  "checklist": [
+    "Verify anonymous / unauthenticated access returns 401/403 on protected routes",
+    "Verify low-privilege actor cannot invoke admin/privileged APIs (vertical escalation)",
+    "Verify Tenant A actor cannot read or mutate Tenant B resources (horizontal IDOR)",
+    "Verify UI hides or disables unauthorized actions AND backend enforces the same guard"
+  ],
+  "tags": ["rbac", "security", "tenant-isolation", "idor"]
+}

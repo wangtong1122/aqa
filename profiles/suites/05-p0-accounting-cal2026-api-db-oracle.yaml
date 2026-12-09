@@ -1,0 +1,123 @@
+id: "FINOPS-INV-01"
+version: "1.0"
+name: "P0 双口径核算恒等式 CAL-2026-V1 (API + Read-Only MySQL Oracle)"
+description: "严密验证 2026-09 账期全量成本 - 考核豁免成本 === 考核净成本（误差 0.00），以及全量/考核损益恒等式在在线 API (/report/summary) 与只读数据库 finops_core.t_fin_project_month_summary 间严格一致"
+tags:
+  - "p0-invariant"
+  - "accounting"
+  - "cal-2026-v1"
+  - "db-oracle"
+strategy: "PROPERTY_BASED"
+priority: "P0"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+rules:
+  - "CAL-2026-V1"
+  - "FINOPS-ACCOUNTING-IDENTITY"
+actors:
+  - id: "exec_chen"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+steps:
+  - id: "login_exec"
+    action: "actor.login"
+    actor: "exec_chen"
+    params:
+      actor: "exec_chen"
+  - id: "fetch_report_summary"
+    action: "api.get"
+    actor: "exec_chen"
+    params:
+      path: "/company-api/finops/report/summary"
+      query:
+        bizPeriod: "2026-09"
+      expectedStatus: 200
+    saveAs: "reportRes"
+  - id: "db_caliber_identity"
+    action: "database.assertInvariant"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT biz_period, ROUND(SUM(daily_cost), 4) AS full_cost, ROUND(SUM(daily_cost - kpi_cost), 4) AS exempt_cost, ROUND(SUM(kpi_cost), 4) AS kpi_net_cost, ROUND(SUM(daily_revenue), 4) AS full_rev, ROUND(SUM(daily_profit), 4) AS full_profit FROM t_fin_project_month_summary WHERE biz_period = '2026-09' GROUP BY biz_period"
+      leftField: "full_cost"
+      rightField: "exempt_cost"
+      resultField: "kpi_net_cost"
+      operator: "subtract"
+      tolerance: 0.0001
+    saveAs: "dbCaliber"
+  - id: "db_row_level_profit_invariant"
+    action: "database.assertInvariant"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT project_id, project_code, daily_revenue, daily_cost, daily_profit FROM t_fin_project_month_summary WHERE biz_period = '2026-09' AND ABS((daily_revenue - daily_cost) - daily_profit) > 0.01"
+      mode: "zero_violations"
+    saveAs: "dbProfitCheck"
+assertions:
+  - id: "a_api_status"
+    name: "经营报告汇总接口返回 200"
+    type: "equals"
+    layer: "API"
+    priority: "P0"
+    target: "${reportRes.statusCode}"
+    expected: 200
+  - id: "a_api_cal2026_identity"
+    name: "API 端 CAL-2026-V1 恒等式：fullCost - exemptCost === kpiNetCost (0.00 误差)"
+    type: "accounting_identity"
+    layer: "BUSINESS_INVARIANT"
+    priority: "P0"
+    target: "${reportRes.body.data.totals}"
+    config:
+      leftField: "dailyCost"
+      rightField: "costExcluded"
+      resultField: "kpiCost"
+      operator: "subtract"
+      tolerance: 0.0001
+  - id: "a_api_daily_profit_identity"
+    name: "API 端实际经营利润恒等式：dailyRevenue - dailyCost === dailyProfit"
+    type: "accounting_identity"
+    layer: "BUSINESS_INVARIANT"
+    priority: "P0"
+    target: "${reportRes.body.data.totals}"
+    config:
+      leftField: "dailyRevenue"
+      rightField: "dailyCost"
+      resultField: "dailyProfit"
+      operator: "subtract"
+      tolerance: 0.0001
+  - id: "a_api_kpi_profit_identity"
+    name: "API 端 KPI 考核利润恒等式：kpiRevenue - kpiCost === kpiProfit"
+    type: "accounting_identity"
+    layer: "BUSINESS_INVARIANT"
+    priority: "P0"
+    target: "${reportRes.body.data.totals}"
+    config:
+      leftField: "kpiRevenue"
+      rightField: "kpiCost"
+      resultField: "kpiProfit"
+      operator: "subtract"
+      tolerance: 0.0001
+  - id: "a_api_vs_db_full_cost"
+    name: "API 全量成本与 finops_core 物化汇总表精确一致"
+    type: "metamorphic_sum"
+    layer: "DATABASE"
+    priority: "P0"
+    target: "${reportRes.body.data.totals.dailyCost}"
+    expected: "${dbCaliber.firstRow.full_cost}"
+    config:
+      tolerance: 0.0001
+  - id: "a_api_vs_db_kpi_cost"
+    name: "API 考核净成本与 finops_core 物化汇总表精确一致"
+    type: "metamorphic_sum"
+    layer: "DATABASE"
+    priority: "P0"
+    target: "${reportRes.body.data.totals.kpiCost}"
+    expected: "${dbCaliber.firstRow.kpi_net_cost}"
+    config:
+      tolerance: 0.0001
+  - id: "a_db_zero_profit_violations"
+    name: "数据库全量 72 条月度汇总零损益偏差行"
+    type: "equals"
+    layer: "DATABASE"
+    priority: "P0"
+    target: "${dbProfitCheck.rowCount}"
+    expected: 0

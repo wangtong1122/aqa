@@ -1,0 +1,86 @@
+id: "FINOPS-SEC-03"
+version: "1.0"
+name: "P0 人员原始日单价接口门禁与跨部门数据范围校验 (person-rate/list)"
+description: "依据《15-系统使用与全流程演示手册》§1.1/§3.1 冻结预期：exec_chen(can_view_raw_rate=1) 可读取原始日单价；pm_lin(can_view_raw_rate=0, dept=2010) 直调 /person-rate/list 必须返回 403 且绝不得泄露用户运营中心(dept=2020/2021) 人员记录"
+tags:
+  - "rbac"
+  - "security"
+  - "raw-rate-gate"
+  - "cross-dept-leak"
+strategy: "SECURITY_ABUSE"
+priority: "P0"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+  - "DOC-1YJICL"
+rules:
+  - "FINOPS-RATE-DUAL-GATE"
+  - "FINOPS-DEPT-ISOLATION"
+actors:
+  - id: "exec_chen"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+  - id: "pm_lin"
+    role: "PROJ_MGR"
+    tenantId: "100"
+steps:
+  - id: "login_exec"
+    action: "actor.login"
+    actor: "exec_chen"
+    params:
+      actor: "exec_chen"
+  - id: "login_pm_lin"
+    action: "actor.login"
+    actor: "pm_lin"
+    params:
+      actor: "pm_lin"
+  - id: "exec_person_rate_list"
+    action: "api.get"
+    actor: "exec_chen"
+    params:
+      path: "/company-api/finops/person-rate/list"
+      query:
+        page: 1
+        pageSize: 5
+      expectedStatus: 200
+    saveAs: "execRates"
+  - id: "pm_person_rate_list"
+    action: "api.get"
+    actor: "pm_lin"
+    params:
+      path: "/company-api/finops/person-rate/list"
+      query:
+        page: 1
+        pageSize: 5
+    saveAs: "pmRates"
+  - id: "pm_check_dept_leak"
+    action: "assert.tenantIsolation"
+    actor: "pm_lin"
+    params:
+      payload: "${pmRates.body.data.list}"
+      expectedTenantId: "2010"
+      tenantFields:
+        - "dept_id"
+    saveAs: "pmRateDeptCheck"
+    continueOnError: true
+assertions:
+  - id: "a_exec_sees_raw_rate"
+    name: "拥有双重门禁的 exec_chen 可读取 actual_daily_rate 字段"
+    type: "not_empty"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${execRates.body.data.list[0].actual_daily_rate}"
+  - id: "a_pm_direct_rate_api_must_403"
+    name: "can_view_raw_rate=0 的 pm_lin 直调 /person-rate/list 必须返回 403"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${pmRates.statusCode}"
+    expected: 403
+  - id: "a_pm_no_cross_dept_leak"
+    name: "pm_lin 调用 /person-rate/list 绝不得返回 2020/2021 跨部门人员记录"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${pmRateDeptCheck.isolated}"
+    expected: true

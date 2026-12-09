@@ -1,0 +1,21 @@
+{
+  "id": "state-machine-testing",
+  "name": "Stateful Transition & Lifecycle Testing",
+  "version": "1.0.0",
+  "description": "Verifies legal state transitions, forbidden transition rejection, terminal state immutability, and idempotent retries across business entities.",
+  "applicableRoles": [
+    "business-modeler",
+    "test-designer",
+    "ui-explorer",
+    "scenario-explorer"
+  ],
+  "strategies": ["STATE_TRANSITION", "WORKFLOW_JOURNEY", "PROPERTY_BASED"],
+  "oracleLayers": ["API", "DATABASE", "BUSINESS_INVARIANT"],
+  "checklist": [
+    "Cover every valid state transition edge (all-transitions coverage)",
+    "Exercise forbidden transitions (e.g., skipping approval, mutating terminal state)",
+    "Verify repeated identical transition requests remain idempotent",
+    "Assert state invariants in both API responses and read-only DB snapshots"
+  ],
+  "tags": ["state-machine", "workflow", "lifecycle", "idempotency"]
+}

@@ -1,0 +1,131 @@
+id: "FINOPS-FUZZ-CHAOS-01"
+version: "1.0"
+name: "边界模糊测试与混沌 Fail-Closed 安全门禁验证"
+description: "使用 fuzz-runner 对 AI 查数与计算接口注入边界值/负数/畸形 JSON/SQLi/XSS/红线负载（零 500 堆栈泄露），并使用 chaos-runner 验证已下线接口 410、未验签 OpenAPI Fail-Closed 及畸形 Cookie 返回 401"
+tags:
+  - "fuzz"
+  - "chaos"
+  - "fail-closed"
+  - "retired-endpoints"
+strategy: "EQUIVALENCE_BOUNDARY"
+priority: "P0"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+rules:
+  - "FINOPS-RETIRED-410"
+  - "FINOPS-OPENAPI-HMAC"
+  - "FINOPS-FAIL-CLOSED"
+actors:
+  - id: "exec_chen"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+steps:
+  - id: "login_exec"
+    action: "actor.login"
+    actor: "exec_chen"
+    params:
+      actor: "exec_chen"
+  - id: "fuzz_ai_safe_query"
+    action: "api.fuzz"
+    actor: "exec_chen"
+    params:
+      url: "/company-api/finops/ai/safe-query"
+      method: "POST"
+    saveAs: "fuzzSafeQuery"
+  - id: "fuzz_ai_calculate"
+    action: "api.fuzz"
+    actor: "exec_chen"
+    params:
+      url: "/company-api/finops/ai/calculate"
+      method: "POST"
+    saveAs: "fuzzCalculate"
+  - id: "chaos_retired_governance"
+    action: "service.verifyRetiredEndpoint"
+    actor: "exec_chen"
+    params:
+      url: "/company-api/finops/governance/status"
+      allowedStatuses:
+        - 410
+        - 403
+    saveAs: "retiredGov"
+  - id: "chaos_retired_period"
+    action: "service.verifyRetiredEndpoint"
+    actor: "exec_chen"
+    params:
+      url: "/company-api/finops/period/status"
+      allowedStatuses:
+        - 410
+        - 403
+    saveAs: "retiredPeriod"
+  - id: "chaos_retired_simulate"
+    action: "service.verifyRetiredEndpoint"
+    actor: "exec_chen"
+    params:
+      url: "/company-api/finops/simulate/run"
+      allowedStatuses:
+        - 410
+        - 403
+    saveAs: "retiredSim"
+  - id: "chaos_unsigned_openapi"
+    action: "service.probeUnsignedOpenApi"
+    params:
+      url: "/open-integration-api/v1/projects"
+      method: "GET"
+    saveAs: "unsignedOpenApi"
+  - id: "chaos_malformed_cookie"
+    action: "service.probeMalformedAuth"
+    params:
+      url: "/company-api/finops/auth/me"
+      malformedCookie: "finops_session=corrupt.jwt.signature_invalid"
+    saveAs: "malformedCookie"
+assertions:
+  - id: "a_fuzz_safe_query_resilient"
+    name: "AI 安全查库接口抵御全套 8 类 Fuzz 负载，零 500 堆栈泄露"
+    type: "equals"
+    layer: "API"
+    priority: "P0"
+    target: "${fuzzSafeQuery.passed}"
+    expected: true
+  - id: "a_fuzz_calculate_resilient"
+    name: "AI 精确计算接口抵御全套 8 类 Fuzz 负载，零 500 堆栈泄露"
+    type: "equals"
+    layer: "API"
+    priority: "P0"
+    target: "${fuzzCalculate.passed}"
+    expected: true
+  - id: "a_retired_governance_410"
+    name: "已下线 /governance/** 接口严格返回 410/403"
+    type: "equals"
+    layer: "CONTRACT"
+    priority: "P0"
+    target: "${retiredGov.failClosed}"
+    expected: true
+  - id: "a_retired_period_410"
+    name: "已下线 /period/** 接口严格返回 410/403"
+    type: "equals"
+    layer: "CONTRACT"
+    priority: "P0"
+    target: "${retiredPeriod.failClosed}"
+    expected: true
+  - id: "a_retired_simulate_410"
+    name: "已下线 /simulate/** 接口严格返回 410/403"
+    type: "equals"
+    layer: "CONTRACT"
+    priority: "P0"
+    target: "${retiredSim.failClosed}"
+    expected: true
+  - id: "a_unsigned_openapi_fail_closed"
+    name: "未签名 /open-integration-api/** 请求严格 Fail-Closed 拦截"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${unsignedOpenApi.failClosed}"
+    expected: true
+  - id: "a_malformed_cookie_401"
+    name: "畸形篡改 finops_session Cookie 严格返回 401"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${malformedCookie.statusCode}"
+    expected: 401

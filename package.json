@@ -1,0 +1,30 @@
+{
+  "name": "autonomous-qa-platform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Autonomous QA Platform (AQA) monorepo",
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "build": "turbo run build",
+    "test": "turbo run test",
+    "typecheck": "turbo run typecheck",
+    "db:generate": "pnpm --filter @aqa/database db:generate",
+    "db:push": "pnpm --filter @aqa/database db:push",
+    "infra:up": "docker compose -f infrastructure/docker/docker-compose.yml up -d",
+    "infra:down": "docker compose -f infrastructure/docker/docker-compose.yml down",
+    "dev:api": "pnpm --filter @aqa/platform-api dev",
+    "dev:web": "pnpm --filter @aqa/console-web dev",
+    "platform:start": "bash scripts/platform-ctl.sh start",
+    "platform:stop": "bash scripts/platform-ctl.sh stop",
+    "platform:restart": "bash scripts/platform-ctl.sh restart",
+    "platform:status": "bash scripts/platform-ctl.sh status",
+    "aqa": "tsx apps/cli/src/index.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "tsx": "^4.19.0",
+    "turbo": "^2.4.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.0.0"
+  }
+}

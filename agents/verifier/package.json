@@ -1,0 +1,26 @@
+{
+  "name": "@aqa/agent-verifier",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@aqa/shared-types": "workspace:*",
+    "@aqa/agent-sdk": "workspace:*",
+    "@aqa/model-gateway": "workspace:*",
+    "@aqa/database": "workspace:*",
+    "@aqa/test-dsl": "workspace:*",
+    "@aqa/dsl-compiler": "workspace:*",
+    "@aqa/knowledge-graph": "workspace:*",
+    "@aqa/coverage-core": "workspace:*",
+    "@aqa/risk-engine": "workspace:*",
+    "@aqa/engine-oracle": "workspace:*",
+    "@aqa/runners": "workspace:*",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.2"
+  }
+}

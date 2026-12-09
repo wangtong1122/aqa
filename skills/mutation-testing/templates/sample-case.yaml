@@ -1,0 +1,20 @@
+id: skill-mutation-probe
+version: "1.0"
+name: Business Mutation Sensitivity Template
+strategy: PROPERTY_BASED
+priority: P1
+tags: [mutation, template]
+requirements: [REQ-MUT-001]
+rules: [RULE-MUTATION-GATE]
+steps:
+  - id: probe_endpoint
+    action: api.get
+    params:
+      url: "${env.apiBaseUrl}/api/health"
+    saveAs: res
+assertions:
+  - id: assert_non_empty
+    type: exists
+    layer: BUSINESS_INVARIANT
+    priority: P1
+    target: "${res.body}"

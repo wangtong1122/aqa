@@ -1,0 +1,26 @@
+{
+  "name": "@aqa/engine-oracle",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aqa/database": "workspace:*",
+    "@aqa/shared-types": "workspace:*",
+    "@aqa/test-dsl": "workspace:*",
+    "@aqa/runner-sdk": "workspace:*",
+    "@aqa/evidence-sdk": "workspace:*",
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "mysql2": "^3.14.0",
+    "pg": "^8.14.1",
+    "@types/pg": "^8.11.11",
+    "ioredis": "^5.6.0",
+    "zod": "^3.24.2"
+  }
+}

@@ -1,0 +1,307 @@
+:root {
+  /* Surface & Canvas */
+  --aqa-bg-canvas: #f3f5f9;
+  --aqa-bg-surface: #ffffff;
+  --aqa-bg-subtle: #f8fafc;
+  --aqa-bg-muted: #eef2f7;
+  --aqa-bg-sidebar: #0f172a;
+  --aqa-bg-sidebar-hover: #1e293b;
+  --aqa-bg-sidebar-active: #1d4ed8;
+
+  /* Borders */
+  --aqa-border: #e2e8f0;
+  --aqa-border-strong: #cbd5e1;
+
+  /* Typography Ink (WCAG AA compliant) */
+  --aqa-ink-primary: #0f172a;
+  --aqa-ink-secondary: #334155;
+  --aqa-ink-muted: #526071;
+  --aqa-ink-inverse: #f8fafc;
+  --aqa-ink-sidebar: #cbd5e1;
+  --aqa-ink-sidebar-muted: #94a3b8;
+
+  /* Semantic Brand & Status */
+  --aqa-primary: #2563eb;
+  --aqa-primary-soft: #eff6ff;
+  --aqa-success: #15803d;
+  --aqa-success-bg: #f0fdf4;
+  --aqa-success-border: #bbf7d0;
+  --aqa-warning: #b45309;
+  --aqa-warning-bg: #fffbeb;
+  --aqa-warning-border: #fde68a;
+  --aqa-danger: #b91c1c;
+  --aqa-danger-bg: #fef2f2;
+  --aqa-danger-border: #fecaca;
+  --aqa-info: #0369a1;
+  --aqa-info-bg: #f0f9ff;
+  --aqa-info-border: #bae6fd;
+  --aqa-purple: #6d28d9;
+  --aqa-purple-bg: #f5f3ff;
+  --aqa-purple-border: #ddd6fe;
+
+  /* Layout & Elevation */
+  --aqa-radius-sm: 6px;
+  --aqa-radius-md: 10px;
+  --aqa-radius-lg: 14px;
+  --aqa-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --aqa-shadow-md: 0 4px 12px rgba(15, 23, 42, 0.06);
+
+  /* Fonts */
+  --aqa-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --aqa-font-mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace;
+
+  /* Element Plus token alignment */
+  --el-color-primary: #2563eb;
+  --el-border-radius-base: 6px;
+  --el-font-size-base: 14px;
+  --el-font-size-small: 13px;
+  --el-font-size-extra-small: 12px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  font-family: var(--aqa-font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--aqa-ink-primary);
+  background-color: var(--aqa-bg-canvas);
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.mono-text {
+  font-family: var(--aqa-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+.aqa-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 100%;
+}
+
+.aqa-page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.aqa-page-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--aqa-ink-primary);
+  line-height: 1.3;
+}
+
+.aqa-page-subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--aqa-ink-muted);
+}
+
+.aqa-card {
+  background: var(--aqa-bg-surface);
+  border: 1px solid var(--aqa-border);
+  border-radius: var(--aqa-radius-md);
+  box-shadow: var(--aqa-shadow-sm);
+  padding: 16px 20px;
+}
+
+.aqa-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.aqa-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--aqa-ink-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.aqa-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 14px;
+}
+
+.aqa-kpi-card {
+  background: var(--aqa-bg-surface);
+  border: 1px solid var(--aqa-border);
+  border-radius: var(--aqa-radius-md);
+  box-shadow: var(--aqa-shadow-sm);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aqa-kpi-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--aqa-ink-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aqa-kpi-value {
+  font-size: 26px;
+  font-weight: 700;
+  color: var(--aqa-ink-primary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.aqa-kpi-meta {
+  font-size: 12px;
+  color: var(--aqa-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.aqa-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.aqa-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.aqa-code-block {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--aqa-radius-sm);
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family: var(--aqa-font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow: auto;
+  max-height: 420px;
+  white-space: pre;
+}
+
+.aqa-code-block-light {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--aqa-radius-sm);
+  background: var(--aqa-bg-subtle);
+  border: 1px solid var(--aqa-border);
+  color: var(--aqa-ink-primary);
+  font-family: var(--aqa-font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow: auto;
+  max-height: 360px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.aqa-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.aqa-pill--success {
+  color: var(--aqa-success);
+  background: var(--aqa-success-bg);
+  border-color: var(--aqa-success-border);
+}
+
+.aqa-pill--warning {
+  color: var(--aqa-warning);
+  background: var(--aqa-warning-bg);
+  border-color: var(--aqa-warning-border);
+}
+
+.aqa-pill--danger {
+  color: var(--aqa-danger);
+  background: var(--aqa-danger-bg);
+  border-color: var(--aqa-danger-border);
+}
+
+.aqa-pill--info {
+  color: var(--aqa-info);
+  background: var(--aqa-info-bg);
+  border-color: var(--aqa-info-border);
+}
+
+.aqa-pill--purple {
+  color: var(--aqa-purple);
+  background: var(--aqa-purple-bg);
+  border-color: var(--aqa-purple-border);
+}
+
+.aqa-pill--neutral {
+  color: var(--aqa-ink-secondary);
+  background: var(--aqa-bg-muted);
+  border-color: var(--aqa-border);
+}
+
+.aqa-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 1120px) {
+  .aqa-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.el-table {
+  font-size: 13px;
+}
+
+.el-table th.el-table__cell {
+  background-color: var(--aqa-bg-subtle) !important;
+  color: var(--aqa-ink-secondary);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.el-tag {
+  font-size: 12px;
+}

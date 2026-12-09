@@ -1,0 +1,44 @@
+{
+  "title": "AQA Autonomous QA Platform Overview",
+  "uid": "aqa-platform-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Platform API Health",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "up{job=\"aqa-platform-api\"}" }]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Test Run Executions by Verdict",
+      "gridPos": { "x": 6, "y": 0, "w": 12, "h": 8 },
+      "targets": [{ "expr": "sum by (verdict) (rate(aqa_test_executions_total[5m]))" }]
+    },
+    {
+      "id": 3,
+      "type": "gauge",
+      "title": "Mutation Kill Score (%)",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 8 },
+      "targets": [{ "expr": "aqa_mutation_kill_score_ratio * 100" }]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Model Gateway Token Budget Usage",
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+      "targets": [{ "expr": "sum by (tier, provider) (rate(aqa_model_tokens_total[5m]))" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Open Defects by Severity",
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 },
+      "targets": [{ "expr": "aqa_open_defects_count" }]
+    }
+  ]
+}

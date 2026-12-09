@@ -1,0 +1,16 @@
+{
+  "id": "fault-injection",
+  "name": "Fault Injection, Resilience & Concurrency Chaos Testing",
+  "version": "1.0.0",
+  "description": "Tests timeout handling, retry safety, circuit breaking, degraded network behavior, and concurrent double-submission race conditions.",
+  "applicableRoles": ["risk-analyst", "adversarial-tester", "test-designer"],
+  "strategies": ["CONCURRENCY_CHAOS", "SECURITY_ABUSE"],
+  "oracleLayers": ["API", "EVENT_CACHE", "BUSINESS_INVARIANT", "UI"],
+  "checklist": [
+    "Verify concurrent duplicate submissions do not double-charge or corrupt state",
+    "Validate graceful fallback and user-friendly error messages under timeout/5xx latency",
+    "Ensure policyEngine explicitly permits chaos actions before injecting faults",
+    "Confirm no leaked stack traces or unhandled promise crashes on fault recovery"
+  ],
+  "tags": ["chaos", "fault-injection", "concurrency", "resilience"]
+}

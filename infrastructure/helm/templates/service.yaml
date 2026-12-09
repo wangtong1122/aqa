@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "aqa-platform.fullname" . }}-api
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "aqa-platform.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.platformApi.service.type }}
+  selector:
+    app.kubernetes.io/name: aqa-platform-api
+  ports:
+    - name: http
+      port: {{ .Values.platformApi.service.port }}
+      targetPort: {{ .Values.platformApi.service.port }}

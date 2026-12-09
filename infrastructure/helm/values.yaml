@@ -1,0 +1,51 @@
+namespace: aqa-platform
+
+platformApi:
+  replicaCount: 2
+  image:
+    repository: ghcr.io/aqa-platform/platform-api
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 4800
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+workflowWorker:
+  replicaCount: 2
+  image:
+    repository: ghcr.io/aqa-platform/workflow-worker
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  runtimeClassName: gvisor
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+
+consoleWeb:
+  replicaCount: 1
+  image:
+    repository: ghcr.io/aqa-platform/console-web
+    tag: "0.1.0"
+  service:
+    port: 4801
+
+database:
+  url: "postgresql://aqa:aqa_secret_2026@aqa-postgres:5432/aqa_platform?schema=public"
+
+redis:
+  url: "redis://aqa-redis:6379"
+
+modelGateway:
+  provider: "auto"
+  fallbackToLocal: true
+  maxTokensPerRun: 120000
+
+observability:
+  otelEndpoint: "http://aqa-otel-collector:4318"
+  prometheusEnabled: true

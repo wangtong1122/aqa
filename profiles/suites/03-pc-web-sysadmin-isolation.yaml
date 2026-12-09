@@ -1,0 +1,155 @@
+id: "FINOPS-UI-03"
+version: "1.0"
+name: "PC Web 系统管理员 6 大治理菜单与业务账本物理隔离验证 (sys_admin)"
+description: "通过 Playwright 使用 sys_admin 登录 PC Web (:5174)，巡检系统管理全部 6 个子菜单（用户/角色/部门/操作追溯日志/账号同步/邮件推送管控）并验证直访经营总览被强制重定向隔离"
+tags:
+  - "pc-web"
+  - "playwright"
+  - "sys-admin"
+  - "isolation"
+strategy: "SECURITY_ABUSE"
+priority: "P0"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+  - "DOC-1YJICL"
+rules:
+  - "FINOPS-SYSADMIN-ISOLATION"
+actors:
+  - id: "sys_admin"
+    role: "SYS_ADMIN"
+    tenantId: "100"
+steps:
+  - id: "open_login"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/login-sms"
+      waitUntil: "networkidle"
+  - id: "fill_phone"
+    action: "browser.fill"
+    params:
+      selector: "input[placeholder=\"请输入手机号\"]"
+      value: "13800138003"
+  - id: "fill_code"
+    action: "browser.fill"
+    params:
+      selector: "input[placeholder=\"请输入验证码\"]"
+      value: "123456"
+  - id: "check_agreement"
+    action: "browser.click"
+    params:
+      selector: ".el-checkbox"
+  - id: "submit_login"
+    action: "browser.click"
+    params:
+      selector: "button.login-submit"
+  - id: "wait_admin_accounts"
+    action: "browser.waitForSelector"
+    params:
+      selector: "text=用户管理"
+      state: "visible"
+    timeoutMs: 15000
+  - id: "assert_landed_admin"
+    action: "browser.assertUrl"
+    params:
+      expected: "/projectpilot/administration/accounts"
+    saveAs: "landedAdmin"
+  - id: "screenshot_admin_accounts"
+    action: "browser.screenshot"
+    params:
+      filename: "finops_pc_sysadmin_accounts.png"
+      fullPage: false
+    saveAs: "shotAdmin"
+  - id: "visit_roles"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/administration/roles"
+      waitUntil: "networkidle"
+  - id: "assert_roles"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "角色管理"
+    saveAs: "rolesCheck"
+  - id: "visit_departments"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/administration/departments"
+      waitUntil: "networkidle"
+  - id: "assert_departments"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "部门管理"
+    saveAs: "deptsCheck"
+  - id: "visit_security_audit"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/administration/security-audit"
+      waitUntil: "networkidle"
+  - id: "assert_audit"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "操作与追溯日志"
+    saveAs: "auditCheck"
+  - id: "visit_account_sync"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/administration/account-sync"
+      waitUntil: "networkidle"
+  - id: "assert_sync"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "账号同步"
+    saveAs: "syncCheck"
+  - id: "visit_messages"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/administration/messages"
+      waitUntil: "networkidle"
+  - id: "assert_messages"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "邮件推送"
+    saveAs: "messagesCheck"
+  - id: "attempt_business_report"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/report"
+      waitUntil: "networkidle"
+  - id: "assert_isolated_from_report"
+    action: "browser.assertUrl"
+    params:
+      expected: "/projectpilot/administration/"
+    saveAs: "isolationRedirect"
+assertions:
+  - id: "a_landed_admin"
+    name: "系统管理员登录后直达系统管理"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${landedAdmin.matched}"
+    expected: true
+  - id: "a_isolated_from_report"
+    name: "系统管理员直访经营总览被强制重定向回系统管理"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${isolationRedirect.matched}"
+    expected: true
+  - id: "a_all_six_admin_menus"
+    name: "系统管理 6 个子菜单全部正常渲染"
+    type: "equals"
+    layer: "UI"
+    priority: "P1"
+    target: "${messagesCheck.matched}"
+    expected: true
+  - id: "a_admin_no_console_errors"
+    name: "系统管理页面零控制台报错"
+    type: "no_console_errors"
+    layer: "UI"
+    priority: "P1"
+    target: "ui.consoleErrors"

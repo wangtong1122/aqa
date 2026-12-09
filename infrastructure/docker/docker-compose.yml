@@ -1,0 +1,46 @@
+name: aqa-platform
+
+services:
+  aqa-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: aqa-postgres
+    restart: unless-stopped
+    ports:
+      - "5438:5432"
+    environment:
+      POSTGRES_DB: aqa_platform
+      POSTGRES_USER: aqa
+      POSTGRES_PASSWORD: aqa_secret_2026
+    volumes:
+      - aqa_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aqa -d aqa_platform"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks:
+      - aqa-network
+
+  aqa-redis:
+    image: redis:7.4-alpine
+    container_name: aqa-redis
+    restart: unless-stopped
+    ports:
+      - "6388:6379"
+    volumes:
+      - aqa_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    networks:
+      - aqa-network
+
+volumes:
+  aqa_postgres_data:
+  aqa_redis_data:
+
+networks:
+  aqa-network:
+    driver: bridge

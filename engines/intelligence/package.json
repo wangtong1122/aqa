@@ -1,0 +1,22 @@
+{
+  "name": "@aqa/engine-intelligence",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aqa/database": "workspace:*",
+    "@aqa/shared-types": "workspace:*",
+    "@aqa/knowledge-graph": "workspace:*",
+    "ts-morph": "^25.0.1",
+    "@vue/compiler-sfc": "^3.5.13",
+    "@vue/compiler-dom": "^3.5.13",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.2"
+  }
+}

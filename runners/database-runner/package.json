@@ -1,0 +1,21 @@
+{
+  "name": "@aqa/database-runner",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@aqa/shared-types": "workspace:*",
+    "@aqa/test-dsl": "workspace:*",
+    "@aqa/dsl-compiler": "workspace:*",
+    "@aqa/runner-sdk": "workspace:*",
+    "@aqa/evidence-sdk": "workspace:*",
+    "mysql2": "^3.14.0",
+    "pg": "^8.14.1",
+    "@types/pg": "^8.11.11"
+  }
+}

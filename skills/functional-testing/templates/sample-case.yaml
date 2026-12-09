@@ -1,0 +1,23 @@
+id: skill-functional-nominal
+version: "1.0"
+name: Functional Nominal & Boundary Smoke Template
+strategy: EQUIVALENCE_BOUNDARY
+priority: P0
+tags: [functional, template]
+requirements: [REQ-FUNC-001]
+rules: [RULE-FUNC-001]
+variables:
+  endpoint: /api/health
+steps:
+  - id: step_req
+    action: api.get
+    params:
+      url: "${env.apiBaseUrl}${endpoint}"
+    saveAs: res
+assertions:
+  - id: assert_status_200
+    type: equals
+    layer: API
+    priority: P0
+    target: "${res.status}"
+    expected: 200

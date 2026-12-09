@@ -1,0 +1,304 @@
+version: "1.0"
+
+project:
+  name: "ProjectPilot 经营分析平台 (FinOps)"
+  slug: "projectpilot-finops"
+  description: "中移互联网 ProjectPilot / Data-Agent 经营分析平台（PC Web + H5 移动端 + Spring Cloud 微服务网关 + Node AI 平台 + MySQL 双库安全视图）"
+  domain: "finops"
+  tags:
+    - "finops"
+    - "dual-caliber"
+    - "rbac"
+    - "ai-safe-query"
+    - "multi-tenant"
+
+environments:
+  - name: "local-demo"
+    description: "本地演示环境（中移互联网有限公司 companyId=100，2026-01~2026-09 基准数据）"
+    baseUrl: "http://127.0.0.1:5174"
+    apiBaseUrl: "http://127.0.0.1:9000"
+    readOnly: false
+    headers:
+      x-web-platform: "pc-emp"
+    variables:
+      companyId: "100"
+      defaultBizPeriod: "2026-09"
+      caliberProfile: "CAL-2026-V1"
+      h5BaseUrl: "http://127.0.0.1:5175"
+      aiBaseUrl: "http://127.0.0.1:3002"
+
+endpoints:
+  - id: "web-pc"
+    name: "PC Web 工作台"
+    kind: "web"
+    baseUrl: "http://127.0.0.1:5174"
+    healthPath: "/#/login-sms"
+    timeoutMs: 20000
+  - id: "web-h5"
+    name: "H5 移动端工作台"
+    kind: "web"
+    baseUrl: "http://127.0.0.1:5175"
+    healthPath: "/#/login"
+    timeoutMs: 20000
+  - id: "gateway-api"
+    name: "FinOps Gateway API"
+    kind: "api"
+    baseUrl: "http://127.0.0.1:9000"
+    healthPath: "/actuator/health"
+    timeoutMs: 15000
+  - id: "ai-api"
+    name: "Data-Agent AI 平台 API"
+    kind: "api"
+    baseUrl: "http://127.0.0.1:3002"
+    healthPath: "/data-agent-api/health"
+    timeoutMs: 20000
+
+actors:
+  - id: "exec_chen"
+    name: "陈公司领导"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+    permissions:
+      - "finops:read"
+      - "finops:export"
+      - "finops:rate:view_raw"
+      - "finops:project:read"
+      - "finops:contract:read"
+      - "finops:dispute:read"
+      - "spvc-lui-ai"
+    credentials:
+      phone: "13800138010"
+      smsCode: "123456"
+      companyId: "100"
+      deptId: "100"
+      canViewRawRate: "1"
+    authStrategy:
+      type: "finops-aes-sms"
+      loginUrl: "http://127.0.0.1:9000/company-api/anonymous/pc/login"
+      phone: "13800138010"
+      aesKey: "TJngXa4Y6BSWIw=="
+      aesMode: "ECB"
+      fixedSmsCode: "123456"
+      cookieMode: true
+
+  - id: "leader_zhang"
+    name: "张部门领导"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+    permissions:
+      - "finops:read"
+      - "finops:export"
+      - "finops:rate:view_raw"
+      - "finops:project:read"
+      - "finops:contract:read"
+      - "finops:dispute:read"
+      - "spvc-lui-ai"
+    credentials:
+      phone: "13800138001"
+      smsCode: "123456"
+      companyId: "100"
+      deptId: "2010"
+      canViewRawRate: "1"
+    authStrategy:
+      type: "finops-aes-sms"
+      loginUrl: "http://127.0.0.1:9000/company-api/anonymous/pc/login"
+      phone: "13800138001"
+      aesKey: "TJngXa4Y6BSWIw=="
+      aesMode: "ECB"
+      fixedSmsCode: "123456"
+      cookieMode: true
+
+  - id: "pm_lin"
+    name: "林项目经理"
+    role: "PROJ_MGR"
+    tenantId: "100"
+    permissions:
+      - "finops:read"
+      - "finops:export"
+      - "finops:project:read"
+      - "finops:contract:read"
+      - "finops:project:write"
+      - "finops:contract:write"
+      - "finops:data:write"
+      - "finops:labor:write"
+      - "finops:expense:write"
+      - "finops:finance:write"
+      - "finops:dispute:read"
+      - "finops:dispute:create"
+      - "finops:dispute:resolve"
+      - "spvc-lui-ai"
+    credentials:
+      phone: "13800138002"
+      smsCode: "123456"
+      companyId: "100"
+      deptId: "2010"
+      canViewRawRate: "0"
+    authStrategy:
+      type: "finops-aes-sms"
+      loginUrl: "http://127.0.0.1:9000/company-api/anonymous/pc/login"
+      phone: "13800138002"
+      aesKey: "TJngXa4Y6BSWIw=="
+      aesMode: "ECB"
+      fixedSmsCode: "123456"
+      cookieMode: true
+
+  - id: "dept_zhao"
+    name: "赵部门领导"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+    permissions:
+      - "finops:read"
+      - "finops:export"
+      - "finops:rate:view_raw"
+      - "finops:project:read"
+      - "finops:contract:read"
+      - "finops:dispute:read"
+      - "spvc-lui-ai"
+    credentials:
+      phone: "13800138009"
+      smsCode: "123456"
+      companyId: "100"
+      deptId: "2020"
+      canViewRawRate: "1"
+    authStrategy:
+      type: "finops-aes-sms"
+      loginUrl: "http://127.0.0.1:9000/company-api/anonymous/pc/login"
+      phone: "13800138009"
+      aesKey: "TJngXa4Y6BSWIw=="
+      aesMode: "ECB"
+      fixedSmsCode: "123456"
+      cookieMode: true
+
+  - id: "dept_zhou"
+    name: "周项目经理"
+    role: "PROJ_MGR"
+    tenantId: "100"
+    permissions:
+      - "finops:read"
+      - "finops:export"
+      - "finops:project:read"
+      - "finops:contract:read"
+      - "finops:project:write"
+      - "finops:contract:write"
+      - "finops:data:write"
+      - "finops:labor:write"
+      - "finops:expense:write"
+      - "finops:finance:write"
+      - "finops:dispute:read"
+      - "finops:dispute:create"
+      - "finops:dispute:resolve"
+      - "spvc-lui-ai"
+    credentials:
+      phone: "13800138008"
+      smsCode: "123456"
+      companyId: "100"
+      deptId: "2020"
+      canViewRawRate: "0"
+    authStrategy:
+      type: "finops-aes-sms"
+      loginUrl: "http://127.0.0.1:9000/company-api/anonymous/pc/login"
+      phone: "13800138008"
+      aesKey: "TJngXa4Y6BSWIw=="
+      aesMode: "ECB"
+      fixedSmsCode: "123456"
+      cookieMode: true
+
+  - id: "sys_admin"
+    name: "系统管理员"
+    role: "SYS_ADMIN"
+    tenantId: "100"
+    permissions:
+      - "system:user:read"
+      - "system:user:write"
+      - "system:role:read"
+      - "system:role:write"
+      - "system:department:read"
+      - "system:department:write"
+      - "system:audit:read"
+      - "model:manage"
+    credentials:
+      phone: "13800138003"
+      smsCode: "123456"
+      companyId: "100"
+      deptId: "100"
+      canViewRawRate: "0"
+    authStrategy:
+      type: "finops-aes-sms"
+      loginUrl: "http://127.0.0.1:9000/company-api/anonymous/pc/login"
+      phone: "13800138003"
+      aesKey: "TJngXa4Y6BSWIw=="
+      aesMode: "ECB"
+      fixedSmsCode: "123456"
+      cookieMode: true
+
+databases:
+  - id: "finops_core"
+    name: "FinOps Core Read-Only Oracle"
+    dialect: "mysql"
+    connectionUri: "mysql://root:FinOps%402026@127.0.0.1:3310/finops_core"
+    readOnly: true
+    maxRows: 500
+  - id: "finops_system"
+    name: "FinOps System RBAC Read-Only Oracle"
+    dialect: "mysql"
+    connectionUri: "mysql://root:FinOps%402026@127.0.0.1:3310/finops_system"
+    readOnly: true
+    maxRows: 500
+  - id: "data_agent"
+    name: "Data-Agent AI Read-Only Oracle"
+    dialect: "mysql"
+    connectionUri: "mysql://root:root@127.0.0.1:3308/data_agent"
+    readOnly: true
+    maxRows: 500
+
+repositories:
+  - name: "data-agent-finops"
+    localPath: "/Users/sunset/Work/projects/aiagent/data-agent"
+    branch: "main"
+    language: "typescript+java"
+    framework: "vue3+nestjs+spring-cloud"
+    scanPaths:
+      - "apps"
+      - "packages"
+      - "fs-backend"
+      - "docs"
+    excludePaths:
+      - "node_modules"
+      - ".git"
+      - "dist"
+      - "target"
+      - "qaq"
+      - ".codegraph"
+      - ".runtime"
+      - "logs"
+    docPaths:
+      - "docs/系统评审文档/15-系统使用与全流程演示手册.md"
+      - "docs/系统评审文档/18-项目说明与使用手册.md"
+      - "docs/系统评审文档/17-多租户与跨部门项目协同权限设计.md"
+
+policies:
+  allowMutations: false
+  allowChaos: true
+  allowedHosts:
+    - "127.0.0.1"
+    - "localhost"
+  maxConcurrency: 6
+  maxDurationSec: 300
+
+releaseGates:
+  maxCriticalDefects: 0
+  maxHighDefects: 0
+  minRequirementCoverage: 80
+  minRuleCoverage: 80
+  minMutationScore: 60
+  blockOnP0Failure: true
+  blockOnRuleDrift: true
+
+metadata:
+  companyId: 100
+  companyName: "中移互联网有限公司"
+  caliberProfile: "CAL-2026-V1"
+  departments:
+    companyRoot: 100
+    capabilityCenter: 2010
+    userOpsCenter: 2020

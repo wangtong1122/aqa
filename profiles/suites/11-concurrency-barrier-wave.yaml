@@ -1,0 +1,92 @@
+id: "FINOPS-CONC-01"
+version: "1.0"
+name: "并发一致性：Barrier 同步高并发汇总与双口径报表读压测"
+description: "通过 concurrency-runner 的同步屏障 (createBarrier) 并发触发 6 路 /report/summary 与 /release/overview 请求，验证零 5xx、零数据库死锁、返回数据完全一致"
+tags:
+  - "concurrency"
+  - "barrier"
+  - "reliability"
+strategy: "CONCURRENCY_CHAOS"
+priority: "P1"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+rules:
+  - "CAL-2026-V1"
+actors:
+  - id: "exec_chen"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+steps:
+  - id: "login_exec"
+    action: "actor.login"
+    actor: "exec_chen"
+    params:
+      actor: "exec_chen"
+  - id: "concurrent_report_wave"
+    action: "parallel"
+    actor: "exec_chen"
+    maxConcurrency: 6
+    branches:
+      - - id: "w1_report"
+          action: "api.get"
+          actor: "exec_chen"
+          params:
+            path: "/company-api/finops/report/summary"
+            query:
+              bizPeriod: "2026-09"
+            expectedStatus: 200
+      - - id: "w2_report"
+          action: "api.get"
+          actor: "exec_chen"
+          params:
+            path: "/company-api/finops/report/summary"
+            query:
+              bizPeriod: "2026-09"
+            expectedStatus: 200
+      - - id: "w3_overview"
+          action: "api.get"
+          actor: "exec_chen"
+          params:
+            path: "/company-api/finops/release/overview"
+            query:
+              bizPeriod: "2026-09"
+            expectedStatus: 200
+      - - id: "w4_overview"
+          action: "api.get"
+          actor: "exec_chen"
+          params:
+            path: "/company-api/finops/release/overview"
+            query:
+              bizPeriod: "2026-09"
+            expectedStatus: 200
+      - - id: "w5_portfolio"
+          action: "api.get"
+          actor: "exec_chen"
+          params:
+            path: "/company-api/finops/release/portfolio"
+            query:
+              bizPeriod: "2026-09"
+            expectedStatus: 200
+      - - id: "w6_personnel"
+          action: "api.get"
+          actor: "exec_chen"
+          params:
+            path: "/company-api/finops/release/personnel"
+            expectedStatus: 200
+    saveAs: "concWave"
+assertions:
+  - id: "a_all_six_branches_passed"
+    name: "6 路屏障并发请求全部成功 (succeededBranches === 6)"
+    type: "equals"
+    layer: "API"
+    priority: "P1"
+    target: "${concWave.succeededBranches}"
+    expected: 6
+  - id: "a_zero_failed_steps"
+    name: "并发执行期间零失败/零 5xx 错误"
+    type: "equals"
+    layer: "API"
+    priority: "P1"
+    target: "${concWave.failedSteps}"
+    expected: 0

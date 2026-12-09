@@ -1,0 +1,218 @@
+id: "FINOPS-MAINT-01"
+version: "1.0"
+name: "月度填报三大台账 (收入/项目成本/人员投入) PC Web 与 API ↔ MySQL 只读对账 (pm_lin)"
+description: "验证项目经理 pm_lin 访问 PC Web 月度填报（收入确认 / 项目其他成本 / 人员投入填报）页面与对应 REST 接口 (/revenue/list, /cost/list, /labor/list)，核验 API 返回总数与 finops_core 只读库 2010 部门子树记录数严格一致，同时验证 sys_admin 物理隔离返回 403"
+tags:
+  - "data-maintenance"
+  - "revenue"
+  - "project-cost"
+  - "labor"
+  - "db-oracle"
+  - "pc-web"
+strategy: "WORKFLOW_JOURNEY"
+priority: "P0"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+  - "DOC-1GOONQ"
+rules:
+  - "FINOPS-MAINT-LEDGER-CONSISTENCY"
+  - "FINOPS-SYSADMIN-ISOLATION"
+actors:
+  - id: "pm_lin"
+    role: "PROJ_MGR"
+    tenantId: "100"
+  - id: "sys_admin"
+    role: "SYS_ADMIN"
+    tenantId: "100"
+steps:
+  - id: "login_pm_api"
+    action: "actor.login"
+    actor: "pm_lin"
+    params:
+      actor: "pm_lin"
+  - id: "login_admin_api"
+    action: "actor.login"
+    actor: "sys_admin"
+    params:
+      actor: "sys_admin"
+  - id: "fetch_pm_revenue"
+    action: "api.get"
+    actor: "pm_lin"
+    params:
+      path: "/company-api/finops/revenue/list"
+      query:
+        page: 1
+        pageSize: 5
+        bizPeriod: "2026-09"
+      expectedStatus: 200
+    saveAs: "pmRevenue"
+  - id: "fetch_pm_cost"
+    action: "api.get"
+    actor: "pm_lin"
+    params:
+      path: "/company-api/finops/cost/list"
+      query:
+        page: 1
+        pageSize: 5
+        bizPeriod: "2026-09"
+      expectedStatus: 200
+    saveAs: "pmCost"
+  - id: "fetch_pm_labor"
+    action: "api.get"
+    actor: "pm_lin"
+    params:
+      path: "/company-api/finops/labor/list"
+      query:
+        page: 1
+        pageSize: 5
+        bizPeriod: "2026-09"
+      expectedStatus: 200
+    saveAs: "pmLabor"
+  - id: "admin_blocked_revenue"
+    action: "api.get"
+    actor: "sys_admin"
+    params:
+      path: "/company-api/finops/revenue/list"
+      query:
+        page: 1
+        pageSize: 5
+        bizPeriod: "2026-09"
+      expectedStatus: 403
+    saveAs: "adminRev"
+  - id: "db_revenue_count_2010"
+    action: "database.query"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT COUNT(*) AS cnt FROM t_fin_revenue_detail r JOIN t_fin_project p ON r.project_id = p.id WHERE r.delete_flag = 0 AND r.biz_period = '2026-09' AND p.owner_dept_id IN (2010,2011,2012,2013,2014,2015,2016,2017,2018)"
+    saveAs: "dbRevCount"
+  - id: "db_cost_count_2010"
+    action: "database.query"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT COUNT(*) AS cnt FROM t_fin_project_cost_detail c JOIN t_fin_project p ON c.project_id = p.id WHERE c.delete_flag = 0 AND c.biz_period = '2026-09' AND p.owner_dept_id IN (2010,2011,2012,2013,2014,2015,2016,2017,2018)"
+    saveAs: "dbCostCount"
+  - id: "db_labor_count_2010"
+    action: "database.query"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT COUNT(*) AS cnt FROM t_fin_rd_labor_detail l JOIN t_fin_project p ON l.project_id = p.id WHERE l.delete_flag = 0 AND l.biz_period = '2026-09' AND p.owner_dept_id IN (2010,2011,2012,2013,2014,2015,2016,2017,2018)"
+    saveAs: "dbLaborCount"
+  - id: "open_login"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/login-sms"
+      waitUntil: "networkidle"
+  - id: "fill_phone"
+    action: "browser.fill"
+    params:
+      selector: "input[placeholder=\"请输入手机号\"]"
+      value: "13800138002"
+  - id: "fill_code"
+    action: "browser.fill"
+    params:
+      selector: "input[placeholder=\"请输入验证码\"]"
+      value: "123456"
+  - id: "check_agreement"
+    action: "browser.click"
+    params:
+      selector: ".el-checkbox"
+  - id: "submit_login"
+    action: "browser.click"
+    params:
+      selector: "button.login-submit"
+  - id: "wait_logged_in"
+    action: "browser.waitForSelector"
+    params:
+      selector: "text=经营总览"
+      state: "visible"
+    timeoutMs: 15000
+  - id: "visit_revenue_page"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/data-maintenance/revenue"
+      waitUntil: "networkidle"
+  - id: "assert_revenue_ui"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "收入确认"
+    saveAs: "uiRevenue"
+  - id: "visit_expenses_page"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/data-maintenance/expenses"
+      waitUntil: "networkidle"
+  - id: "assert_expenses_ui"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "项目其他成本"
+    saveAs: "uiExpenses"
+  - id: "visit_labor_page"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/data-maintenance/labor"
+      waitUntil: "networkidle"
+  - id: "assert_labor_ui"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "人员投入填报"
+    saveAs: "uiLabor"
+assertions:
+  - id: "a_rev_api_matches_db"
+    name: "pm_lin 2026-09 收入明细 API 总数严格等于数据库 2010 子树记录数"
+    type: "equals"
+    layer: "DATABASE"
+    priority: "P0"
+    target: "${pmRevenue.body.data.total}"
+    expected: "${dbRevCount.firstRow.cnt}"
+  - id: "a_cost_api_matches_db"
+    name: "pm_lin 2026-09 项目其他成本 API 总数严格等于数据库 2010 子树记录数"
+    type: "equals"
+    layer: "DATABASE"
+    priority: "P0"
+    target: "${pmCost.body.data.total}"
+    expected: "${dbCostCount.firstRow.cnt}"
+  - id: "a_labor_api_matches_db"
+    name: "pm_lin 2026-09 人员投入明细 API 总数严格等于数据库 2010 子树记录数"
+    type: "equals"
+    layer: "DATABASE"
+    priority: "P0"
+    target: "${pmLabor.body.data.total}"
+    expected: "${dbLaborCount.firstRow.cnt}"
+  - id: "a_admin_revenue_403"
+    name: "sys_admin 物理隔离收入填报接口返回 403"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${adminRev.statusCode}"
+    expected: 403
+  - id: "a_ui_revenue_ok"
+    name: "PC Web 收入确认填报页正常渲染"
+    type: "equals"
+    layer: "UI"
+    priority: "P1"
+    target: "${uiRevenue.matched}"
+    expected: true
+  - id: "a_ui_expenses_ok"
+    name: "PC Web 项目其他成本填报页正常渲染"
+    type: "equals"
+    layer: "UI"
+    priority: "P1"
+    target: "${uiExpenses.matched}"
+    expected: true
+  - id: "a_ui_labor_ok"
+    name: "PC Web 人员投入填报页正常渲染"
+    type: "equals"
+    layer: "UI"
+    priority: "P1"
+    target: "${uiLabor.matched}"
+    expected: true
+  - id: "a_maint_no_console_errors"
+    name: "三大月度填报页巡检零控制台报错"
+    type: "no_console_errors"
+    layer: "UI"
+    priority: "P1"
+    target: "ui.consoleErrors"

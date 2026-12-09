@@ -1,0 +1,21 @@
+id: skill-defect-repro
+version: "1.0"
+name: Minimal Defect Regression Template
+strategy: WORKFLOW_JOURNEY
+priority: P0
+tags: [regression, defect, template]
+requirements: [REQ-REG-001]
+rules: [RULE-NO-REGRESSION]
+steps:
+  - id: repro_step
+    action: api.get
+    params:
+      url: "${env.apiBaseUrl}/api/health"
+    saveAs: res
+assertions:
+  - id: assert_fixed
+    type: equals
+    layer: API
+    priority: P0
+    target: "${res.status}"
+    expected: 200

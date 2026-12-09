@@ -1,0 +1,140 @@
+id: "FINOPS-H5-01"
+version: "1.0"
+name: "H5 移动端工作台登录与底部核心 Tab 全流程验证 (:5175)"
+description: "通过 Playwright 访问 H5 移动端 (:5175/#/login)，完成短信验证码登录并遍历 #/overview、#/ledger、#/push、#/mine 四个核心工作台视图"
+tags:
+  - "h5-mobile"
+  - "playwright"
+  - "dual-caliber"
+strategy: "WORKFLOW_JOURNEY"
+priority: "P1"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+rules:
+  - "CAL-2026-V1"
+actors:
+  - id: "exec_chen"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+steps:
+  - id: "open_h5_login"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5175/#/login"
+      waitUntil: "networkidle"
+  - id: "fill_h5_phone"
+    action: "browser.fill"
+    params:
+      selector: "input[placeholder=\"请输入 11 位企业登录手机号\"]"
+      value: "13800138010"
+  - id: "fill_h5_code"
+    action: "browser.fill"
+    params:
+      selector: "input[placeholder=\"请输入短信验证码\"]"
+      value: "123456"
+  - id: "check_h5_agreement"
+    action: "browser.click"
+    params:
+      selector: ".van-checkbox__icon"
+  - id: "submit_h5_login"
+    action: "browser.click"
+    params:
+      selector: "button.login-submit"
+  - id: "wait_h5_logged_in"
+    action: "browser.waitForSelector"
+    params:
+      selector: ".van-tabbar"
+      state: "visible"
+    timeoutMs: 12000
+  - id: "visit_h5_overview"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5175/h5/#/overview"
+      waitUntil: "networkidle"
+  - id: "wait_h5_overview"
+    action: "browser.waitForSelector"
+    params:
+      selector: "text=CAL-2026-V1"
+      state: "visible"
+    timeoutMs: 12000
+  - id: "assert_h5_overview"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "CAL-2026-V1"
+    saveAs: "h5Overview"
+  - id: "screenshot_h5_overview"
+    action: "browser.screenshot"
+    params:
+      filename: "finops_h5_overview.png"
+      fullPage: false
+    saveAs: "shotH5Overview"
+  - id: "visit_h5_ledger"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5175/h5/#/ledger"
+      waitUntil: "networkidle"
+  - id: "assert_h5_ledger"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "台账与填报"
+    saveAs: "h5Ledger"
+  - id: "visit_h5_push"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5175/h5/#/push"
+      waitUntil: "networkidle"
+  - id: "assert_h5_push"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "提醒与推送管控"
+    saveAs: "h5Push"
+  - id: "visit_h5_mine"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5175/h5/#/mine"
+      waitUntil: "networkidle"
+  - id: "assert_h5_mine"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "中移互联网有限公司"
+    saveAs: "h5Mine"
+assertions:
+  - id: "a_h5_overview"
+    name: "H5 经营总览展示 CAL-2026-V1 口径"
+    type: "equals"
+    layer: "UI"
+    priority: "P1"
+    target: "${h5Overview.matched}"
+    expected: true
+  - id: "a_h5_ledger"
+    name: "H5 台账与填报页正常渲染"
+    type: "equals"
+    layer: "UI"
+    priority: "P1"
+    target: "${h5Ledger.matched}"
+    expected: true
+  - id: "a_h5_push"
+    name: "H5 提醒与推送管控页正常渲染"
+    type: "equals"
+    layer: "UI"
+    priority: "P1"
+    target: "${h5Push.matched}"
+    expected: true
+  - id: "a_h5_mine"
+    name: "H5 我的页面正常渲染"
+    type: "equals"
+    layer: "UI"
+    priority: "P1"
+    target: "${h5Mine.matched}"
+    expected: true
+  - id: "a_h5_no_console_errors"
+    name: "H5 全 Tab 浏览零控制台报错"
+    type: "no_console_errors"
+    layer: "UI"
+    priority: "P1"
+    target: "ui.consoleErrors"

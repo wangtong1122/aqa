@@ -1,0 +1,22 @@
+{
+  "name": "@aqa/engine-evolution",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aqa/database": "workspace:*",
+    "@aqa/shared-types": "workspace:*",
+    "@aqa/test-dsl": "workspace:*",
+    "@aqa/dsl-compiler": "workspace:*",
+    "@aqa/coverage-core": "workspace:*",
+    "@aqa/risk-engine": "workspace:*",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.2"
+  }
+}

@@ -1,0 +1,107 @@
+{
+  "suite": "aqa-10-category-seeded-benchmark-v1",
+  "version": "1.0.0",
+  "description": "10-category seeded-defect evaluation benchmark aligned with Section 16 of the AQA specification.",
+  "seededDefects": [
+    {
+      "id": "SEED-01",
+      "category": "FUNCTIONAL",
+      "severity": "HIGH",
+      "title": "Boundary zero-value submission accepted without validation",
+      "expectedOracleLayer": "API",
+      "suspectedModule": "validation-service",
+      "minReproSteps": 2,
+      "detectableByStrategies": ["EQUIVALENCE_BOUNDARY", "DECISION_TABLE"]
+    },
+    {
+      "id": "SEED-02",
+      "category": "BUSINESS_RULE_VIOLATION",
+      "severity": "CRITICAL",
+      "title": "Gross profit accounting formula drift (revenue - cost != profit)",
+      "expectedOracleLayer": "BUSINESS_INVARIANT",
+      "suspectedModule": "accounting-calculator",
+      "minReproSteps": 2,
+      "detectableByStrategies": ["PROPERTY_BASED", "WORKFLOW_JOURNEY"]
+    },
+    {
+      "id": "SEED-03",
+      "category": "DATA_INTEGRITY",
+      "severity": "CRITICAL",
+      "title": "Orphan child records persisted after parent rollback",
+      "expectedOracleLayer": "DATABASE",
+      "suspectedModule": "persistence-repository",
+      "minReproSteps": 3,
+      "detectableByStrategies": ["STATE_TRANSITION", "WORKFLOW_JOURNEY"]
+    },
+    {
+      "id": "SEED-04",
+      "category": "API_CONTRACT",
+      "severity": "HIGH",
+      "title": "Response payload omits required schema fields on empty query",
+      "expectedOracleLayer": "CONTRACT",
+      "suspectedModule": "api-controller",
+      "minReproSteps": 1,
+      "detectableByStrategies": ["CONTRACT_SCHEMA", "EQUIVALENCE_BOUNDARY"]
+    },
+    {
+      "id": "SEED-05",
+      "category": "UI_UX",
+      "severity": "MEDIUM",
+      "title": "Unhandled TypeError in drawer component when list is empty",
+      "expectedOracleLayer": "UI",
+      "suspectedModule": "console-view",
+      "minReproSteps": 2,
+      "detectableByStrategies": ["AI_EXPLORATORY", "WORKFLOW_JOURNEY"]
+    },
+    {
+      "id": "SEED-06",
+      "category": "SECURITY_PERMISSION",
+      "severity": "CRITICAL",
+      "title": "Horizontal tenant IDOR exposes cross-company records",
+      "expectedOracleLayer": "SECURITY_PERMISSION",
+      "suspectedModule": "tenant-guard",
+      "minReproSteps": 2,
+      "detectableByStrategies": ["SECURITY_ABUSE", "DECISION_TABLE"]
+    },
+    {
+      "id": "SEED-07",
+      "category": "CONCURRENCY_RACE",
+      "severity": "CRITICAL",
+      "title": "Duplicate parallel approval creates double settlement ledger entry",
+      "expectedOracleLayer": "DATABASE",
+      "suspectedModule": "approval-service",
+      "minReproSteps": 3,
+      "detectableByStrategies": ["CONCURRENCY_CHAOS", "STATE_TRANSITION"]
+    },
+    {
+      "id": "SEED-08",
+      "category": "PERFORMANCE_RELIABILITY",
+      "severity": "HIGH",
+      "title": "Downstream timeout leaks HTTP 500 stack trace instead of graceful fallback",
+      "expectedOracleLayer": "API",
+      "suspectedModule": "gateway-client",
+      "minReproSteps": 2,
+      "detectableByStrategies": ["CONCURRENCY_CHAOS"]
+    },
+    {
+      "id": "SEED-09",
+      "category": "INFRA_ENVIRONMENT",
+      "severity": "MEDIUM",
+      "title": "Stale cache key survives mutation invalidation window",
+      "expectedOracleLayer": "EVENT_CACHE",
+      "suspectedModule": "cache-layer",
+      "minReproSteps": 3,
+      "detectableByStrategies": ["STATE_TRANSITION", "PROPERTY_BASED"]
+    },
+    {
+      "id": "SEED-10",
+      "category": "AI_HALLUCINATION_DRIFT",
+      "severity": "HIGH",
+      "title": "AI action response emits malformed protocol block or unauthorized table reference",
+      "expectedOracleLayer": "AI_SEMANTIC",
+      "suspectedModule": "ai-orchestrator",
+      "minReproSteps": 2,
+      "detectableByStrategies": ["AI_EXPLORATORY", "SECURITY_ABUSE"]
+    }
+  ]
+}

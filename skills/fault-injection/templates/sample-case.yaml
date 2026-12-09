@@ -1,0 +1,36 @@
+id: skill-fault-concurrency
+version: "1.0"
+name: Concurrent Read Stability Template
+strategy: CONCURRENCY_CHAOS
+priority: P1
+tags: [concurrency, resilience, template]
+requirements: [REQ-RESIL-001]
+rules: [RULE-CONCURRENT-SAFE]
+steps:
+  - id: parallel_reads
+    action: parallel
+    maxConcurrency: 3
+    branches:
+      - - id: branch_1
+          action: api.get
+          params:
+            url: "${env.apiBaseUrl}/api/health"
+          saveAs: r1
+      - - id: branch_2
+          action: api.get
+          params:
+            url: "${env.apiBaseUrl}/api/health"
+          saveAs: r2
+assertions:
+  - id: assert_branch_1
+    type: equals
+    layer: API
+    priority: P1
+    target: "${r1.status}"
+    expected: 200
+  - id: assert_branch_2
+    type: equals
+    layer: API
+    priority: P1
+    target: "${r2.status}"
+    expected: 200

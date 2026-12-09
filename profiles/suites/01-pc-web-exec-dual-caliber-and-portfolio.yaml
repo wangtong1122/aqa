@@ -1,0 +1,208 @@
+id: "FINOPS-UI-01"
+version: "1.0"
+name: "PC Web 多模块与双口径总览及原始单价可见性验证 (exec_chen)"
+description: "通过真实 Playwright 浏览器使用 exec_chen 登录 PC Web (:5174)，验证经营总览实际经营/KPI考核双口径切换与 CAL-2026-V1、经营台账四子栏与项目详情抽屉、人员台账原始日单价可见性、费用异议、提醒与计划及旧差旅路由重定向"
+tags:
+  - "pc-web"
+  - "playwright"
+  - "dual-caliber"
+  - "portfolio"
+  - "legacy-redirect"
+strategy: "WORKFLOW_JOURNEY"
+priority: "P0"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+  - "DOC-1GOONQ"
+rules:
+  - "CAL-2026-V1"
+  - "FINOPS-DUAL-CALIBER"
+  - "FINOPS-LEGACY-REDIRECT"
+actors:
+  - id: "exec_chen"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+steps:
+  - id: "open_login"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/login-sms"
+      waitUntil: "networkidle"
+  - id: "fill_phone"
+    action: "browser.fill"
+    params:
+      selector: "input[placeholder=\"请输入手机号\"]"
+      value: "13800138010"
+  - id: "fill_code"
+    action: "browser.fill"
+    params:
+      selector: "input[placeholder=\"请输入验证码\"]"
+      value: "123456"
+  - id: "check_agreement"
+    action: "browser.click"
+    params:
+      selector: ".el-checkbox"
+  - id: "submit_login"
+    action: "browser.click"
+    params:
+      selector: "button.login-submit"
+  - id: "wait_report_loaded"
+    action: "browser.waitForSelector"
+    params:
+      selector: "text=CAL-2026-V1"
+      state: "visible"
+    timeoutMs: 15000
+  - id: "assert_report_caliber"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "CAL-2026-V1"
+    saveAs: "reportActual"
+  - id: "switch_to_kpi"
+    action: "browser.click"
+    params:
+      selector: "text=KPI 考核"
+  - id: "screenshot_report_kpi"
+    action: "browser.screenshot"
+    params:
+      filename: "finops_pc_exec_report_kpi.png"
+      fullPage: false
+    saveAs: "shotReport"
+  - id: "visit_projects"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/portfolio/projects"
+      waitUntil: "networkidle"
+  - id: "wait_projects_table"
+    action: "browser.waitForSelector"
+    params:
+      selector: "text=主责经营项目"
+      state: "visible"
+    timeoutMs: 12000
+  - id: "open_project_detail_drawer"
+    action: "browser.click"
+    params:
+      selector: "text=权益服务费（产品线C类）"
+    retries: 0
+    timeoutMs: 8000
+  - id: "wait_drawer_visible"
+    action: "browser.waitForSelector"
+    params:
+      selector: ".el-drawer"
+      state: "visible"
+    timeoutMs: 8000
+  - id: "screenshot_portfolio_projects"
+    action: "browser.screenshot"
+    params:
+      filename: "finops_pc_portfolio_projects_drawer.png"
+      fullPage: false
+    saveAs: "shotProjects"
+  - id: "visit_opportunities"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/portfolio/opportunities"
+      waitUntil: "networkidle"
+  - id: "assert_opportunities_text"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "商机项目"
+    saveAs: "oppPage"
+  - id: "visit_pools"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/portfolio/pools"
+      waitUntil: "networkidle"
+  - id: "assert_pools_text"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "公共项目"
+    saveAs: "poolsPage"
+  - id: "visit_contracts"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/portfolio/contracts"
+      waitUntil: "networkidle"
+  - id: "assert_contracts_text"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "商业合同"
+    saveAs: "contractsPage"
+  - id: "visit_personnel"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/personnel"
+      waitUntil: "networkidle"
+  - id: "wait_personnel_loaded"
+    action: "browser.waitForSelector"
+    params:
+      selector: "text=人员台账"
+      state: "visible"
+    timeoutMs: 12000
+  - id: "screenshot_personnel_exec"
+    action: "browser.screenshot"
+    params:
+      filename: "finops_pc_personnel_exec_raw_rate.png"
+      fullPage: false
+    saveAs: "shotPersonnel"
+  - id: "visit_cost_disputes"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/cost-disputes"
+      waitUntil: "networkidle"
+  - id: "assert_disputes_text"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "费用异议"
+    saveAs: "disputesPage"
+  - id: "visit_reminders"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/reminders"
+      waitUntil: "networkidle"
+  - id: "assert_reminders_text"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "提醒"
+    saveAs: "remindersPage"
+  - id: "visit_legacy_travel"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/data-maintenance/travel"
+      waitUntil: "networkidle"
+  - id: "assert_legacy_redirect"
+    action: "browser.assertUrl"
+    params:
+      expected: "/projectpilot/data-maintenance/expenses"
+    saveAs: "legacyRedirect"
+assertions:
+  - id: "a_report_caliber"
+    name: "经营总览展示 CAL-2026-V1 考核口径"
+    type: "equals"
+    layer: "UI"
+    priority: "P0"
+    target: "${reportActual.matched}"
+    expected: true
+  - id: "a_legacy_redirect"
+    name: "旧差旅路由自动重定向至项目其他成本"
+    type: "equals"
+    layer: "UI"
+    priority: "P1"
+    target: "${legacyRedirect.matched}"
+    expected: true
+  - id: "a_screenshot_evidence"
+    name: "Playwright 截图成功落盘至 EvidenceStore"
+    type: "not_empty"
+    layer: "UI"
+    priority: "P1"
+    target: "${shotReport.evidenceId}"
+  - id: "a_no_console_errors"
+    name: "PC Web 全链路浏览零控制台报错"
+    type: "no_console_errors"
+    layer: "UI"
+    priority: "P1"
+    target: "ui.consoleErrors"

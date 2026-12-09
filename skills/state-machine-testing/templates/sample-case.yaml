@@ -1,0 +1,20 @@
+id: skill-state-transition
+version: "1.0"
+name: State Machine Transition Guard Template
+strategy: STATE_TRANSITION
+priority: P0
+tags: [state-machine, template]
+requirements: [REQ-STATE-001]
+rules: [RULE-STATE-GUARD]
+steps:
+  - id: check_initial_state
+    action: api.get
+    params:
+      url: "${env.apiBaseUrl}/api/items/1"
+    saveAs: itemRes
+assertions:
+  - id: assert_valid_state
+    type: exists
+    layer: BUSINESS_INVARIANT
+    priority: P0
+    target: "${itemRes.body}"

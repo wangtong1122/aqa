@@ -1,0 +1,21 @@
+id: skill-consistency-invariant
+version: "1.0"
+name: Cross-Layer Data Consistency Template
+strategy: PROPERTY_BASED
+priority: P0
+tags: [consistency, invariant, template]
+requirements: [REQ-CONSIST-001]
+rules: [RULE-NUMERIC-PARITY]
+steps:
+  - id: fetch_summary
+    action: api.get
+    params:
+      url: "${env.apiBaseUrl}/api/reports/summary"
+    saveAs: summaryRes
+assertions:
+  - id: assert_summary_ok
+    type: equals
+    layer: API
+    priority: P0
+    target: "${summaryRes.status}"
+    expected: 200

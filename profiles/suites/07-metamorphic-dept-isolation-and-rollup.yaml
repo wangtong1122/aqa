@@ -1,0 +1,175 @@
+id: "FINOPS-META-01"
+version: "1.0"
+name: "蜕变关系验证：双部门平级隔离、公司级汇总守恒与分页/检索不变性"
+description: "验证 leader_zhang(2010) 与 dept_zhao(2020) 项目集合严格互不相交、二者并集等于 exec_chen(100) 全局项目数，且不同分页参数 total 守恒、关键字筛选结果数 <= 全量结果数"
+tags:
+  - "metamorphic"
+  - "department-isolation"
+  - "company-rollup"
+  - "pagination-invariance"
+strategy: "PROPERTY_BASED"
+priority: "P0"
+environment: "local-demo"
+requirements:
+  - "DOC-1YJICL"
+  - "DOC-1E8QQ2"
+rules:
+  - "FINOPS-DEPT-ISOLATION"
+  - "FINOPS-COMPANY-ROLLUP"
+actors:
+  - id: "exec_chen"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+  - id: "leader_zhang"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+  - id: "dept_zhao"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+steps:
+  - id: "login_exec"
+    action: "actor.login"
+    actor: "exec_chen"
+    params:
+      actor: "exec_chen"
+  - id: "login_zhang"
+    action: "actor.login"
+    actor: "leader_zhang"
+    params:
+      actor: "leader_zhang"
+  - id: "login_zhao"
+    action: "actor.login"
+    actor: "dept_zhao"
+    params:
+      actor: "dept_zhao"
+  - id: "fetch_exec_projects"
+    action: "api.get"
+    actor: "exec_chen"
+    params:
+      path: "/company-api/finops/project-info/list"
+      query:
+        page: 1
+        pageSize: 100
+      expectedStatus: 200
+    saveAs: "execProjs"
+  - id: "fetch_zhang_projects"
+    action: "api.get"
+    actor: "leader_zhang"
+    params:
+      path: "/company-api/finops/project-info/list"
+      query:
+        page: 1
+        pageSize: 100
+      expectedStatus: 200
+    saveAs: "zhangProjs"
+  - id: "fetch_zhao_projects"
+    action: "api.get"
+    actor: "dept_zhao"
+    params:
+      path: "/company-api/finops/project-info/list"
+      query:
+        page: 1
+        pageSize: 100
+      expectedStatus: 200
+    saveAs: "zhaoProjs"
+  - id: "verify_zhao_dept_isolation"
+    action: "assert.tenantIsolation"
+    actor: "dept_zhao"
+    params:
+      payload: "${zhaoProjs.body.data.list}"
+      expectedTenantId: "2021"
+      tenantFields:
+        - "owner_dept_id"
+    saveAs: "zhaoIsolation"
+  - id: "db_verify_disjoint_and_rollup"
+    action: "database.query"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT CAST(SUM(CASE WHEN owner_dept_id IN (2010,2011,2012,2013,2014,2015,2016,2017,2018) THEN 1 ELSE 0 END) AS UNSIGNED) AS dept_2010_cnt, CAST(SUM(CASE WHEN owner_dept_id IN (2020,2021) THEN 1 ELSE 0 END) AS UNSIGNED) AS dept_2020_cnt, COUNT(*) AS company_total_cnt FROM t_fin_project WHERE delete_flag = 0 AND company_id = 100"
+    saveAs: "dbRollup"
+  - id: "fetch_page1"
+    action: "api.get"
+    actor: "exec_chen"
+    params:
+      path: "/company-api/finops/project-info/list"
+      query:
+        page: 1
+        pageSize: 10
+      expectedStatus: 200
+    saveAs: "page1"
+  - id: "fetch_page2"
+    action: "api.get"
+    actor: "exec_chen"
+    params:
+      path: "/company-api/finops/project-info/list"
+      query:
+        page: 2
+        pageSize: 10
+      expectedStatus: 200
+    saveAs: "page2"
+  - id: "fetch_filtered"
+    action: "api.get"
+    actor: "exec_chen"
+    params:
+      path: "/company-api/finops/project-info/list"
+      query:
+        page: 1
+        pageSize: 100
+        keyword: "MM"
+      expectedStatus: 200
+    saveAs: "filtered"
+assertions:
+  - id: "a_zhao_strict_dept_isolation"
+    name: "用户运营中心 (2020) 仅可见本中心下属科室项目，零跨部门泄露"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${zhaoIsolation.isolated}"
+    expected: true
+  - id: "a_zhang_matches_db_2010"
+    name: "leader_zhang 可见项目数严格等于 2010 子树数据库基数"
+    type: "equals"
+    layer: "DATABASE"
+    priority: "P0"
+    target: "${zhangProjs.body.data.total}"
+    expected: "${dbRollup.firstRow.dept_2010_cnt}"
+  - id: "a_zhao_matches_db_2020"
+    name: "dept_zhao 可见项目数严格等于 2020 子树数据库基数"
+    type: "equals"
+    layer: "DATABASE"
+    priority: "P0"
+    target: "${zhaoProjs.body.data.total}"
+    expected: "${dbRollup.firstRow.dept_2020_cnt}"
+  - id: "a_rollup_conserved"
+    name: "公司级全局汇总等于双一级中心互不相交项目数之和"
+    type: "accounting_identity"
+    layer: "BUSINESS_INVARIANT"
+    priority: "P0"
+    target: "${dbRollup.firstRow}"
+    config:
+      leftField: "dept_2010_cnt"
+      rightField: "dept_2020_cnt"
+      resultField: "company_total_cnt"
+      operator: "add"
+      tolerance: 0
+  - id: "a_exec_matches_company_total"
+    name: "exec_chen 公司级视角返回项目总数严格等于全企业项目总数"
+    type: "equals"
+    layer: "BUSINESS_INVARIANT"
+    priority: "P0"
+    target: "${execProjs.body.data.total}"
+    expected: "${dbRollup.firstRow.company_total_cnt}"
+  - id: "a_pagination_total_invariance"
+    name: "蜕变不变性：第 1 页与第 2 页返回的 total 总记录数严格相等"
+    type: "metamorphic_equals"
+    layer: "API"
+    priority: "P1"
+    target: "${page1.body.data.total}"
+    expected: "${page2.body.data.total}"
+  - id: "a_filter_subset_invariance"
+    name: "蜕变不变性：关键字筛选后项目数 <= 全量项目数"
+    type: "metamorphic_lte"
+    layer: "API"
+    priority: "P1"
+    target: "${execProjs.body.data.total}"
+    expected: "${filtered.body.data.total}"

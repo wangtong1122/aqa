@@ -1,0 +1,30 @@
+services:
+  aqa-temporal:
+    image: temporalio/auto-setup:1.25.2
+    container_name: aqa-temporal
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=aqa
+      - POSTGRES_PWD=aqa_secret_2026
+      - POSTGRES_SEEDS=host.docker.internal
+      - DBNAME=aqa_temporal
+      - VISIBILITY_DBNAME=aqa_temporal_visibility
+      - BIND_ON_IP=0.0.0.0
+    ports:
+      - "7238:7233"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  aqa-temporal-ui:
+    image: temporalio/ui:2.32.0
+    container_name: aqa-temporal-ui
+    environment:
+      - TEMPORAL_ADDRESS=aqa-temporal:7233
+      - TEMPORAL_CORS_ORIGINS=http://127.0.0.1:4801,http://localhost:4801
+    ports:
+      - "8238:8080"
+    depends_on:
+      - aqa-temporal
+    restart: unless-stopped

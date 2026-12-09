@@ -1,0 +1,185 @@
+id: "FINOPS-DISPUTE-01"
+version: "1.0"
+name: "费用归属异议筛选、状态机不变量与多角色访问控制验证"
+description: "验证 /dispute/list 按 status 与 costDomain (PROJECT_COST/LABOR) 筛选的稳定性与总数守恒，校验 finops_core.t_fin_cost_dispute 合法状态机与处置字段不变量，并核验 PROJ_MGR / EXEC_LEADER 查询放行与 SYS_ADMIN 403 物理隔离"
+tags:
+  - "cost-dispute"
+  - "state-machine"
+  - "filters"
+  - "rbac"
+  - "db-oracle"
+strategy: "STATE_TRANSITION"
+priority: "P1"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+  - "DOC-1YJICL"
+rules:
+  - "FINOPS-DISPUTE-STATE-MACHINE"
+  - "FINOPS-SYSADMIN-ISOLATION"
+actors:
+  - id: "pm_lin"
+    role: "PROJ_MGR"
+    tenantId: "100"
+  - id: "exec_chen"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+  - id: "sys_admin"
+    role: "SYS_ADMIN"
+    tenantId: "100"
+steps:
+  - id: "login_pm"
+    action: "actor.login"
+    actor: "pm_lin"
+    params:
+      actor: "pm_lin"
+  - id: "login_exec"
+    action: "actor.login"
+    actor: "exec_chen"
+    params:
+      actor: "exec_chen"
+  - id: "login_admin"
+    action: "actor.login"
+    actor: "sys_admin"
+    params:
+      actor: "sys_admin"
+  - id: "pm_dispute_all"
+    action: "api.get"
+    actor: "pm_lin"
+    params:
+      path: "/company-api/finops/dispute/list"
+      query:
+        page: 1
+        pageSize: 20
+      expectedStatus: 200
+    saveAs: "pmAll"
+  - id: "pm_dispute_pending"
+    action: "api.get"
+    actor: "pm_lin"
+    params:
+      path: "/company-api/finops/dispute/list"
+      query:
+        page: 1
+        pageSize: 20
+        status: "PENDING"
+      expectedStatus: 200
+    saveAs: "pmPending"
+  - id: "pm_dispute_project_cost"
+    action: "api.get"
+    actor: "pm_lin"
+    params:
+      path: "/company-api/finops/dispute/list"
+      query:
+        page: 1
+        pageSize: 20
+        costDomain: "PROJECT_COST"
+      expectedStatus: 200
+    saveAs: "pmCostDomain"
+  - id: "pm_dispute_labor"
+    action: "api.get"
+    actor: "pm_lin"
+    params:
+      path: "/company-api/finops/dispute/list"
+      query:
+        page: 1
+        pageSize: 20
+        costDomain: "LABOR"
+      expectedStatus: 200
+    saveAs: "pmLaborDomain"
+  - id: "exec_dispute_read"
+    action: "api.get"
+    actor: "exec_chen"
+    params:
+      path: "/company-api/finops/dispute/list"
+      query:
+        page: 1
+        pageSize: 20
+      expectedStatus: 200
+    saveAs: "execAll"
+  - id: "admin_dispute_blocked"
+    action: "api.get"
+    actor: "sys_admin"
+    params:
+      path: "/company-api/finops/dispute/list"
+      query:
+        page: 1
+        pageSize: 20
+      expectedStatus: 403
+    saveAs: "adminDispute"
+  - id: "db_dispute_invalid_status"
+    action: "database.assertInvariant"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT id, status, cost_domain FROM t_fin_cost_dispute WHERE delete_flag = 0 AND (status NOT IN ('PENDING','ACCEPTED_REASSIGNED','ACCEPTED_REMOVED','REJECTED','WITHDRAWN') OR cost_domain NOT IN ('PROJECT_COST','LABOR'))"
+      mode: "zero_violations"
+    saveAs: "dbInvalidState"
+  - id: "db_dispute_resolved_audit"
+    action: "database.assertInvariant"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT id, status, handler_id, handled_at FROM t_fin_cost_dispute WHERE delete_flag = 0 AND status IN ('ACCEPTED_REASSIGNED','ACCEPTED_REMOVED','REJECTED') AND (handler_id IS NULL OR handled_at IS NULL)"
+      mode: "zero_violations"
+    saveAs: "dbMissingHandler"
+  - id: "db_dispute_total"
+    action: "database.query"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT COUNT(*) AS cnt FROM t_fin_cost_dispute WHERE delete_flag = 0 AND company_id = 100"
+    saveAs: "dbTotal"
+assertions:
+  - id: "a_pm_all_200"
+    name: "pm_lin 可正常读取费用异议列表"
+    type: "equals"
+    layer: "API"
+    priority: "P1"
+    target: "${pmAll.statusCode}"
+    expected: 200
+  - id: "a_filters_200_pending"
+    name: "status=PENDING 筛选稳定返回 200"
+    type: "equals"
+    layer: "API"
+    priority: "P1"
+    target: "${pmPending.statusCode}"
+    expected: 200
+  - id: "a_filters_200_cost_domain"
+    name: "costDomain=PROJECT_COST 筛选稳定返回 200"
+    type: "equals"
+    layer: "API"
+    priority: "P1"
+    target: "${pmCostDomain.statusCode}"
+    expected: 200
+  - id: "a_filters_200_labor_domain"
+    name: "costDomain=LABOR 筛选稳定返回 200"
+    type: "equals"
+    layer: "API"
+    priority: "P1"
+    target: "${pmLaborDomain.statusCode}"
+    expected: 200
+  - id: "a_exec_read_matches_db"
+    name: "exec_chen 公司级只读异议总数与 t_fin_cost_dispute 一致"
+    type: "equals"
+    layer: "DATABASE"
+    priority: "P1"
+    target: "${execAll.body.data.total}"
+    expected: "${dbTotal.firstRow.cnt}"
+  - id: "a_admin_dispute_403"
+    name: "sys_admin 访问费用异议业务接口返回 403"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${adminDispute.statusCode}"
+    expected: 403
+  - id: "a_state_machine_valid"
+    name: "t_fin_cost_dispute 状态值与成本域严格符合合法状态机枚举"
+    type: "equals"
+    layer: "BUSINESS_INVARIANT"
+    priority: "P0"
+    target: "${dbInvalidState.rowCount}"
+    expected: 0
+  - id: "a_resolved_has_handler"
+    name: "所有已裁决异议均具备完整处置人与处置时间留痕"
+    type: "equals"
+    layer: "BUSINESS_INVARIANT"
+    priority: "P1"
+    target: "${dbMissingHandler.rowCount}"
+    expected: 0

@@ -1,0 +1,57 @@
+id: "FINOPS-SEC-02"
+version: "1.0"
+name: "P0 规则漂移核查：EXEC_LEADER 领导角色业务只读约束与系统管理隔离"
+description: "严格依据《15-系统使用与全流程演示手册》§3.1/§3.2 冻结预期：EXEC_LEADER（张部门领导/陈公司领导/赵部门领导）在业务账本严格只读且不得进入系统管理，调用写接口或 /admin/role-list 必须返回 403"
+tags:
+  - "rbac"
+  - "security"
+  - "rule-drift"
+  - "exec-leader-readonly"
+strategy: "SECURITY_ABUSE"
+priority: "P0"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+  - "DOC-1YJICL"
+rules:
+  - "FINOPS-EXEC-LEADER-READONLY"
+  - "FINOPS-EXEC-NO-SYSADMIN"
+actors:
+  - id: "leader_zhang"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+steps:
+  - id: "login_leader_zhang"
+    action: "actor.login"
+    actor: "leader_zhang"
+    params:
+      actor: "leader_zhang"
+  - id: "probe_exec_write_endpoint"
+    action: "api.post"
+    actor: "leader_zhang"
+    params:
+      path: "/company-api/finops/project-info/delete"
+      body:
+        id: -999999
+    saveAs: "execWriteAttempt"
+  - id: "probe_exec_admin_role_list"
+    action: "api.get"
+    actor: "leader_zhang"
+    params:
+      path: "/company-api/finops/admin/role-list"
+    saveAs: "execAdminAttempt"
+assertions:
+  - id: "a_exec_write_must_403"
+    name: "EXEC_LEADER 调用业务写/停用接口必须被 RBAC 拦截返回 403"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${execWriteAttempt.statusCode}"
+    expected: 403
+  - id: "a_exec_admin_must_403"
+    name: "EXEC_LEADER 访问系统管理 /admin/role-list 必须被 RBAC 拦截返回 403"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${execAdminAttempt.statusCode}"
+    expected: 403

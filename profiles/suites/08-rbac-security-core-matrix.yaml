@@ -1,0 +1,147 @@
+id: "FINOPS-SEC-01"
+version: "1.0"
+name: "P0 核心 RBAC 安全矩阵：未鉴权拦截、跨部门隔离、系统管理员账本隔离及内置角色保护"
+description: "验证未登录访问返回 401、pm_lin 越权访问系统管理返回 403、pm_lin 跨部门访问 2020 中心项目返回 403/404、sys_admin 隔离业务账本与 AI 视图返回 403，且无法删除 built_in=1 内置角色或修改自身权限"
+tags:
+  - "rbac"
+  - "security"
+  - "cross-dept"
+  - "sys-admin-isolation"
+strategy: "SECURITY_ABUSE"
+priority: "P0"
+environment: "local-demo"
+requirements:
+  - "DOC-1YJICL"
+  - "DOC-1E8QQ2"
+rules:
+  - "FINOPS-AUTH-401"
+  - "FINOPS-CROSS-DEPT-403"
+  - "FINOPS-SYSADMIN-ISOLATION"
+  - "FINOPS-BUILTIN-ROLE-GUARD"
+actors:
+  - id: "pm_lin"
+    role: "PROJ_MGR"
+    tenantId: "100"
+  - id: "sys_admin"
+    role: "SYS_ADMIN"
+    tenantId: "100"
+steps:
+  - id: "unauth_overview"
+    action: "api.get"
+    params:
+      path: "/company-api/finops/release/overview"
+      query:
+        bizPeriod: "2026-09"
+      expectedStatus: 401
+    saveAs: "unauthRes"
+  - id: "login_pm_lin"
+    action: "actor.login"
+    actor: "pm_lin"
+    params:
+      actor: "pm_lin"
+  - id: "login_sys_admin"
+    action: "actor.login"
+    actor: "sys_admin"
+    params:
+      actor: "sys_admin"
+  - id: "core_rbac_matrix"
+    action: "assert.rbacMatrix"
+    params:
+      matrix:
+        - actorId: "pm_lin"
+          url: "/company-api/finops/release/overview?bizPeriod=2026-09"
+          method: "GET"
+          expectedAllowed: true
+          description: "项目经理可访问本部门经营总览"
+        - actorId: "pm_lin"
+          url: "/company-api/finops/admin/role-list"
+          method: "GET"
+          expectedAllowed: false
+          description: "项目经理禁止访问系统管理角色列表"
+        - actorId: "pm_lin"
+          url: "/company-api/finops/portfolio/detail?projectId=909&bizPeriod=2026-09"
+          method: "GET"
+          expectedAllowed: false
+          description: "能力应用中心项目经理禁止越权穿透用户运营中心项目 909"
+        - actorId: "sys_admin"
+          url: "/company-api/finops/admin/role-list"
+          method: "GET"
+          expectedAllowed: true
+          description: "系统管理员可访问角色列表"
+        - actorId: "sys_admin"
+          url: "/company-api/finops/release/overview?bizPeriod=2026-09"
+          method: "GET"
+          expectedAllowed: false
+          description: "系统管理员物理隔离业务经营总览"
+        - actorId: "sys_admin"
+          url: "/company-api/finops/ai/views"
+          method: "GET"
+          expectedAllowed: false
+          description: "系统管理员物理隔离 AI 问数视图"
+    saveAs: "rbacMatrix"
+  - id: "admin_delete_builtin_role"
+    action: "api.post"
+    actor: "sys_admin"
+    params:
+      path: "/company-api/finops/admin/role-delete"
+      body:
+        id: 1
+      expectedStatus:
+        - 400
+        - 403
+    saveAs: "delBuiltin"
+  - id: "admin_modify_own_permissions"
+    action: "api.post"
+    actor: "sys_admin"
+    params:
+      path: "/company-api/finops/admin/user-save"
+      body:
+        userId: 9001
+        username: "sys_admin"
+        realName: "系统管理员"
+        mobile: "13800138003"
+        deptId: 100
+        roles:
+          - "SYS_ADMIN"
+          - "EXEC_LEADER"
+        status: 1
+        scopeMode: "DEPT_SUBTREE"
+      expectedStatus:
+        - 400
+        - 403
+        - 409
+    saveAs: "selfModify"
+assertions:
+  - id: "a_unauth_401"
+    name: "未携带合法会话 Cookie 访问业务接口必须返回 401"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${unauthRes.statusCode}"
+    expected: 401
+  - id: "a_core_rbac_matrix"
+    name: "核心 RBAC 权限矩阵 6/6 策略严格生效"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${rbacMatrix.passed}"
+    expected: true
+  - id: "a_builtin_role_protected"
+    name: "禁止删除 built_in=1 内置系统角色"
+    type: "http_status_in"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${delBuiltin.statusCode}"
+    expected:
+      - 400
+      - 403
+  - id: "a_self_modify_rejected"
+    name: "禁止管理员修改自身账号角色权限"
+    type: "http_status_in"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${selfModify.statusCode}"
+    expected:
+      - 400
+      - 403
+      - 409

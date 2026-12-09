@@ -1,0 +1,116 @@
+id: "FINOPS-UI-02"
+version: "1.0"
+name: "PC Web 项目经理角色权限与人员原始日单价脱敏验证 (pm_lin)"
+description: "通过 Playwright 使用 pm_lin (can_view_raw_rate=0) 登录 PC Web (:5174)，验证人员台账原始日单价隐藏/脱敏、经营项目与费用异议页面可访问且无系统管理菜单"
+tags:
+  - "pc-web"
+  - "playwright"
+  - "rate-masking"
+  - "rbac-ui"
+strategy: "SECURITY_ABUSE"
+priority: "P0"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+  - "DOC-1YJICL"
+rules:
+  - "FINOPS-RATE-DUAL-GATE"
+actors:
+  - id: "pm_lin"
+    role: "PROJ_MGR"
+    tenantId: "100"
+steps:
+  - id: "open_login"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/login-sms"
+      waitUntil: "networkidle"
+  - id: "fill_phone"
+    action: "browser.fill"
+    params:
+      selector: "input[placeholder=\"请输入手机号\"]"
+      value: "13800138002"
+  - id: "fill_code"
+    action: "browser.fill"
+    params:
+      selector: "input[placeholder=\"请输入验证码\"]"
+      value: "123456"
+  - id: "check_agreement"
+    action: "browser.click"
+    params:
+      selector: ".el-checkbox"
+  - id: "submit_login"
+    action: "browser.click"
+    params:
+      selector: "button.login-submit"
+  - id: "wait_report"
+    action: "browser.waitForSelector"
+    params:
+      selector: "text=经营总览"
+      state: "visible"
+    timeoutMs: 15000
+  - id: "check_no_sys_admin_menu"
+    action: "browser.evaluateReadOnly"
+    params:
+      expression: "!document.body.innerText.includes('系统管理')"
+    saveAs: "pmNoAdminMenu"
+  - id: "visit_personnel"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/personnel"
+      waitUntil: "networkidle"
+  - id: "wait_personnel"
+    action: "browser.waitForSelector"
+    params:
+      selector: "text=人员台账"
+      state: "visible"
+    timeoutMs: 12000
+  - id: "check_raw_rate_masked"
+    action: "browser.evaluateReadOnly"
+    params:
+      expression: "!document.body.innerText.includes('原始日单价') && !document.body.innerText.includes('实际日单价')"
+    saveAs: "pmRawRateHidden"
+  - id: "screenshot_pm_personnel"
+    action: "browser.screenshot"
+    params:
+      filename: "finops_pc_pm_personnel_masked.png"
+      fullPage: false
+    saveAs: "shotPmPersonnel"
+  - id: "visit_disputes"
+    action: "browser.goto"
+    params:
+      url: "http://127.0.0.1:5174/#/projectpilot/cost-disputes"
+      waitUntil: "networkidle"
+  - id: "assert_disputes"
+    action: "browser.assertText"
+    params:
+      selector: "body"
+      expected: "费用异议"
+    saveAs: "disputesCheck"
+assertions:
+  - id: "a_pm_no_admin_menu"
+    name: "项目经理侧边栏隔离系统管理菜单"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${pmNoAdminMenu.value}"
+    expected: true
+  - id: "a_pm_raw_rate_hidden"
+    name: "项目经理人员台账不展示原始日单价列"
+    type: "equals"
+    layer: "SECURITY_PERMISSION"
+    priority: "P0"
+    target: "${pmRawRateHidden.value}"
+    expected: true
+  - id: "a_pm_screenshot"
+    name: "人员脱敏页面截图已落盘"
+    type: "not_empty"
+    layer: "UI"
+    priority: "P1"
+    target: "${shotPmPersonnel.evidenceId}"
+  - id: "a_pm_no_console_errors"
+    name: "项目经理页面浏览零控制台报错"
+    type: "no_console_errors"
+    layer: "UI"
+    priority: "P1"
+    target: "ui.consoleErrors"

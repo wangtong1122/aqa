@@ -1,0 +1,163 @@
+id: "FINOPS-AUDIT-01"
+version: "1.0"
+name: "统一操作追溯日志中心 3-Tab 汇总、记录血缘与只读数据库审计对账"
+description: "验证 /audit/summary 统一返回数据变更、报表导出、AI受控查库三类审计数据，核验 /audit/lineage 单条收入记录血缘接口返回完整快照，并与 finops_core.t_fin_data_audit / t_fin_ai_query_audit 只读数据库记录数双向核对"
+tags:
+  - "audit"
+  - "lineage"
+  - "compliance"
+  - "db-oracle"
+strategy: "WORKFLOW_JOURNEY"
+priority: "P0"
+environment: "local-demo"
+requirements:
+  - "DOC-1E8QQ2"
+  - "DOC-1GOONQ"
+rules:
+  - "FINOPS-AUDIT-LINEAGE-INTEGRITY"
+actors:
+  - id: "exec_chen"
+    role: "EXEC_LEADER"
+    tenantId: "100"
+  - id: "pm_lin"
+    role: "PROJ_MGR"
+    tenantId: "100"
+  - id: "sys_admin"
+    role: "SYS_ADMIN"
+    tenantId: "100"
+steps:
+  - id: "login_exec"
+    action: "actor.login"
+    actor: "exec_chen"
+    params:
+      actor: "exec_chen"
+  - id: "login_pm"
+    action: "actor.login"
+    actor: "pm_lin"
+    params:
+      actor: "pm_lin"
+  - id: "login_admin"
+    action: "actor.login"
+    actor: "sys_admin"
+    params:
+      actor: "sys_admin"
+  - id: "admin_audit_summary"
+    action: "api.get"
+    actor: "sys_admin"
+    params:
+      path: "/company-api/finops/audit/summary"
+      query:
+        limit: 100
+      expectedStatus: 200
+    saveAs: "adminAudit"
+  - id: "exec_audit_summary"
+    action: "api.get"
+    actor: "exec_chen"
+    params:
+      path: "/company-api/finops/audit/summary"
+      query:
+        limit: 30
+      expectedStatus: 200
+    saveAs: "execAudit"
+  - id: "fetch_first_revenue"
+    action: "api.get"
+    actor: "pm_lin"
+    params:
+      path: "/company-api/finops/revenue/list"
+      query:
+        page: 1
+        pageSize: 1
+        bizPeriod: "2026-09"
+      expectedStatus: 200
+    saveAs: "revSample"
+  - id: "fetch_revenue_lineage"
+    action: "api.get"
+    actor: "pm_lin"
+    params:
+      path: "/company-api/finops/audit/lineage"
+      query:
+        domain: "REVENUE"
+        recordId: "${revSample.body.data.list[0].id}"
+      expectedStatus: 200
+    saveAs: "revLineage"
+  - id: "db_data_audit_count"
+    action: "database.query"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT COUNT(*) AS cnt FROM t_fin_data_audit WHERE company_id = 100"
+    saveAs: "dbDataAuditCnt"
+  - id: "db_ai_audit_count"
+    action: "database.query"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT COUNT(*) AS cnt FROM t_fin_ai_query_audit WHERE company_id = 100"
+    saveAs: "dbAiAuditCnt"
+  - id: "db_audit_tenant_invariant"
+    action: "database.assertInvariant"
+    params:
+      databaseId: "finops_core"
+      sql: "SELECT id FROM t_fin_data_audit WHERE company_id IS NULL OR company_id <= 0"
+      mode: "zero_violations"
+    saveAs: "dbAuditTenantCheck"
+assertions:
+  - id: "a_admin_audit_company"
+    name: "管理员操作追溯中心返回正确企业租户 companyId=100"
+    type: "equals"
+    layer: "API"
+    priority: "P0"
+    target: "${adminAudit.body.data.companyId}"
+    expected: 100
+  - id: "a_exec_audit_200"
+    name: "公司领导可只读访问统一审计汇总接口"
+    type: "equals"
+    layer: "API"
+    priority: "P1"
+    target: "${execAudit.statusCode}"
+    expected: 200
+  - id: "a_audit_has_three_tabs"
+    name: "审计汇总接口返回完整三大标签域结构"
+    type: "contains"
+    layer: "API"
+    priority: "P0"
+    target: "${adminAudit.rawText}"
+    expected: "aiSafeQueryAudits"
+  - id: "a_data_audit_non_empty"
+    name: "数据变更操作日志表 t_fin_data_audit 存在有效审计留痕"
+    type: "gt"
+    layer: "DATABASE"
+    priority: "P0"
+    target: "${dbDataAuditCnt.firstRow.cnt}"
+    expected: 0
+  - id: "a_ai_audit_non_empty"
+    name: "AI 受控查库审计表 t_fin_ai_query_audit 存在有效审计留痕"
+    type: "gt"
+    layer: "DATABASE"
+    priority: "P0"
+    target: "${dbAiAuditCnt.firstRow.cnt}"
+    expected: 0
+  - id: "a_data_audit_first_present"
+    name: "审计汇总返回数据变更日志明细记录"
+    type: "not_empty"
+    layer: "API"
+    priority: "P1"
+    target: "${adminAudit.body.data.dataChangeAudits[0].id}"
+  - id: "a_ai_audit_first_present"
+    name: "审计汇总返回 AI 查库审计日志明细记录"
+    type: "not_empty"
+    layer: "API"
+    priority: "P1"
+    target: "${adminAudit.body.data.aiSafeQueryAudits[0].id}"
+  - id: "a_lineage_domain_match"
+    name: "单条收入记录血缘接口准确返回 REVENUE 域与 2026-09 账期快照"
+    type: "equals"
+    layer: "API"
+    priority: "P0"
+    target: "${revLineage.body.data.values.biz_period}"
+    expected: "2026-09"
+  - id: "a_audit_zero_orphan_tenant"
+    name: "审计表零缺失租户标识的孤儿日志行"
+    type: "equals"
+    layer: "DATABASE"
+    priority: "P0"
+    target: "${dbAuditTenantCheck.rowCount}"
+    expected: 0

@@ -1,0 +1,16 @@
+{
+  "id": "mutation-testing",
+  "name": "Business Mutation Self-Evaluation Testing",
+  "version": "1.0.0",
+  "description": "Injects business-semantic mutants (permission bypass, off-by-one boundary, accounting sign flip, silent empty 200) to measure Oracle kill-rate and expose testing blind spots.",
+  "applicableRoles": ["coverage-auditor", "evolution-agent"],
+  "strategies": ["PROPERTY_BASED", "CONTRACT_SCHEMA", "EQUIVALENCE_BOUNDARY"],
+  "oracleLayers": ["API", "BUSINESS_INVARIANT", "SECURITY_PERMISSION", "DATABASE"],
+  "checklist": [
+    "Generate semantic business mutants across critical endpoints and rules",
+    "Run existing compiled test suite against each mutant without modifying frozen assertions",
+    "Compute Mutant Kill Score = killed / (total - equivalent)",
+    "Convert every survived mutant into a prioritized blind spot and new regression case"
+  ],
+  "tags": ["mutation", "self-evaluation", "oracle-strength", "blind-spots"]
+}

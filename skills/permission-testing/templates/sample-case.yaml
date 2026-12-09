@@ -1,0 +1,21 @@
+id: skill-permission-deny
+version: "1.0"
+name: Unauthorized Endpoint Denial Template
+strategy: SECURITY_ABUSE
+priority: P0
+tags: [security, rbac, template]
+requirements: [REQ-SEC-001]
+rules: [RULE-RBAC-DENY]
+steps:
+  - id: anon_probe
+    action: api.get
+    params:
+      url: "${env.apiBaseUrl}/api/admin/settings"
+    saveAs: res
+assertions:
+  - id: assert_denied
+    type: in
+    layer: SECURITY_PERMISSION
+    priority: P0
+    target: "${res.status}"
+    expected: [401, 403]

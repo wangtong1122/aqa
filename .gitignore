@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+.turbo/
+*.tsbuildinfo
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Test & Evidence artifacts
+coverage/
+test-results/
+playwright-report/
+.aqa-evidence/
+.artifacts/
+
+# OS & Editor
+.DS_Store
+*.log

@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: aqa-otel-collector
+    static_configs:
+      - targets: ['aqa-otel-collector:8889']
+
+  - job_name: aqa-platform-api
+    metrics_path: /api/v1/health
+    static_configs:
+      - targets: ['127.0.0.1:4800']

@@ -1,0 +1,58 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: aqa-run-template
+  namespace: aqa-platform
+  labels:
+    app.kubernetes.io/name: aqa-runner
+    app.kubernetes.io/component: isolated-execution
+    aqa.io/sandbox: gvisor
+spec:
+  runtimeClassName: gvisor
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  activeDeadlineSeconds: 600
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: aqa-runner
+      image: ghcr.io/aqa-platform/workflow-worker:0.1.0
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        runAsNonRoot: true
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+      env:
+        - name: AQA_SANDBOX_MODE
+          value: "strict"
+        - name: AQA_DB_READ_ONLY
+          value: "true"
+        - name: AQA_EVIDENCE_DIR
+          value: "/tmp/aqa-evidence"
+      resources:
+        requests:
+          cpu: "250m"
+          memory: "512Mi"
+        limits:
+          cpu: "2000m"
+          memory: "2Gi"
+      volumeMounts:
+        - name: tmp-evidence
+          mountPath: /tmp/aqa-evidence
+        - name: tmp-playwright
+          mountPath: /tmp/pw-cache
+  volumes:
+    - name: tmp-evidence
+      emptyDir:
+        sizeLimit: 1Gi
+    - name: tmp-playwright
+      emptyDir:
+        sizeLimit: 512Mi

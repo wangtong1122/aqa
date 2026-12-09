@@ -1,0 +1,29 @@
+{
+  "id": "functional-testing",
+  "name": "Functional End-to-End & Boundary Testing",
+  "version": "1.0.0",
+  "description": "Designs equivalence partitioning, boundary values, combinatorial pairwise cases, and end-to-end user journeys verified across UI, API, and DB layers.",
+  "applicableRoles": [
+    "qa-supervisor",
+    "requirement-analyst",
+    "test-designer",
+    "ui-explorer",
+    "scenario-explorer",
+    "coverage-auditor"
+  ],
+  "strategies": [
+    "EQUIVALENCE_BOUNDARY",
+    "DECISION_TABLE",
+    "WORKFLOW_JOURNEY",
+    "CONTRACT_SCHEMA"
+  ],
+  "oracleLayers": ["UI", "API", "CONTRACT", "DATABASE", "BUSINESS_INVARIANT"],
+  "checklist": [
+    "Verify valid nominal input, boundary min/max, empty/null, and malformed types",
+    "Validate API HTTP status code, JSON schema contract, and semantic response payload",
+    "Verify UI rendering without console errors, uncaught pageerrors, or failed 4xx/5xx XHR calls",
+    "Cross-check persisted records using read-only database queries when available",
+    "Lock all assertions with SHA-256 frozenExpectationHash prior to execution"
+  ],
+  "tags": ["functional", "e2e", "boundary", "pairwise"]
+}
