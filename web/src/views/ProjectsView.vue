@@ -46,7 +46,7 @@ const basicForm = reactive({
   auto_confirm_repro_defect: false,
   allowed_hosts_text: '',
   default_headers_text: '{}',
-  default_auth: { strategy: 'phone_sms', options: {} } as AuthConfigDto,
+  default_auth: { strategy: 'ai_auto', options: {} } as AuthConfigDto,
 })
 
 function syncBasicForm(d: ProjectDetail) {
@@ -58,7 +58,7 @@ function syncBasicForm(d: ProjectDetail) {
   basicForm.allowed_hosts_text = (d.allowed_hosts || []).join(', ')
   basicForm.default_headers_text = JSON.stringify(d.default_headers || {}, null, 2)
   basicForm.default_auth = {
-    strategy: d.default_auth?.strategy || 'phone_sms',
+    strategy: d.default_auth?.strategy || 'ai_auto',
     plugin: d.default_auth?.plugin ?? null,
     options: { ...(d.default_auth?.options || {}) },
   }
@@ -145,16 +145,25 @@ async function saveBasicInfo() {
   }
 }
 
-// ---- 新建项目弹窗
+// ---- 新建项目弹窗（极简模式：默认 AI 自动看页面登录，支持一步顺手填网址和测试账号）
 const createProjDialog = ref(false)
 const creatingProj = ref(false)
+const createProjAdvanced = ref<string[]>([])
 const createProjForm = reactive({
   id: '',
   code: '',
   name: '',
   description: '',
   data_prefix: '[AQA-TEST]',
-  default_auth: { strategy: 'phone_sms', options: { login_path: '/api/auth/sms-login', fixed_sms_code: '123456' } } as AuthConfigDto,
+  base_url: '',
+  repo_path: '',
+  login_hint: '',
+  first_phone: '',
+  first_username: '',
+  first_sms_code: '',
+  first_password: '',
+  first_token: '',
+  default_auth: { strategy: 'ai_auto', plugin: null, options: {} } as AuthConfigDto,
 })
 
 function openCreateProject() {
@@ -163,34 +172,94 @@ function openCreateProject() {
   createProjForm.name = ''
   createProjForm.description = ''
   createProjForm.data_prefix = '[AQA-TEST]'
-  createProjForm.default_auth = {
-    strategy: 'phone_sms',
-    plugin: null,
-    options: { login_path: '/api/auth/sms-login', fixed_sms_code: '123456', encrypt_mode: 'none', token_jsonpath: '$.data.token' },
-  }
+  createProjForm.base_url = ''
+  createProjForm.repo_path = ''
+  createProjForm.login_hint = ''
+  createProjForm.first_phone = ''
+  createProjForm.first_username = ''
+  createProjForm.first_sms_code = ''
+  createProjForm.first_password = ''
+  createProjForm.first_token = ''
+  createProjForm.default_auth = { strategy: 'ai_auto', plugin: null, options: {} }
+  createProjAdvanced.value = []
   createProjDialog.value = true
 }
 
 async function submitCreateProject() {
   if (!createProjForm.id.trim() || !createProjForm.code.trim() || !createProjForm.name.trim()) {
-    ElMessage.warning('请填写项目 ID、大写编码和项目名称')
+    ElMessage.warning('请填写项目 ID、编号前缀和项目名称')
     return
   }
   creatingProj.value = true
   try {
+    const authPayload: AuthConfigDto = {
+      strategy: createProjForm.default_auth.strategy || 'ai_auto',
+      plugin: createProjForm.default_auth.plugin ?? null,
+      options: { ...(createProjForm.default_auth.options || {}) },
+    }
+    if (authPayload.strategy === 'ai_auto' && createProjForm.login_hint.trim()) {
+      authPayload.options.login_hint = createProjForm.login_hint.trim()
+    }
+    const allowedHosts: string[] = []
+    if (createProjForm.base_url.trim()) {
+      try {
+        const u = new URL(createProjForm.base_url.trim())
+        if (u.hostname) allowedHosts.push(u.hostname)
+      } catch {
+        // 忽略非标准地址
+      }
+    }
+
     const created = await projectsApi.create({
       id: createProjForm.id.trim(),
       code: createProjForm.code.trim().toUpperCase(),
       name: createProjForm.name.trim(),
       description: createProjForm.description.trim(),
       data_prefix: createProjForm.data_prefix.trim() || '[AQA-TEST]',
-      default_auth: createProjForm.default_auth,
+      allowed_hosts: allowedHosts,
+      default_auth: authPayload,
     })
+
+    // 若填了测试地址或代码路径，顺手创建默认入口
+    if (createProjForm.base_url.trim() || createProjForm.repo_path.trim()) {
+      await projectsApi.createSurface(created.id, {
+        code: 'web',
+        name: '默认入口',
+        kind: 'web',
+        base_url: createProjForm.base_url.trim(),
+        repo_name: created.id,
+        repo_path: createProjForm.repo_path.trim(),
+        repo_git_url: '',
+        repo_branch: 'main',
+        docs_dir: 'docs',
+        default_auth: null,
+      })
+    }
+
+    // 若填了首个测试账号的任意凭证，顺手创建默认测试账号
+    const firstCreds: Record<string, string> = {}
+    if (createProjForm.first_phone.trim()) firstCreds.phone = createProjForm.first_phone.trim()
+    if (createProjForm.first_username.trim()) firstCreds.username = createProjForm.first_username.trim()
+    if (createProjForm.first_sms_code.trim()) firstCreds.sms_code = createProjForm.first_sms_code.trim()
+    if (createProjForm.first_password.trim()) firstCreds.password = createProjForm.first_password.trim()
+    if (createProjForm.first_token.trim()) firstCreds.token = createProjForm.first_token.trim()
+    if (Object.keys(firstCreds).length > 0) {
+      await projectsApi.createAccount(created.id, {
+        alias: 'default_user',
+        role: '测试账号',
+        surface_code: createProjForm.base_url.trim() ? 'web' : '',
+        description: createProjForm.login_hint.trim() || '新建项目时配置的默认测试账号',
+        auth_override: null,
+        attributes: {},
+        credentials: firstCreds,
+      })
+    }
+
     createProjDialog.value = false
     await store.loadProjects()
     await store.selectProject(created.id)
     selectedProjectId.value = created.id
-    ElMessage.success(`项目「${created.name}」已创建（并自动初始化 v1.0.0 版本）`)
+    ElMessage.success(`项目「${created.name}」已创建（默认启用 AI 自动看页面登录）`)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '创建项目失败')
   } finally {
@@ -358,15 +427,17 @@ async function removeContract(row: SurfaceContract) {
 const accountDialog = ref(false)
 const savingAccount = ref(false)
 const editingAccountId = ref('')
+const accountAdvanced = ref<string[]>([])
 const accountForm = reactive({
   alias: '',
-  role: 'USER',
+  role: '测试账号',
   surface_code: '',
   description: '',
   use_override: false,
-  auth_override: { strategy: 'static_token', options: { header_name: 'Authorization', scheme: 'Bearer ' } } as AuthConfigDto,
+  auth_override: { strategy: 'ai_auto', plugin: null, options: {} } as AuthConfigDto,
   attributes_text: '{}',
   cred_phone: '',
+  cred_username: '',
   cred_sms_code: '',
   cred_token: '',
   cred_password: '',
@@ -376,40 +447,41 @@ const accountForm = reactive({
 function openAccountModal(row?: ProjectAccount) {
   editingAccountId.value = row?.id || ''
   accountForm.alias = row?.alias || ''
-  accountForm.role = row?.role || 'USER'
+  accountForm.role = row?.role || '测试账号'
   accountForm.surface_code = row?.surface_code || detail.value?.surfaces[0]?.code || ''
   accountForm.description = row?.description || ''
   accountForm.use_override = Boolean(row?.auth_override)
   accountForm.auth_override = row?.auth_override
     ? {
-        strategy: row.auth_override.strategy || 'static_token',
+        strategy: row.auth_override.strategy || 'ai_auto',
         plugin: row.auth_override.plugin ?? null,
         options: { ...(row.auth_override.options || {}) },
       }
-    : { strategy: 'static_token', plugin: null, options: { header_name: 'Authorization', scheme: 'Bearer ' } }
+    : { strategy: 'ai_auto', plugin: null, options: {} }
   accountForm.attributes_text = JSON.stringify(row?.attributes || {}, null, 2)
   accountForm.existing_masked = { ...(row?.credentials_masked || {}) }
   accountForm.cred_phone = ''
+  accountForm.cred_username = ''
   accountForm.cred_sms_code = ''
   accountForm.cred_token = ''
   accountForm.cred_password = ''
+  accountAdvanced.value = row?.auth_override ? ['adv'] : []
   accountDialog.value = true
 }
 
 async function submitAccount() {
-  if (!detail.value || !accountForm.alias.trim()) {
-    ElMessage.warning('请填写账号别名（字母开头，例如 account_a）')
-    return
-  }
+  if (!detail.value) return
+  const alias = accountForm.alias.trim() || `account_${(detail.value.accounts?.length || 0) + 1}`
   let attrs: Record<string, unknown> = {}
   try {
     attrs = accountForm.attributes_text.trim() ? (JSON.parse(accountForm.attributes_text) as Record<string, unknown>) : {}
   } catch {
-    ElMessage.error('业务属性 (attributes) 必须是合法 JSON')
+    ElMessage.error('附加业务属性必须是合法 JSON')
     return
   }
   const credentials: Record<string, string> = {}
   if (accountForm.cred_phone.trim()) credentials.phone = accountForm.cred_phone.trim()
+  if (accountForm.cred_username.trim()) credentials.username = accountForm.cred_username.trim()
   if (accountForm.cred_sms_code.trim()) credentials.sms_code = accountForm.cred_sms_code.trim()
   if (accountForm.cred_token.trim()) credentials.token = accountForm.cred_token.trim()
   if (accountForm.cred_password.trim()) credentials.password = accountForm.cred_password.trim()
@@ -417,8 +489,8 @@ async function submitAccount() {
   savingAccount.value = true
   try {
     const payload = {
-      alias: accountForm.alias.trim(),
-      role: accountForm.role.trim() || 'USER',
+      alias,
+      role: accountForm.role.trim() || '测试账号',
       surface_code: accountForm.surface_code,
       description: accountForm.description.trim(),
       auth_override: accountForm.use_override ? accountForm.auth_override : null,
@@ -707,7 +779,7 @@ const surfaceNameMap = computed(() => {
                     </el-form-item>
                   </div>
 
-                  <el-form-item label="项目默认登录方式（支持 4 种登录方式，每个账号也可单独配置）">
+                  <el-form-item label="登录方式（默认由 AI 自动看页面登录，无需填接口和密钥）">
                     <AuthStrategyFields v-model="basicForm.default_auth" />
                   </el-form-item>
 
@@ -929,31 +1001,71 @@ const surfaceNameMap = computed(() => {
       </section>
     </div>
 
-    <!-- 新建项目弹窗 -->
+    <!-- 新建项目弹窗（极简：填项目名 + 网址 + 测试账号即可，登录由 AI 自动看页面完成） -->
     <el-dialog v-model="createProjDialog" title="新建测试项目" width="640px" destroy-on-close>
       <el-form label-position="top">
-        <div class="two-col">
-          <el-form-item label="项目 ID（小写字母与连字符）" required>
-            <el-input v-model="createProjForm.id" placeholder="例如 worknumber-v2" />
-          </el-form-item>
-          <el-form-item label="项目大写编码（用于用例编号前缀）" required>
-            <el-input v-model="createProjForm.code" placeholder="例如 WN" />
-          </el-form-item>
-        </div>
         <div class="two-col">
           <el-form-item label="项目名称" required>
             <el-input v-model="createProjForm.name" placeholder="例如 工作号平台" />
           </el-form-item>
-          <el-form-item label="测试数据前缀">
-            <el-input v-model="createProjForm.data_prefix" placeholder="[AQA-TEST]" />
+          <el-form-item label="项目 ID（小写字母与连字符）" required>
+            <el-input v-model="createProjForm.id" placeholder="例如 worknumber" />
           </el-form-item>
         </div>
-        <el-form-item label="项目简介">
-          <el-input v-model="createProjForm.description" type="textarea" :rows="2" />
-        </el-form-item>
-        <el-form-item label="默认认证策略">
-          <AuthStrategyFields v-model="createProjForm.default_auth" compact />
-        </el-form-item>
+        <div class="two-col">
+          <el-form-item label="用例编号前缀（大写字母）" required>
+            <el-input v-model="createProjForm.code" placeholder="例如 WN" />
+          </el-form-item>
+          <el-form-item label="测试环境访问地址（可选）">
+            <el-input v-model="createProjForm.base_url" placeholder="例如 http://10.20.1.100:8080" />
+          </el-form-item>
+        </div>
+        <div class="two-col">
+          <el-form-item label="本地代码仓库路径（可选，供 AI 读代码）">
+            <el-input v-model="createProjForm.repo_path" placeholder="例如 /Users/xxx/work/my-app" />
+          </el-form-item>
+          <el-form-item label="项目简介（可选）">
+            <el-input v-model="createProjForm.description" placeholder="一句话说明这是什么业务系统" />
+          </el-form-item>
+        </div>
+
+        <div class="quick-auth-card">
+          <div class="quick-auth-head">测试账号与登录说明（可选，创建后随时可加多个账号）</div>
+          <div class="quick-auth-sub">
+            默认由 <strong>AI 自动看登录页面</strong> 完成登录，不用填登录接口路径和加密密钥；密码/手机号全程加密保存，绝不发给大模型。
+          </div>
+          <div class="two-col" style="margin-top: 10px">
+            <el-form-item label="测试手机号（可选）">
+              <el-input v-model="createProjForm.first_phone" placeholder="例如 13800001111" />
+            </el-form-item>
+            <el-form-item label="固定验证码（可选）">
+              <el-input v-model="createProjForm.first_sms_code" placeholder="例如 123456" />
+            </el-form-item>
+            <el-form-item label="用户名 / 账号（可选）">
+              <el-input v-model="createProjForm.first_username" placeholder="非手机号登录时填写" />
+            </el-form-item>
+            <el-form-item label="登录密码（可选）">
+              <el-input v-model="createProjForm.first_password" type="password" show-password placeholder="有密码时填写" />
+            </el-form-item>
+          </div>
+          <div class="two-col">
+            <el-form-item label="直接登录 Token（可选，免登录接口项目填）">
+              <el-input v-model="createProjForm.first_token" type="password" show-password placeholder="有固定 Token 时直接填这里" />
+            </el-form-item>
+            <el-form-item label="登录补充说明（可选，用大白话写）">
+              <el-input v-model="createProjForm.login_hint" placeholder="例如：先点测试模式，输入手机号点登录" />
+            </el-form-item>
+          </div>
+        </div>
+
+        <el-collapse v-model="createProjAdvanced" style="margin-top: 12px">
+          <el-collapse-item title="高级选项：测试数据前缀 / 手动配置固定登录接口（一般无需展开）" name="adv">
+            <el-form-item label="测试数据统一前缀">
+              <el-input v-model="createProjForm.data_prefix" placeholder="[AQA-TEST]" />
+            </el-form-item>
+            <AuthStrategyFields v-model="createProjForm.default_auth" compact />
+          </el-collapse-item>
+        </el-collapse>
       </el-form>
       <template #footer>
         <el-button @click="createProjDialog = false">取消</el-button>
@@ -1045,65 +1157,84 @@ const surfaceNameMap = computed(() => {
     </el-dialog>
 
     <!-- 测试账号弹窗 -->
-    <el-dialog v-model="accountDialog" :title="editingAccountId ? '编辑测试账号' : '新增测试账号'" width="660px" destroy-on-close>
+    <el-dialog v-model="accountDialog" :title="editingAccountId ? '编辑测试账号' : '新增测试账号'" width="620px" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
-          <el-form-item label="账号标识（方便在用例里引用）" required>
-            <el-input v-model="accountForm.alias" placeholder="例如 account_admin_a" />
+          <el-form-item label="账号标识（留空自动生成，如 admin_a）">
+            <el-input v-model="accountForm.alias" placeholder="例如 admin_a / staff_b" />
           </el-form-item>
           <el-form-item label="业务角色">
             <el-input v-model="accountForm.role" placeholder="例如 企业管理员 / 普通员工" />
           </el-form-item>
         </div>
-        <div class="two-col">
-          <el-form-item label="适用入口">
-            <el-select v-model="accountForm.surface_code" clearable placeholder="全部端" style="width: 100%">
-              <el-option v-for="s in detail?.surfaces || []" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="账号级认证策略覆盖">
-            <el-switch
-              v-model="accountForm.use_override"
-              active-text="使用账号独立认证策略"
-              inactive-text="继承项目默认策略"
-            />
-          </el-form-item>
-        </div>
 
-        <AuthStrategyFields v-if="accountForm.use_override" v-model="accountForm.auth_override" compact style="margin-bottom: 14px" />
-
-        <el-form-item label="账号说明（供 Agent 理解权限范围）">
-          <el-input v-model="accountForm.description" placeholder="例如 账号A：企管端管理员，负责分配工作号与审批" />
+        <el-form-item label="账号用途与登录说明（可选，AI 会按你的描述操作登录和测权限）">
+          <el-input v-model="accountForm.description" placeholder="例如：企管端管理员；打开登录页先点测试模式，输入手机号即可登录" />
         </el-form-item>
 
-        <el-form-item label="密文凭证（编辑时留空则保留原加密凭证，绝不回传明文）">
-          <div class="two-col" style="width: 100%">
-            <el-input
-              v-model="accountForm.cred_phone"
-              :placeholder="accountForm.existing_masked.phone ? '手机号（已配置，留空保持不变）' : '手机号 (phone)'"
-            />
-            <el-input
-              v-model="accountForm.cred_sms_code"
-              :placeholder="accountForm.existing_masked.sms_code ? '验证码（已配置，留空保持不变）' : '固定验证码 (sms_code)'"
-            />
+        <div class="quick-auth-card">
+          <div class="quick-auth-head">测试登录信息（系统需要哪项填哪项，其余留空）</div>
+          <div class="quick-auth-sub">编辑时留空则保持原已存信息不变；所有内容加密保存，AI 看不到明文。</div>
+          <div class="two-col" style="margin-top: 10px">
+            <el-form-item label="手机号">
+              <el-input
+                v-model="accountForm.cred_phone"
+                :placeholder="accountForm.existing_masked.phone ? '已配置，留空保持不变' : '例如 13800001111'"
+              />
+            </el-form-item>
+            <el-form-item label="固定验证码">
+              <el-input
+                v-model="accountForm.cred_sms_code"
+                :placeholder="accountForm.existing_masked.sms_code ? '已配置，留空保持不变' : '例如 123456'"
+              />
+            </el-form-item>
+            <el-form-item label="用户名 / 工号">
+              <el-input
+                v-model="accountForm.cred_username"
+                :placeholder="accountForm.existing_masked.username ? '已配置，留空保持不变' : '非手机号登录时填写'"
+              />
+            </el-form-item>
+            <el-form-item label="登录密码">
+              <el-input
+                v-model="accountForm.cred_password"
+                type="password"
+                show-password
+                :placeholder="accountForm.existing_masked.password ? '已配置，留空保持不变' : '有密码时填写'"
+              />
+            </el-form-item>
+          </div>
+          <el-form-item label="直接登录 Token（仅免登录、直接带请求头的接口项目填写）">
             <el-input
               v-model="accountForm.cred_token"
               type="password"
               show-password
-              :placeholder="accountForm.existing_masked.token ? '静态 Token（已配置，留空保持不变）' : '静态 Token (token)'"
+              :placeholder="accountForm.existing_masked.token ? '已配置，留空保持不变' : '可选，例如 Bearer eyJhbGci...'"
             />
-            <el-input
-              v-model="accountForm.cred_password"
-              type="password"
-              show-password
-              :placeholder="accountForm.existing_masked.password ? '登录密码（已配置，留空保持不变）' : '密码 (password，可选)'"
-            />
-          </div>
-        </el-form-item>
+          </el-form-item>
+        </div>
 
-        <el-form-item label="业务属性 Attributes JSON（如 company_id、dept_id，对 Agent 可见）">
-          <el-input v-model="accountForm.attributes_text" type="textarea" :rows="3" class="code-editor-textarea" />
-        </el-form-item>
+        <el-collapse v-model="accountAdvanced" style="margin-top: 12px">
+          <el-collapse-item title="高级选项：限定入口 / 单独覆盖登录方式 / 扩展业务属性（一般无需填写）" name="adv">
+            <div class="two-col">
+              <el-form-item label="仅用于某个入口">
+                <el-select v-model="accountForm.surface_code" clearable placeholder="全部入口通用" style="width: 100%">
+                  <el-option v-for="s in detail?.surfaces || []" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="单独指定登录方式">
+                <el-switch
+                  v-model="accountForm.use_override"
+                  active-text="使用单独配置"
+                  inactive-text="沿用项目默认"
+                />
+              </el-form-item>
+            </div>
+            <AuthStrategyFields v-if="accountForm.use_override" v-model="accountForm.auth_override" compact style="margin-bottom: 12px" />
+            <el-form-item label="附加业务属性 JSON（可选，如部门 ID、租户 ID）">
+              <el-input v-model="accountForm.attributes_text" type="textarea" :rows="2" class="code-editor-textarea" />
+            </el-form-item>
+          </el-collapse-item>
+        </el-collapse>
       </el-form>
       <template #footer>
         <el-button @click="accountDialog = false">取消</el-button>
@@ -1111,25 +1242,25 @@ const surfaceNameMap = computed(() => {
       </template>
     </el-dialog>
 
-    <!-- 只读数据库弹窗 -->
-    <el-dialog v-model="dbDialog" title="新增只读对账数据库" width="520px" destroy-on-close>
+    <!-- 测试数据库弹窗 -->
+    <el-dialog v-model="dbDialog" title="新增测试数据库（只读）" width="520px" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
-          <el-form-item label="数据库标识名称" required>
-            <el-input v-model="dbForm.name" placeholder="例如 finops_core" />
+          <el-form-item label="数据库名称" required>
+            <el-input v-model="dbForm.name" placeholder="例如 main_core" />
           </el-form-item>
           <el-form-item label="单次最大查询行数">
             <el-input-number v-model="dbForm.max_rows" :min="10" :max="2000" style="width: 100%" />
           </el-form-item>
         </div>
-        <el-form-item label="环境变量名 (dsn_env，推荐生产环境使用)">
-          <el-input v-model="dbForm.dsn_env" placeholder="例如 FINOPS_CORE_RO_DSN" />
+        <el-form-item label="环境变量名（可选，推荐服务器部署使用）">
+          <el-input v-model="dbForm.dsn_env" placeholder="例如 APP_RO_DSN" />
         </el-form-item>
-        <el-form-item label="直接填写只读连接串 DSN（可选，将密文存储）">
+        <el-form-item label="直接填写只读数据库连接地址（可选，将加密保存）">
           <el-input v-model="dbForm.dsn" type="password" show-password placeholder="mysql+pymysql://ro_user:pass@host:3306/db" />
         </el-form-item>
-        <el-form-item label="数据库用途说明">
-          <el-input v-model="dbForm.description" placeholder="例如 FinOps 核心业务库（只读对账）" />
+        <el-form-item label="用途说明">
+          <el-input v-model="dbForm.description" placeholder="例如 核心业务库（仅查不改）" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -1146,9 +1277,9 @@ const surfaceNameMap = computed(() => {
         </el-form-item>
         <el-form-item label="状态">
           <el-select v-model="verForm.status" style="width: 100%">
-            <el-option label="进行中 (active)" value="active" />
-            <el-option label="已发布 (released)" value="released" />
-            <el-option label="已归档 (archived)" value="archived" />
+            <el-option label="进行中" value="active" />
+            <el-option label="已发布" value="released" />
+            <el-option label="已归档" value="archived" />
           </el-select>
         </el-form-item>
         <el-form-item label="版本说明">
@@ -1291,5 +1422,25 @@ const surfaceNameMap = computed(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+}
+
+.quick-auth-card {
+  padding: 12px 14px 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: #fafbfd;
+}
+
+.quick-auth-head {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.quick-auth-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.5;
 }
 </style>

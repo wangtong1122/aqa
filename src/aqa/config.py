@@ -78,8 +78,8 @@ class UiLoginStep(BaseModel):
 
 class AuthConfig(BaseModel):
     strategy: str = Field(
-        default="json_login",
-        description="内置认证策略：phone_test_mode / phone_sms / static_token / custom_plugin / json_login",
+        default="ai_auto",
+        description="内置认证策略：ai_auto（默认AI自动识别页面登录）/ phone_test_mode / phone_sms / static_token / custom_plugin / json_login",
     )
     plugin: str | None = Field(
         default=None, description="项目鉴权插件 Python 文件（相对项目配置目录），实现 api_login / ui_login"

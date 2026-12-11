@@ -47,7 +47,7 @@ export interface LoginResp {
   user: UserInfo
 }
 
-export type AuthStrategy = 'phone_test_mode' | 'phone_sms' | 'static_token' | 'custom_plugin' | 'json_login'
+export type AuthStrategy = 'ai_auto' | 'phone_test_mode' | 'phone_sms' | 'static_token' | 'custom_plugin' | 'json_login'
 
 export interface AuthConfigDto {
   strategy: AuthStrategy

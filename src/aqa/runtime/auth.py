@@ -1,23 +1,30 @@
-"""账号鉴权：支持 4 种内置认证策略 + 自定义插件，项目默认、账号级可覆盖。
+"""账号鉴权：默认采用「AI 自动看页面登录（ai_auto）」，同时兼容 4 种手动固定策略。
 
-内置策略：
-1. `phone_test_mode`：全媒体 — 页面选测试模式、输手机号直登；接口按配置 POST 手机号。
-2. `phone_sms`：工作号企管/员工端、智慧审计平台、全球通 H5 — 手机号 + 固定验证码（支持明文或 AES-ECB）。
-3. `static_token`：直接配置静态 Authorization Token（或自定义头），免登录握手，支持 API 与页面注入。
-4. `custom_plugin`：加载项目 Python 插件（api_login / ui_login），用于 FinOps 两步握手等复杂协议。
-5. `json_login`（兼容默认）：通用 JSON POST + JSONPath 提取 token。
+核心策略：
+0. `ai_auto`（默认推荐）：用户只需提供测试账号（手机号/用户名/密码/固定验证码，或直接给 Token）和可选大白话说明；
+   平台打开登录页后自动识别控件并由 AI 规划操作步骤（绝不向大模型发送明文密码/手机号/验证码，未配模型时自动走智能页面识别兜底），
+   登录后自动捕获 Cookie 与 Authorization/Token 请求头，供页面测试和接口自动化共同复用。
+1. `phone_test_mode`（高级手动）：全媒体 — 页面选测试模式、输手机号直登；接口按配置 POST 手机号。
+2. `phone_sms`（高级手动）：工作号/智慧审计/全球通 H5 — 手机号 + 固定验证码（明文或 AES-ECB）。
+3. `static_token`（高级手动）：直接配置固定 Authorization Token，免登录握手。
+4. `custom_plugin`（高级手动）：加载项目 Python 插件（api_login / ui_login）。
+5. `json_login`（兼容旧配置）：通用 JSON POST + JSONPath 提取 token。
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import importlib.util
 import inspect
+import json
 import os
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import ModuleType
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 from cryptography.hazmat.primitives import padding as sym_padding
@@ -26,6 +33,428 @@ from jsonpath_ng import parse as jsonpath_parse
 
 from aqa.config import Account, ProjectConfig
 from aqa.secrets import decrypt_value
+
+_LOGIN_SNAPSHOT_JS = """
+() => {
+  document.querySelectorAll('[data-aqa-login-idx]').forEach((el) => el.removeAttribute('data-aqa-login-idx'));
+  const isVisible = (el) => {
+    const st = window.getComputedStyle(el);
+    if (!st || st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 1 && r.height > 1;
+  };
+  const getLabel = (el) => {
+    if (el.id) {
+      const lb = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      if (lb) return (lb.innerText || '').trim();
+    }
+    const parentLabel = el.closest('label, .el-form-item, .ant-form-item, .form-group, .field');
+    if (parentLabel) {
+      return (parentLabel.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+    }
+    return '';
+  };
+  const nodes = Array.from(document.querySelectorAll(
+    'input:not([type="hidden"]), button, [role="button"], [role="tab"], a, label, .el-tabs__item, .van-tab, .el-radio, .el-checkbox'
+  ));
+  const elements = [];
+  let idx = 0;
+  for (const el of nodes) {
+    if (!isVisible(el)) continue;
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute('role') || '';
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const text = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+    const placeholder = (el.getAttribute('placeholder') || '').trim().slice(0, 50);
+    const name = (el.getAttribute('name') || el.id || '').trim().slice(0, 40);
+    // 过滤无文本的非输入元素，保持快照紧凑
+    if (tag !== 'input' && !text) continue;
+    el.setAttribute('data-aqa-login-idx', String(idx));
+    elements.push({
+      idx,
+      tag,
+      role,
+      type,
+      name,
+      placeholder,
+      text,
+      label: tag === 'input' ? getLabel(el) : '',
+      checked: tag === 'input' && (type === 'checkbox' || type === 'radio') ? Boolean(el.checked) : undefined,
+      value_len: tag === 'input' && type !== 'checkbox' && type !== 'radio' ? (el.value || '').length : undefined,
+    });
+    idx += 1;
+    if (idx >= 60) break;
+  }
+  return { url: location.href, title: document.title || '', elements };
+}
+"""
+
+_TOKEN_KEY_RE = re.compile(r"(?:^|_|-)(access_?token|token|auth_?token|jwt|satoken|authorization|bearer)(?:$|_|-)", re.IGNORECASE)
+_AUTH_HEADER_KEYS = ("authorization", "x-access-token", "x-token", "token", "satoken")
+
+
+def _extract_token_from_obj(obj: Any, depth: int = 0) -> str:
+    if depth > 5:
+        return ""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str) and len(v) >= 8 and _TOKEN_KEY_RE.search(str(k)):
+                return v
+        for v in obj.values():
+            found = _extract_token_from_obj(v, depth + 1)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj[:10]:
+            found = _extract_token_from_obj(item, depth + 1)
+            if found:
+                return found
+    return ""
+
+
+def _resolve_login_url(ctx: AuthContext, base: str) -> str:
+    opts = ctx.options
+    explicit = opts.get(f"{base}_login_url") or opts.get("login_url") or opts.get(f"{base}_login_path") or opts.get("web_login_path")
+    base_url = ctx.base_urls.get(base) or next(iter(ctx.base_urls.values()), "")
+    if explicit:
+        s = str(explicit)
+        return s if s.startswith(("http://", "https://")) else urljoin(base_url.rstrip("/") + "/", s.lstrip("/"))
+    return base_url or "/"
+
+
+def _plan_login_with_llm(
+    snapshot: dict[str, Any], available_cred_keys: list[str], login_hint: str, project_id: str
+) -> list[dict[str, Any]] | None:
+    """调用大模型分析登录页控件结构并返回操作计划；绝不发送任何明文账号/密码/验证码。"""
+    proxy_url = os.environ.get("AQA_PROXY_URL", "").strip()
+    secret = os.environ.get("AQA_TASK_TOKEN_SECRET", "").strip()
+    if not proxy_url or len(secret) < 32:
+        return None
+    try:
+        from aqa.config import load_models
+        from aqa.secrets import sign_task_token
+
+        alias = load_models().model_for("w3_triage")
+        tok = sign_task_token(secret, task_id="ai-login", project=project_id, workflow="ai_login", model=alias)
+        prompt = (
+            "你是自动化测试登录助手。请根据下面登录页的可交互控件清单、可用的凭证字段名（仅字段名，不含真实值）和登录说明，"
+            "输出完成登录所需的 JSON 步骤数组（只输出纯 JSON 数组，不要解释）。\n"
+            "每个步骤支持字段：\n"
+            '- {"action":"click","idx":<控件idx>}\n'
+            '- {"action":"fill","idx":<控件idx>,"cred_key":"<从可用凭证字段名中选一个>"}\n'
+            '- {"action":"check","idx":<复选框idx>}\n'
+            "规则：\n"
+            "1. 如果需要先切换登录方式（如「测试模式」「验证码登录」「密码登录」），请把切换点击放在第一步（后续输入框如尚未出现，只输出切换步骤即可，我会重新截 DOM）。\n"
+            "2. 禁止点击「获取验证码」「发送验证码」「注册」「忘记密码」。\n"
+            "3. 若页面已有同意协议复选框且未勾选，请在点登录前勾选它。\n\n"
+            f"可用凭证字段名：{json.dumps(available_cred_keys, ensure_ascii=False)}\n"
+            f"人工补充说明：{login_hint or '无'}\n"
+            f"当前页面：{snapshot.get('url')}（{snapshot.get('title')}）\n"
+            f"控件清单：\n{json.dumps(snapshot.get('elements') or [], ensure_ascii=False)}"
+        )
+        r = httpx.post(
+            f"{proxy_url.rstrip('/')}/v1/messages",
+            headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01", "Authorization": f"Bearer {tok}"},
+            json={"model": alias, "max_tokens": 600, "messages": [{"role": "user", "content": prompt}]},
+            timeout=15.0,
+        )
+        if r.status_code != 200:
+            return None
+        blocks = r.json().get("content") or []
+        txt = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+        m = re.search(r"\[[\s\S]*\]", txt)
+        if not m:
+            return None
+        parsed = json.loads(m.group(0))
+        return parsed if isinstance(parsed, list) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _plan_login_heuristic(
+    snapshot: dict[str, Any], available_cred_keys: list[str], login_hint: str, *, allow_mode_switch: bool = True
+) -> tuple[list[dict[str, Any]], bool]:
+    """智能自适应页面登录规划器（零硬编码选择器，供无模型或模型兜底时直接使用）。
+
+    返回 (steps, switched_mode)。若先切换了登录页签/模式，会返回 switched_mode=True 以便刷新 DOM 后再填表。
+    """
+    elements: list[dict[str, Any]] = snapshot.get("elements") or []
+    avail = set(available_cred_keys)
+    has_phone = "phone" in avail
+    has_user = "username" in avail
+    has_code = bool({"sms_code", "code"} & avail)
+    has_pwd = "password" in avail
+
+    # 1. 检测是否需要先切换登录方式（测试模式 / 验证码登录 / 密码登录 / 备注关键词）
+    inputs = [el for el in elements if el.get("tag") == "input" and el.get("type") not in ("checkbox", "radio", "submit", "button")]
+
+    def _meta(el: dict[str, Any]) -> str:
+        return f"{el.get('placeholder', '')} {el.get('label', '')} {el.get('name', '')} {el.get('type', '')}".lower()
+
+    has_visible_phone = any(el.get("type") == "tel" or re.search(r"手机|mobile|phone|tel", _meta(el)) for el in inputs)
+    has_visible_code = any(re.search(r"验证码|动态码|短信|sms|otp|code|captcha", _meta(el)) for el in inputs)
+    has_visible_pwd = any(el.get("type") == "password" or re.search(r"密码|pass|pwd", _meta(el)) for el in inputs)
+
+    if allow_mode_switch:
+        mode_patterns: list[re.Pattern[str]] = []
+        if "测试模式" in login_hint or (has_phone and not has_code and not has_pwd):
+            mode_patterns.append(re.compile(r"测试模式|测试登录|免密登录", re.IGNORECASE))
+        if ("验证码" in login_hint or (has_phone and has_code and not has_pwd)) and not (has_visible_phone and has_visible_code):
+            mode_patterns.append(re.compile(r"验证码登录|短信登录|手机登录", re.IGNORECASE))
+        if ("密码" in login_hint or (has_pwd and not has_code)) and not has_visible_pwd:
+            mode_patterns.append(re.compile(r"密码登录|账号密码|账号登录", re.IGNORECASE))
+        for pat in mode_patterns:
+            for el in elements:
+                if el.get("tag") == "input" and el.get("type") not in ("radio", "button", "submit"):
+                    continue
+                txt = el.get("text") or ""
+                if txt and len(txt) <= 18 and pat.search(txt):
+                    return [{"action": "click", "idx": el["idx"], "reason": f"切换登录方式：{txt}"}], True
+
+    steps: list[dict[str, Any]] = []
+    used_idx: set[int] = set()
+
+    def _pick_input(pattern: re.Pattern[str], prefer_type: str = "") -> dict[str, Any] | None:
+        for el in inputs:
+            if el["idx"] in used_idx:
+                continue
+            if prefer_type and el.get("type") == prefer_type:
+                return el
+            if pattern.search(_meta(el)):
+                return el
+        return None
+
+    # 2. 按语义匹配各输入框（绝不写死 selector）
+    if "company" in avail or "tenant" in avail:
+        ck = "company" if "company" in avail else "tenant"
+        target = _pick_input(re.compile(r"企业|公司|租户|company|tenant|corp"))
+        if target:
+            used_idx.add(target["idx"])
+            steps.append({"action": "fill", "idx": target["idx"], "cred_key": ck})
+
+    if has_phone:
+        target = _pick_input(re.compile(r"手机|mobile|phone|tel"), prefer_type="tel")
+        if not target and not has_user:
+            target = next((el for el in inputs if el["idx"] not in used_idx and el.get("type") != "password"), None)
+        if target:
+            used_idx.add(target["idx"])
+            steps.append({"action": "fill", "idx": target["idx"], "cred_key": "phone"})
+
+    if has_user:
+        target = _pick_input(re.compile(r"用户名|账号|账户|工号|邮箱|user|account|email|login"))
+        if not target:
+            target = next((el for el in inputs if el["idx"] not in used_idx and el.get("type") != "password"), None)
+        if target:
+            used_idx.add(target["idx"])
+            steps.append({"action": "fill", "idx": target["idx"], "cred_key": "username"})
+
+    if has_code:
+        ck = "sms_code" if "sms_code" in avail else "code"
+        target = _pick_input(re.compile(r"验证码|动态码|短信|sms|otp|code|captcha"))
+        if target:
+            used_idx.add(target["idx"])
+            steps.append({"action": "fill", "idx": target["idx"], "cred_key": ck})
+
+    if has_pwd:
+        target = _pick_input(re.compile(r"密码|pass|pwd"), prefer_type="password")
+        if target:
+            used_idx.add(target["idx"])
+            steps.append({"action": "fill", "idx": target["idx"], "cred_key": "password"})
+
+    # 3. 协议复选框自动勾选
+    agree_re = re.compile(r"同意|协议|隐私|条款|agree|policy|terms", re.IGNORECASE)
+    for el in elements:
+        if (
+            el.get("tag") == "input"
+            and el.get("type") == "checkbox"
+            and not el.get("checked")
+            and agree_re.search(f"{el.get('label', '')} {el.get('text', '')}")
+        ):
+            steps.append({"action": "check", "idx": el["idx"]})
+            break
+
+    # 4. 提交按钮（排除“获取验证码”等干扰按钮）
+    submit_re = re.compile(r"(登录|登\s*录|立即登录|进入系统|确认登录|sign\s*in|log\s*in)", re.IGNORECASE)
+    ignore_re = re.compile(r"(验证码|注册|忘记|找回|取消|切换|测试模式|密码登录|短信登录|手机登录)", re.IGNORECASE)
+    for el in elements:
+        if el.get("tag") not in ("button", "input", "a") and el.get("role") != "button":
+            continue
+        if el.get("tag") == "input" and el.get("type") not in ("submit", "button"):
+            continue
+        txt = (el.get("text") or "").strip()
+        if txt and submit_re.search(txt) and not ignore_re.search(txt):
+            steps.append({"action": "click", "idx": el["idx"]})
+            break
+
+    return steps, False
+
+
+def _execute_login_steps(page: Any, steps: list[dict[str, Any]], creds: dict[str, str]) -> bool:
+    """在本地 Playwright 执行动作计划，仅在本地填充解密后的真实凭证。"""
+    submitted = False
+    for st in steps:
+        action = str(st.get("action") or "").lower()
+        idx = st.get("idx")
+        if idx is None:
+            continue
+        loc = page.locator(f'[data-aqa-login-idx="{idx}"]').first
+        if loc.count() == 0:
+            continue
+        if action == "fill":
+            ck = str(st.get("cred_key") or "")
+            val = creds.get(ck) or (creds.get("code") if ck == "sms_code" else creds.get("sms_code") if ck == "code" else "")
+            if val:
+                loc.fill(val, timeout=5000)
+        elif action == "check":
+            with contextlib.suppress(Exception):
+                loc.check(timeout=3000)
+        elif action == "click":
+            loc.click(timeout=5000)
+            submitted = True
+    return submitted
+
+
+def _ai_auto_ui_login(ctx: AuthContext, page: Any, account: Account, creds: dict[str, str], base: str = "web") -> ApiSession:
+    """AI 自动看页面完成登录，并自动捕获 Cookie + 认证 Token 请求头。"""
+    # 若该账号只配置了直接 Token（无账号/手机号/密码），免开登录表单直接注入 Token
+    if (creds.get("token") or creds.get("authorization")) and not (creds.get("phone") or creds.get("username") or creds.get("password")):
+        sess = _static_token_login(ctx, account, creds)
+        if sess.headers:
+            page.context.set_extra_http_headers(sess.headers)
+        ls_key = ctx.options.get("local_storage_key")
+        if ls_key and sess.headers:
+            token_val = next(iter(sess.headers.values()))
+            page.add_init_script(f"window.localStorage.setItem({ls_key!r}, {token_val!r});")
+        return sess
+
+    captured_headers: dict[str, str] = {}
+    captured_resp_tokens: list[str] = []
+
+    def _on_response(resp: Any) -> None:
+        if resp.status >= 400:
+            return
+        ct = (resp.headers.get("content-type") or "").lower()
+        if "json" not in ct:
+            return
+        with contextlib.suppress(Exception):
+            tok = _extract_token_from_obj(resp.json())
+            if tok:
+                captured_resp_tokens.append(tok)
+
+    def _on_request(req: Any) -> None:
+        hdrs = req.headers or {}
+        for k, v in hdrs.items():
+            kl = k.lower()
+            if kl in _AUTH_HEADER_KEYS and v and len(str(v)) >= 8:
+                canonical = "Authorization" if kl == "authorization" else k
+                captured_headers[canonical] = str(v)
+
+    page.on("response", _on_response)
+    page.on("request", _on_request)
+
+    try:
+        login_url = _resolve_login_url(ctx, base)
+        page.goto(login_url, wait_until="domcontentloaded", timeout=20000)
+        with contextlib.suppress(Exception):
+            page.wait_for_load_state("networkidle", timeout=4000)
+
+        before_url = page.url
+        login_hint = " ".join(
+            x for x in (str(ctx.options.get("login_hint") or ""), account.description) if x
+        ).strip()
+        # 把非空的可用凭证键名提供给规划器（永远不发真实值）
+        avail_keys = [k for k, v in creds.items() if v]
+        if account.attributes.get("company") and "company" not in creds:
+            creds = {**creds, "company": str(account.attributes["company"])}
+            avail_keys.append("company")
+
+        use_llm = not bool(ctx.options.get("disable_llm_plan"))
+        for round_idx in range(2):
+            snapshot = page.evaluate(_LOGIN_SNAPSHOT_JS)
+            steps = _plan_login_with_llm(snapshot, avail_keys, login_hint, ctx.project.id) if use_llm else None
+            switched = False
+            if not steps:
+                steps, switched = _plan_login_heuristic(
+                    snapshot, avail_keys, login_hint, allow_mode_switch=(round_idx == 0)
+                )
+            if not steps:
+                break
+            _execute_login_steps(page, steps, creds)
+            page.wait_for_timeout(400)
+            if not switched:
+                # 若 LLM 在第 1 轮只做了切换动作（没有 fill），继续第 2 轮填表提交
+                if round_idx == 0 and not any(s.get("action") == "fill" for s in steps):
+                    continue
+                break
+
+        # 等待登录跳转或 Token 落盘（最多 6 秒）
+        for _ in range(24):
+            url_changed = page.url != before_url and "login" not in page.url.lower()
+            if url_changed and (captured_headers or captured_resp_tokens):
+                break
+            if url_changed:
+                page.wait_for_timeout(300)
+                break
+            if captured_headers or captured_resp_tokens:
+                page.wait_for_timeout(300)
+                break
+            page.wait_for_timeout(250)
+        with contextlib.suppress(Exception):
+            page.wait_for_load_state("networkidle", timeout=3000)
+
+        # 读取浏览器 Cookie 与 localStorage / sessionStorage 中的 Token
+        cookies = {c["name"]: c["value"] for c in page.context.cookies() if c.get("name")}
+        storage_token = ""
+        with contextlib.suppress(Exception):
+            storage_dump = page.evaluate(
+                "() => ({ ls: Object.assign({}, window.localStorage), ss: Object.assign({}, window.sessionStorage) })"
+            )
+            storage_token = _extract_token_from_obj(storage_dump)
+
+        headers = dict(captured_headers)
+        if not headers:
+            tok = (captured_resp_tokens[-1] if captured_resp_tokens else "") or storage_token
+            if tok:
+                scheme = "" if tok.lower().startswith("bearer ") else "Bearer "
+                headers["Authorization"] = f"{scheme}{tok}"
+        return ApiSession(headers=headers, cookies=cookies, extra={"captured_url": page.url})
+    finally:
+        with contextlib.suppress(Exception):
+            page.remove_listener("response", _on_response)
+            page.remove_listener("request", _on_request)
+
+
+def _find_chromium_for_auth(pw: Any) -> str | None:
+    default_exe = pw.chromium.executable_path
+    if default_exe and Path(default_exe).exists():
+        return None
+    for pat in (
+        "Library/Caches/ms-playwright/chromium-*/chrome-mac-*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        ".cache/ms-playwright/chromium-*/chrome-linux/chrome",
+    ):
+        found = sorted(Path.home().glob(pat))
+        if found:
+            return str(found[-1])
+    return None
+
+
+def _ai_auto_api_login(ctx: AuthContext, account: Account, creds: dict[str, str]) -> ApiSession:
+    """API 测试在 ai_auto 模式下：自动用无头浏览器走一遍真实登录页，抓出真实 Cookie 与 Token 给接口测试复用。"""
+    if (creds.get("token") or creds.get("authorization")) and not (creds.get("phone") or creds.get("username") or creds.get("password")):
+        return _static_token_login(ctx, account, creds)
+
+    from playwright.sync_api import sync_playwright
+
+    base = account.surface if account.surface in ctx.base_urls else ("web" if "web" in ctx.base_urls else next(iter(ctx.base_urls), "api"))
+    with sync_playwright() as pw:
+        exe = _find_chromium_for_auth(pw)
+        browser = pw.chromium.launch(headless=True, executable_path=exe)
+        context = browser.new_context(ignore_https_errors=True)
+        page = context.new_page()
+        try:
+            return _ai_auto_ui_login(ctx, page, account, creds, base=base)
+        finally:
+            browser.close()
 
 
 @dataclass
@@ -286,7 +715,12 @@ class AuthManager:
             strategy = str(account.auth_override.get("strategy") or self.project.auth.strategy)
             merged = {**self.base_options, **resolve_options(account.auth_override.get("options") or {})}
             return strategy, AuthContext(project=self.project, options=merged)
-        strategy = "custom_plugin" if self.plugin and self.project.auth.strategy == "json_login" else self.project.auth.strategy
+        strategy = self.project.auth.strategy
+        if self.plugin and strategy in ("json_login", "ai_auto"):
+            strategy = "custom_plugin"
+        elif strategy == "ai_auto" and self.base_options.get("login_path") and self.base_options.get("login_body"):
+            # 兼容旧版未显式写 strategy、但手写了 login_path + login_body 的配置
+            strategy = "json_login"
         return strategy, AuthContext(project=self.project, options=self.base_options)
 
     def api_session(self, alias: str) -> ApiSession:
@@ -294,7 +728,9 @@ class AuthManager:
             account = self.project.account(alias)
             creds = decrypt_credentials(account)
             strategy, ctx = self._effective(account)
-            if strategy == "static_token":
+            if strategy == "ai_auto":
+                self._sessions[alias] = _ai_auto_api_login(ctx, account, creds)
+            elif strategy == "static_token":
                 self._sessions[alias] = _static_token_login(ctx, account, creds)
             elif strategy == "phone_test_mode":
                 self._sessions[alias] = _phone_test_mode_login(ctx, account, creds)
@@ -314,6 +750,11 @@ class AuthManager:
         creds = decrypt_credentials(account)
         strategy, ctx = self._effective(account)
 
+        if strategy == "ai_auto":
+            sess = _ai_auto_ui_login(ctx, page, account, creds, base=base)
+            self._sessions[alias] = sess
+            return
+
         if (strategy == "custom_plugin" or self.plugin) and not account.auth_override:
             fn = getattr(self.plugin, "ui_login", None) if self.plugin else None
             if fn:
@@ -324,7 +765,8 @@ class AuthManager:
                     fn(ctx, page, account, creds, self.api_session(alias))
                 return
 
-        if _ui_login_by_strategy(strategy, ctx, page, account, creds, self.api_session(alias), base):
+        session = self.api_session(alias) if strategy == "static_token" else ApiSession()
+        if _ui_login_by_strategy(strategy, ctx, page, account, creds, session, base):
             return
 
         steps = self.project.auth.ui_login_steps

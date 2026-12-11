@@ -40,7 +40,7 @@
 
 | # | 模块 | 需求要点 | 整合方案 |
 | :---: | :--- | :--- | :--- |
-| 33 | **认证策略（1.1）** | 支持全媒体测试模式手机号直登、手机号+固定验证码、静态 `Authorization` Token、自定义插件 | 内置 4 种标准认证策略 + 插件兜底，项目级默认、账号级可覆盖（§5.1） |
+| 33 | **认证策略（1.1）** | 极简零硬编码登录 + 兼容全媒体/工作号/智慧审计/全球通 H5/Token | **默认 `ai_auto`（AI 自动看页面登录，只填测试账号/验证码/Token）**，高级区保留 4 种手动固定接口策略兜底（§5.1） |
 | 34 | **项目与多账号编辑（1.3/1.4）** | 项目信息可编辑；可自定义多个测试账号（A/B/C…）测不同场景 | 完整项目 CRUD + 账号矩阵配置，支持单条用例内多账号交替操作（§5.1） |
 | 35 | **多端多仓交互（1.5）** | 关联多端（不同代码仓库），如工作号 企管端 → 员工端交互 | 引入“端（AppSurface）”+“端间契约表”+ 多仓同时只读挂载 + 单用例多端上下文（§5.2） |
 | 36 | **质量驾驶舱与进化中心（2.1/2.2）** | 按**版本维度**复用现有驾驶舱展示细节 + 原质量进化中心模块 | 平台全面引入 `项目 → 版本 → 需求` 三级主轴；复用驾驶舱卡片布局与进化中心能力（§7.2） |
@@ -119,7 +119,7 @@ flowchart TB
 | `aqa-agent` | Claude Agent SDK 封装：按工作流配置 Prompt、5 套 Skills、工具白名单、Hooks |
 | `aqa-exploration` | AI 自主探索浏览器会话引擎（Playwright 无头控制、去重、防误删护栏、JS/HTTP 500 捕获、步进截图与发现沉淀） |
 | `aqa-guard` | 确定性硬守卫：预期哈希锁、断言防削弱 AST 检查、SQL 只读 AST 检查、出口域名白名单 |
-| `aqa-runtime` | 沙箱内 pytest 插件：4 种内置认证策略 + 插件、多端多账号上下文、只读 DB、LIFO 数据清理登记器、证据自动脱敏 |
+| `aqa-runtime` | 沙箱内 pytest 插件：默认 `ai_auto`（AI 自动看页面登录+抓 Token/Cookie）+ 4 种高级手动策略、多端多账号上下文、只读 DB、LIFO 数据清理登记器、证据自动脱敏 |
 | `aqa-skills` | 可在控制台在线编辑的 5 套测试规范：`test-design`、`case-review`、`pytest-script`、`triage`、`exploration` |
 
 ---
@@ -170,14 +170,15 @@ flowchart LR
 
 ### 5.1 认证策略矩阵与多账号配置（需求 1.1 / 1.3 / 1.4）
 
-项目支持在线编辑，认证策略采用“**项目默认 + 端级/账号级可覆盖**”的两级模型，内置 4 种开箱即用的标准策略 + 1 种自定义插件兜底：
+项目支持在线编辑，认证策略采用“**项目默认 + 账号级可覆盖**”的两级模型。**默认启用 `ai_auto`（AI 自动看页面登录）**：新建项目与新增账号时，用户只需填写测试账号/手机号/固定验证码/密码或直接 Token（以及可选一句大白话登录说明，如“先点测试模式，填手机号直接登录”），**无需写死登录接口路径、加密密钥或 JSONPath**；运行时平台自动打开真实登录页，仅向 AI 发送脱敏后的控件结构与凭证字段名（绝不发送明文账号/密码/验证码），本地 Playwright 填入真实凭证完成登录并自动抓取 Cookie 与 `Authorization`/Token 请求头，供页面测试和接口自动化共同复用。同时在折叠的“高级：手动配固定接口”中完整保留 4 种固定策略作为纯无前端接口项目或特殊加密协议的兜底：
 
 | 策略类型 (`strategy`) | 适用业务系统示例 | 接口登录方式 (`api()`) | 页面登录方式 (`page_as()`) | 主要配置项 (`options`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **`phone_test_mode`** | **全媒体** | 调用测试模式登录接口（传手机号+模式字段）提取 Token/Cookie | 打开登录页 → 点击“测试模式” → 填手机号 → 登录 | `login_path`、`test_mode_text`、`phone_field`、`mode_field`、`mode_value`、`token_jsonpath` |
-| **`phone_sms`** | **工作号企管/员工端、智慧审计平台、全球通 H5** | POST 手机号 + 固定验证码（支持明文或 AES-ECB Base64）提取 Token/Cookie | 打开登录页 → 填手机号 + 固定验证码 → 登录 | `login_path`、`fixed_sms_code`、`encrypt_mode`（`none`/`aes_ecb`）、`aes_key_env`、`token_jsonpath` |
-| **`static_token`** | **直接用固定 Token 的接口/内部项目** | 无需登录握手，直接将密文 Token 注入请求头 | 如需开页面，通过 `localStorage` / Cookie / 路由拦截器注入 Token | `header_name`（默认 `Authorization`）、`scheme`（如 `Bearer `）、`local_storage_key` |
-| **`custom_plugin`** | **FinOps 两步加密登录**或其他复杂协议 | 执行项目级 Python 插件 `api_login(...)` | 执行插件 `ui_login(...)` | `plugin` 文件路径 + `login_path`、`company_info_path`、`aes_key_env` 等扩展参数 |
+| **`ai_auto`（默认推荐）** | **所有带登录页的系统**（全媒体、工作号、智慧审计、全球通 H5、常规账号密码系统）及直接 Token 账号 | 若账号仅配 Token 直接注入；否则无头浏览器自动走登录页并抓回 Cookie + `Authorization`/Token 头 | 自动识别页面模式切签/输入框/协议复选框/提交按钮完成登录并缓存会话 | **全部可选**：`login_hint`（大白话说明）、`login_url`（入口即登录页时可留空） |
+| **`phone_test_mode`**（高级手动） | **全媒体**（需跳过浏览器直调登录接口时） | 调用测试模式登录接口（传手机号+模式字段）提取 Token/Cookie | 打开登录页 → 点击“测试模式” → 填手机号 → 登录 | `login_path`、`test_mode_text`、`phone_field`、`mode_field`、`mode_value`、`token_jsonpath` |
+| **`phone_sms`**（高级手动） | **工作号企管/员工端、智慧审计平台、全球通 H5**（需直调接口时） | POST 手机号 + 固定验证码（支持明文或 AES-ECB Base64）提取 Token/Cookie | 打开登录页 → 填手机号 + 固定验证码 → 登录 | `login_path`、`fixed_sms_code`、`encrypt_mode`（`none`/`aes_ecb`）、`aes_key_env`、`token_jsonpath` |
+| **`static_token`**（高级手动） | **纯接口/固定 Token 项目**（需自定义请求头名或 `localStorage` 键时） | 无需登录握手，直接将密文 Token 注入请求头 | 如需开页面，通过 `localStorage` / Cookie / 路由拦截器注入 Token | `header_name`（默认 `Authorization`）、`scheme`（如 `Bearer `）、`local_storage_key` |
+| **`custom_plugin`**（高级手动） | **FinOps 两步加密登录**或其他复杂协议 | 执行项目级 Python 插件 `api_login(...)` | 执行插件 `ui_login(...)` | `plugin` 文件路径 + `login_path`、`company_info_path`、`aes_key_env` 等扩展参数 |
 
 **多账号与安全隔离**：
 - 每个项目可维护任意个账号（如 `account_a`、`account_b`、`account_c`），每个账号声明：**别名、角色、适用端、覆盖认证策略（可选）、业务属性（部门/租户/权限标记，对 Agent 可见）、加密凭证（AES-GCM 加密存库，主密钥在 K8s Secret，Agent 永不可见）**。

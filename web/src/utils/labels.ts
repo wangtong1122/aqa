@@ -2,16 +2,22 @@
 
 export const AUTH_STRATEGY_OPTIONS = [
   {
+    value: 'ai_auto',
+    label: 'AI 自动看页面登录（推荐，免填接口和密钥）',
+    shortLabel: 'AI 自动登录',
+    desc: '只需在测试账号里填手机号/用户名、密码或验证码（或直接填 Token），AI 自己看登录页完成登录并自动获取登录态。',
+  },
+  {
     value: 'phone_test_mode',
-    label: '测试模式手机号直登（如全媒体）',
+    label: '手动配置：测试模式手机号直登',
     shortLabel: '测试模式直登',
-    desc: '登录页选“测试模式”并输入手机号即可登录，无需验证码。',
+    desc: '手动指定测试模式登录接口与字段，适合跳过页面直接调接口登录。',
   },
   {
     value: 'phone_sms',
-    label: '手机号 + 固定验证码（如工作号 / 智慧审计 / 全球通 H5）',
+    label: '手动配置：手机号 + 固定验证码接口',
     shortLabel: '手机号+验证码',
-    desc: '输入测试手机号和环境固定验证码登录（支持明文或加密传输）。',
+    desc: '手动指定验证码登录接口路径与加密方式，适合跳过页面直接调接口登录。',
   },
   {
     value: 'static_token',
@@ -21,9 +27,9 @@ export const AUTH_STRATEGY_OPTIONS = [
   },
   {
     value: 'custom_plugin',
-    label: '自定义登录脚本（特殊加密登录）',
+    label: '手动配置：自定义登录脚本',
     shortLabel: '自定义脚本',
-    desc: '适合有特殊多步加密登录流程的系统（例如 FinOps 两步加密登录）。',
+    desc: '加载项目级 Python 登录脚本，适合需要特殊多步加密协议的场景。',
   },
 ] as const
 

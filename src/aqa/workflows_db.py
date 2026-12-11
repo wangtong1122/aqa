@@ -153,7 +153,7 @@ def db_to_project_config(db: Session, project_id: str) -> tuple[ProjectConfig, d
 
     auth_raw = proj.default_auth or {}
     auth_cfg = AuthConfig(
-        strategy=auth_raw.get("strategy", "json_login"),
+        strategy=auth_raw.get("strategy", "ai_auto"),
         plugin=auth_raw.get("plugin"),
         options=auth_raw.get("options") or {},
     )

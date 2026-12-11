@@ -40,7 +40,7 @@ class ProjectIn(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     description: str = ""
     data_prefix: str = "[AQA-TEST]"
-    default_auth: dict[str, Any] = Field(default_factory=lambda: {"strategy": "phone_sms", "options": {}})
+    default_auth: dict[str, Any] = Field(default_factory=lambda: {"strategy": "ai_auto", "options": {}})
     default_headers: dict[str, str] = Field(default_factory=dict)
     allowed_hosts: list[str] = Field(default_factory=list)
     timeout_s: float = 20.0
