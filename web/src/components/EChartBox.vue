@@ -8,10 +8,12 @@ const props = withDefaults(
     option: EChartsOption | null
     height?: string
     emptyText?: string
+    title?: string
   }>(),
   {
     height: '280px',
     emptyText: '暂无可视化数据',
+    title: '数据可视化图表',
   }
 )
 
@@ -28,6 +30,20 @@ function renderChart() {
   if (!chart) {
     chart = echarts.init(containerRef.value)
   }
+  const baseTooltip =
+    props.option.tooltip && !Array.isArray(props.option.tooltip)
+      ? {
+          backgroundColor: 'rgba(16, 24, 40, 0.94)',
+          borderColor: '#344054',
+          borderWidth: 1,
+          textStyle: {
+            color: '#ffffff',
+            fontSize: 12,
+          },
+          ...props.option.tooltip,
+        }
+      : props.option.tooltip
+
   const merged: EChartsOption = {
     aria: {
       enabled: true,
@@ -39,6 +55,7 @@ function renderChart() {
       color: '#344054',
     },
     ...props.option,
+    ...(baseTooltip ? { tooltip: baseTooltip } : {}),
   }
   chart.setOption(merged, { notMerge: true })
 }
@@ -70,9 +87,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="echart-wrap" :style="{ height }">
+  <div class="echart-wrap" :style="{ height }" role="region" :aria-label="title">
     <div v-show="Boolean(option)" ref="containerRef" class="echart-canvas" />
-    <div v-if="!option" class="echart-empty">{{ emptyText }}</div>
+    <div v-if="!option" class="echart-empty" role="status">{{ emptyText }}</div>
   </div>
 </template>
 
@@ -96,6 +113,7 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
   font-size: 13px;
   background: var(--bg-hover);
+  border: 1px dashed var(--border);
   border-radius: var(--radius-md);
 }
 </style>

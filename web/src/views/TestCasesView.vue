@@ -2,6 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import type { TableInstance } from 'element-plus'
 import {
   Check,
   Cpu,
@@ -79,6 +80,24 @@ const filterPriority = ref('')
 const filterStatus = ref('')
 const filterKeyword = ref('')
 const selectedCases = ref<TestCaseItem[]>([])
+const caseTableRef = ref<TableInstance | null>(null)
+
+const hasActiveFilters = computed(() =>
+  Boolean(filterReq.value || filterDimension.value || filterPriority.value || filterStatus.value || filterKeyword.value.trim())
+)
+
+function resetFilters() {
+  filterReq.value = ''
+  filterDimension.value = ''
+  filterPriority.value = ''
+  filterStatus.value = ''
+  filterKeyword.value = ''
+}
+
+function clearCaseSelection() {
+  caseTableRef.value?.clearSelection()
+  selectedCases.value = []
+}
 
 const filteredCases = computed(() => {
   const kw = filterKeyword.value.trim().toLowerCase()
@@ -851,6 +870,19 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
           执行用例
         </el-button>
       </div>
+
+      <div v-if="cases.length || hasActiveFilters" class="filter-meta">
+        <span class="num">显示 {{ filteredCases.length }} / 共 {{ cases.length }} 条</span>
+        <el-button v-if="hasActiveFilters" text type="primary" size="small" @click="resetFilters">重置筛选</el-button>
+      </div>
+    </div>
+
+    <!-- 批量选择提示条 -->
+    <div v-if="selectedCases.length > 0" class="selection-banner" role="status" aria-live="polite">
+      <div class="selection-banner-left">
+        <span>已选择 <strong class="num">{{ selectedCases.length }}</strong> 条测试用例，可执行上方批量评审生效或生成脚本</span>
+      </div>
+      <el-button text type="primary" size="small" @click="clearCaseSelection">清空选择</el-button>
     </div>
 
     <!-- 近期需求执行快捷条 -->
@@ -872,13 +904,31 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
     <!-- 测试用例主表 -->
     <div class="panel">
       <el-table
+        ref="caseTableRef"
         v-loading="loading"
+        class="clickable-table"
         :data="filteredCases"
         stripe
         row-key="id"
         @selection-change="(rows: TestCaseItem[]) => (selectedCases = rows)"
         @row-click="(row: TestCaseItem) => openCaseDrawer(row)"
       >
+        <template #empty>
+          <el-empty
+            :description="hasActiveFilters ? '当前筛选条件下没有匹配的测试用例' : '本版本暂无测试用例，可点击下方按钮由 AI 自动生成或手动新建'"
+            :image-size="64"
+          >
+            <div class="empty-action-wrap">
+              <el-button v-if="hasActiveFilters" size="small" @click="resetFilters">重置筛选条件</el-button>
+              <template v-else>
+                <el-button size="small" :icon="Plus" :disabled="!store.activeVersionId" @click="openNewCaseDrawer">新建用例</el-button>
+                <el-button type="primary" size="small" :icon="MagicStick" :disabled="!store.activeVersionId" @click="openGenerateDialog">
+                  AI 生成用例
+                </el-button>
+              </template>
+            </div>
+          </el-empty>
+        </template>
         <el-table-column type="selection" width="44" />
         <el-table-column prop="code" label="用例编号" width="144">
           <template #default="{ row }">

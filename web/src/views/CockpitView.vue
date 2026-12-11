@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
+  ArrowRight,
   Check,
   CircleCheck,
   CircleClose,
@@ -74,6 +75,13 @@ const scoreColor = computed(() => {
   if (s >= 85) return '#0b7a5c'
   if (s >= 65) return '#b54708'
   return '#c4322b'
+})
+
+const RING_RADIUS = 38
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
+const scoreRingDashoffset = computed(() => {
+  const score = Math.max(0, Math.min(100, Number(data.value?.gate?.quality_score ?? 0)))
+  return RING_CIRCUMFERENCE * (1 - score / 100)
 })
 
 // ECharts 1: 缺陷级别与跨版本质量趋势图
@@ -301,15 +309,37 @@ function handleRunRowClick(row: { id: string }) {
       </div>
     </div>
 
-    <el-empty v-if="!loading && (!data || !data.version)" description="请先在顶部选择项目与版本，或在项目管理中新建版本" />
+    <el-empty v-if="!loading && (!data || !data.version)" description="请先在顶部选择项目与版本，或在项目管理中新建版本">
+      <div class="empty-action-wrap">
+        <el-button type="primary" size="small" @click="router.push('/projects')">前往项目管理</el-button>
+      </div>
+    </el-empty>
 
     <template v-else-if="data && data.stats && data.gate">
       <!-- 发布门禁横幅卡 -->
       <section class="panel gate-banner">
         <div class="gate-main">
-          <div class="score-ring" :style="{ borderColor: scoreColor }">
-            <div class="score-num num" :style="{ color: scoreColor }">{{ data.gate.quality_score }}</div>
-            <div class="score-caption">质量评分</div>
+          <div
+            class="score-ring"
+            role="img"
+            :aria-label="`版本质量评分 ${data.gate.quality_score} 分`"
+          >
+            <svg class="score-ring-svg" viewBox="0 0 92 92" aria-hidden="true">
+              <circle class="score-ring-track" cx="46" cy="46" :r="RING_RADIUS" />
+              <circle
+                class="score-ring-fill"
+                cx="46"
+                cy="46"
+                :r="RING_RADIUS"
+                :stroke="scoreColor"
+                :stroke-dasharray="RING_CIRCUMFERENCE"
+                :stroke-dashoffset="scoreRingDashoffset"
+              />
+            </svg>
+            <div class="score-ring-center">
+              <div class="score-num num" :style="{ color: scoreColor }">{{ data.gate.quality_score }}</div>
+              <div class="score-caption">质量评分</div>
+            </div>
           </div>
 
           <div class="gate-info">
@@ -341,39 +371,63 @@ function handleRunRowClick(row: { id: string }) {
         </div>
       </section>
 
-      <!-- 6 卡片 KPI 网格 -->
+      <!-- 6 卡片 KPI 网格（支持点击下钻对应工作台） -->
       <section class="kpi-grid">
-        <div class="kpi-card">
-          <div class="kpi-label">纳入需求数</div>
+        <button type="button" class="kpi-card kpi-card--interactive" @click="router.push('/requirements')">
+          <div class="kpi-label">
+            <span>纳入需求数</span>
+            <el-icon class="kpi-arrow"><ArrowRight /></el-icon>
+          </div>
           <div class="kpi-value num">{{ data.stats.requirements }}</div>
           <div class="kpi-sub">启用业务规则 {{ data.stats.active_rules }} 条</div>
-        </div>
+        </button>
 
-        <div class="kpi-card">
-          <div class="kpi-label">已生效用例</div>
+        <div
+          role="button"
+          tabindex="0"
+          class="kpi-card kpi-card--interactive"
+          @click="router.push('/test-cases')"
+          @keydown.enter.self="router.push('/test-cases')"
+          @keydown.space.prevent.self="router.push('/test-cases')"
+        >
+          <div class="kpi-label">
+            <span>已生效用例</span>
+            <el-icon class="kpi-arrow"><ArrowRight /></el-icon>
+          </div>
           <div class="kpi-value num">
             {{ data.stats.cases_approved }}
             <span class="kpi-denom">/ {{ data.stats.cases_total }}</span>
           </div>
           <div class="kpi-sub">
-            <span v-if="data.stats.cases_rule_changed > 0" class="warn-link" @click="router.push('/test-cases?status=rule_changed')">
+            <button
+              v-if="data.stats.cases_rule_changed > 0"
+              type="button"
+              class="warn-link"
+              @click.stop="router.push('/test-cases?status=rule_changed')"
+            >
               <el-icon><WarningFilled /></el-icon>
               规则已变需核对 {{ data.stats.cases_rule_changed }} 条
-            </span>
+            </button>
             <span v-else>待评审 {{ data.stats.cases_in_review }} 条 · 规则一致</span>
           </div>
         </div>
 
-        <div class="kpi-card">
-          <div class="kpi-label">核心回归通过率</div>
+        <button type="button" class="kpi-card kpi-card--interactive" @click="router.push('/regression')">
+          <div class="kpi-label">
+            <span>核心回归通过率</span>
+            <el-icon class="kpi-arrow"><ArrowRight /></el-icon>
+          </div>
           <div class="kpi-value num" :style="{ color: (data.stats.reg_pass_rate_num ?? 100) >= 95 ? 'var(--success)' : 'var(--warning)' }">
             {{ data.stats.reg_pass_rate_num !== null ? `${data.stats.reg_pass_rate_num}%` : '待执行' }}
           </div>
           <div class="kpi-sub">P0/P1 回归 {{ data.stats.regression_total }} 条 · {{ data.stats.reg_pass_rate }}</div>
-        </div>
+        </button>
 
-        <div class="kpi-card">
-          <div class="kpi-label">未修复缺陷</div>
+        <button type="button" class="kpi-card kpi-card--interactive" @click="router.push('/defects?status=open')">
+          <div class="kpi-label">
+            <span>未修复缺陷</span>
+            <el-icon class="kpi-arrow"><ArrowRight /></el-icon>
+          </div>
           <div class="kpi-value num" :style="{ color: data.stats.defects_open > 0 ? 'var(--danger)' : 'var(--success)' }">
             {{ data.stats.defects_open }}
           </div>
@@ -382,22 +436,28 @@ function handleRunRowClick(row: { id: string }) {
             <span class="sev-chip sev-major num">严重 {{ data.stats.open_sev.major }}</span>
             <span class="num">已关闭 {{ data.stats.defects_closed }}</span>
           </div>
-        </div>
+        </button>
 
-        <div class="kpi-card">
-          <div class="kpi-label">AI 误报率</div>
+        <button type="button" class="kpi-card kpi-card--interactive" @click="router.push('/defects?status=pending_confirm')">
+          <div class="kpi-label">
+            <span>AI 误报率</span>
+            <el-icon class="kpi-arrow"><ArrowRight /></el-icon>
+          </div>
           <div class="kpi-value num">{{ data.stats.fp_rate }}</div>
           <div class="kpi-sub">目标 &lt; 20% · 待确认 {{ data.stats.defects_pending }} 条</div>
-        </div>
+        </button>
 
-        <div class="kpi-card">
-          <div class="kpi-label">项目 AI 用量（Token）</div>
+        <button type="button" class="kpi-card kpi-card--interactive" @click="router.push('/models')">
+          <div class="kpi-label">
+            <span>项目 AI 用量（Token）</span>
+            <el-icon class="kpi-arrow"><ArrowRight /></el-icon>
+          </div>
           <div class="kpi-value num">{{ formatNumber(totalTokens) }}</div>
           <div class="kpi-sub num">
             请求 {{ formatNumber(data.usage?.requests) }} 次 · 入 {{ formatNumber(data.usage?.input_tokens) }} / 出
             {{ formatNumber(data.usage?.output_tokens) }}
           </div>
-        </div>
+        </button>
       </section>
 
       <!-- 双栏图表区 -->
@@ -408,7 +468,7 @@ function handleRunRowClick(row: { id: string }) {
             <span class="panel-note">最近 {{ data.version_trend?.length || 0 }} 个版本</span>
           </div>
           <div class="panel-body">
-            <EChartBox :option="trendOption" height="300px" empty-text="暂无跨版本质量趋势数据" />
+            <EChartBox :option="trendOption" height="300px" title="缺陷级别与跨版本质量趋势图表" empty-text="暂无跨版本质量趋势数据" />
           </div>
         </div>
 
@@ -418,7 +478,7 @@ function handleRunRowClick(row: { id: string }) {
             <span class="panel-note">按已生效用例最新执行通过率计算</span>
           </div>
           <div class="panel-body">
-            <EChartBox :option="radarOption" height="300px" empty-text="本版本尚未录入多维度测试用例" />
+            <EChartBox :option="radarOption" height="300px" title="五维测试覆盖雷达图表" empty-text="本版本尚未录入多维度测试用例" />
           </div>
         </div>
       </section>
@@ -456,7 +516,7 @@ function handleRunRowClick(row: { id: string }) {
             <el-button text type="primary" size="small" @click="router.push('/regression')">前往核心回归</el-button>
           </div>
           <div class="panel-body" style="padding: 0">
-            <el-table :data="data.recent_runs || []" stripe style="cursor: pointer" @row-click="handleRunRowClick">
+            <el-table class="clickable-table" :data="data.recent_runs || []" stripe @row-click="handleRunRowClick">
               <el-table-column label="批次类型" width="122">
                 <template #default="{ row }">
                   <span class="status-pill" :class="row.kind === 'regression' ? 'pill-primary' : 'pill-muted'">
@@ -529,16 +589,43 @@ function handleRunRowClick(row: { id: string }) {
 }
 
 .score-ring {
-  width: 84px;
-  height: 84px;
-  border-radius: 50%;
-  border: 4px solid var(--primary);
+  position: relative;
+  width: 92px;
+  height: 92px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.score-ring-svg {
+  width: 92px;
+  height: 92px;
+  transform: rotate(-90deg);
+}
+
+.score-ring-track {
+  fill: none;
+  stroke: var(--border-subtle);
+  stroke-width: 7;
+}
+
+.score-ring-fill {
+  fill: none;
+  stroke-width: 7;
+  stroke-linecap: round;
+  transition:
+    stroke-dashoffset 450ms cubic-bezier(0.2, 0, 0, 1),
+    stroke var(--transition-fast);
+}
+
+.score-ring-center {
+  position: absolute;
+  inset: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  flex-shrink: 0;
-  background: var(--bg-surface);
 }
 
 .score-num {
@@ -618,6 +705,11 @@ function handleRunRowClick(row: { id: string }) {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
   color: var(--warning);
   font-weight: 500;
   cursor: pointer;

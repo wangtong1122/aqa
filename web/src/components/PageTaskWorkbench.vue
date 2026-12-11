@@ -8,6 +8,7 @@ import {
   Check,
   CircleClose,
   Close,
+  CopyDocument,
   Cpu,
   Delete,
   Document,
@@ -146,6 +147,10 @@ onBeforeUnmount(() => {
   if (progressThrottleTimer !== null) {
     window.clearTimeout(progressThrottleTimer)
     progressThrottleTimer = null
+  }
+  if (copyResetTimer !== null) {
+    window.clearTimeout(copyResetTimer)
+    copyResetTimer = null
   }
 })
 
@@ -678,6 +683,25 @@ function eventMeta(type: string): { label: string; pill: string } {
   return map[type] || { label: type, pill: 'pill-muted' }
 }
 
+const copiedKey = ref('')
+let copyResetTimer: number | null = null
+
+async function copyCodeBlock(key: string, raw: unknown) {
+  const text = typeof raw === 'string' ? raw : JSON.stringify(raw ?? '', null, 2)
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedKey.value = key
+    if (copyResetTimer !== null) window.clearTimeout(copyResetTimer)
+    copyResetTimer = window.setTimeout(() => {
+      copiedKey.value = ''
+      copyResetTimer = null
+    }, 1800)
+  } catch {
+    ElMessage.warning('复制失败，请手动选中复制')
+  }
+}
+
 function toggleEventExpand(idx: number) {
   expandedEvents.value[idx] = !expandedEvents.value[idx]
 }
@@ -781,7 +805,16 @@ async function handleCleanupFinished() {
 <template>
   <section v-if="hasContent" class="panel workbench-panel">
     <!-- 工作台顶栏 -->
-    <div class="workbench-head" :class="{ clickable: !fixedTaskId }" @click="!fixedTaskId && (expanded = !expanded)">
+    <div
+      class="workbench-head"
+      :class="{ clickable: !fixedTaskId }"
+      :role="fixedTaskId ? undefined : 'button'"
+      :tabindex="fixedTaskId ? undefined : 0"
+      :aria-expanded="fixedTaskId ? undefined : expanded"
+      @click="!fixedTaskId && (expanded = !expanded)"
+      @keydown.enter.self="!fixedTaskId && (expanded = !expanded)"
+      @keydown.space.prevent.self="!fixedTaskId && (expanded = !expanded)"
+    >
       <div class="wb-head-left">
         <span class="wb-icon-box">
           <el-icon v-if="runningCount > 0 || activeTask?.status === 'running'" class="is-loading"><Loading /></el-icon>
@@ -790,10 +823,10 @@ async function handleCleanupFinished() {
         <div>
           <div class="wb-title-row">
             <h3 class="wb-title">{{ title }}</h3>
-            <span v-if="runningCount > 0" class="status-pill pill-primary">
+            <span v-if="runningCount > 0" class="status-pill pill-primary" role="status" aria-live="polite">
               <span class="status-dot" /> {{ runningCount }} 个任务运行中
             </span>
-            <span v-else-if="activeTask" class="status-pill" :class="statusPillClass(activeTask.status)">
+            <span v-else-if="activeTask" class="status-pill" :class="statusPillClass(activeTask.status)" role="status" aria-live="polite">
               <span class="status-dot" /> {{ statusLabel(activeTask.status) }}
             </span>
             <span v-if="!fixedTaskId" class="wb-count num">共 {{ tasks.length }} 条本页任务</span>
@@ -850,6 +883,7 @@ async function handleCleanupFinished() {
             type="button"
             class="seg-btn"
             :class="{ active: statusFilter === opt.id }"
+            :aria-pressed="statusFilter === opt.id"
             @click="statusFilter = opt.id as typeof statusFilter"
           >
             {{ opt.label }}
@@ -873,9 +907,14 @@ async function handleCleanupFinished() {
         <div
           v-for="item in visibleTasks"
           :key="item.id"
+          role="button"
+          tabindex="0"
           class="task-card"
           :class="{ active: item.id === activeTaskId }"
+          :aria-current="item.id === activeTaskId ? 'true' : undefined"
           @click="selectAndWatchTask(item.id)"
+          @keydown.enter.self="selectAndWatchTask(item.id)"
+          @keydown.space.prevent.self="selectAndWatchTask(item.id)"
         >
           <div class="task-card-top">
             <span class="status-pill" :class="statusPillClass(item.status)">
@@ -1030,6 +1069,7 @@ async function handleCleanupFinished() {
                     type="button"
                     class="seg-btn"
                     :class="{ active: eventCategory === cat.id }"
+                    :aria-pressed="eventCategory === cat.id"
                     @click="eventCategory = cat.id as typeof eventCategory"
                   >
                     {{ cat.label }}
@@ -1037,7 +1077,7 @@ async function handleCleanupFinished() {
                 </div>
 
                 <div class="trace-right-ctrl">
-                  <span v-if="streaming" class="stream-badge">
+                  <span v-if="streaming" class="stream-badge" role="status" aria-live="polite">
                     <span class="pulse-dot" /> 实时流推送中
                   </span>
                   <el-switch v-model="autoFollow" size="small" active-text="自动跟随" />
@@ -1134,12 +1174,28 @@ async function handleCleanupFinished() {
                         {{ expandedEvents[index] ? '收起参数/返回详情' : '查看入参与返回详情' }}
                       </el-button>
                     </div>
-                    <pre v-if="expandedEvents[index] && ev.data?.input" class="code-block">{{
-                      JSON.stringify(ev.data.input, null, 2)
-                    }}</pre>
-                    <pre v-if="expandedEvents[index] && ev.data?.output_preview" class="code-block">{{
-                      ev.data.output_preview
-                    }}</pre>
+                    <div v-if="expandedEvents[index] && ev.data?.input" class="code-wrap">
+                      <button
+                        type="button"
+                        class="copy-code-btn"
+                        @click="copyCodeBlock(`in-${index}`, ev.data.input)"
+                      >
+                        <el-icon><Check v-if="copiedKey === `in-${index}`" /><CopyDocument v-else /></el-icon>
+                        <span>{{ copiedKey === `in-${index}` ? '已复制' : '复制入参' }}</span>
+                      </button>
+                      <pre class="code-block">{{ JSON.stringify(ev.data.input, null, 2) }}</pre>
+                    </div>
+                    <div v-if="expandedEvents[index] && ev.data?.output_preview" class="code-wrap">
+                      <button
+                        type="button"
+                        class="copy-code-btn"
+                        @click="copyCodeBlock(`out-${index}`, ev.data.output_preview)"
+                      >
+                        <el-icon><Check v-if="copiedKey === `out-${index}`" /><CopyDocument v-else /></el-icon>
+                        <span>{{ copiedKey === `out-${index}` ? '已复制' : '复制返回' }}</span>
+                      </button>
+                      <pre class="code-block">{{ ev.data.output_preview }}</pre>
+                    </div>
                   </template>
 
                   <!-- 其他事件 -->
@@ -1150,9 +1206,17 @@ async function handleCleanupFinished() {
                         {{ expandedEvents[index] ? '收起原始负载' : '查看事件详情' }}
                       </el-button>
                     </div>
-                    <pre v-if="expandedEvents[index] && ev.data" class="code-block">{{
-                      JSON.stringify(ev.data, null, 2)
-                    }}</pre>
+                    <div v-if="expandedEvents[index] && ev.data" class="code-wrap">
+                      <button
+                        type="button"
+                        class="copy-code-btn"
+                        @click="copyCodeBlock(`raw-${index}`, ev.data)"
+                      >
+                        <el-icon><Check v-if="copiedKey === `raw-${index}`" /><CopyDocument v-else /></el-icon>
+                        <span>{{ copiedKey === `raw-${index}` ? '已复制' : '复制 JSON' }}</span>
+                      </button>
+                      <pre class="code-block">{{ JSON.stringify(ev.data, null, 2) }}</pre>
+                    </div>
                   </template>
                 </div>
               </div>
@@ -1205,13 +1269,35 @@ async function handleCleanupFinished() {
               </div>
 
               <div v-if="liveMetrics.systemAppend" class="prompt-section">
-                <div class="section-caption">智能体角色指令 (System Prompt Append)</div>
+                <div class="section-caption-row">
+                  <span class="section-caption">智能体角色指令 (System Prompt Append)</span>
+                  <el-button
+                    link
+                    type="primary"
+                    size="small"
+                    :icon="copiedKey === 'sys' ? Check : CopyDocument"
+                    @click="copyCodeBlock('sys', liveMetrics.systemAppend)"
+                  >
+                    {{ copiedKey === 'sys' ? '已复制' : '复制指令' }}
+                  </el-button>
+                </div>
                 <pre class="code-block">{{ liveMetrics.systemAppend }}</pre>
               </div>
 
               <div v-if="liveMetrics.promptPreview" class="prompt-section">
-                <div class="section-caption">
-                  任务提示词正文预览（总长度 {{ formatNumber(liveMetrics.promptChars) }} 字符）
+                <div class="section-caption-row">
+                  <span class="section-caption">
+                    任务提示词正文预览（总长度 {{ formatNumber(liveMetrics.promptChars) }} 字符）
+                  </span>
+                  <el-button
+                    link
+                    type="primary"
+                    size="small"
+                    :icon="copiedKey === 'prompt' ? Check : CopyDocument"
+                    @click="copyCodeBlock('prompt', liveMetrics.promptPreview)"
+                  >
+                    {{ copiedKey === 'prompt' ? '已复制' : '复制 Prompt' }}
+                  </el-button>
                 </div>
                 <pre class="code-block prompt-pre">{{ liveMetrics.promptPreview }}</pre>
               </div>
@@ -1670,6 +1756,51 @@ async function handleCleanupFinished() {
 .muted-meta {
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.code-wrap {
+  position: relative;
+  margin-top: 8px;
+}
+
+.code-wrap .code-block {
+  margin-top: 0;
+  padding-top: 32px;
+}
+
+.copy-code-btn {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+
+.copy-code-btn:hover {
+  border-color: var(--primary-border);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.section-caption-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
 }
 
 .code-block {

@@ -46,6 +46,7 @@ const launching = ref(false)
 const suggesting = ref(false)
 const suggestions = ref<ExplorationCharterSuggestion[]>([])
 const availableModels = ref<string[]>([])
+const launchErrors = reactive({ title: '', charter: '' })
 
 const form = reactive({
   title: '',
@@ -157,6 +158,8 @@ async function openLaunchDialog() {
   form.max_steps = 20
   form.allow_destructive = false
   form.model = ''
+  launchErrors.title = ''
+  launchErrors.charter = ''
   launchOpen.value = true
   modelsApi.get().then((cfg) => { availableModels.value = Object.keys(cfg.models || {}) }).catch(() => { availableModels.value = [] })
   await loadCharterSuggestions()
@@ -186,11 +189,21 @@ function applySuggestion(s: ExplorationCharterSuggestion) {
   form.requirement_id = s.requirement_id || ''
   form.start_path = s.start_path || '/'
   form.max_steps = s.max_steps || 20
+  launchErrors.title = ''
+  launchErrors.charter = ''
 }
 
 async function submitLaunch() {
-  if (!form.title.trim() || !form.charter.trim()) {
-    ElMessage.warning('请填写探索标题和本次探索重点')
+  launchErrors.title = ''
+  launchErrors.charter = ''
+  if (!form.title.trim()) {
+    launchErrors.title = '请填写探索标题'
+  }
+  if (!form.charter.trim()) {
+    launchErrors.charter = '请填写本次探索重点'
+  }
+  if (launchErrors.title || launchErrors.charter) {
+    ElMessage.warning('请完善必填项后发起探索')
     return
   }
   launching.value = true
@@ -285,42 +298,54 @@ watch(
 
 <template>
   <div class="page-wrap">
-    <header class="page-header">
+    <div class="page-head">
       <div>
         <h1 class="page-title">AI 自主探索</h1>
-        <p class="page-subtitle">
+        <p class="page-desc">
           让 AI 像真实测试人员一样打开浏览器自己逛页面，自动抓出页面报错、500 接口和越权问题，全程留截图并自动记录缺陷和用例草稿。
         </p>
       </div>
-      <div class="header-actions">
+      <div class="page-actions">
         <el-button :icon="Refresh" @click="loadAll">刷新</el-button>
         <el-button type="primary" :icon="VideoPlay" @click="openLaunchDialog">开始自主探索</el-button>
       </div>
-    </header>
+    </div>
 
     <div v-loading="loading" class="explore-grid">
       <!-- 左侧：历史探索记录列表 -->
-      <section class="surface-card list-panel">
-        <div class="card-head">
-          <h2 class="card-title">
+      <section class="panel list-panel">
+        <div class="panel-header">
+          <h2 class="panel-title">
             <el-icon><Compass /></el-icon>
             探索记录（{{ sessions.length }}）
           </h2>
         </div>
 
-        <el-empty v-if="!sessions.length" description="当前版本还没有探索记录，点击右上角让 AI 逛一圈页面" :image-size="64" />
+        <el-empty v-if="!sessions.length" description="当前版本还没有探索记录，点击按钮让 AI 逛一圈页面" :image-size="64">
+          <div class="empty-action-wrap">
+            <el-button type="primary" size="small" :icon="VideoPlay" @click="openLaunchDialog">开始自主探索</el-button>
+          </div>
+        </el-empty>
 
         <div v-else class="session-list">
           <div
             v-for="s in sessions"
             :key="s.id"
+            role="button"
+            tabindex="0"
             class="session-item"
             :class="{ active: activeSession?.id === s.id }"
+            :aria-current="activeSession?.id === s.id ? 'true' : undefined"
             @click="selectSession(s.id)"
+            @keydown.enter.self="selectSession(s.id)"
+            @keydown.space.prevent.self="selectSession(s.id)"
           >
             <div class="session-top">
               <span class="session-title">{{ s.title }}</span>
-              <span class="pill" :class="statusPill(s.status).cls">{{ statusPill(s.status).text }}</span>
+              <span class="status-pill" :class="statusPill(s.status).cls">
+                <span class="status-dot" />
+                {{ statusPill(s.status).text }}
+              </span>
             </div>
             <div class="session-meta">
               <span>{{ personaLabel(s.persona) }}</span>
@@ -332,20 +357,23 @@ watch(
               <span>页面 {{ s.pages_visited_count }}</span>
               <span :class="{ 'text-danger': s.findings_count > 0 }">缺陷 {{ s.findings_count }}</span>
               <span>用例 {{ s.cases_proposed_count }}</span>
-              <el-button
-                class="del-btn"
-                link
-                type="danger"
-                :icon="Delete"
-                @click.stop="removeSession(s)"
-              />
+              <el-tooltip content="删除此探索记录" placement="top">
+                <el-button
+                  class="del-btn"
+                  link
+                  type="danger"
+                  :icon="Delete"
+                  aria-label="删除探索记录"
+                  @click.stop="removeSession(s)"
+                />
+              </el-tooltip>
             </div>
           </div>
         </div>
       </section>
 
       <!-- 右侧：探索详情与步进截图回放 -->
-      <section v-loading="detailLoading" class="surface-card detail-panel">
+      <section v-loading="detailLoading" class="panel detail-panel">
         <el-empty v-if="!activeSession" description="选择左侧一次探索会话查看步进回放与发现" :image-size="72" />
 
         <template v-else>
@@ -353,8 +381,11 @@ watch(
             <div>
               <div class="detail-title-row">
                 <h2 class="detail-title">{{ activeSession.title }}</h2>
-                <span class="pill" :class="statusPill(activeSession.status).cls">{{ statusPill(activeSession.status).text }}</span>
-                <span class="pill pill-muted">{{ personaLabel(activeSession.persona) }}</span>
+                <span class="status-pill" :class="statusPill(activeSession.status).cls">
+                  <span class="status-dot" />
+                  {{ statusPill(activeSession.status).text }}
+                </span>
+                <span class="status-pill pill-muted">{{ personaLabel(activeSession.persona) }}</span>
               </div>
               <p class="charter-text">{{ activeSession.charter }}</p>
             </div>
@@ -385,11 +416,11 @@ watch(
             </div>
           </div>
 
-          <div v-if="activeSession.error" class="callout callout-danger" style="margin-bottom: 14px">
-            <strong>执行异常：</strong>{{ activeSession.error }}
+          <div v-if="activeSession.error" class="callout-box callout-danger" style="margin-bottom: 14px">
+            <div><strong>执行异常：</strong>{{ activeSession.error }}</div>
           </div>
-          <div v-if="activeSession.summary" class="callout callout-info" style="margin-bottom: 16px">
-            <strong>AI 探索总结：</strong>{{ activeSession.summary }}
+          <div v-if="activeSession.summary" class="callout-box callout-info" style="margin-bottom: 16px">
+            <div><strong>AI 探索总结：</strong>{{ activeSession.summary }}</div>
           </div>
 
           <PageTaskWorkbench
@@ -413,12 +444,12 @@ watch(
                 <el-button link type="primary" @click="router.push('/defects')">前往缺陷中心</el-button>
               </div>
               <div v-for="d in activeSession.defects" :key="d.id" class="sub-row">
-                <span class="pill" :class="SEVERITY_MAP[d.severity]?.pill || 'pill-muted'">
+                <span class="status-pill" :class="SEVERITY_MAP[d.severity]?.pill || 'pill-muted'">
                   {{ SEVERITY_MAP[d.severity]?.label || d.severity }}
                 </span>
                 <span class="mono">{{ d.code }}</span>
                 <span class="sub-text">{{ d.title }}</span>
-                <span class="pill pill-muted">{{ d.defect_type }}</span>
+                <span class="status-pill pill-muted">{{ d.defect_type }}</span>
               </div>
             </div>
 
@@ -428,10 +459,10 @@ watch(
                 <el-button link type="primary" @click="router.push('/test-cases')">去评审生效</el-button>
               </div>
               <div v-for="c in activeSession.proposed_cases" :key="c.id" class="sub-row">
-                <span class="pill pill-primary">{{ c.priority }}</span>
+                <span class="status-pill pill-primary">{{ c.priority }}</span>
                 <span class="mono">{{ c.code }}</span>
                 <span class="sub-text">{{ c.title }}</span>
-                <span class="pill pill-muted">{{ DIMENSION_LABELS[c.dimension] || c.dimension }}</span>
+                <span class="status-pill pill-muted">{{ DIMENSION_LABELS[c.dimension] || c.dimension }}</span>
               </div>
             </div>
           </div>
@@ -447,13 +478,13 @@ watch(
               <div class="step-main">
                 <div class="step-top">
                   <span class="step-badge tabular-nums">#{{ st.step }}</span>
-                  <span class="pill pill-primary">{{ st.action }}</span>
+                  <span class="status-pill pill-primary">{{ st.action }}</span>
                   <code class="step-target">{{ st.target }}</code>
-                  <span v-if="st.revisited" class="pill pill-muted">已访问状态</span>
-                  <span v-if="st.console_errors?.length" class="pill pill-danger">
+                  <span v-if="st.revisited" class="status-pill pill-muted">已访问状态</span>
+                  <span v-if="st.console_errors?.length" class="status-pill pill-danger">
                     JS 报错 {{ st.console_errors.length }}
                   </span>
-                  <span v-if="st.failed_requests?.length" class="pill pill-warning">
+                  <span v-if="st.failed_requests?.length" class="status-pill pill-warning">
                     异常接口 {{ st.failed_requests.length }}
                   </span>
                 </div>
@@ -471,10 +502,16 @@ watch(
                 </div>
               </div>
 
-              <div v-if="st.screenshot && screenshotBlobs[st.screenshot]" class="step-thumb" @click="openPreview(st.screenshot)">
-                <img :src="screenshotBlobs[st.screenshot]" :alt="`step-${st.step}`" />
+              <button
+                v-if="st.screenshot && screenshotBlobs[st.screenshot]"
+                type="button"
+                class="step-thumb"
+                :aria-label="`放大查看第 ${st.step} 步截图`"
+                @click="openPreview(st.screenshot)"
+              >
+                <img :src="screenshotBlobs[st.screenshot]" :alt="`第 ${st.step} 步探索页面截图`" />
                 <span class="thumb-hint"><el-icon><Picture /></el-icon> 放大</span>
-              </div>
+              </button>
             </div>
           </div>
         </template>
@@ -503,8 +540,12 @@ watch(
       </div>
 
       <el-form label-position="top" style="margin-top: 14px">
-        <el-form-item label="探索标题" required>
-          <el-input v-model="form.title" placeholder="例如：项目经理角色单价与跨部门越权自主探索" />
+        <el-form-item label="探索标题" required :error="launchErrors.title">
+          <el-input
+            v-model="form.title"
+            placeholder="例如：项目经理角色单价与跨部门越权自主探索"
+            @input="launchErrors.title = ''"
+          />
         </el-form-item>
 
         <div class="form-row-3">
@@ -542,8 +583,14 @@ watch(
           </el-form-item>
         </div>
 
-        <el-form-item label="本次探索重点（告诉 AI 重点逛哪里、查什么问题）" required>
-          <el-input v-model="form.charter" type="textarea" :rows="4" placeholder="描述探索目标、关注页面、越权点或异常场景…" />
+        <el-form-item label="本次探索重点（告诉 AI 重点逛哪里、查什么问题）" required :error="launchErrors.charter">
+          <el-input
+            v-model="form.charter"
+            type="textarea"
+            :rows="4"
+            placeholder="描述探索目标、关注页面、越权点或异常场景…"
+            @input="launchErrors.charter = ''"
+          />
         </el-form-item>
 
         <el-form-item label="使用模型（选填）">
@@ -581,23 +628,15 @@ watch(
   gap: 16px;
   align-items: start;
 }
-.list-panel,
+.list-panel {
+  overflow: hidden;
+}
 .detail-panel {
   padding: 16px;
 }
-.card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-.card-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
+.list-panel .panel-body,
+.session-list {
+  padding: 12px 14px;
 }
 .session-list {
   display: flex;
@@ -609,15 +648,19 @@ watch(
   border-radius: 8px;
   padding: 12px;
   cursor: pointer;
-  background: #fff;
-  transition: border-color 0.15s, background-color 0.15s;
+  background: var(--bg-surface);
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast),
+    box-shadow var(--transition-fast);
 }
 .session-item:hover {
-  border-color: var(--primary);
+  border-color: var(--primary-border);
+  background: var(--bg-hover);
 }
 .session-item.active {
   border-color: var(--primary);
-  background: #f5f8ff;
+  background: var(--primary-soft);
 }
 .session-top {
   display: flex;
@@ -724,7 +767,7 @@ watch(
   align-items: center;
   gap: 8px;
   padding: 6px 0;
-  border-top: 1px solid var(--border-soft);
+  border-top: 1px solid var(--border-subtle);
   font-size: 12px;
 }
 .sub-text {
@@ -807,11 +850,18 @@ watch(
 .step-thumb {
   width: 170px;
   flex-shrink: 0;
+  padding: 0;
   border: 1px solid var(--border);
   border-radius: 6px;
   overflow: hidden;
   cursor: pointer;
   position: relative;
+  background: var(--bg-subtle);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+.step-thumb:hover {
+  border-color: var(--primary);
+  box-shadow: var(--shadow-sm);
 }
 .step-thumb img {
   width: 100%;

@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Box, Key, Lock, User } from '@element-plus/icons-vue'
+import type { ButtonInstance, InputInstance } from 'element-plus'
+import { Box, Check, Key, Lock, User } from '@element-plus/icons-vue'
 import { useAppStore } from '@/stores/app'
 
 const router = useRouter()
@@ -15,22 +16,41 @@ const form = reactive({
 })
 const submitting = ref(false)
 const errorMsg = ref('')
+const filledAccount = ref('')
+const usernameInputRef = ref<InputInstance | null>(null)
+const passwordInputRef = ref<InputInstance | null>(null)
+const submitBtnRef = ref<ButtonInstance | null>(null)
 
 const demoAccounts = [
   { username: 'admin', password: 'Admin@123456', role: '平台管理员（全项目权限）' },
   { username: 'qa_wang', password: 'Qa@123456', role: '质量工程师（读写权限）' },
 ]
 
+watch(
+  () => [form.username, form.password],
+  () => {
+    if (errorMsg.value) errorMsg.value = ''
+  }
+)
+
 function fillAccount(username: string, password: string) {
   form.username = username
   form.password = password
   errorMsg.value = ''
+  filledAccount.value = username
+  submitBtnRef.value?.ref?.focus()
 }
 
 async function handleLogin() {
   errorMsg.value = ''
-  if (!form.username.trim() || !form.password) {
-    errorMsg.value = '请输入用户名和密码'
+  if (!form.username.trim()) {
+    errorMsg.value = '请输入用户名'
+    usernameInputRef.value?.focus()
+    return
+  }
+  if (!form.password) {
+    errorMsg.value = '请输入登录密码'
+    passwordInputRef.value?.focus()
     return
   }
   submitting.value = true
@@ -63,6 +83,7 @@ async function handleLogin() {
       <el-form label-position="top" @submit.prevent="handleLogin">
         <el-form-item label="用户名">
           <el-input
+            ref="usernameInputRef"
             v-model="form.username"
             size="large"
             :prefix-icon="User"
@@ -72,6 +93,7 @@ async function handleLogin() {
         </el-form-item>
         <el-form-item label="密码">
           <el-input
+            ref="passwordInputRef"
             v-model="form.password"
             size="large"
             type="password"
@@ -82,11 +104,18 @@ async function handleLogin() {
           />
         </el-form-item>
 
-        <div v-if="errorMsg" class="callout-box callout-danger" style="margin-bottom: 14px">
+        <div v-if="errorMsg" role="alert" aria-live="polite" class="callout-box callout-danger" style="margin-bottom: 14px">
           {{ errorMsg }}
         </div>
 
-        <el-button type="primary" size="large" native-type="submit" :loading="submitting" style="width: 100%">
+        <el-button
+          ref="submitBtnRef"
+          type="primary"
+          size="large"
+          native-type="submit"
+          :loading="submitting"
+          style="width: 100%"
+        >
           登录控制台
         </el-button>
       </el-form>
@@ -95,6 +124,9 @@ async function handleLogin() {
         <div class="hint-head">
           <el-icon><Key /></el-icon>
           <span>本地演示账号（点击快速填充）</span>
+          <span v-if="filledAccount" class="hint-filled">
+            <el-icon><Check /></el-icon> 已填入，可直接登录
+          </span>
         </div>
         <div class="hint-list">
           <button
@@ -102,6 +134,7 @@ async function handleLogin() {
             :key="acc.username"
             type="button"
             class="hint-row"
+            :class="{ active: filledAccount === acc.username }"
             @click="fillAccount(acc.username, acc.password)"
           >
             <div class="hint-cred mono">{{ acc.username }} / {{ acc.password }}</div>
@@ -120,13 +153,16 @@ async function handleLogin() {
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: var(--bg-canvas);
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(#d0d5dd 1px, transparent 1px);
+  background-size: 22px 22px;
 }
 
 .login-card {
   width: 100%;
   max-width: 440px;
   padding: 28px 30px;
+  box-shadow: var(--shadow-md);
 }
 
 .login-brand {
@@ -179,6 +215,15 @@ async function handleLogin() {
   margin-bottom: 8px;
 }
 
+.hint-filled {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--success);
+  font-weight: 500;
+}
+
 .hint-list {
   display: flex;
   flex-direction: column;
@@ -197,10 +242,13 @@ async function handleLogin() {
   background: var(--bg-surface);
   cursor: pointer;
   text-align: left;
-  transition: border-color 0.15s, background-color 0.15s;
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast);
 }
 
-.hint-row:hover {
+.hint-row:hover,
+.hint-row.active {
   border-color: var(--primary-border);
   background: var(--primary-soft);
 }

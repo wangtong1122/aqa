@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
   Check,
@@ -22,6 +22,7 @@ import {
   formatTime,
 } from '@/utils/labels'
 
+const route = useRoute()
 const router = useRouter()
 const store = useAppStore()
 
@@ -41,22 +42,35 @@ const defectTypes = ref<string[]>([
 const requirements = ref<RequirementItem[]>([])
 const cases = ref<TestCaseItem[]>([])
 
-// 筛选条件
+// 筛选条件（status 在客户端实时过滤，确保状态统计胶囊数量始终准确）
 const filterSeverity = ref('')
 const filterType = ref('')
 const filterStatus = ref('')
 const filterKeyword = ref('')
 
+const hasActiveFilters = computed(() =>
+  Boolean(filterSeverity.value || filterType.value || filterStatus.value || filterKeyword.value.trim())
+)
+
+function resetFilters() {
+  filterSeverity.value = ''
+  filterType.value = ''
+  filterStatus.value = ''
+  filterKeyword.value = ''
+}
+
 const filteredDefects = computed(() => {
   const kw = filterKeyword.value.trim().toLowerCase()
-  if (!kw) return defects.value
-  return defects.value.filter(
-    (d) =>
+  return defects.value.filter((d) => {
+    if (filterStatus.value && d.status !== filterStatus.value) return false
+    if (!kw) return true
+    return (
       d.code.toLowerCase().includes(kw) ||
       d.title.toLowerCase().includes(kw) ||
       d.test_case_code.toLowerCase().includes(kw) ||
       d.root_cause.toLowerCase().includes(kw)
-  )
+    )
+  })
 })
 
 const statusCounts = computed(() => {
@@ -77,7 +91,6 @@ async function loadDefects() {
     const res = await defectsApi.list(store.activeProjectId, store.activeVersionId, {
       severity: filterSeverity.value || undefined,
       defect_type: filterType.value || undefined,
-      status: filterStatus.value || undefined,
     })
     defects.value = res.items || []
     if (res.defect_types?.length) {
@@ -105,6 +118,16 @@ async function loadMeta() {
 }
 
 watch(
+  () => route.query.status,
+  (st) => {
+    if (typeof st === 'string') {
+      filterStatus.value = st
+    }
+  },
+  { immediate: true }
+)
+
+watch(
   () => [store.activeProjectId, store.activeVersionId, store.lastCompletedSeq],
   () => {
     void loadDefects()
@@ -113,7 +136,7 @@ watch(
   { immediate: true }
 )
 
-watch([filterSeverity, filterType, filterStatus], () => {
+watch([filterSeverity, filterType], () => {
   void loadDefects()
 })
 
@@ -246,8 +269,14 @@ async function submitCreate() {
     </div>
 
     <!-- 状态统计快捷胶囊 -->
-    <div class="status-bar">
-      <button type="button" class="stat-chip" :class="{ active: filterStatus === '' }" @click="filterStatus = ''">
+    <div class="status-bar" role="group" aria-label="按缺陷状态快速筛选">
+      <button
+        type="button"
+        class="stat-chip"
+        :class="{ active: filterStatus === '' }"
+        :aria-pressed="filterStatus === ''"
+        @click="filterStatus = ''"
+      >
         <span>全部缺陷</span>
         <strong class="num">{{ defects.length }}</strong>
       </button>
@@ -255,18 +284,31 @@ async function submitCreate() {
         type="button"
         class="stat-chip"
         :class="{ active: filterStatus === 'pending_confirm' }"
+        :aria-pressed="filterStatus === 'pending_confirm'"
         @click="filterStatus = 'pending_confirm'"
       >
         <span class="status-dot" style="background: var(--warning)" />
         <span>待确认</span>
         <strong class="num">{{ statusCounts.pending_confirm }}</strong>
       </button>
-      <button type="button" class="stat-chip" :class="{ active: filterStatus === 'open' }" @click="filterStatus = 'open'">
+      <button
+        type="button"
+        class="stat-chip"
+        :class="{ active: filterStatus === 'open' }"
+        :aria-pressed="filterStatus === 'open'"
+        @click="filterStatus = 'open'"
+      >
         <span class="status-dot" style="background: var(--danger)" />
         <span>未修复</span>
         <strong class="num">{{ statusCounts.open }}</strong>
       </button>
-      <button type="button" class="stat-chip" :class="{ active: filterStatus === 'closed' }" @click="filterStatus = 'closed'">
+      <button
+        type="button"
+        class="stat-chip"
+        :class="{ active: filterStatus === 'closed' }"
+        :aria-pressed="filterStatus === 'closed'"
+        @click="filterStatus = 'closed'"
+      >
         <span class="status-dot" style="background: var(--success)" />
         <span>已关闭</span>
         <strong class="num">{{ statusCounts.closed }}</strong>
@@ -275,6 +317,7 @@ async function submitCreate() {
         type="button"
         class="stat-chip"
         :class="{ active: filterStatus === 'rejected_fp' }"
+        :aria-pressed="filterStatus === 'rejected_fp'"
         @click="filterStatus = 'rejected_fp'"
       >
         <span class="status-dot" style="background: var(--text-muted)" />
@@ -303,11 +346,29 @@ async function submitCreate() {
         </el-select>
         <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号/标题/用例/根因" style="width: 240px" />
       </div>
+
+      <div class="filter-meta">
+        <span class="num">显示 {{ filteredDefects.length }} / 共 {{ defects.length }} 条</span>
+        <el-button v-if="hasActiveFilters" text type="primary" size="small" @click="resetFilters">重置筛选</el-button>
+      </div>
     </div>
 
     <!-- 缺陷列表 -->
     <div class="panel">
-      <el-table v-loading="loading" :data="filteredDefects" stripe @row-click="openDetail">
+      <el-table v-loading="loading" class="clickable-table" :data="filteredDefects" stripe @row-click="openDetail">
+        <template #empty>
+          <el-empty
+            :description="hasActiveFilters ? '当前筛选条件下没有匹配的缺陷记录' : '当前版本暂无缺陷记录'"
+            :image-size="64"
+          >
+            <div class="empty-action-wrap">
+              <el-button v-if="hasActiveFilters" size="small" @click="resetFilters">重置筛选条件</el-button>
+              <el-button v-else type="primary" size="small" :icon="Plus" :disabled="!store.activeVersionId" @click="openCreateDialog">
+                手动录入缺陷
+              </el-button>
+            </div>
+          </el-empty>
+        </template>
         <el-table-column prop="code" label="编号" width="110">
           <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
         </el-table-column>
@@ -576,12 +637,22 @@ async function submitCreate() {
   color: var(--text);
   font-size: 13px;
   cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.stat-chip:hover {
+  border-color: var(--primary-border);
+  background: var(--bg-hover);
 }
 
 .stat-chip.active {
   border-color: var(--primary);
   background: var(--primary-soft);
   color: var(--primary);
+  font-weight: 600;
 }
 
 .defect-drawer-body {
