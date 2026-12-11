@@ -43,36 +43,36 @@ interface NavGroup {
 
 const navGroups: NavGroup[] = [
   {
-    title: '全局总览',
-    items: [{ path: '/cockpit', label: '质量驾驶舱', icon: DataAnalysis, keywords: '驾驶舱 门禁 雷达 指标 总览' }],
+    title: '质量概览',
+    items: [{ path: '/cockpit', label: '质量驾驶舱', icon: DataAnalysis, keywords: '驾驶舱 上线评估 雷达 指标 总览' }],
   },
   {
     title: '项目与规则',
     items: [
-      { path: '/projects', label: '项目管理', icon: FolderOpened, keywords: '项目 多端 仓库 认证 账号 数据库 版本' },
-      { path: '/rules', label: '业务规则与知识库', icon: Notebook, keywords: '业务规则 知识库 冷启动 导入 W0' },
+      { path: '/projects', label: '项目管理', icon: FolderOpened, keywords: '项目 系统入口 仓库 登录 账号 数据库 版本' },
+      { path: '/rules', label: '业务规则与知识库', icon: Notebook, keywords: '业务规则 知识库 历史资料 扫描' },
     ],
   },
   {
-    title: '测试资产与执行',
+    title: '测试设计与执行',
     items: [
       { path: '/requirements', label: '需求文档', icon: Document, keywords: '需求 原型 导入 解析' },
-      { path: '/test-cases', label: '测试用例', icon: List, keywords: '用例 生成 评审 锁定 脚本 执行 W1 W1.5 W2 W3' },
-      { path: '/regression', label: '回归测试用例', icon: RefreshRight, keywords: '回归 P0 P1 继承 接口自动化' },
-      { path: '/exploration', label: 'AI 自主探索', icon: Compass, keywords: '探索 自主 逛页面 截图 章程 W4' },
+      { path: '/test-cases', label: '测试用例', icon: List, keywords: '用例 生成 评审 脚本 执行' },
+      { path: '/regression', label: '核心回归测试', icon: RefreshRight, keywords: '回归 P0 P1 沿用 改动 接口自动化' },
+      { path: '/exploration', label: 'AI 自主探索', icon: Compass, keywords: '探索 自主 逛页面 截图 巡检' },
     ],
   },
   {
-    title: '缺陷与质量',
+    title: '缺陷与复盘',
     items: [
-      { path: '/defects', label: '缺陷中心', icon: WarningFilled, keywords: '缺陷 Bug 致命 严重 误报 根因' },
-      { path: '/evolution', label: '质量进化中心', icon: TrendCharts, keywords: '进化 模式 错题 门禁 决策 趋势' },
-      { path: '/reports', label: '测试报告', icon: Files, keywords: '报告 模板 导出 HTML Markdown' },
+      { path: '/defects', label: '缺陷中心', icon: WarningFilled, keywords: '缺陷 Bug 致命 严重 误报 原因' },
+      { path: '/evolution', label: '历史避坑与复盘', icon: TrendCharts, keywords: '复盘 避坑 错题 上线评估 趋势' },
+      { path: '/reports', label: '版本测试报告', icon: Files, keywords: '报告 模板 导出 Word PDF HTML Markdown' },
     ],
   },
   {
-    title: '系统配置',
-    items: [{ path: '/models', label: '模型与技能配置', icon: Cpu, keywords: '模型 路由 Proxy Token 用量' }],
+    title: '系统设置',
+    items: [{ path: '/models', label: 'AI 模型与系统设置', icon: Cpu, keywords: '模型 测试规范 提示词 容器 账号 权限 用量' }],
   },
 ]
 
@@ -160,7 +160,7 @@ async function handleLogout() {
 const roleLabel = computed(() => {
   const r = store.user?.role
   if (r === 'admin') return '管理员'
-  if (r === 'qa') return '质量工程师'
+  if (r === 'qa') return '测试工程师'
   return '只读成员'
 })
 
@@ -250,7 +250,7 @@ onBeforeUnmount(() => {
         <div class="topbar-actions">
           <el-badge :value="store.runningTaskCount" :hidden="store.runningTaskCount === 0" type="primary">
             <el-button size="small" :icon="Bell" @click="store.openTaskList()">
-              AI 任务流
+              AI 后台任务
             </el-button>
           </el-badge>
 
@@ -290,9 +290,9 @@ onBeforeUnmount(() => {
         </el-form-item>
         <el-form-item label="版本状态">
           <el-select v-model="versionForm.status" style="width: 100%">
-            <el-option label="进行中 (active)" value="active" />
-            <el-option label="已发布 (released)" value="released" />
-            <el-option label="已归档 (archived)" value="archived" />
+            <el-option label="进行中" value="active" />
+            <el-option label="已发布" value="released" />
+            <el-option label="已归档" value="archived" />
           </el-select>
         </el-form-item>
         <el-form-item label="版本说明">
@@ -307,7 +307,7 @@ onBeforeUnmount(() => {
 
     <!-- Cmd/Ctrl + K 快速跳转面板 -->
     <el-dialog v-model="cmdOpen" title="快速跳转模块" width="480px" destroy-on-close>
-      <el-input v-model="cmdKeyword" :prefix-icon="Search" placeholder="输入模块名称或关键词（如 回归、评审、门禁）" clearable autofocus />
+      <el-input v-model="cmdKeyword" :prefix-icon="Search" placeholder="输入页面名称或关键词（如 回归、评审、报告、模型）" clearable autofocus />
       <div class="cmd-list">
         <button v-for="item in filteredCommands" :key="item.path" type="button" class="cmd-item" @click="jumpTo(item.path)">
           <span class="cmd-item-left">

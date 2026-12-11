@@ -215,6 +215,25 @@ async def upload_requirement_files(
     return {"added": added}
 
 
+@router.post("/{req_id}/files/{file_id}/reparse")
+def reparse_requirement_file(
+    project_id: str, version_id: str, req_id: str, file_id: str,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    """使用当前已配置的文档/识图模型重新解析已上传附件（原型图、PDF、Word 等）。"""
+    assert_project_access(db, user, project_id)
+    f = db.get(RequirementFileRow, file_id)
+    if not f or f.requirement_id != req_id or not Path(f.storage_path).exists():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    v_url, v_tok, v_model = _vision_params(project_id)
+    pr = parse_file(Path(f.storage_path), vision_endpoint=v_url, vision_token=v_tok, vision_model=v_model)
+    f.parsed_md = pr.markdown
+    f.parse_status = pr.status
+    f.parse_error = pr.error
+    db.commit()
+    return _file_view(f)
+
+
 @router.get("/{req_id}/files/{file_id}/download")
 def download_requirement_file(
     project_id: str, version_id: str, req_id: str, file_id: str,

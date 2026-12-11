@@ -15,6 +15,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     AQA_HOME=/opt/aqa \
     AQA_CONFIG_DIR=/opt/aqa/config \
     AQA_WORKSPACE=/opt/aqa/workspace \
+    AQA_STORAGE_DIR=/opt/aqa/storage \
     AQA_SANDBOX=1 \
     HOME=/tmp/aqa-home \
     XDG_CACHE_HOME=/tmp/xdg-cache \
@@ -52,7 +53,7 @@ RUN pip install --no-cache-dir uv \
 # 3. 创建非 root 用户 10000:10000
 RUN groupadd -g 10000 runtime \
     && useradd -u 10000 -g 10000 -M -d /tmp/aqa-home -s /bin/bash runtime \
-    && mkdir -p /opt/aqa/config /opt/aqa/workspace \
+    && mkdir -p /opt/aqa/config /opt/aqa/workspace /opt/aqa/storage \
     && chown -R 10000:10000 /opt/aqa
 
 USER 10000:10000

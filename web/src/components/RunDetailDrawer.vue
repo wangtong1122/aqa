@@ -110,12 +110,12 @@ function outcomeLabel(outcome: string): string {
 
                 <!-- 断言核对结果 -->
                 <div v-if="row.expectation_results?.length" class="sub-block">
-                  <div class="sub-title">预期断言核对（Expectation Results）</div>
+                  <div class="sub-title">检查点核对明细</div>
                   <el-table :data="row.expectation_results" size="small" border>
-                    <el-table-column prop="expectation_id" label="预期项" width="84" />
-                    <el-table-column prop="op" label="运算符" width="110" />
-                    <el-table-column prop="expected" label="预期值" min-width="140" />
-                    <el-table-column prop="actual" label="实际值" min-width="140" />
+                    <el-table-column prop="expectation_id" label="检查项" width="84" />
+                    <el-table-column prop="op" label="比对方式" width="110" />
+                    <el-table-column prop="expected" label="预期结果" min-width="140" />
+                    <el-table-column prop="actual" label="实际结果" min-width="140" />
                     <el-table-column label="结果" width="84" align="center">
                       <template #default="{ row: er }">
                         <span class="status-pill" :class="er.passed ? 'pill-success' : 'pill-danger'">
@@ -128,25 +128,25 @@ function outcomeLabel(outcome: string): string {
 
                 <!-- 数据清理结果 -->
                 <div class="sub-block">
-                  <div class="sub-title">测试数据清理记录（Teardown Cleanup）</div>
+                  <div class="sub-title">测试数据自动清理记录</div>
                   <div v-if="row.cleanup_results?.length" class="cleanup-list">
                     <div v-for="(c, idx) in row.cleanup_results" :key="idx" class="cleanup-item">
                       <el-icon :style="{ color: c.ok !== false ? 'var(--success)' : 'var(--danger)' }">
                         <CircleCheck v-if="c.ok !== false" />
                         <CircleClose v-else />
                       </el-icon>
-                      <span>{{ c.label || c.name || `清理回调 #${idx + 1}` }}</span>
+                      <span>{{ c.label || c.name || `清理步骤 #${idx + 1}` }}</span>
                       <span v-if="c.error || c.detail" class="mono" style="color: var(--text-muted)">
                         — {{ c.error || c.detail }}
                       </span>
                     </div>
                   </div>
-                  <div v-else class="muted-note">无写操作残留清理记录（只读接口或无需清理）</div>
+                  <div v-else class="muted-note">未产生测试脏数据（只读查询或无需清理）</div>
                 </div>
 
-                <!-- AI 根因诊断 -->
+                <!-- AI 失败原因分析 -->
                 <div v-if="row.diagnosis_category || row.diagnosis_reasoning" class="sub-block">
-                  <div class="sub-title">W3 AI 根因诊断与分诊</div>
+                  <div class="sub-title">AI 失败原因分析</div>
                   <div class="diag-box">
                     <span
                       v-if="row.diagnosis_category"
@@ -156,7 +156,7 @@ function outcomeLabel(outcome: string): string {
                       {{ DIAGNOSIS_LABELS[row.diagnosis_category]?.label || row.diagnosis_category }}
                     </span>
                     <span v-if="row.healed_script_version" class="status-pill pill-success">
-                      已自动受控自愈至脚本 v{{ row.healed_script_version }}
+                      AI 已自动修复脚本至 v{{ row.healed_script_version }}
                     </span>
                     <p v-if="row.diagnosis_reasoning" class="diag-text">{{ row.diagnosis_reasoning }}</p>
                   </div>
@@ -180,7 +180,7 @@ function outcomeLabel(outcome: string): string {
               <span class="num">{{ Number(row.duration_s || 0).toFixed(2) }}s</span>
             </template>
           </el-table-column>
-          <el-table-column label="诊断归因" min-width="150">
+          <el-table-column label="失败原因" min-width="150">
             <template #default="{ row }">
               <span
                 v-if="row.diagnosis_category"

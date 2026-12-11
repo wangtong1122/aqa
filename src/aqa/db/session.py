@@ -56,10 +56,21 @@ def reset_engine() -> None:
 
 
 def init_db(url: str | None = None) -> Engine:
+    from sqlalchemy import inspect, text
+
     import aqa.db.tables  # noqa: F401
 
     eng = get_engine(url)
     Base.metadata.create_all(eng)
+    # 轻量列补齐：兼容已存在的本地库平滑升级
+    insp = inspect(eng)
+    if insp.has_table("agent_tasks"):
+        existing_cols = {c["name"] for c in insp.get_columns("agent_tasks")}
+        with eng.begin() as conn:
+            if "execution_mode" not in existing_cols:
+                conn.execute(text("ALTER TABLE agent_tasks ADD COLUMN execution_mode VARCHAR(24) DEFAULT 'local'"))
+            if "container_ref" not in existing_cols:
+                conn.execute(text("ALTER TABLE agent_tasks ADD COLUMN container_ref VARCHAR(128) DEFAULT ''"))
     return eng
 
 

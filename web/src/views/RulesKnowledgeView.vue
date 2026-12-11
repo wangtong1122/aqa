@@ -316,13 +316,13 @@ async function submitColdStart() {
       scan_repos: coldStartForm.scan_repos,
     })
     coldStartDialog.value = false
-    ElMessage.success('已触发 W0 代码库扫描与规则沉淀任务')
+    ElMessage.success('已开始扫描代码库与历史资料，正在自动提炼业务规则')
     await store.openTaskStream(res.task_id, () => {
       void loadRules()
       void loadKnowledge()
     })
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '触发 W0 冷启动失败')
+    ElMessage.error(err instanceof Error ? err.message : '启动代码扫描失败')
   } finally {
     triggeringW0.value = false
   }
@@ -337,14 +337,14 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
   <div class="page-wrap">
     <div class="page-head">
       <div>
-        <h1 class="page-title">业务规则中心与项目知识库</h1>
+        <h1 class="page-title">业务规则与项目知识库</h1>
         <p class="page-desc">
-          维护全项目可编辑业务规则（修改自动联动受影响用例待复审），批量导入多格式历史资产并触发 W0 扫描沉淀。
+          维护项目业务规则（修改后会自动提醒相关用例重新核对），并可导入历史需求、原型图、旧用例与扫描代码库，帮 AI 快速了解业务。
         </p>
       </div>
       <div class="page-actions">
         <el-button :icon="Cpu" type="primary" plain :disabled="!store.activeProjectId" @click="coldStartDialog = true">
-          扫描代码库并 AI 沉淀业务规则（W0）
+          AI 扫描代码与资料提炼规则
         </el-button>
       </div>
     </div>
@@ -354,7 +354,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
       <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
       <div style="flex: 1">
         <div style="font-weight: 600">
-          业务规则 {{ impactedRuleCode }} 已变更，以下 {{ impactedCases.length }} 条关联已锁定用例已自动标记为「规则变更待复审（rule_changed）」：
+          业务规则 {{ impactedRuleCode }} 已修改，以下 {{ impactedCases.length }} 条关联用例已自动标为「需重新核对」：
         </div>
         <div class="tag-cloud" style="margin-top: 6px">
           <el-tag v-for="code in impactedCases" :key="code" size="small" type="warning" class="mono">{{ code }}</el-tag>
@@ -425,11 +425,11 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
           </el-table>
         </el-tab-pane>
 
-        <!-- Tab 2: 项目知识库 & 历史资产冷启动 -->
-        <el-tab-pane :label="`项目知识库与冷启动导入 (${docs.length})`" name="knowledge">
+        <!-- Tab 2: 项目知识库与历史资料导入 -->
+        <el-tab-pane :label="`项目知识库与历史资料 (${docs.length})`" name="knowledge">
           <div class="upload-panel">
             <div class="upload-left">
-              <div class="upload-head">批量导入历史资产（自动解析为结构化 Markdown 供 AI 检索）</div>
+              <div class="upload-head">批量导入历史资料（自动整理成文档供 AI 参考）</div>
               <div class="upload-controls">
                 <el-select v-model="uploadCategory" style="width: 180px">
                   <el-option v-for="c in KNOWLEDGE_CATEGORY_OPTIONS" :key="c.value" :label="c.label" :value="c.value" />
@@ -460,7 +460,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
           </div>
 
           <div class="tab-bar" style="margin-top: 14px">
-            <span class="tab-hint">已勾选 {{ selectedDocIds.length }} 份文档（触发 W0 时可按勾选或全量知识库进行提炼）</span>
+            <span class="tab-hint">已勾选 {{ selectedDocIds.length }} 份资料（AI 提炼规则时可按勾选或全部资料分析）</span>
             <el-button :icon="Refresh" size="small" @click="loadKnowledge">刷新知识库</el-button>
           </div>
 
@@ -498,8 +498,8 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
           <el-form-item label="所属业务模块">
             <el-input v-model="ruleForm.module" placeholder="例如 人员单价 / 经营核算" />
           </el-form-item>
-          <el-form-item label="适用端 (surface_code)">
-            <el-select v-model="ruleForm.surface_code" clearable placeholder="全部端" style="width: 100%">
+          <el-form-item label="适用系统入口">
+            <el-select v-model="ruleForm.surface_code" clearable placeholder="全部入口" style="width: 100%">
               <el-option v-for="s in surfaces" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
             </el-select>
           </el-form-item>
@@ -512,12 +512,12 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
           </el-form-item>
           <el-form-item label="规则状态">
             <el-select v-model="ruleForm.status" style="width: 100%">
-              <el-option label="启用 (active)" value="active" />
-              <el-option label="停用 (disabled)" value="disabled" />
+              <el-option label="启用" value="active" />
+              <el-option label="停用" value="disabled" />
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item label="规则口径详细描述（将直接注入 W1 用例生成与 W1.5 评审 Prompt）" required>
+        <el-form-item label="规则详细说明（AI 生成和评审测试用例时会自动参考）" required>
           <el-input v-model="ruleForm.content" type="textarea" :rows="5" placeholder="请明确条件、边界、状态码、计算口径或跨端约束" />
         </el-form-item>
       </el-form>
@@ -557,25 +557,25 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
       </template>
     </el-drawer>
 
-    <!-- W0 冷启动确认弹窗 -->
-    <el-dialog v-model="coldStartDialog" title="扫描代码库并 AI 沉淀业务规则（W0）" width="520px" destroy-on-close>
+    <!-- 扫描代码与资料提炼规则弹窗 -->
+    <el-dialog v-model="coldStartDialog" title="AI 扫描代码库与历史资料提炼规则" width="520px" destroy-on-close>
       <el-form label-position="top">
         <div class="callout-box callout-info" style="margin-bottom: 14px">
-          W0 将只读扫描项目配置的多端代码仓库路由/接口结构，结合已导入的历史文档，自动沉淀业务规则与知识文档，并在右侧任务流抽屉实时展示进度。
+          AI 将以只读方式扫描项目绑定的代码仓库接口与页面结构，结合已导入的历史文档，自动整理出业务规则与知识文档。
         </div>
         <el-form-item label="代码库扫描选项">
-          <el-checkbox v-model="coldStartForm.scan_repos">同时扫描项目已配置的本地代码仓库（AppSurface.repo_path）</el-checkbox>
+          <el-checkbox v-model="coldStartForm.scan_repos">同时扫描项目已绑定的本地代码仓库</el-checkbox>
         </el-form-item>
-        <el-form-item label="知识库文档范围">
+        <el-form-item label="参考资料范围">
           <el-radio-group v-model="coldStartForm.use_selected_only">
-            <el-radio :value="false">使用当前项目全部知识库文档（{{ docs.length }} 份）</el-radio>
-            <el-radio :value="true" :disabled="!selectedDocIds.length">仅使用已勾选文档（{{ selectedDocIds.length }} 份）</el-radio>
+            <el-radio :value="false">使用全部知识库资料（{{ docs.length }} 份）</el-radio>
+            <el-radio :value="true" :disabled="!selectedDocIds.length">仅使用已勾选资料（{{ selectedDocIds.length }} 份）</el-radio>
           </el-radio-group>
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="coldStartDialog = false">取消</el-button>
-        <el-button type="primary" :icon="Cpu" :loading="triggeringW0" @click="submitColdStart">立即启动 W0 任务</el-button>
+        <el-button type="primary" :icon="Cpu" :loading="triggeringW0" @click="submitColdStart">开始扫描并提炼</el-button>
       </template>
     </el-dialog>
   </div>

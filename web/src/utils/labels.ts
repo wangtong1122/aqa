@@ -3,27 +3,27 @@
 export const AUTH_STRATEGY_OPTIONS = [
   {
     value: 'phone_test_mode',
-    label: '全媒体测试模式（选择测试模式 + 手机号直登）',
+    label: '测试模式手机号直登（如全媒体）',
     shortLabel: '测试模式直登',
-    desc: '页面选择测试模式并输入手机号直接登录；接口按配置 POST 手机号。',
+    desc: '登录页选“测试模式”并输入手机号即可登录，无需验证码。',
   },
   {
     value: 'phone_sms',
-    label: '手机号 + 固定验证码（支持明文 / AES-ECB）',
+    label: '手机号 + 固定验证码（如工作号 / 智慧审计 / 全球通 H5）',
     shortLabel: '手机号+验证码',
-    desc: '适用于工作号、智慧审计、全球通 H5 等手机号加固定测试验证码登录方式。',
+    desc: '输入测试手机号和环境固定验证码登录（支持明文或加密传输）。',
   },
   {
     value: 'static_token',
-    label: '静态 Authorization Token（免握手直传）',
-    shortLabel: '静态 Token',
-    desc: '直接配置静态请求头与前缀，同时支持 API 请求头和浏览器页面注入。',
+    label: '固定登录令牌（直接填 Token）',
+    shortLabel: '固定 Token',
+    desc: '无需走登录流程，直接把配置好的 Token 放到请求头或浏览器里。',
   },
   {
     value: 'custom_plugin',
-    label: '自定义 Python 鉴权插件（复杂握手协议）',
-    shortLabel: '自定义插件',
-    desc: '加载项目级 Python 插件（api_login / ui_login），用于 FinOps 两步握手等复杂协议。',
+    label: '自定义登录脚本（特殊加密登录）',
+    shortLabel: '自定义脚本',
+    desc: '适合有特殊多步加密登录流程的系统（例如 FinOps 两步加密登录）。',
   },
 ] as const
 
@@ -42,11 +42,11 @@ export const VERSION_STATUS_MAP: Record<string, { label: string; pill: string }>
 
 export const RULE_CATEGORY_OPTIONS = [
   { value: 'business', label: '通用业务规则' },
-  { value: 'permission', label: '权限与数据红线' },
-  { value: 'calc', label: '计算口径与对账' },
-  { value: 'state', label: '状态流转约束' },
+  { value: 'permission', label: '权限与数据范围' },
+  { value: 'calc', label: '金额与计算口径' },
+  { value: 'state', label: '状态流转规则' },
   { value: 'validation', label: '参数与表单校验' },
-  { value: 'integration', label: '跨端协同契约' },
+  { value: 'integration', label: '跨端联动规则' },
   { value: 'security', label: '安全规范' },
 ] as const
 
@@ -88,8 +88,8 @@ export const PRIORITY_OPTIONS = ['P0', 'P1', 'P2', 'P3'] as const
 export const CASE_STATUS_MAP: Record<string, { label: string; pill: string }> = {
   draft: { label: '草稿', pill: 'pill-muted' },
   in_review: { label: '待评审', pill: 'pill-primary' },
-  approved: { label: '已锁定', pill: 'pill-success' },
-  rule_changed: { label: '规则变更待复审', pill: 'pill-warning' },
+  approved: { label: '已生效', pill: 'pill-success' },
+  rule_changed: { label: '需重新核对', pill: 'pill-warning' },
 }
 
 export const SEVERITY_MAP: Record<string, { label: string; pill: string; color: string }> = {
@@ -115,33 +115,33 @@ export const DEFECT_SOURCE_LABELS: Record<string, string> = {
 }
 
 export const WORKFLOW_LABELS: Record<string, string> = {
-  w0_import: 'W0 历史资产与代码扫描',
-  w1_design: 'W1 多维度用例生成',
-  w15_review: 'W1.5 AI 用例评审',
-  w2_script: 'W2 自动化脚本生成',
-  w3_run: 'W3 测试执行与根因诊断',
-  w4_exploration: 'W4 AI 自主探索逛页面',
+  w0_import: '从历史资料与代码提炼规则',
+  w1_design: 'AI 生成测试用例',
+  w15_review: 'AI 辅助评审用例',
+  w2_script: 'AI 生成自动化脚本',
+  w3_run: '执行测试并分析失败原因',
+  w4_exploration: 'AI 自主逛页面找问题',
 }
 
 export const DIAGNOSIS_LABELS: Record<string, { label: string; pill: string }> = {
-  product_defect: { label: '产品缺陷', pill: 'pill-danger' },
-  script_issue: { label: '脚本问题（可自愈）', pill: 'pill-primary' },
-  env_issue: { label: '环境异常', pill: 'pill-warning' },
-  spec_outdated: { label: '预期疑似过期', pill: 'pill-warning' },
+  product_defect: { label: '产品 Bug', pill: 'pill-danger' },
+  script_issue: { label: '脚本需修复（AI 自动重修）', pill: 'pill-primary' },
+  env_issue: { label: '测试环境异常', pill: 'pill-warning' },
+  spec_outdated: { label: '预期标准可能已过期', pill: 'pill-warning' },
 }
 
 export const GATE_DECISION_MAP: Record<string, { label: string; pill: string; boxClass: string }> = {
-  ALLOW: { label: '建议放行 (ALLOW)', pill: 'pill-success', boxClass: 'callout-success' },
-  WARN: { label: '风险提示 (WARN)', pill: 'pill-warning', boxClass: 'callout-warning' },
-  BLOCK: { label: '阻断发布 (BLOCK)', pill: 'pill-danger', boxClass: 'callout-danger' },
+  ALLOW: { label: '建议放行', pill: 'pill-success', boxClass: 'callout-success' },
+  WARN: { label: '有风险需确认', pill: 'pill-warning', boxClass: 'callout-warning' },
+  BLOCK: { label: '暂不建议上线', pill: 'pill-danger', boxClass: 'callout-danger' },
 }
 
 export const ROUTE_KEY_LABELS: Record<string, { label: string; desc: string }> = {
-  default: { label: '默认兜底模型', desc: '未单独指定路由的工作流默认使用的模型别名' },
-  w1_design: { label: 'W1 用例设计模型', desc: '负责多维度测试用例生成与业务规则分析（建议主力推理模型）' },
-  w2_script: { label: 'W2 脚本编写模型', desc: '负责编写与自愈 pytest 接口/UI 自动化脚本（建议代码能力强模型）' },
-  w3_triage: { label: 'W3 根因诊断模型', desc: '负责执行失败分诊、缺陷归类与根因定位' },
-  vision: { label: '视觉识图模型 (VL)', desc: '用于解析原型图（png/jpg）与文档内嵌截图的多模态模型' },
+  default: { label: '默认模型', desc: '下面未单独指定的环节，默认都使用这个模型' },
+  w1_design: { label: '测试用例设计与评审', desc: '读需求文档、分析业务规则、生成和评审测试用例（建议选综合能力最强的模型）' },
+  w2_script: { label: '自动化脚本编写', desc: '编写和自动修复接口/页面自动化测试脚本（建议选写代码能力强的模型）' },
+  w3_triage: { label: '失败原因分析', desc: '测试失败后自动判断是产品 Bug、脚本问题还是环境波动' },
+  vision: { label: '原型图识别模型', desc: '上传 png/jpg 原型图或截图时，用来自动看懂页面布局与按钮' },
 }
 
 export function formatTime(iso: string | null | undefined): string {

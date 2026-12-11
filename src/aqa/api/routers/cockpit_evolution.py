@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
+import time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import yaml
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -19,14 +23,21 @@ from aqa.config import RuntimeSettings, aqa_home, config_dir, load_models
 from aqa.db.session import get_session
 from aqa.db.tables import (
     AgentTaskRow,
+    BusinessRuleRow,
     DefectPatternRow,
+    ProjectRow,
     ReleaseDecisionRow,
     ReportTemplateRow,
+    ReviewChecklistRow,
+    TestCaseRow,
     TestReportRow,
+    TestRunRow,
     UserRow,
     VersionRow,
 )
-from aqa.reports import collect_version_stats, render_version_report
+from aqa.reports import collect_version_stats, render_report_docx, render_version_report
+from aqa.sandbox_driver import cancel_dispatched_task, dispatch_task, get_sandbox_driver
+from aqa.secrets import sign_task_token
 from aqa.workflows_db import event_bus
 
 router = APIRouter(tags=["Cockpit, Evolution, Reports & Models"])
@@ -186,6 +197,69 @@ def create_pattern(project_id: str, body: PatternIn, user: UserRow = Depends(req
     return {"id": row.id, "title": row.title}
 
 
+class PromotePatternReq(BaseModel):
+    target: str = Field(pattern="^(rule|checklist)$")
+
+
+@router.post("/projects/{project_id}/evolution/patterns/{pattern_id}/promote")
+def promote_pattern(
+    project_id: str, pattern_id: str, body: PromotePatternReq,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """将历史避坑记录一键转为正式业务规则，或追加到默认用例评审检查清单中。"""
+    assert_project_access(db, user, project_id)
+    pat = db.get(DefectPatternRow, pattern_id)
+    if not pat or pat.project_id != project_id:
+        raise HTTPException(status_code=404, detail="历史避坑记录不存在")
+
+    if body.target == "rule":
+        codes = db.scalars(select(BusinessRuleRow.code).where(BusinessRuleRow.project_id == project_id)).all()
+        nums = [int(m.group(1)) for c in codes if (m := re.search(r"(\d+)$", c))]
+        next_code = f"BR-{(max(nums) if nums else 0) + 1:04d}"
+        cat = "permission" if "越权" in pat.defect_type else ("validation" if "校验" in pat.defect_type else "business")
+        content = pat.prevention_rule or f"防范「{pat.defect_type}」：{pat.root_cause_pattern or pat.symptom}"
+        rule = BusinessRuleRow(
+            project_id=project_id, code=next_code, title=pat.title[:200],
+            module="", surface_code="", category=cat, content=content,
+            trace={"from_pattern_id": pat.id, "defect_type": pat.defect_type},
+            status="active", source="evolution", updated_by=user.username,
+        )
+        db.add(rule)
+        db.commit()
+        return {"target": "rule", "id": rule.id, "code": rule.code, "title": rule.title}
+
+    # target == "checklist"
+    cl = db.scalar(
+        select(ReviewChecklistRow)
+        .where((ReviewChecklistRow.project_id == project_id) | (ReviewChecklistRow.project_id.is_(None)))
+        .order_by(ReviewChecklistRow.project_id.desc(), ReviewChecklistRow.is_default.desc())
+    )
+    if not cl or cl.project_id is None:
+        base_items = list(cl.items or []) if cl else []
+        cl = ReviewChecklistRow(
+            project_id=project_id,
+            name="项目默认评审检查清单",
+            description="基于默认标准并融合本项目历史避坑经验",
+            prompt_instructions=cl.prompt_instructions if cl else "",
+            items=base_items,
+            is_default=True,
+        )
+        db.add(cl)
+        db.flush()
+    items = list(cl.items or [])
+    new_item = {
+        "id": f"chk-pat-{len(items) + 1}",
+        "title": f"防复发：{pat.title[:48]}",
+        "rule": pat.prevention_rule or f"核对用例是否覆盖「{pat.defect_type}」场景：{pat.symptom[:120]}",
+        "severity": "blocking" if pat.severity in ("critical", "major") else "advisory",
+        "enabled": True,
+    }
+    items.append(new_item)
+    cl.items = items
+    db.commit()
+    return {"target": "checklist", "checklist_id": cl.id, "checklist_name": cl.name, "item": new_item}
+
+
 @router.post("/projects/{project_id}/evolution/release-check")
 def record_release_decision(project_id: str, body: ReleaseDecisionIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
     assert_project_access(db, user, project_id)
@@ -299,6 +373,14 @@ def export_report(
         raise HTTPException(status_code=404, detail="报告不存在")
     if format == "md":
         return PlainTextResponse(rep.content_md, media_type="text/markdown; charset=utf-8")
+    if format == "docx":
+        raw_docx = render_report_docx(rep.content_md, title=rep.title)
+        fname = quote(f"{rep.title}.docx")
+        return Response(
+            content=raw_docx,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"},
+        )
     return Response(content=rep.content_html, media_type="text/html; charset=utf-8")
 
 
@@ -365,7 +447,149 @@ def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_qa
     raw["routes"] = body.routes
     target.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
     load_models.cache_clear()
-    return {"ok": True, "routes": raw["routes"]}
+    return {"ok": True, "routes": raw["routes"], "models": raw.get("models") or {}}
+
+
+class ModelPingReq(BaseModel):
+    model_alias: str
+
+
+@router.post("/models/test")
+def test_model_connection(body: ModelPingReq, _: UserRow = Depends(require_qa)) -> dict[str, Any]:
+    """通过模型连接服务向指定模型发送极简探测请求，验证可用性与响应耗时。"""
+    settings = RuntimeSettings()
+    headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+    if settings.task_token_secret:
+        tok = sign_task_token(settings.task_token_secret, task_id="ping", project="system", workflow="ping", model=body.model_alias)
+        headers["Authorization"] = f"Bearer {tok}"
+    t0 = time.monotonic()
+    try:
+        r = httpx.post(
+            f"{settings.proxy_url.rstrip('/')}/v1/messages",
+            headers=headers,
+            json={"model": body.model_alias, "max_tokens": 16, "messages": [{"role": "user", "content": "请回复 OK"}]},
+            timeout=25.0,
+        )
+        ms = round((time.monotonic() - t0) * 1000)
+        if r.status_code == 200:
+            blocks = r.json().get("content") or []
+            txt = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+            return {"ok": True, "status_code": 200, "latency_ms": ms, "preview": txt[:120], "error": ""}
+        return {"ok": False, "status_code": r.status_code, "latency_ms": ms, "preview": "", "error": r.text[:260]}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "status_code": 0, "latency_ms": round((time.monotonic() - t0) * 1000), "preview": "", "error": str(exc)}
+
+
+# ---------------------------------------------------------------- AI 测试规范（Skills）在线管理
+
+SKILL_META: dict[str, dict[str, str]] = {
+    "test-design": {"name": "测试用例生成规范", "desc": "指导 AI 按功能、交互体验、规则单元、安全权限、多端集成 5 个维度设计用例与优先级。"},
+    "case-review": {"name": "测试用例评审规范", "desc": "指导 AI 对照业务规则与检查清单逐条挑刺、指出漏测场景并给出修订建议。"},
+    "pytest-script": {"name": "自动化脚本编写规范", "desc": "约束 AI 编写接口/页面自动化脚本时必须包含数据准备、数据清理与完整断言校验。"},
+    "triage": {"name": "失败原因分析规范", "desc": "指导 AI 区分产品缺陷、脚本问题、环境波动和预期过期，减少误报。"},
+    "exploration": {"name": "AI 自主逛页面规范", "desc": "约束 AI 在真实浏览器里按探索目标点击巡检、记录截图与报错，避免误删数据。"},
+}
+
+
+@router.get("/skills")
+def list_skills(_: UserRow = Depends(get_current_user)) -> list[dict[str, Any]]:
+    base = aqa_home() / "skills"
+    out: list[dict[str, Any]] = []
+    for sid, meta in SKILL_META.items():
+        fp = base / sid / "SKILL.md"
+        content = fp.read_text(encoding="utf-8") if fp.exists() else ""
+        out.append({"id": sid, "name": meta["name"], "desc": meta["desc"], "content": content, "exists": fp.exists()})
+    return out
+
+
+class SkillUpdateReq(BaseModel):
+    content: str = Field(min_length=10)
+
+
+@router.put("/skills/{skill_id}")
+def update_skill(skill_id: str, body: SkillUpdateReq, _: UserRow = Depends(require_qa)) -> dict[str, Any]:
+    if skill_id not in SKILL_META:
+        raise HTTPException(status_code=404, detail="未找到对应的测试规范")
+    fp = aqa_home() / "skills" / skill_id / "SKILL.md"
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_text(body.content, encoding="utf-8")
+    return {"id": skill_id, "name": SKILL_META[skill_id]["name"], "saved": True, "length": len(body.content)}
+
+
+# ---------------------------------------------------------------- CI / 提测 Webhook 触发入口
+
+class WebhookTriggerReq(BaseModel):
+    project_id: str
+    version_id: str | None = None
+    kind: str = Field(default="regression", pattern="^(regression|requirement)$")
+    changed_files: list[str] = Field(default_factory=list)
+    triggered_by: str = "ci-webhook"
+
+
+@router.post("/webhooks/trigger")
+def webhook_trigger_run(
+    body: WebhookTriggerReq,
+    bg: BackgroundTasks,
+    x_aqa_webhook_token: str | None = Header(default=None),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """供 GitLab / Jenkins 提测流水线调用，自动触发当前版本的回归测试。"""
+    expected = os.environ.get("AQA_WEBHOOK_TOKEN", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="服务端尚未配置 AQA_WEBHOOK_TOKEN，无法启用 Webhook 触发")
+    if x_aqa_webhook_token != expected:
+        raise HTTPException(status_code=401, detail="Webhook 密钥校验失败")
+    if not db.get(ProjectRow, body.project_id):
+        raise HTTPException(status_code=404, detail="项目不存在")
+    ver = (
+        db.get(VersionRow, body.version_id)
+        if body.version_id
+        else db.scalar(
+            select(VersionRow)
+            .where(VersionRow.project_id == body.project_id, VersionRow.status == "active")
+            .order_by(VersionRow.created_at.desc())
+        )
+    )
+    if not ver or ver.project_id != body.project_id:
+        raise HTTPException(status_code=404, detail="未找到可用的项目版本")
+
+    stmt = select(TestCaseRow).where(TestCaseRow.project_id == body.project_id, TestCaseRow.version_id == ver.id)
+    stmt = stmt.where(TestCaseRow.in_regression.is_(True)) if body.kind == "regression" else stmt.where(TestCaseRow.status == "approved")
+    candidates = db.scalars(stmt).all()
+    if body.changed_files:
+        tokens = {seg.lower() for f in body.changed_files for seg in re.split(r"[/\\._-]+", f) if len(seg) >= 3}
+        picked = [
+            c.id for c in candidates
+            if c.priority == "P0" or any(t in f"{c.module} {c.title} {' '.join(c.surfaces or [])}".lower() for t in tokens)
+        ]
+        case_ids = picked or [c.id for c in candidates]
+    else:
+        case_ids = [c.id for c in candidates]
+    if not case_ids:
+        raise HTTPException(status_code=400, detail="当前版本暂无可执行的回归用例")
+
+    run = TestRunRow(
+        project_id=body.project_id, version_id=ver.id, kind=body.kind,
+        scope={"case_ids": case_ids, "changed_files": body.changed_files, "source": "webhook"},
+        status="running", model="", triggered_by=body.triggered_by,
+    )
+    db.add(run)
+    db.flush()
+    task = AgentTaskRow(
+        project_id=body.project_id, version_id=ver.id, workflow="w3_run", status="running", model="",
+        payload={"run_id": run.id, "case_ids": case_ids, "kind": body.kind, "auto_diagnose": True},
+        created_by=body.triggered_by,
+    )
+    db.add(task)
+    db.commit()
+    bg.add_task(asyncio.run, dispatch_task(task.id))
+    return {"run_id": run.id, "task_id": task.id, "version_id": ver.id, "case_count": len(case_ids), "status": "running"}
+
+
+@router.get("/runtime/status")
+def get_runtime_status(_: UserRow = Depends(get_current_user)) -> dict[str, Any]:
+    """查询当前沙箱调度驱动状态（local / docker / kubernetes 每任务独立一次性容器）。"""
+    return get_sandbox_driver().health()
 
 
 @router.get("/tasks")
@@ -377,7 +601,8 @@ def list_tasks(project_id: str | None = None, user: UserRow = Depends(get_curren
     rows = db.scalars(stmt).all()
     return [
         {"id": t.id, "project_id": t.project_id, "version_id": t.version_id, "workflow": t.workflow,
-         "status": t.status, "model": t.model, "result": t.result or {}, "error": t.error,
+         "status": t.status, "model": t.model, "execution_mode": t.execution_mode, "container_ref": t.container_ref,
+         "result": t.result or {}, "error": t.error,
          "events": t.events or [], "created_by": t.created_by, "started_at": t.started_at.isoformat(),
          "finished_at": t.finished_at.isoformat() if t.finished_at else None}
         for t in rows
@@ -392,10 +617,22 @@ def get_task(task_id: str, user: UserRow = Depends(get_current_user), db: Sessio
     assert_project_access(db, user, t.project_id)
     return {
         "id": t.id, "project_id": t.project_id, "version_id": t.version_id, "workflow": t.workflow,
-        "status": t.status, "model": t.model, "result": t.result or {}, "error": t.error,
+        "status": t.status, "model": t.model, "execution_mode": t.execution_mode, "container_ref": t.container_ref,
+        "result": t.result or {}, "error": t.error,
         "events": t.events or [], "created_by": t.created_by, "started_at": t.started_at.isoformat(),
         "finished_at": t.finished_at.isoformat() if t.finished_at else None,
     }
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def cancel_task(task_id: str, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
+    """强制终止运行中的任务，并立即销毁其独立 Docker 容器或 K8s Job + 临时 Secret。"""
+    t = db.get(AgentTaskRow, task_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    assert_project_access(db, user, t.project_id)
+    ok = await cancel_dispatched_task(task_id)
+    return {"cancelled": ok, "task_id": task_id, "container_ref": t.container_ref}
 
 
 @router.get("/events/tasks/{task_id}")
@@ -410,7 +647,7 @@ async def stream_task_events(task_id: str, user: UserRow = Depends(get_current_u
     async def gen():
         for ev in initial_events:
             yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
-        if initial_status in ("completed", "failed"):
+        if initial_status in ("completed", "failed", "cancelled"):
             yield f"data: {json.dumps({'type': 'done', 'status': initial_status}, ensure_ascii=False)}\n\n"
             return
         q = event_bus.subscribe(f"task:{task_id}")

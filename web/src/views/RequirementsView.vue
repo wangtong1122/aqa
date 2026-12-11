@@ -207,6 +207,7 @@ const selectedFile = ref<RequirementFile | null>(null)
 const attachRole = ref('prototype')
 const attachList = ref<UploadUserFile[]>([])
 const uploadingAttach = ref(false)
+const reparsingFileId = ref('')
 
 async function openDetail(reqId: string) {
   if (!store.activeProjectId || !store.activeVersionId) return
@@ -245,6 +246,29 @@ async function handleAttachChange(uploadFile: UploadFile) {
   }
 }
 
+async function handleReparse(file: RequirementFile) {
+  if (!currentReq.value || !store.activeProjectId || !store.activeVersionId) return
+  reparsingFileId.value = file.id
+  try {
+    const updated = await requirementsApi.reparseFile(
+      store.activeProjectId,
+      store.activeVersionId,
+      currentReq.value.id,
+      file.id
+    )
+    if (currentReq.value.files) {
+      const idx = currentReq.value.files.findIndex((f) => f.id === file.id)
+      if (idx >= 0) currentReq.value.files[idx] = updated
+    }
+    selectedFile.value = updated
+    ElMessage.success(`「${file.filename}」已重新解析完成`)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '重新解析失败')
+  } finally {
+    reparsingFileId.value = ''
+  }
+}
+
 async function handleDownload(file: RequirementFile) {
   if (!currentReq.value || !store.activeProjectId || !store.activeVersionId) return
   try {
@@ -268,6 +292,12 @@ function parseStatusPill(status: string): string {
   if (status === 'parsed' || status === 'ok' || status === 'success') return 'pill-success'
   if (status === 'failed' || status === 'error') return 'pill-danger'
   return 'pill-warning'
+}
+
+function parseStatusLabel(status: string): string {
+  if (status === 'parsed' || status === 'ok' || status === 'success') return '解析完成'
+  if (status === 'failed' || status === 'error') return '解析失败'
+  return '部分解析'
 }
 
 function fileRoleLabel(role: string): string {
@@ -331,7 +361,7 @@ function fileRoleLabel(role: string): string {
           <el-table-column label="附件数" width="84" align="center">
             <template #default="{ row }"><span class="num">{{ row.file_count }}</span></template>
           </el-table-column>
-          <el-table-column label="已锁定 / 总用例" width="132" align="center">
+          <el-table-column label="已生效 / 总用例" width="132" align="center">
             <template #default="{ row }">
               <span class="num" style="font-weight: 600; color: var(--success)">{{ row.approved_case_count }}</span>
               <span style="margin: 0 4px; color: var(--text-muted)">/</span>
@@ -419,9 +449,9 @@ function fileRoleLabel(role: string): string {
           </el-form-item>
           <el-form-item label="状态">
             <el-select v-model="reqForm.status" style="width: 100%">
-              <el-option label="生效中 (active)" value="active" />
-              <el-option label="草稿 (draft)" value="draft" />
-              <el-option label="已归档 (archived)" value="archived" />
+              <el-option label="生效中" value="active" />
+              <el-option label="草稿" value="draft" />
+              <el-option label="已归档" value="archived" />
             </el-select>
           </el-form-item>
         </div>
@@ -467,13 +497,13 @@ function fileRoleLabel(role: string): string {
           </div>
 
           <div class="sub-card">
-            <div class="sub-card-title">验收要点 (Acceptance Criteria)</div>
+            <div class="sub-card-title">验收要点</div>
             <MarkdownViewer :content="currentReq.acceptance_criteria_md" empty-text="暂未填写验收要点" />
           </div>
 
           <div class="sub-card">
             <div class="sub-card-head">
-              <span class="sub-card-title">关联附件与解析产物（{{ currentReq.files?.length || 0 }}）</span>
+              <span class="sub-card-title">需求附件与解析结果（{{ currentReq.files?.length || 0 }}）</span>
               <div class="filter-group">
                 <el-select v-model="attachRole" size="small" style="width: 140px">
                   <el-option v-for="r in REQUIREMENT_FILE_ROLES" :key="r.value" :label="r.label" :value="r.value" />
@@ -499,14 +529,23 @@ function fileRoleLabel(role: string): string {
               <el-table-column label="大小" width="88" align="right">
                 <template #default="{ row }"><span class="num">{{ formatBytes(row.size_bytes) }}</span></template>
               </el-table-column>
-              <el-table-column label="解析状态" width="96" align="center">
+              <el-table-column label="解析状态" width="100" align="center">
                 <template #default="{ row }">
-                  <span class="status-pill" :class="parseStatusPill(row.parse_status)">{{ row.parse_status }}</span>
+                  <span class="status-pill" :class="parseStatusPill(row.parse_status)">{{ parseStatusLabel(row.parse_status) }}</span>
                 </template>
               </el-table-column>
-              <el-table-column label="操作" width="150" align="right">
+              <el-table-column label="操作" width="210" align="right">
                 <template #default="{ row }">
-                  <el-button text type="primary" size="small" @click="selectedFile = row">预览解析</el-button>
+                  <el-button text type="primary" size="small" @click="selectedFile = row">预览</el-button>
+                  <el-button
+                    text
+                    type="primary"
+                    size="small"
+                    :loading="reparsingFileId === row.id"
+                    @click="handleReparse(row)"
+                  >
+                    重新解析
+                  </el-button>
                   <el-button text type="primary" size="small" :icon="Download" @click="handleDownload(row)">下载</el-button>
                 </template>
               </el-table-column>

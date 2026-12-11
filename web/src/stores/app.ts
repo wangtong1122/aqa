@@ -172,7 +172,7 @@ export const useAppStore = defineStore('app', () => {
       const detail = await tasksApi.get(taskId)
       activeTask.value = detail
       taskEvents.value = [...(detail.events || [])]
-      if (detail.status === 'completed' || detail.status === 'failed') {
+      if (detail.status === 'completed' || detail.status === 'failed' || detail.status === 'cancelled') {
         await refreshTasks()
         return
       }
@@ -223,7 +223,7 @@ export const useAppStore = defineStore('app', () => {
               const t = await tasksApi.get(taskId)
               activeTask.value = t
               taskEvents.value = t.events || []
-              if (t.status === 'completed' || t.status === 'failed') {
+              if (t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled') {
                 void finalizeTask()
               }
             } catch {
@@ -242,6 +242,22 @@ export const useAppStore = defineStore('app', () => {
     if (!activeTaskId.value && recentTasks.value.length > 0) {
       await openTaskStream(recentTasks.value[0].id)
     }
+  }
+
+  async function cancelTask(taskId: string): Promise<{ cancelled: boolean; task_id: string; container_ref: string }> {
+    const resp = await tasksApi.cancel(taskId)
+    if (activeTaskId.value === taskId) {
+      stopWatchingTask()
+      try {
+        const updated = await tasksApi.get(taskId)
+        activeTask.value = updated
+        taskEvents.value = updated.events || []
+      } catch {
+        // 忽略刷新异常
+      }
+    }
+    await refreshTasks()
+    return resp
   }
 
   function closeTaskDrawer(): void {
@@ -280,6 +296,7 @@ export const useAppStore = defineStore('app', () => {
     refreshTasks,
     openTaskStream,
     openTaskList,
+    cancelTask,
     closeTaskDrawer,
     stopWatchingTask,
   }

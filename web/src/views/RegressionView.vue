@@ -1,19 +1,21 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   CircleCheck,
   CircleClose,
   CopyDocument,
   Cpu,
+  Filter,
   Refresh,
+  Remove,
   VideoPlay,
   View,
 } from '@element-plus/icons-vue'
 import { runsApi, testCasesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
-import type { TestCaseItem, TestRunDetail, TestRunSummary } from '@/types/api'
+import type { DiffSelectResp, TestCaseItem, TestRunDetail, TestRunSummary } from '@/types/api'
 import { CASE_STATUS_MAP, DIAGNOSIS_LABELS, DIMENSION_LABELS, formatTime } from '@/utils/labels'
 import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
 
@@ -38,6 +40,76 @@ const inheriting = ref(false)
 
 const generatingScripts = ref(false)
 const runningRegression = ref(false)
+
+// 按代码改动智能圈选回归范围弹窗
+const diffDialog = ref(false)
+const diffLoading = ref(false)
+const diffForm = reactive({
+  base_ref: 'HEAD~1',
+  changed_files_text: '',
+  include_p0: true,
+})
+const diffResult = ref<DiffSelectResp | null>(null)
+
+function openDiffDialog() {
+  diffResult.value = null
+  diffDialog.value = true
+}
+
+async function runDiffSelect() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  diffLoading.value = true
+  try {
+    const manualFiles = diffForm.changed_files_text
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    diffResult.value = await testCasesApi.selectRegressionByDiff(store.activeProjectId, store.activeVersionId, {
+      base_ref: diffForm.base_ref.trim() || 'HEAD~1',
+      changed_files: manualFiles,
+      include_p0: diffForm.include_p0,
+    })
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '分析代码改动失败')
+  } finally {
+    diffLoading.value = false
+  }
+}
+
+async function runDiffMatchedCases() {
+  if (!store.activeProjectId || !store.activeVersionId || !diffResult.value?.matched_case_ids.length) return
+  runningRegression.value = true
+  try {
+    const res = await runsApi.trigger(store.activeProjectId, store.activeVersionId, {
+      kind: 'regression',
+      case_ids: diffResult.value.matched_case_ids,
+      auto_diagnose: true,
+    })
+    diffDialog.value = false
+    ElMessage.success(`已按代码改动圈选并开始执行 ${res.case_count} 条回归用例`)
+    await store.openTaskStream(res.task_id, () => {
+      void loadData()
+    })
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '启动增量回归失败')
+  } finally {
+    runningRegression.value = false
+  }
+}
+
+async function removeFromRegression(row: TestCaseItem) {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  try {
+    await ElMessageBox.confirm(`确认将「${row.code} ${row.title}」移出本版本回归列表？用例本身不会被删除。`, '移出回归列表', {
+      type: 'warning',
+    })
+    await testCasesApi.toggleRegression(store.activeProjectId, store.activeVersionId, row.id, { in_regression: false })
+    await loadData()
+    ElMessage.success(`已将 ${row.code} 移出回归列表`)
+  } catch (err) {
+    if (err !== 'cancel') ElMessage.error(err instanceof Error ? err.message : '操作失败')
+  }
+}
 
 const otherVersions = computed(() => store.versions.filter((v) => v.id !== store.activeVersionId))
 const apiCasesCount = computed(() => cases.value.filter((c) => c.regression_kind === 'api').length)
@@ -149,7 +221,7 @@ async function handleGenerateApiScripts() {
       case_ids: targets.map((c) => c.id),
       kind: 'regression_api',
     })
-    ElMessage.success(`已启动 W2 接口自动化脚本生成任务（${targets.length} 条）`)
+    ElMessage.success(`已启动自动化脚本生成任务（共 ${targets.length} 条）`)
     await store.openTaskStream(res.task_id, () => {
       void loadData()
     })
@@ -197,15 +269,18 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
   <div v-loading="loading" class="page-wrap">
     <div class="page-head">
       <div>
-        <h1 class="page-title">回归测试用例池（P0 / P1）</h1>
+        <h1 class="page-title">核心回归测试（P0 / P1）</h1>
         <p class="page-desc">
-          自动汇集本版本评审锁定的 P0/P1 核心用例，支持跨版本基线继承、W2 批量生成接口自动化脚本与一键全量回归。
+          自动汇总本版本评审通过的 P0/P1 核心用例，支持沿用上个版本用例、按代码改动圈选范围、批量生成接口脚本并一键回归。
         </p>
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" @click="loadData">刷新</el-button>
         <el-button :icon="CopyDocument" :disabled="!otherVersions.length" @click="openInheritDialog">
-          从上一版本继承回归用例
+          沿用上版本回归用例
+        </el-button>
+        <el-button :icon="Filter" :disabled="!cases.length" @click="openDiffDialog">
+          按代码改动圈选
         </el-button>
         <el-button
           type="primary"
@@ -215,7 +290,7 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
           :disabled="!cases.length"
           @click="handleGenerateApiScripts"
         >
-          批量生成接口自动化脚本（W2）
+          批量生成接口脚本
         </el-button>
         <el-button
           type="primary"
@@ -224,7 +299,7 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
           :disabled="!cases.length"
           @click="handleRunRegression"
         >
-          一键执行版本回归（W3）
+          一键执行版本回归
         </el-button>
       </div>
     </div>
@@ -232,19 +307,19 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
     <!-- 汇总指标条 -->
     <section class="summary-strip">
       <div class="kpi-card">
-        <div class="kpi-label">版本回归用例总数</div>
+        <div class="kpi-label">版本回归用例数</div>
         <div class="kpi-value num">{{ cases.length }}</div>
-        <div class="kpi-sub">P0 / P1 自动入池</div>
+        <div class="kpi-sub">P0 / P1 通过后自动加入</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">接口自动化 / UI 回归</div>
+        <div class="kpi-label">接口自动化 / 页面回归</div>
         <div class="kpi-value num">{{ apiCasesCount }} <span class="denom">/ {{ uiCasesCount }}</span></div>
-        <div class="kpi-sub">API 接口回归优先执行</div>
+        <div class="kpi-sub">接口回归优先执行，速度更快</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">脚本就绪度</div>
+        <div class="kpi-label">自动化脚本覆盖</div>
         <div class="kpi-value num">{{ scriptedCount }} <span class="denom">/ {{ cases.length }}</span></div>
-        <div class="kpi-sub">所有脚本均受 AST 断言守卫保护</div>
+        <div class="kpi-sub">所有脚本均受检查点防篡改保护</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">最近一次回归通过率</div>
@@ -272,10 +347,10 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
               <el-tag :type="row.priority === 'P0' ? 'danger' : 'warning'" size="small" effect="plain">{{ row.priority }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="回归形态" width="136" align="center">
+          <el-table-column label="回归方式" width="136" align="center">
             <template #default="{ row }">
               <span class="status-pill" :class="row.regression_kind === 'api' ? 'pill-primary' : 'pill-warning'">
-                {{ row.regression_kind === 'api' ? '接口自动化 (API)' : 'UI 回归' }}
+                {{ row.regression_kind === 'api' ? '接口自动化' : '页面回归' }}
               </span>
             </template>
           </el-table-column>
@@ -294,16 +369,17 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
               <span v-else class="status-pill pill-muted">待生成</span>
             </template>
           </el-table-column>
-          <el-table-column label="锁定状态" width="120" align="center">
+          <el-table-column label="用例状态" width="120" align="center">
             <template #default="{ row }">
               <span class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
                 {{ CASE_STATUS_MAP[row.status]?.label || row.status }}
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="96" align="right">
+          <el-table-column label="操作" width="160" align="right">
             <template #default="{ row }">
               <el-button text type="primary" size="small" :icon="View" @click="goCaseDetail(row.id)">查看脚本</el-button>
+              <el-button text type="danger" size="small" :icon="Remove" @click="removeFromRegression(row)">移出</el-button>
             </template>
           </el-table-column>
         </el-table>
@@ -313,7 +389,7 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
     <!-- 近期回归执行批次（支持行展开查看逐用例结果、数据清理状态与 AI 根因诊断） -->
     <div class="panel">
       <div class="panel-header">
-        <h2 class="panel-title">近期回归执行批次与逐用例诊断（{{ runs.length }}）</h2>
+        <h2 class="panel-title">近期回归记录与失败原因分析（{{ runs.length }}）</h2>
       </div>
       <div class="panel-body" style="padding: 0">
         <el-table :data="runs" stripe row-key="id" @expand-change="onRunExpandChange">
@@ -355,7 +431,7 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
                       </span>
                     </template>
                   </el-table-column>
-                  <el-table-column label="AI 根因诊断 / 错误说明" min-width="300">
+                  <el-table-column label="AI 失败原因分析" min-width="300">
                     <template #default="{ row: res }">
                       <div v-if="res.diagnosis_category" style="margin-bottom: 4px">
                         <span class="status-pill" :class="DIAGNOSIS_LABELS[res.diagnosis_category]?.pill || 'pill-primary'">
@@ -409,11 +485,11 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
       </div>
     </div>
 
-    <!-- 从上一版本继承弹窗 -->
-    <el-dialog v-model="inheritDialog" title="从历史版本继承 P0/P1 回归基线" width="460px" destroy-on-close>
+    <!-- 从上一版本沿用弹窗 -->
+    <el-dialog v-model="inheritDialog" title="沿用上个版本的 P0/P1 回归用例" width="460px" destroy-on-close>
       <el-form label-position="top">
         <div class="callout-box callout-info" style="margin-bottom: 14px">
-          将复制所选版本的所有回归池用例及最新版本的接口自动化脚本到当前版本（{{ store.activeVersion?.name }}），已存在同编号用例将自动跳过。
+          将复制所选版本的所有回归用例及最新自动化脚本到当前版本（{{ store.activeVersion?.name }}），已存在同编号用例将自动跳过。
         </div>
         <el-form-item label="选择来源版本" required>
           <el-select v-model="fromVersionId" style="width: 100%">
@@ -423,7 +499,70 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
       </el-form>
       <template #footer>
         <el-button @click="inheritDialog = false">取消</el-button>
-        <el-button type="primary" :loading="inheriting" @click="submitInherit">确认继承</el-button>
+        <el-button type="primary" :loading="inheriting" @click="submitInherit">确认沿用</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 按代码改动智能圈选回归范围弹窗 -->
+    <el-dialog v-model="diffDialog" title="按本次代码改动智能圈选回归范围" width="680px" destroy-on-close>
+      <el-form label-position="top">
+        <div class="callout-box callout-info" style="margin-bottom: 12px">
+          提测时不必每次全量回归：系统会自动检查关联代码仓库的近期改动（或手动粘贴改动的文件路径），精准圈出受影响的回归用例 + P0 核心必跑用例。
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px">
+          <el-form-item label="对比基准（Git 分支或提交，自动读取本地仓库时生效）">
+            <el-input v-model="diffForm.base_ref" placeholder="例如 HEAD~1 或 origin/main" />
+          </el-form-item>
+          <el-form-item label="同时包含所有 P0 核心必跑用例">
+            <el-switch v-model="diffForm.include_p0" />
+          </el-form-item>
+        </div>
+        <el-form-item label="手动粘贴本次改动的文件路径（可选，每行一个；留空则自动读代码仓库）">
+          <el-input
+            v-model="diffForm.changed_files_text"
+            type="textarea"
+            :rows="3"
+            placeholder="例如：&#10;src/controller/ApprovalController.java&#10;web/src/views/WorkNumberAssign.vue"
+          />
+        </el-form-item>
+        <div style="margin-bottom: 12px">
+          <el-button type="primary" plain :icon="Filter" :loading="diffLoading" @click="runDiffSelect">
+            分析改动并推荐回归用例
+          </el-button>
+        </div>
+      </el-form>
+
+      <template v-if="diffResult">
+        <div v-if="diffResult.repo_notes.length" style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px">
+          {{ diffResult.repo_notes.join(' · ') }}
+        </div>
+        <div style="font-size: 13px; font-weight: 600; margin-bottom: 8px">
+          推荐执行 {{ diffResult.items.length }} / {{ diffResult.total_regression }} 条回归用例
+        </div>
+        <el-table v-if="diffResult.items.length" :data="diffResult.items" size="small" border max-height="260">
+          <el-table-column prop="code" label="编号" width="130">
+            <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
+          </el-table-column>
+          <el-table-column prop="priority" label="优先级" width="76" align="center" />
+          <el-table-column prop="title" label="用例标题" min-width="200" />
+          <el-table-column label="推荐原因" min-width="180">
+            <template #default="{ row }">{{ row.reasons.join('；') }}</template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-else description="未匹配到受影响用例，可勾选「包含所有 P0 核心必跑」或直接全量回归" :image-size="48" />
+      </template>
+
+      <template #footer>
+        <el-button @click="diffDialog = false">关闭</el-button>
+        <el-button
+          type="primary"
+          :icon="VideoPlay"
+          :loading="runningRegression"
+          :disabled="!diffResult?.matched_case_ids.length"
+          @click="runDiffMatchedCases"
+        >
+          立即执行推荐的 {{ diffResult?.matched_case_ids.length || 0 }} 条用例
+        </el-button>
       </template>
     </el-dialog>
 

@@ -580,5 +580,17 @@ def cmd_seed() -> None:
     console.print(f"[green]数据库初始化完成[/green] 新增示范项目: {', '.join(created) or '均已存在'}")
 
 
+@app.command("worker-exec")
+def cmd_worker_exec(
+    task_id: str = typer.Option(..., "--task-id", help="数据库中的 AgentTaskRow ID"),
+) -> None:
+    """沙箱容器内部入口：根据 task_id 从数据库读取任务并执行，流式输出事件。"""
+    from aqa.db.session import init_db
+    from aqa.sandbox_driver.dispatcher import execute_task_in_process
+
+    init_db()
+    asyncio.run(execute_task_in_process(task_id))
+
+
 if __name__ == "__main__":
     app()

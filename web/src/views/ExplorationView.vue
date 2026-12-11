@@ -184,7 +184,7 @@ function applySuggestion(s: ExplorationCharterSuggestion) {
 
 async function submitLaunch() {
   if (!form.title.trim() || !form.charter.trim()) {
-    ElMessage.warning('请填写探索标题与章程目标')
+    ElMessage.warning('请填写探索标题和本次探索重点')
     return
   }
   launching.value = true
@@ -244,28 +244,28 @@ watch(
   <div class="page-wrap">
     <header class="page-header">
       <div>
-        <h1 class="page-title">AI 自主探索（W4）</h1>
+        <h1 class="page-title">AI 自主探索</h1>
         <p class="page-subtitle">
-          由 AI 扮演不同测试人设操作真实浏览器自主逛页面，自动捕获 JS 报错、HTTP 500 与越权风险，保留步进截图并将发现自动沉淀进缺陷中心与用例库。
+          让 AI 像真实测试人员一样打开浏览器自己逛页面，自动抓出页面报错、500 接口和越权问题，全程留截图并自动记录缺陷和用例草稿。
         </p>
       </div>
       <div class="header-actions">
         <el-button :icon="Refresh" @click="loadAll">刷新</el-button>
-        <el-button type="primary" :icon="VideoPlay" @click="openLaunchDialog">发起自主探索</el-button>
+        <el-button type="primary" :icon="VideoPlay" @click="openLaunchDialog">开始自主探索</el-button>
       </div>
     </header>
 
     <div v-loading="loading" class="explore-grid">
-      <!-- 左侧：历史探索会话列表 -->
+      <!-- 左侧：历史探索记录列表 -->
       <section class="surface-card list-panel">
         <div class="card-head">
           <h2 class="card-title">
             <el-icon><Compass /></el-icon>
-            探索会话（{{ sessions.length }}）
+            探索记录（{{ sessions.length }}）
           </h2>
         </div>
 
-        <el-empty v-if="!sessions.length" description="当前版本暂无自主探索记录，点击右上角发起一次章程式探索" :image-size="64" />
+        <el-empty v-if="!sessions.length" description="当前版本还没有探索记录，点击右上角让 AI 逛一圈页面" :image-size="64" />
 
         <div v-else class="session-list">
           <div
@@ -321,33 +321,33 @@ watch(
                 size="small"
                 @click="store.openTaskStream(activeSession.task_id)"
               >
-                查看实时事件流
+                查看实时进度
               </el-button>
             </div>
           </div>
 
           <div class="kpi-strip tabular-nums">
             <div class="kpi-mini">
-              <span class="kpi-label">执行步数</span>
+              <span class="kpi-label">操作步数</span>
               <strong class="kpi-val">{{ activeSession.steps_executed }} / {{ activeSession.max_steps }}</strong>
             </div>
             <div class="kpi-mini">
-              <span class="kpi-label">访问页面</span>
+              <span class="kpi-label">逛过页面</span>
               <strong class="kpi-val">{{ activeSession.pages_visited_count }}</strong>
             </div>
             <div class="kpi-mini">
-              <span class="kpi-label">发现缺陷</span>
+              <span class="kpi-label">发现 Bug</span>
               <strong class="kpi-val" :class="{ 'text-danger': activeSession.findings_count > 0 }">
                 {{ activeSession.findings_count }}
               </strong>
             </div>
             <div class="kpi-mini">
-              <span class="kpi-label">沉淀用例</span>
+              <span class="kpi-label">生成用例</span>
               <strong class="kpi-val">{{ activeSession.cases_proposed_count }}</strong>
             </div>
             <div class="kpi-mini">
-              <span class="kpi-label">安全护栏</span>
-              <strong class="kpi-val">{{ activeSession.allow_destructive ? '已放开写删' : '拦截高危删除' }}</strong>
+              <span class="kpi-label">防误删保护</span>
+              <strong class="kpi-val">{{ activeSession.allow_destructive ? '已放开删除' : '已保护（禁止删除）' }}</strong>
             </div>
           </div>
 
@@ -377,8 +377,8 @@ watch(
 
             <div v-if="activeSession.proposed_cases?.length" class="sub-box">
               <div class="sub-head">
-                <span>沉淀的用例草稿（{{ activeSession.proposed_cases.length }}）</span>
-                <el-button link type="primary" @click="router.push('/test-cases')">前往审核锁定</el-button>
+                <span>自动整理的用例草稿（{{ activeSession.proposed_cases.length }}）</span>
+                <el-button link type="primary" @click="router.push('/test-cases')">去评审生效</el-button>
               </div>
               <div v-for="c in activeSession.proposed_cases" :key="c.id" class="sub-row">
                 <span class="pill pill-primary">{{ c.priority }}</span>
@@ -435,10 +435,10 @@ watch(
     </div>
 
     <!-- 发起自主探索弹窗 -->
-    <el-dialog v-model="launchOpen" title="发起章程式 AI 自主探索（W4）" width="760px" destroy-on-close>
+    <el-dialog v-model="launchOpen" title="发起 AI 自主探索逛页面" width="760px" destroy-on-close>
       <div class="suggest-box" v-loading="suggesting">
         <div class="suggest-head">
-          <span><el-icon><MagicStick /></el-icon> 根据本版本需求、业务规则与多端契约智能推荐章程（点击一键套用）：</span>
+          <span><el-icon><MagicStick /></el-icon> 根据本版本需求、业务规则与跨端联动推荐的探索重点（点击一键填入）：</span>
           <el-button link type="primary" @click="loadCharterSuggestions">换一批</el-button>
         </div>
         <div class="suggest-list">
@@ -461,7 +461,7 @@ watch(
         </el-form-item>
 
         <div class="form-row-3">
-          <el-form-item label="探索人设">
+          <el-form-item label="测试角色视角">
             <el-select v-model="form.persona" style="width: 100%">
               <el-option v-for="p in personas" :key="p.id" :label="p.label" :value="p.id">
                 <div>{{ p.label }}</div>
@@ -469,12 +469,12 @@ watch(
               </el-option>
             </el-select>
           </el-form-item>
-          <el-form-item label="目标端（Surface）">
+          <el-form-item label="要逛哪个系统入口">
             <el-select v-model="form.surface_code" style="width: 100%">
               <el-option v-for="s in uiSurfaces" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
             </el-select>
           </el-form-item>
-          <el-form-item label="初始登录账号">
+          <el-form-item label="使用的测试账号">
             <el-select v-model="form.actor" clearable placeholder="匿名访问" style="width: 100%">
               <el-option v-for="a in accounts" :key="a.alias" :label="`${a.alias} (${a.role})`" :value="a.alias" />
             </el-select>
@@ -482,7 +482,7 @@ watch(
         </div>
 
         <div class="form-row-3">
-          <el-form-item label="起始路径">
+          <el-form-item label="从哪个页面开始">
             <el-input v-model="form.start_path" placeholder="/ 或 /#/overview" />
           </el-form-item>
           <el-form-item label="关联版本需求（可选）">
@@ -490,12 +490,12 @@ watch(
               <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
             </el-select>
           </el-form-item>
-          <el-form-item label="最大探索步数（3~60）">
+          <el-form-item label="最多点击操作步数（3~60）">
             <el-input-number v-model="form.max_steps" :min="3" :max="60" style="width: 100%" />
           </el-form-item>
         </div>
 
-        <el-form-item label="探索章程（告诉 AI 重点逛哪里、验证什么风险）" required>
+        <el-form-item label="本次探索重点（告诉 AI 重点逛哪里、查什么问题）" required>
           <el-input v-model="form.charter" type="textarea" :rows="4" placeholder="描述探索目标、关注页面、越权点或异常场景…" />
         </el-form-item>
 

@@ -1,0 +1,258 @@
+"""Kubernetes 一次性 Job 沙箱驱动（零重型 K8s SDK 依赖，直接通过 httpx 调集群 REST API）。
+
+沿用 data-agent/deploy/k8s/prod/ 的纵深防御规范：
+- 仅在 `aqa-sandbox` 命名空间创建一次性 Secret（存本任务所需环境变量）+ batch/v1 Job；
+- Pod 强安全上下文：runAsNonRoot=true、uid/gid 10000、readOnlyRootFilesystem=true、drop ALL、seccomp RuntimeDefault；
+- `/tmp` 与 `/dev/shm` 使用 emptyDir 承接（支持 Playwright Chromium）；
+- 轮询 Pod 就绪后实时拉取容器日志并转发 `@@AQA_EVENT@@` 到控制面 SSE；
+- 任务完成、失败或取消时自动清理临时 Secret（取消/超时同时删除 Job 及其 Pod）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from aqa.sandbox_driver.base import EVENT_LINE_PREFIX, SandboxConfig, SandboxDriver, TaskLaunchSpec
+
+SA_TOKEN_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
+
+
+def _job_name(task_id: str) -> str:
+    clean = "".join(ch for ch in task_id.lower() if ch.isalnum())[:18]
+    return f"aqa-task-{clean}"
+
+
+class KubernetesSandboxDriver(SandboxDriver):
+    mode = "kubernetes"
+
+    def __init__(self, cfg: SandboxConfig) -> None:
+        self.cfg = cfg
+        self._active: dict[str, str] = {}  # task_id -> namespace/job_name
+
+    def _api_base(self) -> str:
+        if self.cfg.k8s_api_url:
+            return self.cfg.k8s_api_url.rstrip("/")
+        host = os.environ.get("KUBERNETES_SERVICE_HOST", "")
+        port = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+        if host:
+            return f"https://{host}:{port}"
+        return ""
+
+    def _headers(self) -> dict[str, str]:
+        token = self.cfg.k8s_token
+        if not token and SA_TOKEN_PATH.exists():
+            token = SA_TOKEN_PATH.read_text(encoding="utf-8").strip()
+        h = {"Accept": "application/json", "Content-Type": "application/json"}
+        if token:
+            h["Authorization"] = f"Bearer {token}"
+        return h
+
+    def _verify_ssl(self) -> str | bool:
+        if self.cfg.k8s_ca_file and Path(self.cfg.k8s_ca_file).exists():
+            return self.cfg.k8s_ca_file
+        return True
+
+    def build_secret_manifest(self, spec: TaskLaunchSpec, name: str) -> dict[str, Any]:
+        data: dict[str, str] = {
+            "AQA_DATABASE_URL": os.environ.get("AQA_DATABASE_URL", ""),
+            "AQA_PROXY_URL": spec.proxy_url or os.environ.get("AQA_PROXY_URL", "http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790"),
+            "AQA_SANDBOX": "1",
+            "AQA_WORKER_STDOUT_EVENTS": "1",
+        }
+        for k, v in spec.secret_env.items():
+            if v:
+                data[k] = v
+        return {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": f"{name}-env",
+                "namespace": self.cfg.k8s_namespace,
+                "labels": {"aqa.managed": "true", "aqa.task_id": spec.task_id, "aqa.project": spec.project_id},
+            },
+            "type": "Opaque",
+            "stringData": data,
+        }
+
+    def build_job_manifest(self, spec: TaskLaunchSpec, name: str) -> dict[str, Any]:
+        volumes: list[dict[str, Any]] = [
+            {"name": "tmp", "emptyDir": {"sizeLimit": "1Gi"}},
+            {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "1Gi"}},
+            {"name": "workspace", "emptyDir": {"sizeLimit": "2Gi"}},
+        ]
+        mounts: list[dict[str, Any]] = [
+            {"name": "tmp", "mountPath": "/tmp"},
+            {"name": "dshm", "mountPath": "/dev/shm"},
+            {"name": "workspace", "mountPath": "/opt/aqa/workspace"},
+        ]
+        if self.cfg.k8s_models_configmap:
+            volumes.append({"name": "models-cfg", "configMap": {"name": self.cfg.k8s_models_configmap}})
+            mounts.append({"name": "models-cfg", "mountPath": "/opt/aqa/config", "readOnly": True})
+        if self.cfg.k8s_data_pvc:
+            volumes.append({"name": "shared-storage", "persistentVolumeClaim": {"claimName": self.cfg.k8s_data_pvc}})
+            mounts.append({"name": "shared-storage", "mountPath": "/opt/aqa/storage"})
+
+        return {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {
+                "name": name,
+                "namespace": self.cfg.k8s_namespace,
+                "labels": {
+                    "app.kubernetes.io/name": "aqa-sandbox-worker",
+                    "aqa.managed": "true",
+                    "aqa.task_id": spec.task_id,
+                    "aqa.project": spec.project_id,
+                    "aqa.workflow": spec.workflow,
+                },
+            },
+            "spec": {
+                "backoffLimit": 0,
+                "activeDeadlineSeconds": self.cfg.timeout_s,
+                "ttlSecondsAfterFinished": self.cfg.k8s_ttl_seconds,
+                "template": {
+                    "metadata": {
+                        "labels": {
+                            "app.kubernetes.io/name": "aqa-sandbox-worker",
+                            "aqa.task_id": spec.task_id,
+                            "aqa.project": spec.project_id,
+                        }
+                    },
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "automountServiceAccountToken": False,
+                        "securityContext": {
+                            "runAsNonRoot": True,
+                            "runAsUser": 10000,
+                            "runAsGroup": 10000,
+                            "fsGroup": 10000,
+                            "seccompProfile": {"type": "RuntimeDefault"},
+                        },
+                        "containers": [
+                            {
+                                "name": "sandbox",
+                                "image": self.cfg.image,
+                                "imagePullPolicy": self.cfg.k8s_image_pull_policy,
+                                "args": ["worker-exec", "--task-id", spec.task_id],
+                                "envFrom": [{"secretRef": {"name": f"{name}-env"}}],
+                                "securityContext": {
+                                    "allowPrivilegeEscalation": False,
+                                    "readOnlyRootFilesystem": True,
+                                    "capabilities": {"drop": ["ALL"]},
+                                },
+                                "resources": {
+                                    "requests": {"cpu": "250m", "memory": "512Mi"},
+                                    "limits": {"cpu": str(self.cfg.cpu_limit), "memory": self.cfg.memory_limit, "ephemeral-storage": "2Gi"},
+                                },
+                                "volumeMounts": mounts,
+                            }
+                        ],
+                        "volumes": volumes,
+                    },
+                },
+            },
+        }
+
+    async def run_task(self, spec: TaskLaunchSpec) -> str:
+        from aqa.workflows_db import emit_task_event, event_bus
+
+        base = self._api_base()
+        if not base:
+            raise RuntimeError("K8s 模式未检测到集群环境（KUBERNETES_SERVICE_HOST 或 AQA_K8S_API_URL 为空）")
+        ns = self.cfg.k8s_namespace
+        name = _job_name(spec.task_id)
+        ref = f"{ns}/{name}"
+        self._active[spec.task_id] = ref
+
+        async with httpx.AsyncClient(base_url=base, headers=self._headers(), verify=self._verify_ssl(), timeout=30.0) as client:
+            # 1. 创建一次性任务 Secret 与 Job
+            r_sec = await client.post(f"/api/v1/namespaces/{ns}/secrets", json=self.build_secret_manifest(spec, name))
+            if r_sec.status_code not in (200, 201, 409):
+                raise RuntimeError(f"创建 K8s 临时 Secret 失败: HTTP {r_sec.status_code} {r_sec.text[:200]}")
+
+            r_job = await client.post(f"/apis/batch/v1/namespaces/{ns}/jobs", json=self.build_job_manifest(spec, name))
+            if r_job.status_code not in (200, 201):
+                await client.delete(f"/api/v1/namespaces/{ns}/secrets/{name}-env")
+                raise RuntimeError(f"创建 K8s 沙箱 Job 失败: HTTP {r_job.status_code} {r_job.text[:200]}")
+
+            emit_task_event(spec.task_id, "sandbox_started", f"已创建一次性 K8s 沙箱 Job {ref}", {"container_ref": ref, "mode": "kubernetes"})
+
+            # 2. 轮询 Job 与 Pod，转发日志事件直到终态
+            seen_lines = 0
+            try:
+                deadline = asyncio.get_running_loop().time() + self.cfg.timeout_s
+                while asyncio.get_running_loop().time() < deadline:
+                    # 拉取关联 Pod 日志增量
+                    pods_resp = await client.get(f"/api/v1/namespaces/{ns}/pods", params={"labelSelector": f"job-name={name}"})
+                    if pods_resp.status_code == 200:
+                        items = pods_resp.json().get("items") or []
+                        if items:
+                            pod_name = items[0]["metadata"]["name"]
+                            log_resp = await client.get(f"/api/v1/namespaces/{ns}/pods/{pod_name}/log")
+                            if log_resp.status_code == 200:
+                                lines = log_resp.text.splitlines()
+                                for line in lines[seen_lines:]:
+                                    if line.startswith(EVENT_LINE_PREFIX):
+                                        with contextlib.suppress(json.JSONDecodeError):
+                                            event_bus.publish(f"task:{spec.task_id}", json.loads(line[len(EVENT_LINE_PREFIX) :]))
+                                seen_lines = len(lines)
+
+                    jr = await client.get(f"/apis/batch/v1/namespaces/{ns}/jobs/{name}")
+                    if jr.status_code == 200:
+                        st = jr.json().get("status") or {}
+                        if st.get("succeeded", 0) >= 1:
+                            return ref
+                        if st.get("failed", 0) >= 1:
+                            raise RuntimeError(f"K8s 沙箱 Job {ref} 执行失败")
+                    await asyncio.sleep(1.5)
+                await client.delete(f"/apis/batch/v1/namespaces/{ns}/jobs/{name}", params={"propagationPolicy": "Background"})
+                raise RuntimeError(f"K8s 沙箱 Job {ref} 超时（{self.cfg.timeout_s}s）")
+            finally:
+                self._active.pop(spec.task_id, None)
+                # 无论成功或失败，立刻销毁一次性 Secret 避免密钥滞留集群
+                with contextlib.suppress(Exception):
+                    await client.delete(f"/api/v1/namespaces/{ns}/secrets/{name}-env")
+
+    async def cancel_task(self, task_id: str, container_ref: str) -> bool:
+        base = self._api_base()
+        if not base:
+            return False
+        ns, name = container_ref.split("/", 1) if "/" in container_ref else (self.cfg.k8s_namespace, _job_name(task_id))
+        self._active.pop(task_id, None)
+        async with httpx.AsyncClient(base_url=base, headers=self._headers(), verify=self._verify_ssl(), timeout=10.0) as client:
+            r1 = await client.delete(f"/apis/batch/v1/namespaces/{ns}/jobs/{name}", params={"propagationPolicy": "Background"})
+            await client.delete(f"/api/v1/namespaces/{ns}/secrets/{name}-env")
+            return r1.status_code in (200, 202, 404)
+
+    def health(self) -> dict[str, Any]:
+        base = self._api_base()
+        if not base:
+            return {
+                "mode": "kubernetes", "healthy": False, "namespace": self.cfg.k8s_namespace,
+                "image": self.cfg.image, "active_jobs": len(self._active),
+                "memory_limit": self.cfg.memory_limit, "cpu_limit": self.cfg.cpu_limit, "timeout_s": self.cfg.timeout_s,
+                "error": "未配置 K8s 集群地址（KUBERNETES_SERVICE_HOST / AQA_K8S_API_URL）",
+            }
+        ok = False
+        err = ""
+        try:
+            r = httpx.get(f"{base}/apis/batch/v1/namespaces/{self.cfg.k8s_namespace}/jobs?limit=1",
+                          headers=self._headers(), verify=self._verify_ssl(), timeout=3.0)
+            ok = r.status_code == 200
+            if not ok:
+                err = f"HTTP {r.status_code}: {r.text[:160]}"
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)
+        return {
+            "mode": "kubernetes", "healthy": ok, "namespace": self.cfg.k8s_namespace,
+            "image": self.cfg.image, "active_jobs": len(self._active),
+            "memory_limit": self.cfg.memory_limit, "cpu_limit": self.cfg.cpu_limit, "timeout_s": self.cfg.timeout_s,
+            "error": err,
+        }

@@ -93,6 +93,8 @@ event_bus = EventBus()
 def emit_task_event(task_id: str, kind: str, message: str, data: dict[str, Any] | None = None) -> None:
     ev = {"type": kind, "message": message, "data": data or {}, "ts": datetime.now(UTC).isoformat()}
     event_bus.publish(f"task:{task_id}", ev)
+    if os.environ.get("AQA_WORKER_STDOUT_EVENTS") == "1":
+        print(f"@@AQA_EVENT@@{json.dumps(ev, ensure_ascii=False)}", flush=True)
     with session_scope() as db:
         row = db.get(AgentTaskRow, task_id)
         if row:
@@ -119,9 +121,20 @@ def db_to_project_config(db: Session, project_id: str) -> tuple[ProjectConfig, d
     accounts = db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all()
     dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id)).all()
 
-    base_urls = {s.code: s.base_url for s in surfaces if s.base_url}
+    rewrite_host = os.environ.get("AQA_REWRITE_LOCALHOST", "").strip()
+    def _rw_url(u: str) -> str:
+        if not rewrite_host:
+            return u
+        return (
+            u.replace("://127.0.0.1", f"://{rewrite_host}")
+            .replace("://localhost", f"://{rewrite_host}")
+            .replace("@127.0.0.1", f"@{rewrite_host}")
+            .replace("@localhost", f"@{rewrite_host}")
+        )
+
+    base_urls = {s.code: _rw_url(s.base_url) for s in surfaces if s.base_url}
     if not base_urls:
-        base_urls = {"api": "http://127.0.0.1:9000"}
+        base_urls = {"api": _rw_url("http://127.0.0.1:9000")}
 
     repos_seen: set[str] = set()
     repos: list[RepoConfig] = []
@@ -135,7 +148,7 @@ def db_to_project_config(db: Session, project_id: str) -> tuple[ProjectConfig, d
     for d in dbs:
         env_key = d.dsn_env or f"AQA_DB_{re.sub(r'[^A-Za-z0-9]', '_', d.name).upper()}_DSN"
         if d.dsn_encrypted:
-            extra_env[env_key] = decrypt_value(d.dsn_encrypted)
+            extra_env[env_key] = _rw_url(decrypt_value(d.dsn_encrypted))
         db_cfgs[d.name] = DatabaseConfig(dsn_env=env_key, description=d.description, max_rows=d.max_rows)
 
     auth_raw = proj.default_auth or {}
@@ -156,6 +169,9 @@ def db_to_project_config(db: Session, project_id: str) -> tuple[ProjectConfig, d
         )
         for a in accounts
     ]
+    allowed_hosts = list(proj.allowed_hosts or [])
+    if rewrite_host and rewrite_host not in allowed_hosts:
+        allowed_hosts.append(rewrite_host)
     cfg = ProjectConfig(
         id=proj.id,
         code=proj.code,
@@ -164,7 +180,7 @@ def db_to_project_config(db: Session, project_id: str) -> tuple[ProjectConfig, d
         repos=repos,
         environment=EnvironmentConfig(
             base_urls=base_urls,
-            allowed_hosts=list(proj.allowed_hosts or []),
+            allowed_hosts=allowed_hosts,
             data_prefix=proj.data_prefix or "[AQA-TEST]",
             default_headers=proj.default_headers or {},
             timeout_s=proj.timeout_s or 20.0,
@@ -882,7 +898,10 @@ def _finish_task(task_id: str, status: str, result: dict[str, Any], error: str =
             row.result = result
             row.error = error
             row.finished_at = datetime.now(UTC)
-    event_bus.publish(f"task:{task_id}", {"type": "done", "status": status, "result": result, "error": error})
+    done_ev = {"type": "done", "status": status, "result": result, "error": error}
+    event_bus.publish(f"task:{task_id}", done_ev)
+    if os.environ.get("AQA_WORKER_STDOUT_EVENTS") == "1":
+        print(f"@@AQA_EVENT@@{json.dumps(done_ev, ensure_ascii=False)}", flush=True)
 
 
 # ---------------------------------------------------------------- W4 章程式 AI 自主探索逛页面

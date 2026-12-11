@@ -189,12 +189,12 @@ async function submitGenerate() {
       target: genForm.target,
     })
     genDialog.value = false
-    ElMessage.success('已触发 W1 多维度用例生成任务')
+    ElMessage.success('已开始 AI 生成测试用例')
     await store.openTaskStream(res.task_id, () => {
       void loadCases()
     })
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '触发 W1 用例生成失败')
+    ElMessage.error(err instanceof Error ? err.message : '启动 AI 生成用例失败')
   } finally {
     generating.value = false
   }
@@ -315,7 +315,7 @@ async function submitReview() {
       auto_fix: reviewForm.auto_fix,
     })
     reviewDialog.value = false
-    ElMessage.success('已触发 W1.5 AI 用例评审任务')
+    ElMessage.success('已开始 AI 辅助评审用例')
     await store.openTaskStream(res.task_id, () => {
       void loadCases()
       void loadReviews()
@@ -403,7 +403,7 @@ async function handleGenerateScripts() {
       case_ids: ids,
       kind: 'executable',
     })
-    ElMessage.success(`已启动 W2 脚本生成任务（${ids.length} 条用例）`)
+    ElMessage.success(`已开始生成自动化脚本（共 ${ids.length} 条用例）`)
     await store.openTaskStream(res.task_id, () => {
       void loadCases()
     })
@@ -454,7 +454,7 @@ async function submitRun() {
   try {
     const res = await runsApi.trigger(store.activeProjectId, store.activeVersionId, payload)
     runDialog.value = false
-    ElMessage.success(`已启动 W3 执行批次（共 ${res.case_count} 条用例）`)
+    ElMessage.success(`已开始执行测试（共 ${res.case_count} 条用例）`)
     await store.openTaskStream(res.task_id, () => {
       void loadMeta()
       void loadCases()
@@ -693,19 +693,31 @@ async function saveScript() {
       kind: scriptForm.kind,
       change_reason: scriptForm.change_reason.trim() || '手动编辑',
     })
-    ElMessage.success(`脚本通过 AST 断言守卫，已保存为 v${res.version}`)
+    ElMessage.success(`脚本通过防篡改检查，已保存为 v${res.version}`)
     await loadCases()
     const fresh = cases.value.find((c) => c.id === drawerCase.value?.id)
     if (fresh) drawerCase.value = fresh
   } catch (err) {
     if (err instanceof ApiError && err.guardErrors.length) {
       guardErrors.value = err.guardErrors
-      ElMessage.error('断言守卫拦截：脚本未满足所有锁定预期或削弱了断言')
+      ElMessage.error('检查未通过：脚本缺少预期检查点，或降低了原有通过标准')
     } else {
       ElMessage.error(err instanceof Error ? err.message : '保存脚本失败')
     }
   } finally {
     savingScript.value = false
+  }
+}
+
+async function toggleRegression(row: TestCaseItem) {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  const next = !row.in_regression
+  try {
+    await testCasesApi.toggleRegression(store.activeProjectId, store.activeVersionId, row.id, { in_regression: next })
+    await loadCases()
+    ElMessage.success(next ? `已将 ${row.code} 加入核心回归列表` : `已将 ${row.code} 移出核心回归列表`)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '更新回归状态失败')
   }
 }
 
@@ -733,17 +745,17 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
   <div class="page-wrap">
     <div class="page-head">
       <div>
-        <h1 class="page-title">测试用例工作台（按版本）</h1>
+        <h1 class="page-title">测试用例工作台</h1>
         <p class="page-desc">
-          覆盖 W1 多维度用例生成、W1.5 自定义清单评审、人工落库锁定预期（P0/P1 自动入回归）、W2 断言守卫脚本与 W3 执行诊断。
+          一站式完成 AI 生成用例、AI 按清单辅助评审、评审通过生效（P0/P1 自动加入核心回归）、生成自动化脚本与批量执行。
         </p>
       </div>
       <div class="page-actions">
-        <el-button :icon="List" :disabled="!store.activeProjectId" @click="openChecklistDrawer">自定义评审清单</el-button>
-        <el-button :icon="DocumentChecked" :disabled="!store.activeVersionId" @click="openReviewHistory">评审历史报告</el-button>
+        <el-button :icon="List" :disabled="!store.activeProjectId" @click="openChecklistDrawer">评审检查清单</el-button>
+        <el-button :icon="DocumentChecked" :disabled="!store.activeVersionId" @click="openReviewHistory">评审历史记录</el-button>
         <el-button :icon="Plus" :disabled="!store.activeVersionId" @click="openNewCaseDrawer">新建用例</el-button>
         <el-button type="primary" :icon="MagicStick" :disabled="!store.activeVersionId" @click="openGenerateDialog">
-          AI 生成用例（W1）
+          AI 生成用例
         </el-button>
       </div>
     </div>
@@ -761,10 +773,10 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
           <el-option v-for="p in PRIORITY_OPTIONS" :key="p" :label="p" :value="p" />
         </el-select>
         <el-select v-model="filterStatus" clearable placeholder="用例状态" style="width: 146px">
-          <el-option label="待评审 (in_review)" value="in_review" />
-          <el-option label="已锁定 (approved)" value="approved" />
-          <el-option label="规则变更待复审" value="rule_changed" />
-          <el-option label="草稿 (draft)" value="draft" />
+          <el-option label="待评审" value="in_review" />
+          <el-option label="已生效" value="approved" />
+          <el-option label="需重新核对" value="rule_changed" />
+          <el-option label="草稿" value="draft" />
         </el-select>
         <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号/标题/模块" style="width: 180px" />
       </div>
@@ -772,7 +784,7 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
       <div class="filter-group">
         <el-button :icon="Refresh" size="small" @click="loadCases">刷新</el-button>
         <el-button size="small" :icon="Cpu" :disabled="!store.activeVersionId" @click="openReviewDialog">
-          AI 用例评审（W1.5）
+          AI 辅助评审
         </el-button>
         <el-button
           size="small"
@@ -782,7 +794,7 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
           :disabled="!selectedCases.length"
           @click="handleApproveSelected"
         >
-          评审通过并落库（{{ selectedCases.length }}）
+          确认通过并生效（{{ selectedCases.length }}）
         </el-button>
         <el-button
           size="small"
@@ -792,10 +804,10 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
           :disabled="!selectedCases.length"
           @click="handleGenerateScripts"
         >
-          生成脚本（W2）
+          生成脚本
         </el-button>
         <el-button size="small" type="primary" :icon="VideoPlay" :disabled="!store.activeVersionId" @click="openRunDialog">
-          执行用例（W3）
+          执行用例
         </el-button>
       </div>
     </div>
@@ -872,8 +884,11 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="134" align="right">
+        <el-table-column label="操作" width="210" align="right">
           <template #default="{ row }">
+            <el-button text type="primary" size="small" @click.stop="toggleRegression(row)">
+              {{ row.in_regression ? '移出回归' : '加入回归' }}
+            </el-button>
             <el-button text type="primary" size="small" :icon="Edit" @click.stop="openCaseDrawer(row)">详情</el-button>
             <el-button text type="danger" size="small" :icon="Delete" @click.stop="deleteCase(row)">删除</el-button>
           </template>
@@ -881,8 +896,8 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
       </el-table>
     </div>
 
-    <!-- W1 AI 生成用例弹窗 -->
-    <el-dialog v-model="genDialog" title="AI 多维度测试用例生成（W1）" width="540px" destroy-on-close>
+    <!-- AI 生成用例弹窗 -->
+    <el-dialog v-model="genDialog" title="AI 生成测试用例" width="540px" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="目标需求" required>
           <el-select v-model="genForm.requirement_id" style="width: 100%" placeholder="选择当前版本下的需求">
@@ -900,53 +915,53 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
       </el-form>
       <template #footer>
         <el-button @click="genDialog = false">取消</el-button>
-        <el-button type="primary" :icon="MagicStick" :loading="generating" @click="submitGenerate">启动 W1 生成</el-button>
+        <el-button type="primary" :icon="MagicStick" :loading="generating" @click="submitGenerate">开始生成</el-button>
       </template>
     </el-dialog>
 
-    <!-- W1.5 AI 用例评审弹窗 -->
-    <el-dialog v-model="reviewDialog" title="AI 用例评审（W1.5）" width="540px" destroy-on-close>
+    <!-- AI 辅助评审弹窗 -->
+    <el-dialog v-model="reviewDialog" title="AI 辅助评审测试用例" width="540px" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="待评审需求" required>
           <el-select v-model="reviewForm.requirement_id" style="width: 100%">
             <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="评审检查清单">
+        <el-form-item label="使用的评审检查清单">
           <el-select v-model="reviewForm.checklist_id" clearable placeholder="默认检查清单" style="width: 100%">
             <el-option v-for="ck in checklists" :key="ck.id" :label="ck.name" :value="ck.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="自动修订策略">
+        <el-form-item label="自动修改策略">
           <el-switch
             v-model="reviewForm.auto_fix"
-            active-text="发现阻断问题时自动修订草稿用例"
-            inactive-text="仅输出评审意见与遗漏场景"
+            active-text="发现严重问题时让 AI 直接修改草稿用例"
+            inactive-text="仅给出评审意见与漏测场景，由人工决定"
           />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="reviewDialog = false">取消</el-button>
-        <el-button type="primary" :icon="Cpu" :loading="triggeringReview" @click="submitReview">启动 W1.5 评审</el-button>
+        <el-button type="primary" :icon="Cpu" :loading="triggeringReview" @click="submitReview">开始评审</el-button>
       </template>
     </el-dialog>
 
-    <!-- W3 执行测试用例弹窗（支持已选用例或单/多需求批量） -->
-    <el-dialog v-model="runDialog" title="执行可执行测试用例（W3）" width="540px" destroy-on-close>
+    <!-- 执行测试用例弹窗 -->
+    <el-dialog v-model="runDialog" title="执行测试用例" width="540px" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="执行范围">
           <el-radio-group v-model="runMode">
             <el-radio value="selected">执行当前已勾选的用例（{{ selectedCases.length }} 条）</el-radio>
-            <el-radio value="requirements">按需求批量执行已锁定用例（支持多选）</el-radio>
+            <el-radio value="requirements">按需求批量执行已生效用例（支持多选）</el-radio>
           </el-radio-group>
         </el-form-item>
-        <el-form-item v-if="runMode === 'requirements'" label="选择需求（留空则执行本版本全部已锁定用例）">
+        <el-form-item v-if="runMode === 'requirements'" label="选择需求（留空则执行本版本全部已生效用例）">
           <el-select v-model="runReqIds" multiple clearable style="width: 100%" placeholder="可多选需求">
             <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="失败分诊与根因分析">
-          <el-switch v-model="runAutoDiagnose" active-text="失败时自动触发 W3 根因诊断与缺陷入库" />
+        <el-form-item label="失败自动分析">
+          <el-switch v-model="runAutoDiagnose" active-text="执行失败时自动分析原因，确认产品 Bug 后记入缺陷中心" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -986,7 +1001,7 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
           <el-form-item label="清单说明">
             <el-input v-model="checklistForm.description" />
           </el-form-item>
-          <el-form-item label="附加评审 Prompt 指令">
+          <el-form-item label="给 AI 的额外评审要求">
             <el-input v-model="checklistForm.prompt_instructions" type="textarea" :rows="3" />
           </el-form-item>
 
@@ -1019,7 +1034,7 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
     </el-drawer>
 
     <!-- AI 评审历史报告抽屉 -->
-    <el-drawer v-model="reviewHistoryDrawer" title="W1.5 AI 用例评审历史报告" size="760px" destroy-on-close>
+    <el-drawer v-model="reviewHistoryDrawer" title="AI 用例评审历史记录" size="760px" destroy-on-close>
       <div v-loading="loadingReviews" class="review-history-body">
         <div v-for="rev in reviews" :key="rev.id" class="review-card">
           <div class="review-card-head">
@@ -1064,7 +1079,7 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
           </el-table>
 
           <div v-if="rev.missing_scenarios?.length" class="missing-box">
-            <div class="missing-title">AI 识别的遗漏测试场景（Missing Scenarios）</div>
+            <div class="missing-title">AI 提醒可能遗漏的测试场景</div>
             <ul class="missing-list">
               <li v-for="(ms, idx) in rev.missing_scenarios" :key="idx">
                 {{ typeof ms === 'string' ? ms : `${ms.title || ''} ${ms.description || ''}` }}
@@ -1072,11 +1087,11 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
             </ul>
           </div>
         </div>
-        <el-empty v-if="!loadingReviews && !reviews.length" description="当前版本暂无 AI 评审记录，可点击工具栏「AI 用例评审（W1.5）」发起" />
+        <el-empty v-if="!loadingReviews && !reviews.length" description="当前版本暂无 AI 评审记录，可点击工具栏「AI 辅助评审」发起" />
       </div>
     </el-drawer>
 
-    <!-- 用例详情、预期编辑、脚本断言守卫与近期执行抽屉 -->
+    <!-- 用例详情、预期编辑、脚本与执行记录抽屉 -->
     <el-drawer
       v-model="caseDrawerOpen"
       :title="isNewCase ? '新建测试用例' : `${drawerCase?.code || ''} · 用例详情与脚本`"
@@ -1084,7 +1099,7 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
       destroy-on-close
     >
       <div v-if="!isNewCase && drawerCase?.status === 'approved'" class="callout-box callout-info" style="margin-bottom: 12px">
-        当前用例预期已锁定（SHA-256: <span class="mono">{{ drawerCase.locked_hash?.slice(0, 14) }}…</span>）。保存修改后版本号将自动递增并回退至「待评审」，需重新审批锁定。
+        当前用例已评审生效，预期标准受保护（避免 AI 修脚本时悄悄降低通过条件）。若手动修改内容并保存，用例将回到「待评审」状态需重新确认。
       </div>
 
       <el-tabs v-model="caseDrawerTab">
@@ -1121,10 +1136,10 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
                   <el-option v-for="a in accounts" :key="a.alias" :label="`${a.alias} (${a.role})`" :value="a.alias" />
                 </el-select>
               </el-form-item>
-              <el-form-item label="回归脚本类型">
+              <el-form-item label="回归方式">
                 <el-select v-model="caseForm.regression_kind" style="width: 100%">
-                  <el-option label="接口自动化 (api)" value="api" />
-                  <el-option label="UI 自动化 (ui)" value="ui" />
+                  <el-option label="接口自动化" value="api" />
+                  <el-option label="页面自动化" value="ui" />
                 </el-select>
               </el-form-item>
             </div>
@@ -1135,7 +1150,7 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
                   <el-option v-for="r in rules" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
                 </el-select>
               </el-form-item>
-              <el-form-item label="涉及端 (surfaces)">
+              <el-form-item label="涉及的系统入口">
                 <el-select v-model="caseForm.surfaces" multiple clearable style="width: 100%">
                   <el-option v-for="s in surfaces" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
                 </el-select>
@@ -1146,22 +1161,22 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
               <el-form-item label="前置条件（每行一条）">
                 <el-input v-model="caseForm.preconditions_text" type="textarea" :rows="2" />
               </el-form-item>
-              <el-form-item label="测试数据准备 setup_steps（每行一条）">
-                <el-input v-model="caseForm.setup_steps_text" type="textarea" :rows="2" placeholder="通过业务接口造数，命名带项目前缀" />
+              <el-form-item label="测试数据准备（每行一条）">
+                <el-input v-model="caseForm.setup_steps_text" type="textarea" :rows="2" placeholder="通过业务接口准备测试数据，统一带项目前缀" />
               </el-form-item>
             </div>
 
             <div class="two-col">
-              <el-form-item label="操作步骤 steps（每行一条）" required>
+              <el-form-item label="测试操作步骤（每行一条）" required>
                 <el-input v-model="caseForm.steps_text" type="textarea" :rows="4" />
               </el-form-item>
-              <el-form-item label="测试数据清理 teardown_steps（每行一条）">
-                <el-input v-model="caseForm.teardown_steps_text" type="textarea" :rows="4" placeholder="finally 逆序调用业务删除接口清理" />
+              <el-form-item label="测试数据清理（每行一条）">
+                <el-input v-model="caseForm.teardown_steps_text" type="textarea" :rows="4" placeholder="执行完后自动调用删除接口清理脏数据" />
               </el-form-item>
             </div>
 
             <div class="section-row">
-              <span class="section-label">可判定预期结果（含 key_values 断言关键值）</span>
+              <span class="section-label">预期结果与关键校验值（写清楚怎么算通过）</span>
               <el-button size="small" :icon="Plus" @click="addExpectation">添加预期</el-button>
             </div>
             <div class="exp-list">
@@ -1188,12 +1203,12 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
           </el-form>
         </el-tab-pane>
 
-        <!-- Tab 2: Pytest 脚本与断言守卫 -->
-        <el-tab-pane label="自动化脚本与断言守卫" name="script" :disabled="isNewCase">
+        <!-- Tab 2: 自动化脚本 -->
+        <el-tab-pane label="自动化脚本与检查点保护" name="script" :disabled="isNewCase">
           <div v-if="guardErrors.length" class="callout-box callout-danger" style="margin-bottom: 12px">
             <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
             <div>
-              <div style="font-weight: 600">AST 断言守卫未通过（已拦截保存，防止削弱预期断言）：</div>
+              <div style="font-weight: 600">防篡改检查未通过（已阻止保存，避免遗漏或降低预期校验标准）：</div>
               <ul style="margin: 6px 0 0; padding-left: 18px">
                 <li v-for="(ge, i) in guardErrors" :key="i" class="mono">{{ ge }}</li>
               </ul>
@@ -1205,19 +1220,19 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
               <el-form-item label="脚本文件名">
                 <el-input v-model="scriptForm.filename" />
               </el-form-item>
-              <el-form-item label="脚本类型">
+              <el-form-item label="脚本用途">
                 <el-select v-model="scriptForm.kind" style="width: 100%">
-                  <el-option label="可执行脚本 (executable)" value="executable" />
-                  <el-option label="接口回归脚本 (regression_api)" value="regression_api" />
+                  <el-option label="需求执行脚本" value="executable" />
+                  <el-option label="接口回归脚本" value="regression_api" />
                 </el-select>
               </el-form-item>
-              <el-form-item label="变更原因">
+              <el-form-item label="修改原因">
                 <el-input v-model="scriptForm.change_reason" />
               </el-form-item>
             </div>
 
             <div v-if="drawerCase?.latest_script?.assertions?.length" style="margin-bottom: 10px">
-              <div class="section-label" style="margin-bottom: 6px">已提取的受保护断言（v{{ drawerCase.latest_script.version }}）</div>
+              <div class="section-label" style="margin-bottom: 6px">受保护的检查点清单（v{{ drawerCase.latest_script.version }}）</div>
               <div style="display: flex; flex-wrap: wrap; gap: 6px">
                 <el-tag
                   v-for="(a, idx) in drawerCase.latest_script.assertions"
@@ -1232,19 +1247,19 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
               </div>
             </div>
 
-            <el-form-item label="Pytest 脚本源码（保存时自动走 AST 断言防削弱守卫）">
+            <el-form-item label="自动化测试脚本代码（保存时自动核对预期检查点是否完整）">
               <el-input v-model="scriptForm.source_code" type="textarea" :rows="16" class="code-editor-textarea" />
             </el-form-item>
             <div style="display: flex; justify-content: flex-end">
               <el-button type="primary" :icon="Check" :loading="savingScript" @click="saveScript">
-                校验断言守卫并保存脚本
+                核对检查点并保存脚本
               </el-button>
             </div>
           </el-form>
         </el-tab-pane>
 
         <!-- Tab 3: 近期执行结果 -->
-        <el-tab-pane label="近期执行与诊断" name="runs" :disabled="isNewCase">
+        <el-tab-pane label="近期执行与原因分析" name="runs" :disabled="isNewCase">
           <div v-loading="loadingCaseRuns">
             <div v-for="entry in caseRunHistory" :key="entry.result.id" class="case-run-card">
               <div class="case-run-top">

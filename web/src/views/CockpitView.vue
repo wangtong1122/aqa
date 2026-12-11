@@ -265,9 +265,9 @@ async function submitRecordDecision() {
       summary: decisionSummary.value.trim(),
     })
     decisionDialog.value = false
-    ElMessage.success(`已记录发布门禁决策（${res.decision}，评分 ${res.quality_score}）`)
+    ElMessage.success(`已记录本次上线结论（评分 ${res.quality_score}）`)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '记录门禁决策失败')
+    ElMessage.error(err instanceof Error ? err.message : '记录上线结论失败')
   } finally {
     recordingDecision.value = false
   }
@@ -289,12 +289,12 @@ function handleRunRowClick(row: { id: string }) {
       <div>
         <h1 class="page-title">质量驾驶舱</h1>
         <p class="page-desc">
-          按版本实时汇聚发布门禁、五维覆盖、P0/P1 回归通过率、模块风险热点与执行批次。
+          按版本实时汇总上线质量评估、五维测试覆盖、核心回归通过率、高风险模块与近期测试记录。
         </p>
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" @click="loadCockpit">刷新数据</el-button>
-        <el-button :icon="Stamp" :disabled="!data?.version" @click="openRecordDecision">记录门禁决策</el-button>
+        <el-button :icon="Stamp" :disabled="!data?.version" @click="openRecordDecision">记录上线结论</el-button>
         <el-button type="primary" :icon="Download" :loading="exporting" :disabled="!data?.version" @click="handleExportReport">
           一键导出版本报告
         </el-button>
@@ -350,7 +350,7 @@ function handleRunRowClick(row: { id: string }) {
         </div>
 
         <div class="kpi-card">
-          <div class="kpi-label">已锁定用例</div>
+          <div class="kpi-label">已生效用例</div>
           <div class="kpi-value num">
             {{ data.stats.cases_approved }}
             <span class="kpi-denom">/ {{ data.stats.cases_total }}</span>
@@ -358,18 +358,18 @@ function handleRunRowClick(row: { id: string }) {
           <div class="kpi-sub">
             <span v-if="data.stats.cases_rule_changed > 0" class="warn-link" @click="router.push('/test-cases?status=rule_changed')">
               <el-icon><WarningFilled /></el-icon>
-              规则变更待复审 {{ data.stats.cases_rule_changed }} 条
+              规则已变需核对 {{ data.stats.cases_rule_changed }} 条
             </span>
             <span v-else>待评审 {{ data.stats.cases_in_review }} 条 · 规则一致</span>
           </div>
         </div>
 
         <div class="kpi-card">
-          <div class="kpi-label">P0/P1 回归通过率</div>
+          <div class="kpi-label">核心回归通过率</div>
           <div class="kpi-value num" :style="{ color: (data.stats.reg_pass_rate_num ?? 100) >= 95 ? 'var(--success)' : 'var(--warning)' }">
             {{ data.stats.reg_pass_rate_num !== null ? `${data.stats.reg_pass_rate_num}%` : '待执行' }}
           </div>
-          <div class="kpi-sub">回归池 {{ data.stats.regression_total }} 条 · {{ data.stats.reg_pass_rate }}</div>
+          <div class="kpi-sub">P0/P1 回归 {{ data.stats.regression_total }} 条 · {{ data.stats.reg_pass_rate }}</div>
         </div>
 
         <div class="kpi-card">
@@ -391,7 +391,7 @@ function handleRunRowClick(row: { id: string }) {
         </div>
 
         <div class="kpi-card">
-          <div class="kpi-label">项目 Token 用量</div>
+          <div class="kpi-label">项目 AI 用量（Token）</div>
           <div class="kpi-value num">{{ formatNumber(totalTokens) }}</div>
           <div class="kpi-sub num">
             请求 {{ formatNumber(data.usage?.requests) }} 次 · 入 {{ formatNumber(data.usage?.input_tokens) }} / 出
@@ -415,7 +415,7 @@ function handleRunRowClick(row: { id: string }) {
         <div class="panel">
           <div class="panel-header">
             <h2 class="panel-title">五维测试覆盖雷达图</h2>
-            <span class="panel-note">按已锁定用例最新执行通过率计算</span>
+            <span class="panel-note">按已生效用例最新执行通过率计算</span>
           </div>
           <div class="panel-body">
             <EChartBox :option="radarOption" height="300px" empty-text="本版本尚未录入多维度测试用例" />
@@ -445,15 +445,15 @@ function handleRunRowClick(row: { id: string }) {
               </el-table-column>
               <el-table-column prop="open_defects" label="未修复缺陷" width="96" align="right" />
               <el-table-column prop="failed" label="失败用例" width="86" align="right" />
-              <el-table-column prop="rule_changed" label="规则待复审" width="96" align="right" />
+              <el-table-column prop="rule_changed" label="需重新核对" width="96" align="right" />
             </el-table>
           </div>
         </div>
 
         <div class="panel">
           <div class="panel-header">
-            <h2 class="panel-title">近期测试执行批次</h2>
-            <el-button text type="primary" size="small" @click="router.push('/regression')">前往回归池</el-button>
+            <h2 class="panel-title">近期测试执行记录</h2>
+            <el-button text type="primary" size="small" @click="router.push('/regression')">前往核心回归</el-button>
           </div>
           <div class="panel-body" style="padding: 0">
             <el-table :data="data.recent_runs || []" stripe style="cursor: pointer" @row-click="handleRunRowClick">
@@ -489,7 +489,7 @@ function handleRunRowClick(row: { id: string }) {
     </template>
 
     <!-- 记录门禁决策对话框 -->
-    <el-dialog v-model="decisionDialog" title="记录版本发布门禁决策" width="520px" destroy-on-close>
+    <el-dialog v-model="decisionDialog" title="记录本版本上线结论" width="520px" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="当前评估结论">
           <span class="status-pill" :class="gateMeta.pill">{{ gateMeta.label }} · 评分 {{ data?.gate?.quality_score }}</span>

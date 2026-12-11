@@ -55,8 +55,8 @@ async function handleLogin() {
           <el-icon :size="22"><Box /></el-icon>
         </div>
         <div>
-          <h1 class="login-title">AQA 智能质量保障平台</h1>
-          <p class="login-sub">需求解析 · 规则驱动设计 · 自动化回归 · 缺陷根因闭环</p>
+          <h1 class="login-title">AQA 智测平台</h1>
+          <p class="login-sub">需求解析 · AI 生成与评审用例 · 自动化回归 · 缺陷追踪</p>
         </div>
       </div>
 

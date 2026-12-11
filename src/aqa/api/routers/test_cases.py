@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
@@ -15,6 +18,8 @@ from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.db.session import get_session
 from aqa.db.tables import (
     AgentTaskRow,
+    AppSurfaceRow,
+    BusinessRuleRow,
     RequirementRow,
     ReviewChecklistRow,
     TestCaseRow,
@@ -24,13 +29,11 @@ from aqa.db.tables import (
     VersionRow,
 )
 from aqa.guard.assertions import analyze_script
+from aqa.sandbox_driver import dispatch_task
 from aqa.workflows_db import (
     _case_to_test_point,
     _next_code,
     expectation_hash,
-    run_w1_requirement_design,
-    run_w2_script_generation,
-    run_w15_case_review,
 )
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["Test Cases & Review"])
@@ -98,6 +101,17 @@ class ChecklistIn(BaseModel):
 
 class InheritRegressionReq(BaseModel):
     from_version_id: str
+
+
+class RegressionToggleReq(BaseModel):
+    in_regression: bool
+    regression_kind: str | None = Field(default=None, pattern="^(api|ui)$")
+
+
+class SelectByDiffReq(BaseModel):
+    base_ref: str = "HEAD~1"
+    changed_files: list[str] = Field(default_factory=list)
+    include_p0: bool = True
 
 
 def _case_view(db: Session, c: TestCaseRow) -> dict[str, Any]:
@@ -247,10 +261,7 @@ def trigger_generate(
     )
     db.add(task)
     db.commit()
-    bg.add_task(
-        asyncio.run,
-        run_w1_requirement_design(task.id, project_id, version_id, body.requirement_id, body.dimensions, body.target, body.model),
-    )
+    bg.add_task(asyncio.run, dispatch_task(task.id))
     return {"task_id": task.id, "status": "running"}
 
 
@@ -269,10 +280,7 @@ def trigger_review(
     )
     db.add(task)
     db.commit()
-    bg.add_task(
-        asyncio.run,
-        run_w15_case_review(task.id, project_id, version_id, body.requirement_id, body.checklist_id, body.auto_fix, body.model),
-    )
+    bg.add_task(asyncio.run, dispatch_task(task.id))
     return {"task_id": task.id, "status": "running"}
 
 
@@ -369,6 +377,97 @@ def inherit_regression_cases(
     return {"inherited": copied, "count": len(copied)}
 
 
+@router.patch("/versions/{version_id}/test-cases/{case_id}/regression")
+def toggle_case_regression(
+    project_id: str, version_id: str, case_id: str, body: RegressionToggleReq,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    """手动移入/移出版本回归列表，或切换接口回归/页面回归方式。"""
+    assert_project_access(db, user, project_id)
+    tc = db.get(TestCaseRow, case_id)
+    if not tc or tc.project_id != project_id or tc.version_id != version_id:
+        raise HTTPException(status_code=404, detail="测试用例不存在")
+    tc.in_regression = body.in_regression
+    if body.regression_kind:
+        tc.regression_kind = body.regression_kind
+    db.commit()
+    return _case_view(db, tc)
+
+
+@router.post("/versions/{version_id}/regression/select-by-diff")
+def select_regression_by_diff(
+    project_id: str, version_id: str, body: SelectByDiffReq,
+    user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """根据关联代码仓库的近期改动文件（或手动粘贴的改动文件清单）智能圈选受影响的回归用例 + P0 核心必跑用例。"""
+    assert_project_access(db, user, project_id)
+    surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
+    changed_files: list[str] = [f.strip() for f in body.changed_files if f.strip()]
+    changed_surfaces: set[str] = set()
+    repo_notes: list[str] = []
+
+    if not changed_files:
+        for s in surfaces:
+            if not s.repo_path:
+                continue
+            rp = Path(s.repo_path)
+            if not (rp / ".git").exists():
+                repo_notes.append(f"{s.name}：路径未初始化 Git 仓库（{s.repo_path}）")
+                continue
+            r = subprocess.run(["git", "-C", str(rp), "diff", "--name-only", body.base_ref], capture_output=True, text=True, timeout=10, check=False)
+            files = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()] if r.returncode == 0 else []
+            if not files:
+                r2 = subprocess.run(["git", "-C", str(rp), "status", "--porcelain"], capture_output=True, text=True, timeout=10, check=False)
+                files = [ln[3:].strip() for ln in r2.stdout.splitlines() if len(ln) > 3]
+            if files:
+                changed_surfaces.add(s.code)
+                changed_files.extend(f"{s.code}:{f}" for f in files)
+                repo_notes.append(f"{s.name}：检测到 {len(files)} 个改动文件")
+            else:
+                repo_notes.append(f"{s.name}：未检测到相对 {body.base_ref} 的代码改动")
+
+    reg_cases = db.scalars(
+        select(TestCaseRow).where(
+            TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id, TestCaseRow.in_regression.is_(True)
+        ).order_by(TestCaseRow.priority, TestCaseRow.code)
+    ).all()
+    rules = {r.id: r for r in db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id)).all()}
+
+    stop_words = {"src", "app", "api", "web", "views", "pages", "index", "main", "test", "tests", "com", "java", "py", "ts", "tsx", "vue", "js", "json", "md", "yaml", "yml"}
+    tokens = {
+        seg.lower()
+        for f in changed_files
+        for seg in re.split(r"[:/\\._-]+", f)
+        if len(seg) >= 2 and seg.lower() not in stop_words
+    }
+
+    items: list[dict[str, Any]] = []
+    matched_ids: list[str] = []
+    for tc in reg_cases:
+        reasons: list[str] = []
+        if body.include_p0 and tc.priority == "P0":
+            reasons.append("P0 核心必跑")
+        hit_surfaces = [sc for sc in (tc.surfaces or []) if sc in changed_surfaces]
+        if hit_surfaces:
+            reasons.append(f"涉及改动端：{', '.join(hit_surfaces)}")
+        rule_text = " ".join(f"{rules[rid].title} {rules[rid].module} {rules[rid].content}" for rid in (tc.rule_ids or []) if rid in rules)
+        haystack = f"{tc.module} {tc.title} {tc.rationale} {' '.join(tc.steps or [])} {rule_text}".lower()
+        hit_tokens = sorted({t for t in tokens if t in haystack})
+        if hit_tokens:
+            reasons.append(f"命中改动关键词：{', '.join(hit_tokens[:4])}")
+        if reasons:
+            matched_ids.append(tc.id)
+            items.append({"case_id": tc.id, "code": tc.code, "title": tc.title, "priority": tc.priority, "reasons": reasons})
+
+    return {
+        "changed_files": changed_files,
+        "matched_case_ids": matched_ids,
+        "items": items,
+        "total_regression": len(reg_cases),
+        "repo_notes": repo_notes,
+    }
+
+
 # ---- W2 脚本生成与手动编辑（均走断言守卫）
 @router.post("/versions/{version_id}/scripts/generate")
 def trigger_script_gen(
@@ -382,7 +481,7 @@ def trigger_script_gen(
     )
     db.add(task)
     db.commit()
-    bg.add_task(asyncio.run, run_w2_script_generation(task.id, project_id, body.case_ids, body.kind, body.model))
+    bg.add_task(asyncio.run, dispatch_task(task.id))
     return {"task_id": task.id, "status": "running"}
 
 

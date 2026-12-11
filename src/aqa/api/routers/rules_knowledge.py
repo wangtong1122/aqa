@@ -16,7 +16,7 @@ from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import AgentTaskRow, BusinessRuleRow, KnowledgeDocRow, TestCaseRow, UserRow
 from aqa.ingest.parser import parse_file
-from aqa.workflows_db import run_w0_cold_start
+from aqa.sandbox_driver import dispatch_task
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["Rules & Knowledge"])
 
@@ -207,5 +207,5 @@ def trigger_cold_start(
     )
     db.add(task)
     db.commit()
-    bg.add_task(asyncio.run, run_w0_cold_start(task.id, project_id, body.knowledge_doc_ids, body.scan_repos, body.model))
+    bg.add_task(asyncio.run, dispatch_task(task.id))
     return {"task_id": task.id, "status": "running"}

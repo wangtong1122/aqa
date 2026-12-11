@@ -7,6 +7,7 @@ import {
   Download,
   Edit,
   Plus,
+  Printer,
   Refresh,
 } from '@element-plus/icons-vue'
 import { reportsApi } from '@/api'
@@ -88,7 +89,7 @@ async function handleGenerateReport() {
   }
 }
 
-async function handleExport(format: 'html' | 'md') {
+async function handleExport(format: 'html' | 'md' | 'docx') {
   if (!activeReport.value || !store.activeProjectId || !store.activeVersionId) return
   exporting.value = true
   try {
@@ -100,11 +101,35 @@ async function handleExport(format: 'html' | 'md') {
       format,
       `${safeTitle}.${format}`
     )
-    ElMessage.success(`已导出 ${format.toUpperCase()} 格式报告`)
+    const fmtName = format === 'docx' ? 'Word (.docx)' : format === 'html' ? '网页 (HTML)' : 'Markdown'
+    ElMessage.success(`已导出 ${fmtName} 格式报告`)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '导出报告失败')
   } finally {
     exporting.value = false
+  }
+}
+
+async function handlePrintPdf() {
+  if (!activeReport.value || !store.activeProjectId || !store.activeVersionId) return
+  try {
+    const token = localStorage.getItem('aqa_access_token') || ''
+    const url = `/api/v1/projects/${store.activeProjectId}/versions/${store.activeVersionId}/reports/${activeReport.value.id}/export?format=html`
+    const resp = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+    if (!resp.ok) throw new Error('获取报告内容失败')
+    const html = await resp.text()
+    const win = window.open('', '_blank')
+    if (!win) {
+      ElMessage.warning('浏览器拦截了弹出窗口，请允许弹窗后再点击“打印 / 存 PDF”')
+      return
+    }
+    win.document.open()
+    win.document.write(html)
+    win.document.close()
+    win.focus()
+    window.setTimeout(() => win.print(), 350)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '打开打印预览失败')
   }
 }
 
@@ -148,7 +173,7 @@ function startNewTemplate() {
 
 async function saveTemplate() {
   if (!store.activeProjectId || !tplForm.name.trim() || tplForm.template_md.trim().length < 10) {
-    ElMessage.warning('请填写模板名称与至少 10 个字符的 Jinja2 Markdown 模板内容')
+    ElMessage.warning('请填写模板名称与至少 10 个字符的模板正文')
     return
   }
   savingTpl.value = true
@@ -178,9 +203,9 @@ async function saveTemplate() {
   <div v-loading="loading" class="page-wrap">
     <div class="page-head">
       <div>
-        <h1 class="page-title">版本测试报告与模板</h1>
+        <h1 class="page-title">版本测试报告</h1>
         <p class="page-desc">
-          按版本一键汇总发布门禁、需求覆盖、P0/P1 回归通过率及缺陷分布，支持自定义报告模板与 HTML / Markdown 导出。
+          按版本一键汇总上线质量评估、需求覆盖、核心回归通过率与缺陷明细，支持自定义模板并导出 Word、网页、PDF 或 Markdown。
         </p>
       </div>
       <div class="page-actions">
@@ -230,7 +255,7 @@ async function saveTemplate() {
                 class="status-pill"
                 :class="GATE_DECISION_MAP[rep.stats.gate.decision]?.pill || 'pill-muted'"
               >
-                {{ rep.stats.gate.decision }} · {{ rep.stats.gate.quality_score }}
+                {{ GATE_DECISION_MAP[rep.stats.gate.decision]?.label || rep.stats.gate.decision }} · {{ rep.stats.gate.quality_score }}
               </span>
               <span class="num">{{ formatTime(rep.created_at) }}</span>
             </div>
@@ -253,8 +278,14 @@ async function saveTemplate() {
               <el-button size="small" :icon="Download" :loading="exporting" @click="handleExport('md')">
                 导出 Markdown
               </el-button>
-              <el-button size="small" type="primary" :icon="Download" :loading="exporting" @click="handleExport('html')">
-                导出独立 HTML
+              <el-button size="small" :icon="Download" :loading="exporting" @click="handleExport('html')">
+                导出网页 (HTML)
+              </el-button>
+              <el-button size="small" :icon="Printer" @click="handlePrintPdf">
+                打印 / 存 PDF
+              </el-button>
+              <el-button size="small" type="primary" :icon="Download" :loading="exporting" @click="handleExport('docx')">
+                导出 Word
               </el-button>
             </div>
           </div>
@@ -262,16 +293,16 @@ async function saveTemplate() {
           <!-- 关键指标摘要条 -->
           <div v-if="activeReport.stats?.stats" class="report-kpi-strip">
             <div class="r-kpi">
-              <span class="r-kpi-label">门禁结论</span>
+              <span class="r-kpi-label">上线评估</span>
               <span
                 class="status-pill"
                 :class="GATE_DECISION_MAP[activeReport.stats.gate?.decision || 'ALLOW']?.pill || 'pill-primary'"
               >
-                {{ activeReport.stats.gate?.decision || '-' }}（{{ activeReport.stats.gate?.quality_score ?? '-' }} 分）
+                {{ GATE_DECISION_MAP[activeReport.stats.gate?.decision || 'ALLOW']?.label || '-' }}（{{ activeReport.stats.gate?.quality_score ?? '-' }} 分）
               </span>
             </div>
             <div class="r-kpi">
-              <span class="r-kpi-label">锁定用例</span>
+              <span class="r-kpi-label">已生效用例</span>
               <strong class="num">{{ activeReport.stats.stats.cases_approved }} / {{ activeReport.stats.stats.cases_total }}</strong>
             </div>
             <div class="r-kpi">
@@ -295,7 +326,7 @@ async function saveTemplate() {
     </div>
 
     <!-- 报告模板编辑抽屉 -->
-    <el-drawer v-model="tplDrawerOpen" title="测试报告模板管理（Jinja2 + Markdown）" size="780px" destroy-on-close>
+    <el-drawer v-model="tplDrawerOpen" title="测试报告模板管理" size="780px" destroy-on-close>
       <div class="tpl-drawer-body">
         <div class="tpl-head">
           <div class="filter-group">

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 from datetime import UTC, datetime
 from typing import Any
 
+import docx
 import markdown as md_lib
 from jinja2 import Template
 from sqlalchemy import select
@@ -23,13 +25,13 @@ from aqa.db.tables import (
 
 DEFAULT_REPORT_TEMPLATE = """# {{ project.name }} · {{ version.name }} 版本测试报告
 
-> 生成时间：{{ generated_at }} | 发布门禁结论：**{{ gate.decision }}**（质量评分 {{ gate.quality_score }} / 100）
+> 生成时间：{{ generated_at }} | 上线质量评估：**{{ gate.decision_cn }}**（质量评分 {{ gate.quality_score }} / 100）
 
-## 1. 版本测试结论与发布建议
+## 1. 版本测试结论与上线建议
 
 {{ gate.summary }}
 
-### 门禁检查清单
+### 上线前检查清单
 | 检查项 | 结果 | 说明 |
 | :--- | :---: | :--- |
 {% for item in gate.checklist -%}
@@ -41,8 +43,8 @@ DEFAULT_REPORT_TEMPLATE = """# {{ project.name }} · {{ version.name }} 版本�
 | 指标 | 数值 |
 | :--- | :---: |
 | 纳入版本需求数 | {{ stats.requirements }} |
-| 业务规则启用数 | {{ stats.active_rules }} |
-| 测试用例总数（已评审锁定 / 待审） | {{ stats.cases_total }}（{{ stats.cases_approved }} / {{ stats.cases_in_review }}） |
+| 生效业务规则数 | {{ stats.active_rules }} |
+| 测试用例总数（已通过生效 / 待评审） | {{ stats.cases_total }}（{{ stats.cases_approved }} / {{ stats.cases_in_review }}） |
 | 回归用例数（P0 / P1 接口自动化） | {{ stats.regression_total }} |
 | 最新可执行用例通过率 | {{ stats.exec_pass_rate }} |
 | 最新回归用例通过率 | {{ stats.reg_pass_rate }} |
@@ -51,7 +53,7 @@ DEFAULT_REPORT_TEMPLATE = """# {{ project.name }} · {{ version.name }} 版本�
 
 ## 3. 需求测试覆盖明细
 
-| 需求名称 | 用例总数 | 已锁定 | 回归 P0/P1 | 关联未修复缺陷 |
+| 需求名称 | 用例总数 | 已生效 | 回归 P0/P1 | 关联未修复缺陷 |
 | :--- | :---: | :---: | :---: | :---: |
 {% for r in requirements -%}
 | {{ r.title }} | {{ r.total_cases }} | {{ r.approved_cases }} | {{ r.regression_cases }} | {{ r.open_defects }} |
@@ -70,7 +72,7 @@ DEFAULT_REPORT_TEMPLATE = """# {{ project.name }} · {{ version.name }} 版本�
 ## 5. 缺陷明细
 
 {% if defects %}
-| 编号 | 级别 | 类型 | 状态 | 标题 | 绑定用例 | 根因分析 |
+| 编号 | 级别 | 类型 | 状态 | 标题 | 关联用例 | 原因分析 |
 | :--- | :---: | :---: | :---: | :--- | :---: | :--- |
 {% for d in defects -%}
 | {{ d.code }} | {{ d.severity_cn }} | {{ d.defect_type }} | {{ d.status_cn }} | {{ d.title }} | {{ d.test_case_code or "-" }} | {{ (d.root_cause or "-") | replace("\n", " ") }} |
@@ -81,7 +83,8 @@ DEFAULT_REPORT_TEMPLATE = """# {{ project.name }} · {{ version.name }} 版本�
 """
 
 SEVERITY_CN = {"critical": "致命", "major": "严重", "minor": "一般", "trivial": "提示"}
-STATUS_CN = {"pending_confirm": "待确认", "open": "未修复", "closed": "关闭", "rejected_fp": "误报驳回"}
+STATUS_CN = {"pending_confirm": "待确认", "open": "未修复", "closed": "已关闭", "rejected_fp": "误报驳回"}
+DECISION_CN = {"ALLOW": "建议放行", "WARN": "有风险需确认", "BLOCK": "暂不建议上线"}
 
 
 def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict[str, Any]:
@@ -231,6 +234,7 @@ def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict
         },
         "gate": {
             "decision": decision,
+            "decision_cn": DECISION_CN.get(decision, decision),
             "quality_score": quality_score,
             "checklist": checklist,
             "blocking_defect_ids": blocking_ids,
@@ -282,3 +286,62 @@ def render_version_report(
 <body><main>{body_html}</main></body>
 </html>"""
     return content_md, content_html, {"stats": ctx["stats"], "gate": ctx["gate"]}
+
+
+def render_report_docx(content_md: str, title: str = "版本测试报告") -> bytes:
+    """将 Markdown 格式的版本测试报告转为可编辑的 Word (.docx) 文档字节流。"""
+    doc = docx.Document()
+    doc.core_properties.title = title
+
+    lines = content_md.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i].rstrip()
+        stripped = raw.strip()
+        if not stripped:
+            i += 1
+            continue
+
+        # Markdown 表格块
+        if stripped.startswith("|") and i + 1 < len(lines) and "---" in lines[i + 1]:
+            table_lines: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                table_lines.append(lines[i].strip())
+                i += 1
+            rows: list[list[str]] = []
+            for idx, tl in enumerate(table_lines):
+                if idx == 1 and set(tl.replace("|", "").replace(":", "").replace("-", "").strip()) == set():
+                    continue
+                cells = [c.strip().replace("**", "") for c in tl.strip("|").split("|")]
+                rows.append(cells)
+            if rows:
+                col_count = max(len(r) for r in rows)
+                tbl = doc.add_table(rows=len(rows), cols=col_count)
+                tbl.style = "Table Grid"
+                for r_idx, row_vals in enumerate(rows):
+                    for c_idx in range(col_count):
+                        val = row_vals[c_idx] if c_idx < len(row_vals) else ""
+                        cell = tbl.cell(r_idx, c_idx)
+                        cell.text = val
+                        if r_idx == 0 and cell.paragraphs and cell.paragraphs[0].runs:
+                            cell.paragraphs[0].runs[0].bold = True
+            continue
+
+        if stripped.startswith("### "):
+            doc.add_heading(stripped[4:].strip(), level=3)
+        elif stripped.startswith("## "):
+            doc.add_heading(stripped[3:].strip(), level=2)
+        elif stripped.startswith("# "):
+            doc.add_heading(stripped[2:].strip(), level=1)
+        elif stripped.startswith("> "):
+            p = doc.add_paragraph(stripped[2:].replace("**", "").strip())
+            p.paragraph_format.left_indent = docx.shared.Inches(0.25)
+        elif stripped.startswith(("- ", "* ")):
+            doc.add_paragraph(stripped[2:].replace("**", "").strip(), style="List Bullet")
+        else:
+            doc.add_paragraph(stripped.replace("**", ""))
+        i += 1
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()

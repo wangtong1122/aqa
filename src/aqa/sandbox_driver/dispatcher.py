@@ -1,0 +1,213 @@
+"""统一任务派发器（local | docker | kubernetes）与沙箱内 worker 执行入口。
+
+控制面所有 6 条工作流（W0 / W1 / W1.5 / W2 / W3 / W4）统一调用 `dispatch_task(task_id)`：
+- `local`：在当前控制面直接执行 `execute_task_in_process(task_id)`；
+- `docker` / `kubernetes`：通过对应 `SandboxDriver` 为该任务拉起一个**独立一次性容器 / Job Pod**，
+  容器内执行 `aqa worker-exec --task-id <task_id>`，跑完自动销毁。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import select
+
+from aqa.config import RuntimeSettings
+from aqa.db.session import session_scope
+from aqa.db.tables import AgentTaskRow, AppSurfaceRow, ProjectDatabaseRow, ProjectRow
+from aqa.sandbox_driver.base import SandboxConfig, SandboxDriver, TaskLaunchSpec
+from aqa.sandbox_driver.docker_driver import DockerSandboxDriver
+from aqa.sandbox_driver.k8s_driver import KubernetesSandboxDriver
+from aqa.secrets import decrypt_value
+
+
+class LocalSandboxDriver(SandboxDriver):
+    mode = "local"
+
+    def __init__(self, cfg: SandboxConfig) -> None:
+        self.cfg = cfg
+        self._tasks: dict[str, asyncio.Task[Any]] = {}
+
+    async def run_task(self, spec: TaskLaunchSpec) -> str:
+        t = asyncio.current_task()
+        if t:
+            self._tasks[spec.task_id] = t
+        try:
+            await execute_task_in_process(spec.task_id)
+        finally:
+            self._tasks.pop(spec.task_id, None)
+        return f"local-pid-{os.getpid()}"
+
+    async def cancel_task(self, task_id: str, container_ref: str) -> bool:
+        t = self._tasks.pop(task_id, None)
+        if t and not t.done():
+            t.cancel()
+            return True
+        return False
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "mode": "local", "healthy": True, "image": self.cfg.image,
+            "active_tasks": len(self._tasks), "memory_limit": self.cfg.memory_limit,
+            "cpu_limit": self.cfg.cpu_limit, "timeout_s": self.cfg.timeout_s,
+            "note": "当前为本机进程隔离模式；设置 AQA_EXECUTION_MODE=docker 或 kubernetes 即可启用每任务独立一次性容器",
+        }
+
+
+_driver_singleton: tuple[str, SandboxDriver] | None = None
+
+
+def get_sandbox_driver(cfg: SandboxConfig | None = None) -> SandboxDriver:
+    global _driver_singleton
+    c = cfg or SandboxConfig()
+    if _driver_singleton is None or _driver_singleton[0] != c.mode:
+        if c.mode == "docker":
+            drv: SandboxDriver = DockerSandboxDriver(c)
+        elif c.mode == "kubernetes":
+            drv = KubernetesSandboxDriver(c)
+        else:
+            drv = LocalSandboxDriver(c)
+        _driver_singleton = (c.mode, drv)
+    return _driver_singleton[1]
+
+
+def reset_sandbox_driver() -> None:
+    global _driver_singleton
+    _driver_singleton = None
+
+
+def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
+    settings = RuntimeSettings()
+    with session_scope() as db:
+        row = db.get(AgentTaskRow, task_id)
+        if not row:
+            raise KeyError(f"任务不存在: {task_id}")
+        proj = db.get(ProjectRow, row.project_id)
+        surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == row.project_id)).all()
+        dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == row.project_id)).all()
+
+        repo_paths = [Path(s.repo_path) for s in surfaces if s.repo_path]
+        secret_env: dict[str, str] = {}
+        for k in ("AQA_TASK_TOKEN_SECRET", "AQA_SECRET_KEY"):
+            if os.environ.get(k):
+                secret_env[k] = os.environ[k]
+        # 项目只读库 DSN 与自定义鉴权插件引用的 *_env 环境变量
+        for d in dbs:
+            if d.dsn_env and os.environ.get(d.dsn_env):
+                secret_env[d.dsn_env] = os.environ[d.dsn_env]
+            elif d.dsn_encrypted and d.dsn_env:
+                secret_env[d.dsn_env] = decrypt_value(d.dsn_encrypted)
+        if proj and isinstance(proj.default_auth, dict):
+            for k, v in (proj.default_auth.get("options") or {}).items():
+                if k.endswith("_env") and isinstance(v, str) and os.environ.get(v):
+                    secret_env[v] = os.environ[v]
+
+        return TaskLaunchSpec(
+            task_id=task_id, project_id=row.project_id, workflow=row.workflow,
+            repo_paths=repo_paths, secret_env=secret_env, proxy_url=settings.proxy_url,
+        )
+
+
+async def dispatch_task(task_id: str) -> None:
+    """控制面统一调度入口：按 AQA_EXECUTION_MODE 派发到 local / docker / kubernetes。"""
+    from aqa.workflows_db import _finish_task
+
+    drv = get_sandbox_driver()
+    spec = _build_launch_spec(task_id)
+    with session_scope() as db:
+        row = db.get(AgentTaskRow, task_id)
+        if row:
+            row.execution_mode = drv.mode
+            if drv.mode == "local":
+                row.container_ref = f"local-pid-{os.getpid()}"
+            elif drv.mode == "docker":
+                from aqa.sandbox_driver.docker_driver import _container_name
+
+                row.container_ref = _container_name(task_id)
+            elif drv.mode == "kubernetes":
+                from aqa.sandbox_driver.k8s_driver import _job_name
+
+                row.container_ref = f"{SandboxConfig().k8s_namespace}/{_job_name(task_id)}"
+
+    try:
+        ref = await drv.run_task(spec)
+        with session_scope() as db:
+            row = db.get(AgentTaskRow, task_id)
+            if row and not row.container_ref:
+                row.container_ref = ref
+    except asyncio.CancelledError:
+        _finish_task(task_id, "cancelled", {}, error="任务已手动取消")
+    except Exception as exc:  # noqa: BLE001
+        with session_scope() as db:
+            row = db.get(AgentTaskRow, task_id)
+            if row and row.status == "running":
+                row.status = "failed"
+                row.error = f"{type(exc).__name__}: {exc}"
+                row.finished_at = datetime.now(UTC)
+
+
+async def cancel_dispatched_task(task_id: str) -> bool:
+    """取消运行中的任务并销毁其一次性容器/Job。"""
+    from aqa.workflows_db import _finish_task
+
+    with session_scope() as db:
+        row = db.get(AgentTaskRow, task_id)
+        if not row:
+            return False
+        mode = row.execution_mode or SandboxConfig().mode
+        ref = row.container_ref or ""
+
+    drv = get_sandbox_driver(SandboxConfig(mode=mode))
+    stopped = await drv.cancel_task(task_id, ref)
+    _finish_task(task_id, "cancelled", {"container_ref": ref, "stopped": stopped}, error="任务已被用户手动终止并清理容器")
+    return True
+
+
+async def execute_task_in_process(task_id: str) -> None:
+    """沙箱容器内（或 local 模式下）根据数据库中的 AgentTaskRow 执行具体工作流。"""
+    from aqa.workflows_db import (
+        run_w0_cold_start,
+        run_w1_requirement_design,
+        run_w2_script_generation,
+        run_w3_execute_run,
+        run_w4_exploration,
+        run_w15_case_review,
+    )
+
+    with session_scope() as db:
+        row = db.get(AgentTaskRow, task_id)
+        if not row:
+            raise KeyError(f"任务不存在: {task_id}")
+        wf = row.workflow
+        pid = row.project_id
+        vid = row.version_id or ""
+        model = row.model or None
+        p = dict(row.payload or {})
+
+    if wf == "w0_import":
+        await run_w0_cold_start(task_id, pid, p.get("knowledge_doc_ids") or [], bool(p.get("scan_repos", True)), model)
+    elif wf == "w1_design":
+        await run_w1_requirement_design(
+            task_id, pid, vid, p["requirement_id"],
+            p.get("dimensions") or ["functional", "ux", "unit", "security", "integration"],
+            int(p.get("target") or 15), model,
+        )
+    elif wf == "w15_review":
+        await run_w15_case_review(
+            task_id, pid, vid, p["requirement_id"], p.get("checklist_id"), bool(p.get("auto_fix", False)), model
+        )
+    elif wf == "w2_script":
+        await run_w2_script_generation(task_id, pid, p.get("case_ids") or [], p.get("kind", "executable"), model)
+    elif wf == "w3_run":
+        await run_w3_execute_run(
+            task_id, pid, vid, p["run_id"], p.get("case_ids") or [], p.get("kind", "requirement"),
+            bool(p.get("auto_diagnose", True)), model,
+        )
+    elif wf == "w4_exploration":
+        await run_w4_exploration(task_id, p["session_id"], model)
+    else:
+        raise ValueError(f"未知工作流类型: {wf}")

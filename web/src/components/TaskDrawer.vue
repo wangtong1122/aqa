@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { Check, Close, Loading, Refresh, Warning } from '@element-plus/icons-vue'
+import { computed, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Box, Check, CircleClose, Close, Loading, Refresh, Warning } from '@element-plus/icons-vue'
 import { useAppStore } from '@/stores/app'
 import { WORKFLOW_LABELS, formatTime } from '@/utils/labels'
 
 const store = useAppStore()
+const cancelling = ref(false)
 
 const activeWorkflowLabel = computed(() => {
   const wf = store.activeTask?.workflow || ''
@@ -14,27 +16,74 @@ const activeWorkflowLabel = computed(() => {
 function statusPillClass(status: string): string {
   if (status === 'completed') return 'pill-success'
   if (status === 'failed') return 'pill-danger'
+  if (status === 'cancelled') return 'pill-warning'
   return 'pill-primary'
+}
+
+function statusDotClass(status: string): string {
+  if (status === 'completed') return 'dot-ok'
+  if (status === 'failed') return 'dot-err'
+  if (status === 'cancelled') return 'dot-warn'
+  return 'dot-run'
 }
 
 function statusLabel(status: string): string {
   if (status === 'completed') return '已完成'
   if (status === 'failed') return '执行失败'
+  if (status === 'cancelled') return '已终止'
   return '运行中'
+}
+
+function modeLabel(mode?: string): string {
+  if (mode === 'docker') return '独立 Docker 容器'
+  if (mode === 'kubernetes') return '集群独立容器'
+  return '本机运行'
+}
+
+function modePillClass(mode?: string): string {
+  if (mode === 'docker' || mode === 'kubernetes') return 'pill-success'
+  return 'pill-muted'
 }
 
 function eventBadgeClass(type: string): string {
   if (type === 'error' || type === 'failed') return 'pill-danger'
-  if (type === 'done' || type === 'completed') return 'pill-success'
-  if (type === 'warning') return 'pill-warning'
+  if (type === 'done' || type === 'completed' || type === 'sandbox_started') return 'pill-success'
+  if (type === 'warning' || type === 'cancelled') return 'pill-warning'
   return 'pill-primary'
+}
+
+async function handleCancelTask() {
+  const task = store.activeTask
+  if (!task || task.status !== 'running') return
+  const modeHint =
+    task.execution_mode === 'docker' || task.execution_mode === 'kubernetes'
+      ? `将立即销毁对应的独立沙箱容器（${task.container_ref || '运行中'}）及临时凭据。`
+      : '将立即中断当前正在运行的后台任务。'
+  try {
+    await ElMessageBox.confirm(modeHint, '强制终止任务', {
+      type: 'warning',
+      confirmButtonText: '确认终止',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  cancelling.value = true
+  try {
+    await store.cancelTask(task.id)
+    ElMessage.success('已终止任务并清理执行环境')
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '终止任务失败')
+  } finally {
+    cancelling.value = false
+  }
 }
 </script>
 
 <template>
   <el-drawer
     :model-value="store.taskDrawerOpen"
-    title="AI 任务实时执行流"
+    title="AI 后台任务进度"
     size="640px"
     destroy-on-close
     @update:model-value="(val: boolean) => !val && store.closeTaskDrawer()"
@@ -42,7 +91,7 @@ function eventBadgeClass(type: string): string {
     <div class="task-drawer-body">
       <!-- 顶部控制栏 -->
       <div class="drawer-toolbar">
-        <div class="drawer-sub">订阅任务 SSE 实时日志，完成后自动刷新当前页面数据</div>
+        <div class="drawer-sub">实时查看 AI 执行步骤，任务完成后自动刷新当前页面</div>
         <el-button size="small" :icon="Refresh" @click="store.refreshTasks()">刷新列表</el-button>
       </div>
 
@@ -56,7 +105,7 @@ function eventBadgeClass(type: string): string {
           :class="{ active: item.id === store.activeTaskId }"
           @click="store.openTaskStream(item.id)"
         >
-          <span class="status-dot" :class="item.status === 'completed' ? 'dot-ok' : item.status === 'failed' ? 'dot-err' : 'dot-run'" />
+          <span class="status-dot" :class="statusDotClass(item.status)" />
           <span class="task-chip-name">{{ WORKFLOW_LABELS[item.workflow] || item.workflow }}</span>
           <span class="task-chip-time num">{{ formatTime(item.started_at).slice(5) }}</span>
         </button>
@@ -73,13 +122,36 @@ function eventBadgeClass(type: string): string {
                 任务 ID: {{ store.activeTask.id.slice(0, 12) }} · 触发人: {{ store.activeTask.created_by }}
                 <template v-if="store.activeTask.model"> · 模型: {{ store.activeTask.model }}</template>
               </div>
+              <div class="sandbox-meta-row">
+                <span class="status-pill" :class="modePillClass(store.activeTask.execution_mode)">
+                  <el-icon><Box /></el-icon>
+                  {{ modeLabel(store.activeTask.execution_mode) }}
+                </span>
+                <span v-if="store.activeTask.container_ref" class="container-ref-tag mono">
+                  {{ store.activeTask.container_ref }}
+                </span>
+              </div>
             </div>
-            <span class="status-pill" :class="statusPillClass(store.activeTask.status)">
-              <el-icon v-if="store.activeTask.status === 'running'" class="is-loading"><Loading /></el-icon>
-              <el-icon v-else-if="store.activeTask.status === 'completed'"><Check /></el-icon>
-              <el-icon v-else><Close /></el-icon>
-              {{ statusLabel(store.activeTask.status) }}
-            </span>
+            <div class="active-head-actions">
+              <span class="status-pill" :class="statusPillClass(store.activeTask.status)">
+                <el-icon v-if="store.activeTask.status === 'running'" class="is-loading"><Loading /></el-icon>
+                <el-icon v-else-if="store.activeTask.status === 'completed'"><Check /></el-icon>
+                <el-icon v-else-if="store.activeTask.status === 'cancelled'"><Warning /></el-icon>
+                <el-icon v-else><Close /></el-icon>
+                {{ statusLabel(store.activeTask.status) }}
+              </span>
+              <el-button
+                v-if="store.activeTask.status === 'running'"
+                type="danger"
+                plain
+                size="small"
+                :icon="CircleClose"
+                :loading="cancelling"
+                @click="handleCancelTask"
+              >
+                强制终止
+              </el-button>
+            </div>
           </div>
 
           <div v-if="store.activeTask.error" class="callout-box callout-danger" style="margin-top: 10px">
@@ -98,9 +170,9 @@ function eventBadgeClass(type: string): string {
 
         <div class="timeline-card">
           <div class="timeline-head">
-            <span class="section-caption">实时事件流（{{ store.taskEvents.length }} 条）</span>
+            <span class="section-caption">实时执行日志（{{ store.taskEvents.length }} 条）</span>
             <span v-if="store.taskStreaming" class="stream-badge">
-              <span class="pulse-dot" /> 正在接收实时流
+              <span class="pulse-dot" /> 正在实时更新
             </span>
           </div>
 
@@ -184,8 +256,36 @@ function eventBadgeClass(type: string): string {
 .dot-err {
   background: var(--danger);
 }
+.dot-warn {
+  background: var(--warning);
+}
 .dot-run {
   background: var(--primary);
+}
+
+.sandbox-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.container-ref-tag {
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-strong);
+  font-size: 12px;
+}
+
+.active-head-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .active-card,

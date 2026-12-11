@@ -122,6 +122,14 @@ spec:
           env:
             - name: AQA_PROXY_URL
               value: http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790
+            - name: AQA_EXECUTION_MODE
+              value: kubernetes
+            - name: AQA_SANDBOX_IMAGE
+              value: aqa-v2-sandbox:latest
+            - name: AQA_K8S_SANDBOX_NAMESPACE
+              value: aqa-sandbox
+            - name: AQA_K8S_DATA_PVC
+              value: aqa-data-pvc
             - name: AQA_SEED_DEMO
               value: "0"
           envFrom:

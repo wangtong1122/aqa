@@ -81,8 +81,8 @@ function setPlugin(value: string): void {
 
 <template>
   <div class="auth-strategy-box" :class="{ 'is-compact': compact }">
-    <el-form-item label="认证策略">
-      <el-select v-model="strategy" style="width: 100%" placeholder="请选择认证策略">
+    <el-form-item label="登录方式">
+      <el-select v-model="strategy" style="width: 100%" placeholder="请选择登录方式">
         <el-option v-for="item in AUTH_STRATEGY_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
       </el-select>
       <div v-if="currentDesc" class="strategy-hint">{{ currentDesc }}</div>
@@ -126,10 +126,10 @@ function setPlugin(value: string): void {
             @update:model-value="setOpt('mode_value', $event)"
           />
         </el-form-item>
-        <el-form-item label="Token JSONPath">
+        <el-form-item label="返回 Token 取值路径">
           <el-input
             :model-value="optStr('token_jsonpath')"
-            placeholder="$.data.token"
+            placeholder="例如 $.data.token"
             @update:model-value="setOpt('token_jsonpath', $event)"
           />
         </el-form-item>
@@ -159,21 +159,21 @@ function setPlugin(value: string): void {
             style="width: 100%"
             @update:model-value="setOpt('encrypt_mode', $event)"
           >
-            <el-option label="明文传输 (none)" value="none" />
-            <el-option label="AES-ECB Base64 (aes_ecb)" value="aes_ecb" />
+            <el-option label="明文传输" value="none" />
+            <el-option label="AES-ECB 加密传输" value="aes_ecb" />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="optStr('encrypt_mode') === 'aes_ecb'" label="AES 密钥环境变量">
+        <el-form-item v-if="optStr('encrypt_mode') === 'aes_ecb'" label="加密密钥变量名">
           <el-input
             :model-value="optStr('aes_key_env')"
             placeholder="例如 FINOPS_AES_KEY"
             @update:model-value="setOpt('aes_key_env', $event)"
           />
         </el-form-item>
-        <el-form-item label="Token JSONPath">
+        <el-form-item label="返回 Token 取值路径">
           <el-input
             :model-value="optStr('token_jsonpath', '$.data.token')"
-            placeholder="$.data.token"
+            placeholder="例如 $.data.token"
             @update:model-value="setOpt('token_jsonpath', $event)"
           />
         </el-form-item>
@@ -204,26 +204,26 @@ function setPlugin(value: string): void {
             @update:model-value="setOpt('header_name', $event)"
           />
         </el-form-item>
-        <el-form-item label="凭证前缀 (Scheme)">
+        <el-form-item label="令牌前缀（如 Bearer ）">
           <el-input
             :model-value="optStr('scheme', 'Bearer ')"
             placeholder="Bearer "
             @update:model-value="setOpt('scheme', $event)"
           />
         </el-form-item>
-        <el-form-item label="页面 LocalStorage 键名">
+        <el-form-item label="浏览器缓存键名（可选）">
           <el-input
             :model-value="optStr('local_storage_key')"
-            placeholder="可选，如 access_token（用于页面注入）"
+            placeholder="如 access_token，用于自动登录页面"
             @update:model-value="setOpt('local_storage_key', $event)"
           />
         </el-form-item>
       </div>
     </template>
 
-    <!-- 策略 4：自定义 Python 鉴权插件 -->
+    <!-- 策略 4：自定义登录脚本 -->
     <template v-else-if="strategy === 'custom_plugin'">
-      <el-form-item label="插件文件路径">
+      <el-form-item label="自定义登录脚本路径">
         <el-input
           :model-value="modelValue.plugin || ''"
           placeholder="例如 config/projects/finops/auth.py"
@@ -231,21 +231,21 @@ function setPlugin(value: string): void {
         />
       </el-form-item>
       <div class="field-grid">
-        <el-form-item label="登录接口路径 (login_path)">
+        <el-form-item label="登录接口路径">
           <el-input
             :model-value="optStr('login_path')"
             placeholder="/company-api/anonymous/pc/login"
             @update:model-value="setOpt('login_path', $event)"
           />
         </el-form-item>
-        <el-form-item label="握手/租户路径 (company_info_path)">
+        <el-form-item label="企业/租户预查询路径">
           <el-input
             :model-value="optStr('company_info_path')"
             placeholder="/company-api/anonymous/pc/getCompanyInfo"
             @update:model-value="setOpt('company_info_path', $event)"
           />
         </el-form-item>
-        <el-form-item label="密钥环境变量 (aes_key_env)">
+        <el-form-item label="加密密钥变量名">
           <el-input
             :model-value="optStr('aes_key_env')"
             placeholder="例如 FINOPS_AES_KEY"

@@ -334,9 +334,9 @@ async function submitContract() {
     }
     contractDialog.value = false
     await loadProjectDetail(detail.value.id)
-    ElMessage.success('端间交互契约已保存')
+    ElMessage.success('跨端联动关系已保存')
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '保存端间契约失败')
+    ElMessage.error(err instanceof Error ? err.message : '保存跨端联动关系失败')
   } finally {
     savingContract.value = false
   }
@@ -345,10 +345,10 @@ async function submitContract() {
 async function removeContract(row: SurfaceContract) {
   if (!detail.value) return
   try {
-    await ElMessageBox.confirm(`确认删除端间契约「${row.name}」？`, '删除确认', { type: 'warning' })
+    await ElMessageBox.confirm(`确认删除跨端联动关系「${row.name}」？`, '删除确认', { type: 'warning' })
     await projectsApi.deleteContract(detail.value.id, row.id)
     await loadProjectDetail(detail.value.id)
-    ElMessage.success('已删除端间契约')
+    ElMessage.success('已删除跨端联动关系')
   } catch (err) {
     if (err !== 'cancel') ElMessage.error(err instanceof Error ? err.message : '删除失败')
   }
@@ -618,9 +618,9 @@ const surfaceNameMap = computed(() => {
   <div class="page-wrap">
     <div class="page-head">
       <div>
-        <h1 class="page-title">项目管理与多端配置</h1>
+        <h1 class="page-title">项目管理与系统配置</h1>
         <p class="page-desc">
-          维护项目基础属性、4 种内置认证策略、多端多代码仓库、端间交互契约、多账号密文凭证、只读库及版本目录。
+          管理测试项目的基本信息、登录方式、各端地址与代码仓库、跨端联动关系、测试账号、测试数据库与迭代版本。
         </p>
       </div>
       <div class="page-actions">
@@ -675,8 +675,8 @@ const surfaceNameMap = computed(() => {
 
           <div class="editor-tabs-wrap">
             <el-tabs v-model="activeTab">
-              <!-- Tab 1: 基础信息与默认认证 -->
-              <el-tab-pane label="基础信息与默认认证" name="basic">
+              <!-- Tab 1: 基本信息与登录方式 -->
+              <el-tab-pane label="基本信息与登录方式" name="basic">
                 <el-form label-position="top" class="tab-form">
                   <div class="two-col">
                     <el-form-item label="项目名称" required>
@@ -707,11 +707,11 @@ const surfaceNameMap = computed(() => {
                     </el-form-item>
                   </div>
 
-                  <el-form-item label="项目默认认证策略（4 种内置策略，账号级可独立覆盖）">
+                  <el-form-item label="项目默认登录方式（支持 4 种登录方式，每个账号也可单独配置）">
                     <AuthStrategyFields v-model="basicForm.default_auth" />
                   </el-form-item>
 
-                  <el-form-item label="默认公共请求头 (JSON)">
+                  <el-form-item label="默认公共请求头（JSON 格式，可选）">
                     <el-input
                       v-model="basicForm.default_headers_text"
                       type="textarea"
@@ -723,29 +723,29 @@ const surfaceNameMap = computed(() => {
 
                   <div style="display: flex; justify-content: flex-end">
                     <el-button type="primary" :icon="Check" :loading="savingBasic" @click="saveBasicInfo">
-                      保存基础信息与认证策略
+                      保存基本信息与登录方式
                     </el-button>
                   </div>
                 </el-form>
               </el-tab-pane>
 
-              <!-- Tab 2: 多端与代码仓库 -->
-              <el-tab-pane :label="`多端与代码仓库 (${detail.surfaces.length})`" name="surfaces">
+              <!-- Tab 2: 系统入口与代码库 -->
+              <el-tab-pane :label="`系统入口与代码库 (${detail.surfaces.length})`" name="surfaces">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">配置 PC Web、H5、API、小程序等独立端及各自对应的 Git 代码仓库与文档目录。</span>
-                  <el-button type="primary" size="small" :icon="Plus" @click="openSurfaceModal()">新增端与仓库</el-button>
+                  <span class="tab-hint">配置 PC 后台、H5 手机端、接口服务、小程序等不同入口地址及各自的代码仓库。</span>
+                  <el-button type="primary" size="small" :icon="Plus" @click="openSurfaceModal()">新增系统入口</el-button>
                 </div>
                 <el-table :data="detail.surfaces" border stripe>
-                  <el-table-column prop="code" label="端标识" width="110">
+                  <el-table-column prop="code" label="入口标识" width="110">
                     <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
                   </el-table-column>
-                  <el-table-column prop="name" label="端名称" min-width="130" />
-                  <el-table-column prop="kind" label="形态" width="90" align="center">
+                  <el-table-column prop="name" label="入口名称" min-width="130" />
+                  <el-table-column prop="kind" label="类型" width="90" align="center">
                     <template #default="{ row }">
                       <span class="status-pill pill-primary">{{ row.kind.toUpperCase() }}</span>
                     </template>
                   </el-table-column>
-                  <el-table-column prop="base_url" label="访问地址 (Base URL)" min-width="180" show-overflow-tooltip>
+                  <el-table-column prop="base_url" label="访问地址" min-width="180" show-overflow-tooltip>
                     <template #default="{ row }"><span class="mono">{{ row.base_url || '-' }}</span></template>
                   </el-table-column>
                   <el-table-column label="关联代码仓库" min-width="200" show-overflow-tooltip>
@@ -763,15 +763,15 @@ const surfaceNameMap = computed(() => {
                 </el-table>
               </el-tab-pane>
 
-              <!-- Tab 3: 端间交互契约 -->
-              <el-tab-pane :label="`端间交互契约 (${detail.contracts.length})`" name="contracts">
+              <!-- Tab 3: 跨端联动关系 -->
+              <el-tab-pane :label="`跨端联动关系 (${detail.contracts.length})`" name="contracts">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">定义跨端业务协同关系（例如企管端下发配置 → 员工端接收生效），供 W1 生成集成用例与 W3 定位跨端缺陷。</span>
-                  <el-button type="primary" size="small" :icon="Plus" @click="openContractModal()">新增端间契约</el-button>
+                  <span class="tab-hint">配置不同端之间的业务联动（如：企管端下发任务 → 员工端接收处理），让 AI 更好测试跨端流程。</span>
+                  <el-button type="primary" size="small" :icon="Plus" @click="openContractModal()">新增跨端联动</el-button>
                 </div>
                 <el-table :data="detail.contracts" border stripe>
-                  <el-table-column prop="name" label="协同场景名称" min-width="180" />
-                  <el-table-column label="跨端流向" min-width="210">
+                  <el-table-column prop="name" label="联动场景名称" min-width="180" />
+                  <el-table-column label="业务流向" min-width="210">
                     <template #default="{ row }">
                       <div class="flow-chain">
                         <span class="status-pill pill-primary">{{ surfaceNameMap[row.source_surface] || row.source_surface }}</span>
@@ -780,7 +780,7 @@ const surfaceNameMap = computed(() => {
                       </div>
                     </template>
                   </el-table-column>
-                  <el-table-column label="共享接口 / 核心库表" min-width="220">
+                  <el-table-column label="共用接口 / 数据表" min-width="220">
                     <template #default="{ row }">
                       <div class="tag-cloud">
                         <el-tag v-for="api in row.shared_apis" :key="api" size="small" effect="plain" class="mono">{{ api }}</el-tag>
@@ -788,7 +788,7 @@ const surfaceNameMap = computed(() => {
                       </div>
                     </template>
                   </el-table-column>
-                  <el-table-column prop="description" label="契约说明" min-width="180" show-overflow-tooltip />
+                  <el-table-column prop="description" label="联动说明" min-width="180" show-overflow-tooltip />
                   <el-table-column label="操作" width="130" align="right">
                     <template #default="{ row }">
                       <el-button text type="primary" size="small" :icon="Edit" @click="openContractModal(row)">编辑</el-button>
@@ -798,29 +798,29 @@ const surfaceNameMap = computed(() => {
                 </el-table>
               </el-tab-pane>
 
-              <!-- Tab 4: 多登录账号 -->
-              <el-tab-pane :label="`多登录账号 (${detail.accounts.length})`" name="accounts">
+              <!-- Tab 4: 测试账号管理 -->
+              <el-tab-pane :label="`测试账号 (${detail.accounts.length})`" name="accounts">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">支持任意数量多角色账号（A/B/C），凭证 AES-GCM 密文托管；单个账号可独立覆盖项目默认认证策略。</span>
+                  <span class="tab-hint">配置多个不同角色的测试账号（如管理员、员工、普通用户），密码全部加密保存，AI 永远看不到明文。</span>
                   <el-button type="primary" size="small" :icon="Plus" @click="openAccountModal()">新增测试账号</el-button>
                 </div>
                 <el-table :data="detail.accounts" border stripe>
-                  <el-table-column prop="alias" label="账号别名" width="140">
+                  <el-table-column prop="alias" label="账号标识" width="140">
                     <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.alias }}</span></template>
                   </el-table-column>
                   <el-table-column prop="role" label="角色" width="120" />
-                  <el-table-column prop="surface_code" label="适用端" width="100">
+                  <el-table-column prop="surface_code" label="适用入口" width="100">
                     <template #default="{ row }"><span class="mono">{{ row.surface_code || '全部' }}</span></template>
                   </el-table-column>
-                  <el-table-column label="认证策略" width="140">
+                  <el-table-column label="登录方式" width="140">
                     <template #default="{ row }">
                       <span v-if="row.auth_override" class="status-pill pill-warning">
-                        覆盖：{{ authStrategyLabel(row.auth_override.strategy) }}
+                        单独配置：{{ authStrategyLabel(row.auth_override.strategy) }}
                       </span>
-                      <span v-else class="status-pill pill-muted">继承项目默认</span>
+                      <span v-else class="status-pill pill-muted">沿用项目默认</span>
                     </template>
                   </el-table-column>
-                  <el-table-column label="脱敏凭证" min-width="150">
+                  <el-table-column label="已存登录信息（已脱敏）" min-width="150">
                     <template #default="{ row }">
                       <div class="tag-cloud">
                         <el-tag v-for="(val, k) in row.credentials_masked" :key="k" size="small" type="info" effect="plain" class="mono">
@@ -839,20 +839,20 @@ const surfaceNameMap = computed(() => {
                 </el-table>
               </el-tab-pane>
 
-              <!-- Tab 5: 只读数据库 -->
-              <el-tab-pane :label="`只读数据库 (${detail.databases.length})`" name="databases">
+              <!-- Tab 5: 测试数据库（仅查不改） -->
+              <el-tab-pane :label="`测试数据库（只读） (${detail.databases.length})`" name="databases">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">仅允许 SELECT 只读对账，运行期由 ReadonlyDB 强制拦截所有写 SQL。</span>
+                  <span class="tab-hint">用于测试后核对数据库数据是否正确，平台强制只允许查询（SELECT），严禁修改或删除库表数据。</span>
                   <el-button type="primary" size="small" :icon="Plus" @click="openDbModal">新增只读库</el-button>
                 </div>
                 <el-table :data="detail.databases" border stripe>
-                  <el-table-column prop="name" label="数据库标识" width="160">
+                  <el-table-column prop="name" label="数据库名称" width="160">
                     <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.name }}</span></template>
                   </el-table-column>
-                  <el-table-column label="DSN 配置方式" min-width="200">
+                  <el-table-column label="连接方式" min-width="200">
                     <template #default="{ row }">
-                      <span v-if="row.has_dsn" class="status-pill pill-success">已密文存储 DSN</span>
-                      <span v-if="row.dsn_env" class="mono" style="margin-left: 8px">ENV: {{ row.dsn_env }}</span>
+                      <span v-if="row.has_dsn" class="status-pill pill-success">已加密保存连接串</span>
+                      <span v-if="row.dsn_env" class="mono" style="margin-left: 8px">环境变量: {{ row.dsn_env }}</span>
                     </template>
                   </el-table-column>
                   <el-table-column prop="max_rows" label="单次最大行数" width="120" align="right" />
@@ -961,24 +961,24 @@ const surfaceNameMap = computed(() => {
       </template>
     </el-dialog>
 
-    <!-- 多端与仓库弹窗 -->
-    <el-dialog v-model="surfaceDialog" :title="editingSurfaceId ? '编辑端与仓库配置' : '新增端与仓库配置'" width="600px" destroy-on-close>
+    <!-- 系统入口与仓库弹窗 -->
+    <el-dialog v-model="surfaceDialog" :title="editingSurfaceId ? '编辑系统入口与代码库' : '新增系统入口与代码库'" width="600px" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
-          <el-form-item label="端标识 (code)" required>
+          <el-form-item label="入口标识（英文短码）" required>
             <el-input v-model="surfaceForm.code" placeholder="例如 admin_web / emp_h5 / api" />
           </el-form-item>
-          <el-form-item label="端名称" required>
+          <el-form-item label="入口名称" required>
             <el-input v-model="surfaceForm.name" placeholder="例如 工作号企管端" />
           </el-form-item>
         </div>
         <div class="two-col">
-          <el-form-item label="端形态">
+          <el-form-item label="端类型">
             <el-select v-model="surfaceForm.kind" style="width: 100%">
               <el-option v-for="k in SURFACE_KIND_OPTIONS" :key="k.value" :label="k.label" :value="k.value" />
             </el-select>
           </el-form-item>
-          <el-form-item label="入口 Base URL">
+          <el-form-item label="测试环境访问地址">
             <el-input v-model="surfaceForm.base_url" placeholder="http://127.0.0.1:8101" />
           </el-form-item>
         </div>
@@ -986,11 +986,11 @@ const surfaceNameMap = computed(() => {
           <el-form-item label="代码仓库名称">
             <el-input v-model="surfaceForm.repo_name" placeholder="例如 worknumber-admin-web" />
           </el-form-item>
-          <el-form-item label="文档目录 (docs_dir)">
+          <el-form-item label="需求文档目录">
             <el-input v-model="surfaceForm.docs_dir" placeholder="docs" />
           </el-form-item>
         </div>
-        <el-form-item label="本地仓库路径 (repo_path，供 W0 扫描)">
+        <el-form-item label="服务器本地代码路径（供 AI 扫描提炼规则与改动圈选）">
           <el-input v-model="surfaceForm.repo_path" placeholder="/path/to/local/repo" />
         </el-form-item>
         <div class="two-col">
@@ -1008,55 +1008,55 @@ const surfaceNameMap = computed(() => {
       </template>
     </el-dialog>
 
-    <!-- 端间契约弹窗 -->
-    <el-dialog v-model="contractDialog" :title="editingContractId ? '编辑端间交互契约' : '新增端间交互契约'" width="580px" destroy-on-close>
+    <!-- 跨端联动关系弹窗 -->
+    <el-dialog v-model="contractDialog" :title="editingContractId ? '编辑跨端联动关系' : '新增跨端联动关系'" width="580px" destroy-on-close>
       <el-form label-position="top">
-        <el-form-item label="契约场景名称" required>
+        <el-form-item label="联动场景名称" required>
           <el-input v-model="contractForm.name" placeholder="例如 企管端分配工作号 -> 员工端激活使用" />
         </el-form-item>
         <div class="two-col">
-          <el-form-item label="发起端 (source_surface)" required>
+          <el-form-item label="操作发起端" required>
             <el-select v-model="contractForm.source_surface" filterable allow-create style="width: 100%">
               <el-option v-for="s in detail?.surfaces || []" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
             </el-select>
           </el-form-item>
-          <el-form-item label="接收端 (target_surface)" required>
+          <el-form-item label="结果接收端" required>
             <el-select v-model="contractForm.target_surface" filterable allow-create style="width: 100%">
               <el-option v-for="s in detail?.surfaces || []" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
             </el-select>
           </el-form-item>
         </div>
         <div class="two-col">
-          <el-form-item label="共享后端接口（每行一个）">
+          <el-form-item label="共用后端接口（每行一个）">
             <el-input v-model="contractForm.shared_apis_text" type="textarea" :rows="3" placeholder="/api/wn/assign&#10;/api/wn/emp/my-numbers" />
           </el-form-item>
-          <el-form-item label="关联核心库表（每行一个）">
+          <el-form-item label="关联数据表（每行一个）">
             <el-input v-model="contractForm.shared_tables_text" type="textarea" :rows="3" placeholder="t_wn_assignment&#10;t_wn_number_pool" />
           </el-form-item>
         </div>
-        <el-form-item label="跨端同步与验证说明">
+        <el-form-item label="联动核对说明">
           <el-input v-model="contractForm.description" type="textarea" :rows="2" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="contractDialog = false">取消</el-button>
-        <el-button type="primary" :loading="savingContract" @click="submitContract">保存契约</el-button>
+        <el-button type="primary" :loading="savingContract" @click="submitContract">保存</el-button>
       </template>
     </el-dialog>
 
-    <!-- 多账号弹窗 -->
+    <!-- 测试账号弹窗 -->
     <el-dialog v-model="accountDialog" :title="editingAccountId ? '编辑测试账号' : '新增测试账号'" width="660px" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
-          <el-form-item label="账号别名 (alias)" required>
+          <el-form-item label="账号标识（方便在用例里引用）" required>
             <el-input v-model="accountForm.alias" placeholder="例如 account_admin_a" />
           </el-form-item>
-          <el-form-item label="业务角色 (role)">
-            <el-input v-model="accountForm.role" placeholder="例如 ENTERPRISE_ADMIN / EMPLOYEE" />
+          <el-form-item label="业务角色">
+            <el-input v-model="accountForm.role" placeholder="例如 企业管理员 / 普通员工" />
           </el-form-item>
         </div>
         <div class="two-col">
-          <el-form-item label="适用端 (surface_code)">
+          <el-form-item label="适用入口">
             <el-select v-model="accountForm.surface_code" clearable placeholder="全部端" style="width: 100%">
               <el-option v-for="s in detail?.surfaces || []" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
             </el-select>

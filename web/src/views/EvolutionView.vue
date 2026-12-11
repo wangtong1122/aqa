@@ -108,6 +108,24 @@ async function submitPattern() {
 const decisionDialog = ref(false)
 const decisionSummary = ref('')
 const recording = ref(false)
+const promotingKey = ref('')
+
+async function handlePromote(patternId: string, target: 'rule' | 'checklist') {
+  if (!store.activeProjectId) return
+  promotingKey.value = `${patternId}:${target}`
+  try {
+    const res = await evolutionApi.promotePattern(store.activeProjectId, patternId, target)
+    if (target === 'rule') {
+      ElMessage.success(`已转为正式业务规则（${String(res.code || '')}），后续生成用例将自动参考`)
+    } else {
+      ElMessage.success(`已加入「${String(res.checklist_name || '评审检查清单')}」，后续 AI 评审将自动把关`)
+    }
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '转化失败')
+  } finally {
+    promotingKey.value = ''
+  }
+}
 
 function openDecisionDialog() {
   decisionSummary.value = data.value?.current_gate?.summary || ''
@@ -124,9 +142,9 @@ async function submitDecision() {
     })
     decisionDialog.value = false
     await loadEvolution()
-    ElMessage.success(`已归档本次门禁决策（${res.decision}，评分 ${res.quality_score}）`)
+    ElMessage.success(`已保存本次上线结论（评分 ${res.quality_score}）`)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '记录门禁决策失败')
+    ElMessage.error(err instanceof Error ? err.message : '保存上线结论失败')
   } finally {
     recording.value = false
   }
@@ -209,14 +227,14 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
     },
     series: [
       {
-        name: '已锁定用例数',
+        name: '已生效用例数',
         type: 'bar',
         barMaxWidth: 24,
         itemStyle: { color: '#165dff', borderRadius: [4, 4, 0, 0] },
         data: list.map((t) => t.cases_approved),
       },
       {
-        name: 'P0/P1 回归池规模',
+        name: '核心回归用例数',
         type: 'bar',
         barMaxWidth: 24,
         itemStyle: { color: '#0b7a5c', borderRadius: [4, 4, 0, 0] },
@@ -238,24 +256,24 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
   <div v-loading="loading" class="page-wrap">
     <div class="page-head">
       <div>
-        <h1 class="page-title">质量进化中心</h1>
+        <h1 class="page-title">历史避坑与质量复盘</h1>
         <p class="page-desc">
-          沉淀缺陷模式（历史错题本）反哺 W1/W1.5，记录版本发布门禁决策并追踪跨版本 AI 质量效能趋势。
+          把高频、典型 Bug 沉淀为避坑经验，一键转为业务规则或评审检查项；同时留存每次上线评估记录，追踪各版本质量趋势。
         </p>
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" @click="loadEvolution">刷新</el-button>
-        <el-button :icon="Plus" :disabled="!store.activeProjectId" @click="openPatternDialog">新增缺陷模式</el-button>
+        <el-button :icon="Plus" :disabled="!store.activeProjectId" @click="openPatternDialog">新增避坑记录</el-button>
         <el-button type="primary" :icon="Stamp" :disabled="!store.activeVersionId" @click="openDecisionDialog">
-          记录本次发布门禁决策
+          记录本次上线结论
         </el-button>
       </div>
     </div>
 
     <div class="panel" style="padding: 8px 18px 18px">
       <el-tabs v-model="activeTab">
-        <!-- Tab 1: 缺陷模式库（历史错题本） -->
-        <el-tab-pane :label="`缺陷模式库（${data?.patterns?.length || 0}）`" name="patterns">
+        <!-- Tab 1: 历史避坑库 -->
+        <el-tab-pane :label="`历史避坑库（${data?.patterns?.length || 0}）`" name="patterns">
           <div v-if="data?.patterns?.length" class="pattern-grid">
             <article v-for="p in data.patterns" :key="p.id" class="pattern-card">
               <div class="pattern-head">
@@ -266,35 +284,55 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
               </div>
               <div class="pattern-badges">
                 <el-tag size="small" type="info" effect="plain">{{ p.defect_type }}</el-tag>
-                <span class="status-pill pill-primary num">累计命中 {{ p.occurrence_count }} 次</span>
+                <span class="status-pill pill-primary num">累计出现 {{ p.occurrence_count }} 次</span>
                 <span v-if="p.linked_defect_ids.length" class="num" style="font-size: 12px; color: var(--text-muted)">
                   关联缺陷 {{ p.linked_defect_ids.length }} 条
                 </span>
               </div>
               <div class="pattern-field">
-                <div class="field-cap">典型现象 (Symptom)</div>
+                <div class="field-cap">常见表现</div>
                 <div class="field-val">{{ p.symptom || '-' }}</div>
               </div>
               <div class="pattern-field">
-                <div class="field-cap">共性根因模式 (Root Cause Pattern)</div>
+                <div class="field-cap">常见原因</div>
                 <div class="field-val">{{ p.root_cause_pattern || '-' }}</div>
               </div>
               <div class="pattern-field prevention-box">
-                <div class="field-cap">预防规则（自动注入后续评审与回归设计）</div>
+                <div class="field-cap">防坑措施（以后设计用例和评审时重点把关）</div>
                 <div class="field-val">{{ p.prevention_rule || '-' }}</div>
+              </div>
+              <div style="display: flex; gap: 8px; margin-top: 10px; justify-content: flex-end">
+                <el-button
+                  size="small"
+                  plain
+                  type="primary"
+                  :loading="promotingKey === `${p.id}:rule`"
+                  @click="handlePromote(p.id, 'rule')"
+                >
+                  转为业务规则
+                </el-button>
+                <el-button
+                  size="small"
+                  plain
+                  type="success"
+                  :loading="promotingKey === `${p.id}:checklist`"
+                  @click="handlePromote(p.id, 'checklist')"
+                >
+                  加入评审清单
+                </el-button>
               </div>
             </article>
           </div>
-          <el-empty v-else description="暂无沉淀的缺陷模式，可在缺陷中心一键沉淀或点击右上角手动新增" />
+          <el-empty v-else description="暂无历史避坑记录，可在缺陷中心一键归入或点击右上角手动新增" />
         </el-tab-pane>
 
-        <!-- Tab 2: 发布门禁检查与历史决策 -->
-        <el-tab-pane :label="`发布门禁检查与历史决策（${data?.decisions?.length || 0}）`" name="gate">
+        <!-- Tab 2: 上线质量评估与历史结论 -->
+        <el-tab-pane :label="`上线质量评估与记录（${data?.decisions?.length || 0}）`" name="gate">
           <div v-if="data?.current_gate" class="current-gate-box">
             <div class="gate-top">
               <div>
                 <div style="font-size: 15px; font-weight: 600; color: var(--text-strong)">
-                  当前版本门禁评估（{{ store.activeVersion?.name || '-' }}）
+                  当前版本上线评估（{{ store.activeVersion?.name || '-' }}）
                 </div>
                 <p style="margin: 4px 0 0; font-size: 13px; color: var(--text)">{{ data.current_gate.summary }}</p>
               </div>
@@ -305,12 +343,12 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
                 <span class="num" style="font-size: 18px; font-weight: 700; color: var(--text-strong)">
                   {{ data.current_gate.quality_score }} / 100
                 </span>
-                <el-button type="primary" size="small" :icon="Stamp" @click="openDecisionDialog">记录本次决策</el-button>
+                <el-button type="primary" size="small" :icon="Stamp" @click="openDecisionDialog">记录本次结论</el-button>
               </div>
             </div>
 
             <el-table :data="data.current_gate.checklist" size="small" border style="margin-top: 12px">
-              <el-table-column prop="label" label="门禁检查项" min-width="220" />
+              <el-table-column prop="label" label="上线检查项" min-width="220" />
               <el-table-column label="检查结果" width="110" align="center">
                 <template #default="{ row }">
                   <span class="status-pill" :class="row.passed ? 'pill-success' : 'pill-danger'">
@@ -326,7 +364,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
             </el-table>
           </div>
 
-          <h3 class="sub-heading">历史发布门禁决策记录</h3>
+          <h3 class="sub-heading">历史上线结论记录</h3>
           <el-table :data="data?.decisions || []" border stripe>
             <el-table-column prop="version_name" label="版本" width="120">
               <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.version_name || '-' }}</span></template>
@@ -352,27 +390,27 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
           </el-table>
         </el-tab-pane>
 
-        <!-- Tab 3: 跨版本质量进化趋势 -->
-        <el-tab-pane label="跨版本质量进化趋势" name="trend">
+        <!-- Tab 3: 多版本质量变化趋势 -->
+        <el-tab-pane label="多版本质量变化趋势" name="trend">
           <div class="charts-grid">
             <div class="chart-card">
-              <div class="chart-title">质量评分与 AI 误报率演进</div>
-              <EChartBox :option="scoreAndFpOption" height="300px" empty-text="暂无跨版本质量评分数据" />
+              <div class="chart-title">质量评分与 AI 误报率变化</div>
+              <EChartBox :option="scoreAndFpOption" height="300px" empty-text="暂无多版本质量评分数据" />
             </div>
             <div class="chart-card">
-              <div class="chart-title">锁定用例、回归规模与缺陷数演进</div>
-              <EChartBox :option="assetsAndDefectsOption" height="300px" empty-text="暂无跨版本测试资产趋势" />
+              <div class="chart-title">已生效用例、核心回归数与缺陷数变化</div>
+              <EChartBox :option="assetsAndDefectsOption" height="300px" empty-text="暂无多版本测试统计数据" />
             </div>
           </div>
 
-          <h3 class="sub-heading">版本进化明细对比表</h3>
+          <h3 class="sub-heading">各版本质量对比表</h3>
           <el-table :data="data?.trend || []" border stripe>
             <el-table-column prop="version_name" label="版本" width="140">
               <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.version_name }}</span></template>
             </el-table-column>
             <el-table-column prop="quality_score" label="质量评分" width="110" align="right" />
-            <el-table-column prop="cases_approved" label="已锁定用例数" width="130" align="right" />
-            <el-table-column prop="regression_total" label="P0/P1 回归池" width="130" align="right" />
+            <el-table-column prop="cases_approved" label="已生效用例数" width="130" align="right" />
+            <el-table-column prop="regression_total" label="核心回归数" width="130" align="right" />
             <el-table-column prop="defects_total" label="有效缺陷数" width="120" align="right" />
             <el-table-column label="AI 误报率" min-width="120" align="right">
               <template #default="{ row }">
@@ -384,11 +422,11 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
       </el-tabs>
     </div>
 
-    <!-- 新增缺陷模式弹窗 -->
-    <el-dialog v-model="patternDialog" title="手动沉淀缺陷模式（历史错题本）" width="580px" destroy-on-close>
+    <!-- 新增避坑记录弹窗 -->
+    <el-dialog v-model="patternDialog" title="新增历史避坑记录" width="580px" destroy-on-close>
       <el-form label-position="top">
-        <el-form-item label="模式标题" required>
-          <el-input v-model="patternForm.title" placeholder="例如 敏感列表接口缺失权限注解与部门数据范围过滤" />
+        <el-form-item label="问题标题" required>
+          <el-input v-model="patternForm.title" placeholder="例如 敏感列表接口缺失权限校验与部门数据隔离" />
         </el-form-item>
         <div class="two-col">
           <el-form-item label="缺陷类型">
@@ -405,24 +443,24 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item label="典型症状 (symptom)">
+        <el-form-item label="常见表现">
           <el-input v-model="patternForm.symptom" type="textarea" :rows="2" />
         </el-form-item>
-        <el-form-item label="共性根因模式 (root_cause_pattern)">
+        <el-form-item label="常见原因">
           <el-input v-model="patternForm.root_cause_pattern" type="textarea" :rows="2" />
         </el-form-item>
-        <el-form-item label="预防规则 (prevention_rule)">
+        <el-form-item label="防坑措施">
           <el-input v-model="patternForm.prevention_rule" type="textarea" :rows="3" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="patternDialog = false">取消</el-button>
-        <el-button type="primary" :icon="Check" :loading="savingPattern" @click="submitPattern">沉淀至模式库</el-button>
+        <el-button type="primary" :icon="Check" :loading="savingPattern" @click="submitPattern">保存到避坑库</el-button>
       </template>
     </el-dialog>
 
     <!-- 记录发布门禁决策弹窗 -->
-    <el-dialog v-model="decisionDialog" title="记录版本发布门禁决策" width="520px" destroy-on-close>
+    <el-dialog v-model="decisionDialog" title="记录本版本上线结论" width="520px" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="决策意见与审批说明">
           <el-input v-model="decisionSummary" type="textarea" :rows="4" placeholder="记录本次发布检查结论、风险豁免或阻断要求" />

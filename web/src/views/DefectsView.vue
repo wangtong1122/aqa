@@ -232,9 +232,9 @@ async function submitCreate() {
   <div class="page-wrap">
     <div class="page-head">
       <div>
-        <h1 class="page-title">缺陷中心（按版本）</h1>
+        <h1 class="page-title">缺陷中心</h1>
         <p class="page-desc">
-          自动汇总可执行用例与回归用例失败经 W3 诊断后的产品缺陷，支持分级分型筛选、状态闭环、误报驳回与模式沉淀。
+          自动汇总需求测试、回归测试与 AI 自主探索发现的产品 Bug，支持按级别和类型筛选、确认或驳回误报，并一键收入历史避坑库。
         </p>
       </div>
       <div class="page-actions">
@@ -397,7 +397,7 @@ async function submitCreate() {
               :loading="patchingId === row.id"
               @click.stop="transitionDefect(row, row.status, true)"
             >
-              沉淀模式
+              收入避坑库
             </el-button>
             <el-button text type="primary" size="small" :icon="View" @click.stop="openDetail(row)">详情</el-button>
           </template>
@@ -406,7 +406,7 @@ async function submitCreate() {
     </div>
 
     <!-- 缺陷详情与处理抽屉 -->
-    <el-drawer v-model="detailDrawer" :title="activeDefect ? `${activeDefect.code} · 缺陷详情与根因诊断` : '缺陷详情'" size="720px" destroy-on-close>
+    <el-drawer v-model="detailDrawer" :title="activeDefect ? `${activeDefect.code} · 缺陷详情与原因分析` : '缺陷详情'" size="720px" destroy-on-close>
       <div v-if="activeDefect" class="defect-drawer-body">
         <div class="defect-head">
           <div class="defect-title">{{ activeDefect.title }}</div>
@@ -438,11 +438,11 @@ async function submitCreate() {
 
         <div class="compare-grid">
           <div class="compare-card">
-            <div class="section-cap">预期结果 (Expected)</div>
+            <div class="section-cap">预期结果</div>
             <div class="section-text">{{ activeDefect.expected || '未填写' }}</div>
           </div>
           <div class="compare-card compare-actual">
-            <div class="section-cap">实际结果 (Actual)</div>
+            <div class="section-cap">实际结果</div>
             <div class="section-text">{{ activeDefect.actual || '未填写' }}</div>
           </div>
         </div>
@@ -456,20 +456,20 @@ async function submitCreate() {
         </div>
 
         <div class="sub-box">
-          <div class="section-cap">AI 根因诊断 (Root Cause)</div>
-          <div class="section-text">{{ activeDefect.root_cause || '暂无根因分析' }}</div>
+          <div class="section-cap">AI 失败原因分析</div>
+          <div class="section-text">{{ activeDefect.root_cause || '暂无原因分析' }}</div>
         </div>
 
         <div v-if="activeDefect.evidence?.length" class="sub-box">
-          <div class="section-cap">脱敏执行证据 ({{ activeDefect.evidence.length }})</div>
+          <div class="section-cap">现场抓包与截图证据（已脱敏，{{ activeDefect.evidence.length }} 项）</div>
           <pre class="evidence-pre">{{ JSON.stringify(activeDefect.evidence, null, 2) }}</pre>
         </div>
 
         <div class="sub-box">
-          <div class="section-cap">QA 审核流转与模式沉淀</div>
+          <div class="section-cap">确认与状态流转</div>
           <el-input v-model="drawerReviewNote" type="textarea" :rows="2" placeholder="可选：填写确认说明、修复验证备注或误报原因" style="margin-top: 8px" />
           <div style="margin-top: 10px">
-            <el-checkbox v-model="drawerRecordPattern">同步沉淀至「质量进化中心 — 缺陷模式库（历史错题本）」</el-checkbox>
+            <el-checkbox v-model="drawerRecordPattern">同步收入「历史避坑库」，防止以后同类问题复发</el-checkbox>
           </div>
           <div class="drawer-actions">
             <el-button
@@ -511,10 +511,10 @@ async function submitCreate() {
         <div class="two-col">
           <el-form-item label="缺陷级别">
             <el-select v-model="createForm.severity" style="width: 100%">
-              <el-option label="致命 (critical)" value="critical" />
-              <el-option label="严重 (major)" value="major" />
-              <el-option label="一般 (minor)" value="minor" />
-              <el-option label="提示 (trivial)" value="trivial" />
+              <el-option label="致命" value="critical" />
+              <el-option label="严重" value="major" />
+              <el-option label="一般" value="minor" />
+              <el-option label="提示" value="trivial" />
             </el-select>
           </el-form-item>
           <el-form-item label="缺陷类型">

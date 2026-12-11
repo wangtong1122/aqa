@@ -446,6 +446,8 @@ class AgentTaskRow(Base):
     workflow: Mapped[str] = mapped_column(String(32))  # w0_import|w1_design|w15_review|w2_script|w3_run|w6_report
     status: Mapped[str] = mapped_column(String(24), default="queued")  # queued|running|completed|failed
     model: Mapped[str] = mapped_column(String(64), default="")
+    execution_mode: Mapped[str] = mapped_column(String(24), default="local")  # local | docker | kubernetes
+    container_ref: Mapped[str] = mapped_column(String(128), default="")
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
     result: Mapped[dict] = mapped_column(JSON, default=dict)
     events: Mapped[list] = mapped_column(JSON, default=list)

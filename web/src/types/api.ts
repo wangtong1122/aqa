@@ -8,6 +8,37 @@ export interface UserInfo {
   display_name: string
   role: UserRole
   is_active: boolean
+  project_ids?: string[]
+}
+
+export interface SkillItem {
+  id: string
+  name: string
+  desc: string
+  content: string
+  exists: boolean
+}
+
+export interface ModelPingResp {
+  ok: boolean
+  status_code: number
+  latency_ms: number
+  preview: string
+  error: string
+}
+
+export interface DiffSelectResp {
+  changed_files: string[]
+  matched_case_ids: string[]
+  items: Array<{
+    case_id: string
+    code: string
+    title: string
+    priority: string
+    reasons: string[]
+  }>
+  total_regression: number
+  repo_notes: string[]
 }
 
 export interface LoginResp {
@@ -547,13 +578,33 @@ export interface TaskEventItem {
   ts?: string
 }
 
+export interface RuntimeStatusResp {
+  mode: 'local' | 'docker' | 'kubernetes' | string
+  healthy: boolean
+  image: string
+  image_ready?: boolean
+  docker_daemon_ok?: boolean
+  docker_version?: string
+  namespace?: string
+  active_tasks?: number
+  active_containers?: number
+  active_jobs?: number
+  memory_limit?: string
+  cpu_limit?: string
+  timeout_s?: number
+  note?: string
+  error?: string
+}
+
 export interface AgentTaskItem {
   id: string
   project_id: string
   version_id: string | null
   workflow: string
-  status: 'running' | 'completed' | 'failed' | string
+  status: 'running' | 'completed' | 'failed' | 'cancelled' | string
   model: string
+  execution_mode?: 'local' | 'docker' | 'kubernetes' | string
+  container_ref?: string
   result: Record<string, unknown>
   error: string | null
   events: TaskEventItem[]

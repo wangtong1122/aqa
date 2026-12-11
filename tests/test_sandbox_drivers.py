@@ -1,0 +1,277 @@
+"""每任务独立一次性沙箱驱动（Docker / Kubernetes / Local）与运行态/取消接口测试。"""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from aqa.db.seed import seed_demo_projects
+from aqa.db.session import init_db, reset_engine, session_scope
+from aqa.db.tables import AgentTaskRow
+from aqa.sandbox_driver import (
+    DockerSandboxDriver,
+    KubernetesSandboxDriver,
+    SandboxConfig,
+    TaskLaunchSpec,
+    reset_sandbox_driver,
+)
+from aqa.sandbox_driver.base import EVENT_LINE_PREFIX
+from aqa.workflows_db import db_to_project_config, event_bus
+
+
+def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_WORKSPACE", str(ws))
+    monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{ws / 'aqa_platform.db'}")
+    (tmp_path / "config").mkdir()
+    (tmp_path / "skills").mkdir()
+
+    cfg = SandboxConfig(mode="docker", image="aqa-v2-sandbox:test", memory_limit="2Gi", cpu_limit="2", timeout_s=600)
+    drv = DockerSandboxDriver(cfg)
+    spec = TaskLaunchSpec(
+        task_id="task-abc123456789",
+        project_id="finops",
+        workflow="w4_exploration",
+        repo_paths=[repo],
+        secret_env={"AQA_TASK_TOKEN_SECRET": "sec-123", "AQA_DB_MAIN_DSN": "postgresql://u:p@127.0.0.1:5439/app"},
+        proxy_url="http://127.0.0.1:8790",
+    )
+    cname, cmd = drv.build_command(spec)
+
+    assert cname.startswith("aqa-task-")
+    assert cmd[:3] == ["docker", "run", "--rm"]
+    assert "--user" in cmd and cmd[cmd.index("--user") + 1] == "10000:10000"
+    assert "--read-only" in cmd
+    assert "--cap-drop=ALL" in cmd
+    assert "no-new-privileges:true" in cmd
+    assert cmd[cmd.index("--memory") + 1] == "2g"
+    assert cmd[cmd.index("--cpus") + 1] == "2"
+    assert cmd[cmd.index("--shm-size") + 1] == "1g"
+    assert f"{repo}:{repo}:ro" in cmd
+    assert "AQA_WORKER_STDOUT_EVENTS=1" in cmd
+    assert "AQA_REWRITE_LOCALHOST=host.docker.internal" in cmd
+    assert "AQA_PROXY_URL=http://host.docker.internal:8790" in cmd
+    assert "AQA_DATABASE_URL=sqlite:////opt/aqa/workspace/aqa_platform.db" in cmd
+    assert "AQA_DB_MAIN_DSN=postgresql://u:p@host.docker.internal:5439/app" in cmd
+    assert cmd[-4:] == ["aqa-v2-sandbox:test", "worker-exec", "--task-id", "task-abc123456789"]
+
+
+@pytest.mark.asyncio
+async def test_k8s_driver_lifecycle_and_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'k8s.db'}")
+    reset_engine()
+    init_db()
+    with session_scope() as db:
+        seed_demo_projects(db)
+        task = AgentTaskRow(project_id="finops", workflow="w4_exploration", status="running", created_by="admin")
+        db.add(task)
+        db.flush()
+        task_id = task.id
+
+    recorded: dict[str, Any] = {"secret": None, "job": None, "deleted": [], "polls": 0}
+    sample_event = {"type": "step", "message": "访问审批页完成", "data": {"step": 1}}
+
+    class _FakeK8sHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _json(self, code: int, payload: Any) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if self.path == "/api/v1/namespaces/aqa-sandbox/secrets":
+                recorded["secret"] = body
+                self._json(201, body)
+                return
+            if self.path == "/apis/batch/v1/namespaces/aqa-sandbox/jobs":
+                recorded["job"] = body
+                self._json(201, body)
+                return
+            self._json(404, {"message": "not found"})
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/apis/batch/v1/namespaces/aqa-sandbox/jobs?"):
+                self._json(200, {"items": []})
+                return
+            if self.path.startswith("/api/v1/namespaces/aqa-sandbox/pods?"):
+                self._json(200, {"items": [{"metadata": {"name": "aqa-pod-1"}}]})
+                return
+            if self.path == "/api/v1/namespaces/aqa-sandbox/pods/aqa-pod-1/log":
+                text = f"booting...\n{EVENT_LINE_PREFIX}{json.dumps(sample_event, ensure_ascii=False)}\n"
+                raw = text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path.startswith("/apis/batch/v1/namespaces/aqa-sandbox/jobs/aqa-task-"):
+                recorded["polls"] += 1
+                self._json(200, {"status": {"succeeded": 1}})
+                return
+            self._json(404, {"message": "not found"})
+
+        def do_DELETE(self) -> None:
+            recorded["deleted"].append(self.path)
+            self._json(200, {"status": "Success"})
+
+    srv = HTTPServer(("127.0.0.1", 0), _FakeK8sHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg = SandboxConfig(
+            mode="kubernetes",
+            image="aqa-v2-sandbox:k8s",
+            memory_limit="2Gi",
+            cpu_limit="2",
+            timeout_s=30,
+            k8s_namespace="aqa-sandbox",
+            k8s_api_url=f"http://127.0.0.1:{port}",
+            k8s_token="test-sa-token",
+            k8s_ca_file="",
+        )
+        drv = KubernetesSandboxDriver(cfg)
+
+        # 1. 健康检查
+        h = drv.health()
+        assert h["mode"] == "kubernetes" and h["healthy"] is True and h["namespace"] == "aqa-sandbox"
+
+        # 2. 订阅 SSE 通道并运行 Job
+        q = event_bus.subscribe(f"task:{task_id}")
+        try:
+            spec = TaskLaunchSpec(
+                task_id=task_id,
+                project_id="finops",
+                workflow="w4_exploration",
+                secret_env={"AQA_TASK_TOKEN_SECRET": "k8s-secret"},
+                proxy_url="http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790",
+            )
+            ref = await drv.run_task(spec)
+            assert ref.startswith("aqa-sandbox/aqa-task-")
+
+            # 验证一次性 Secret 与纵深防御 Job 清单
+            sec = recorded["secret"]
+            assert sec is not None
+            assert sec["stringData"]["AQA_WORKER_STDOUT_EVENTS"] == "1"
+            assert sec["stringData"]["AQA_TASK_TOKEN_SECRET"] == "k8s-secret"
+
+            job = recorded["job"]
+            assert job is not None
+            assert job["spec"]["backoffLimit"] == 0
+            pod_spec = job["spec"]["template"]["spec"]
+            assert pod_spec["automountServiceAccountToken"] is False
+            assert pod_spec["securityContext"]["runAsNonRoot"] is True
+            assert pod_spec["securityContext"]["runAsUser"] == 10000
+            assert pod_spec["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+            container = pod_spec["containers"][0]
+            assert container["securityContext"]["readOnlyRootFilesystem"] is True
+            assert container["securityContext"]["allowPrivilegeEscalation"] is False
+            assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
+            assert container["args"] == ["worker-exec", "--task-id", task_id]
+
+            # 验证日志中的 @@AQA_EVENT@@ 已转发到 SSE 队列
+            forwarded = []
+            while not q.empty():
+                forwarded.append(q.get_nowait())
+            assert any(ev.get("type") == "step" and ev.get("message") == "访问审批页完成" for ev in forwarded)
+
+            # 验证任务完成后临时 Secret 已自动清理
+            job_name = ref.split("/", 1)[1]
+            assert f"/api/v1/namespaces/aqa-sandbox/secrets/{job_name}-env" in recorded["deleted"]
+        finally:
+            event_bus.unsubscribe(f"task:{task_id}", q)
+
+        # 3. 验证 cancel_task 同时删除 Job 与 Secret
+        recorded["deleted"].clear()
+        cancelled = await drv.cancel_task(task_id, ref)
+        assert cancelled is True
+        assert any(p.startswith(f"/apis/batch/v1/namespaces/aqa-sandbox/jobs/{job_name}") for p in recorded["deleted"])
+        assert f"/api/v1/namespaces/aqa-sandbox/secrets/{job_name}-env" in recorded["deleted"]
+    finally:
+        srv.shutdown()
+
+
+def test_runtime_status_and_task_cancel_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'rt.db'}")
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "local")
+    monkeypatch.setenv("AQA_SEED_DEMO", "0")
+    reset_sandbox_driver()
+    reset_engine()
+    init_db()
+    with session_scope() as db:
+        seed_demo_projects(db)
+        task = AgentTaskRow(
+            project_id="finops",
+            workflow="w4_exploration",
+            status="running",
+            execution_mode="local",
+            container_ref="local-pid-9999",
+            created_by="admin",
+        )
+        db.add(task)
+        db.flush()
+        task_id = task.id
+
+    from aqa.api.app import create_app
+
+    client = TestClient(create_app())
+    login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"})
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    # 1. 运行态接口
+    rt = client.get("/api/v1/runtime/status", headers=headers)
+    assert rt.status_code == 200
+    rt_body = rt.json()
+    assert rt_body["mode"] == "local"
+    assert rt_body["healthy"] is True
+    assert rt_body["image"] == "aqa-v2-sandbox:latest"
+
+    # 2. 任务列表与详情暴露 execution_mode 与 container_ref
+    t_detail = client.get(f"/api/v1/tasks/{task_id}", headers=headers).json()
+    assert t_detail["execution_mode"] == "local"
+    assert t_detail["container_ref"] == "local-pid-9999"
+
+    # 3. 强制终止任务
+    cancel_resp = client.post(f"/api/v1/tasks/{task_id}/cancel", headers=headers)
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.json()["cancelled"] is True
+
+    after = client.get(f"/api/v1/tasks/{task_id}", headers=headers).json()
+    assert after["status"] == "cancelled"
+    assert "手动终止" in (after["error"] or "")
+
+    # 4. SSE 订阅已终止任务立即返回 done
+    sse = client.get(f"/api/v1/events/tasks/{task_id}", headers=headers)
+    assert sse.status_code == 200
+    assert '"status": "cancelled"' in sse.text
+
+    # 5. 验证 AQA_REWRITE_LOCALHOST 生效于 db_to_project_config
+    monkeypatch.setenv("AQA_REWRITE_LOCALHOST", "host.docker.internal")
+    with session_scope() as db:
+        proj_cfg, _ = db_to_project_config(db, "finops")
+        assert all("127.0.0.1" not in u and "localhost" not in u for u in proj_cfg.environment.base_urls.values())
+        assert "host.docker.internal" in proj_cfg.environment.allowed_hosts

@@ -1,0 +1,154 @@
+"""补充功能闭环测试：Word 导出、附件重新解析、代码改动圈选回归、回归移入移出、避坑转规则/清单、测试规范编辑、成员管理与 Webhook。"""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import docx
+import pytest
+from fastapi.testclient import TestClient
+
+from aqa.db.seed import seed_demo_projects
+from aqa.db.session import init_db, reset_engine, session_scope
+from aqa.sandbox_driver import reset_sandbox_driver
+
+
+def test_platform_enhancements_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'enh.db'}")
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "local")
+    monkeypatch.setenv("AQA_SEED_DEMO", "0")
+    monkeypatch.setenv("AQA_WEBHOOK_TOKEN", "wh-secret-2026")
+    # 准备临时 skills 目录供在线编辑测试
+    (tmp_path / "skills" / "test-design").mkdir(parents=True)
+    (tmp_path / "skills" / "test-design" / "SKILL.md").write_text("# 初始测试用例生成规范\n- 功能测试\n", encoding="utf-8")
+
+    reset_sandbox_driver()
+    reset_engine()
+    init_db()
+    with session_scope() as db:
+        seed_demo_projects(db)
+
+    from aqa.api.app import create_app
+
+    client = TestClient(create_app())
+    login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"})
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    proj = client.get("/api/v1/projects/finops", headers=headers).json()
+    vid = proj["versions"][0]["id"]
+
+    # 1. 需求附件上传 + 重新解析
+    imp = client.post(
+        f"/api/v1/projects/finops/versions/{vid}/requirements/import",
+        headers=headers,
+        data={"title": "审批单导出需求", "file_role": "prd"},
+        files=[("files", ("spec.md", b"# Approval Export\n- Export CSV\n", "text/markdown"))],
+    )
+    assert imp.status_code == 200, imp.text
+    req = imp.json()
+    file_id = req["files"][0]["id"]
+    reparse = client.post(
+        f"/api/v1/projects/finops/versions/{vid}/requirements/{req['id']}/files/{file_id}/reparse",
+        headers=headers,
+    )
+    assert reparse.status_code == 200 and reparse.json()["parse_status"] == "parsed"
+
+    # 2. 手动移入/移出回归 + 按代码改动圈选回归范围
+    cases = client.get(f"/api/v1/projects/finops/versions/{vid}/test-cases", headers=headers).json()
+    assert len(cases) >= 1
+    first_case = cases[0]
+    toggled_in = client.patch(
+        f"/api/v1/projects/finops/versions/{vid}/test-cases/{first_case['id']}/regression",
+        headers=headers,
+        json={"in_regression": True, "regression_kind": "api"},
+    )
+    assert toggled_in.status_code == 200 and toggled_in.json()["in_regression"] is True
+
+    diff_sel = client.post(
+        f"/api/v1/projects/finops/versions/{vid}/regression/select-by-diff",
+        headers=headers,
+        json={"changed_files": ["src/api/person_rate.py"], "include_p0": True},
+    )
+    assert diff_sel.status_code == 200
+    assert diff_sel.json()["total_regression"] >= 1
+    assert len(diff_sel.json()["matched_case_ids"]) >= 1
+
+    # 3. 历史避坑记录一键转为业务规则 & 加入评审检查清单
+    pat = client.post(
+        "/api/v1/projects/finops/evolution/patterns",
+        headers=headers,
+        json={
+            "title": "列表接口未过滤部门权限",
+            "defect_type": "越权放行",
+            "severity": "critical",
+            "symptom": "普通角色可查看全公司数据",
+            "root_cause_pattern": "缺少数据范围拦截",
+            "prevention_rule": "所有列表接口必须用低权限账号验证跨部门隔离",
+        },
+    ).json()
+    p_rule = client.post(
+        f"/api/v1/projects/finops/evolution/patterns/{pat['id']}/promote",
+        headers=headers,
+        json={"target": "rule"},
+    )
+    assert p_rule.status_code == 200 and p_rule.json()["code"].startswith("BR-")
+
+    p_ck = client.post(
+        f"/api/v1/projects/finops/evolution/patterns/{pat['id']}/promote",
+        headers=headers,
+        json={"target": "checklist"},
+    )
+    assert p_ck.status_code == 200 and "item" in p_ck.json()
+
+    # 4. 版本测试报告导出真实可打开的 Word (.docx)
+    rep = client.post(
+        f"/api/v1/projects/finops/versions/{vid}/reports/generate",
+        headers=headers,
+        json={"title": "v1.0 测试报告"},
+    ).json()
+    docx_resp = client.get(
+        f"/api/v1/projects/finops/versions/{vid}/reports/{rep['id']}/export?format=docx",
+        headers=headers,
+    )
+    assert docx_resp.status_code == 200
+    assert "wordprocessingml" in docx_resp.headers["content-type"]
+    parsed_doc = docx.Document(io.BytesIO(docx_resp.content))
+    full_text = "\n".join(p.text for p in parsed_doc.paragraphs)
+    assert "版本测试报告" in full_text and len(parsed_doc.tables) >= 1
+
+    # 5. AI 测试规范（Skills）在线读取与编辑
+    sk_list = client.get("/api/v1/skills", headers=headers).json()
+    assert any(s["id"] == "test-design" for s in sk_list)
+    sk_upd = client.put(
+        "/api/v1/skills/test-design",
+        headers=headers,
+        json={"content": "# 团队自定义测试设计规范\n- 覆盖功能、交互、单元、安全、集成五大维度\n"},
+    )
+    assert sk_upd.status_code == 200 and sk_upd.json()["saved"] is True
+    assert "团队自定义测试设计规范" in (tmp_path / "skills" / "test-design" / "SKILL.md").read_text(encoding="utf-8")
+
+    # 6. 团队账号列表、新增与更新权限
+    created_user = client.post(
+        "/api/v1/auth/users",
+        headers=headers,
+        json={"username": "qa_chen", "display_name": "陈工", "password": "Password@123", "role": "qa", "project_ids": ["finops"]},
+    )
+    assert created_user.status_code == 200
+    uid = created_user.json()["id"]
+    patched_user = client.patch(
+        f"/api/v1/auth/users/{uid}",
+        headers=headers,
+        json={"role": "viewer", "is_active": False, "project_ids": ["finops", "worknumber"]},
+    )
+    assert patched_user.status_code == 200
+    assert patched_user.json()["role"] == "viewer" and patched_user.json()["is_active"] is False
+    assert set(patched_user.json()["project_ids"]) == {"finops", "worknumber"}
+
+    # 7. CI Webhook 鉴权校验
+    bad_wh = client.post("/api/v1/webhooks/trigger", json={"project_id": "finops"}, headers={"X-AQA-Webhook-Token": "wrong"})
+    assert bad_wh.status_code == 401

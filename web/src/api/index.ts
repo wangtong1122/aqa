@@ -12,12 +12,14 @@ import type {
   DefectItem,
   DefectSeverity,
   DefectStatus,
+  DiffSelectResp,
   EvolutionData,
   ExplorationCharterSuggestion,
   ExplorationPersona,
   ExplorationSessionItem,
   KnowledgeDoc,
   LoginResp,
+  ModelPingResp,
   ModelsConfigResp,
   ProjectAccount,
   ProjectDatabase,
@@ -28,6 +30,8 @@ import type {
   RequirementFile,
   RequirementItem,
   ReviewChecklist,
+  RuntimeStatusResp,
+  SkillItem,
   SurfaceContract,
   TestCaseItem,
   TestReportItem,
@@ -42,6 +46,24 @@ export const authApi = {
     request<LoginResp>('/auth/login', { method: 'POST', body: { username, password } }),
   logout: () => request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
   me: () => request<UserInfo>('/auth/me'),
+  listUsers: () => request<UserInfo[]>('/auth/users'),
+  createUser: (payload: {
+    username: string
+    display_name: string
+    password: string
+    role: string
+    project_ids: string[]
+  }) => request<UserInfo>('/auth/users', { method: 'POST', body: payload }),
+  updateUser: (
+    userId: string,
+    payload: {
+      display_name?: string
+      role?: string
+      is_active?: boolean
+      password?: string
+      project_ids?: string[]
+    }
+  ) => request<UserInfo>(`/auth/users/${userId}`, { method: 'PATCH', body: payload }),
 }
 
 export const projectsApi = {
@@ -250,6 +272,10 @@ export const requirementsApi = {
       form
     )
   },
+  reparseFile: (projectId: string, versionId: string, reqId: string, fileId: string) =>
+    request<RequirementFile>(`/projects/${projectId}/versions/${versionId}/requirements/${reqId}/files/${fileId}/reparse`, {
+      method: 'POST',
+    }),
   downloadFile: (projectId: string, versionId: string, reqId: string, fileId: string, filename: string) =>
     downloadFile(`/projects/${projectId}/versions/${versionId}/requirements/${reqId}/files/${fileId}/download`, filename),
 }
@@ -360,6 +386,27 @@ export const testCasesApi = {
       body: { from_version_id: fromVersionId },
     }),
 
+  toggleRegression: (
+    projectId: string,
+    versionId: string,
+    caseId: string,
+    payload: { in_regression: boolean; regression_kind?: 'api' | 'ui' }
+  ) =>
+    request<TestCaseItem>(`/projects/${projectId}/versions/${versionId}/test-cases/${caseId}/regression`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+
+  selectRegressionByDiff: (
+    projectId: string,
+    versionId: string,
+    payload: { base_ref?: string; changed_files?: string[]; include_p0?: boolean }
+  ) =>
+    request<DiffSelectResp>(`/projects/${projectId}/versions/${versionId}/regression/select-by-diff`, {
+      method: 'POST',
+      body: payload,
+    }),
+
   generateScripts: (
     projectId: string,
     versionId: string,
@@ -466,6 +513,11 @@ export const evolutionApi = {
       prevention_rule: string
     }
   ) => request<{ id: string; title: string }>(`/projects/${projectId}/evolution/patterns`, { method: 'POST', body: payload }),
+  promotePattern: (projectId: string, patternId: string, target: 'rule' | 'checklist') =>
+    request<Record<string, unknown>>(`/projects/${projectId}/evolution/patterns/${patternId}/promote`, {
+      method: 'POST',
+      body: { target },
+    }),
   recordReleaseCheck: (projectId: string, payload: { version_id: string; summary: string }) =>
     request<{ id: string; decision: string; quality_score: number; summary: string }>(
       `/projects/${projectId}/evolution/release-check`,
@@ -495,7 +547,7 @@ export const reportsApi = {
       method: 'POST',
       body: payload,
     }),
-  exportReport: (projectId: string, versionId: string, reportId: string, format: 'html' | 'md', filename: string) =>
+  exportReport: (projectId: string, versionId: string, reportId: string, format: 'html' | 'md' | 'docx', filename: string) =>
     downloadFile(`/projects/${projectId}/versions/${versionId}/reports/${reportId}/export?format=${format}`, filename),
 }
 
@@ -503,11 +555,30 @@ export const modelsApi = {
   get: () => request<ModelsConfigResp>('/models'),
   update: (payload: { routes: Record<string, string>; models?: Record<string, Record<string, unknown>> }) =>
     request<{ ok: boolean; routes: Record<string, string> }>('/models', { method: 'PUT', body: payload }),
+  testConnection: (modelAlias: string) =>
+    request<ModelPingResp>('/models/test', { method: 'POST', body: { model_alias: modelAlias } }),
+}
+
+export const skillsApi = {
+  list: () => request<SkillItem[]>('/skills'),
+  update: (skillId: string, content: string) =>
+    request<{ id: string; name: string; saved: boolean; length: number }>(`/skills/${skillId}`, {
+      method: 'PUT',
+      body: { content },
+    }),
+}
+
+export const runtimeApi = {
+  status: () => request<RuntimeStatusResp>('/runtime/status'),
 }
 
 export const tasksApi = {
   list: (projectId?: string) => request<AgentTaskItem[]>('/tasks', { query: { project_id: projectId } }),
   get: (taskId: string) => request<AgentTaskItem>(`/tasks/${taskId}`),
+  cancel: (taskId: string) =>
+    request<{ cancelled: boolean; task_id: string; container_ref: string }>(`/tasks/${taskId}/cancel`, {
+      method: 'POST',
+    }),
 }
 
 

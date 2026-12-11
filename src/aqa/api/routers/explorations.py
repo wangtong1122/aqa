@@ -27,16 +27,16 @@ from aqa.db.tables import (
     UserRow,
     VersionRow,
 )
-from aqa.workflows_db import run_w4_exploration
+from aqa.sandbox_driver import dispatch_task
 
 router = APIRouter(prefix="/projects/{project_id}/versions/{version_id}/explorations", tags=["AI Exploration"])
 
 PERSONA_META = [
-    {"id": "security_auditor", "label": "权限与越权审计员", "desc": "试探直访受限路由、低权限按钮、跨部门/敏感字段泄露"},
-    {"id": "boundary_breaker", "label": "边界与异常破坏者", "desc": "留空、超长、负数、非法字符、重复提交与未保存关闭"},
-    {"id": "flow_walker", "label": "核心业务流程巡检员", "desc": "走通主流程、分页筛选、状态流转并与只读库对账"},
-    {"id": "ux_inspector", "label": "交互体验与控制台巡检员", "desc": "遍历菜单与页签，捕获 JS 报错、HTTP 500 与页面异常"},
-    {"id": "cross_surface", "label": "多端协同巡检员", "desc": "跨端切换账号（如企管端→员工端 / PC→H5）核验联动"},
+    {"id": "security_auditor", "label": "越权与权限检查员", "desc": "尝试直接访问受限页面、低权限按钮，检查是否越权或泄露敏感信息"},
+    {"id": "boundary_breaker", "label": "表单边界挑刺员", "desc": "输入空值、超长字符、负数、特殊符号，测试重复点击与未保存退出"},
+    {"id": "flow_walker", "label": "主流程体验员", "desc": "模拟真实用户走完核心业务流程、筛选分页、核对状态和数据库结果"},
+    {"id": "ux_inspector", "label": "全站报错巡检员", "desc": "逐个点击菜单和页签，自动抓出白屏、页面报错、500 接口和卡顿"},
+    {"id": "cross_surface", "label": "跨端联动测试员", "desc": "在多个端之间切换账号（如企管端→员工端），核对状态是否同步"},
 ]
 
 
@@ -156,7 +156,7 @@ def suggest_charters(
             "start_path": "/",
             "max_steps": 25,
             "charter": f"先在 {c.source_surface} 端完成关键操作，再切换至 {c.target_surface} 端验证状态与数据是否实时同步（关联接口：{', '.join((c.shared_apis or [])[:4])}）。{c.description}",
-            "source": "端间交互契约",
+            "source": "跨端联动关系",
         })
 
     # 4. 基于历史缺陷模式 / 通用全站巡检
@@ -169,7 +169,7 @@ def suggest_charters(
         "start_path": "/",
         "max_steps": 20,
         "charter": f"遍历 {default_surface} 端主要菜单和子页签，捕获白屏、JS 控制台报错、HTTP 4xx/5xx 接口异常及交互卡死问题。{pat_hint}",
-        "source": "质量进化中心" if patterns else "通用基线",
+        "source": "历史避坑库" if patterns else "通用巡检",
     })
     return suggestions
 
@@ -198,9 +198,11 @@ def start_exploration(
         task_id=task.id, created_by=user.username,
     )
     db.add(session)
+    db.flush()
+    task.payload = {**body.model_dump(), "session_id": session.id}
     db.commit()
 
-    bg.add_task(asyncio.run, run_w4_exploration(task.id, session.id, body.model))
+    bg.add_task(asyncio.run, dispatch_task(task.id))
     return {"session_id": session.id, "task_id": task.id, "status": "running"}
 
 

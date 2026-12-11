@@ -21,7 +21,8 @@ from aqa.db.tables import (
     TestRunRow,
     UserRow,
 )
-from aqa.workflows_db import _next_code, run_w3_execute_run
+from aqa.sandbox_driver import dispatch_task
+from aqa.workflows_db import _next_code
 
 router = APIRouter(prefix="/projects/{project_id}/versions/{version_id}", tags=["Runs & Defects"])
 
@@ -149,14 +150,13 @@ def trigger_run(
     db.flush()
     task = AgentTaskRow(
         project_id=project_id, version_id=version_id, workflow="w3_run", status="running",
-        model=body.model or "", payload={"run_id": run.id, "case_ids": case_ids, "kind": body.kind}, created_by=user.username,
+        model=body.model or "",
+        payload={"run_id": run.id, "case_ids": case_ids, "kind": body.kind, "auto_diagnose": body.auto_diagnose},
+        created_by=user.username,
     )
     db.add(task)
     db.commit()
-    bg.add_task(
-        asyncio.run,
-        run_w3_execute_run(task.id, project_id, version_id, run.id, case_ids, body.kind, body.auto_diagnose, body.model),
-    )
+    bg.add_task(asyncio.run, dispatch_task(task.id))
     return {"run_id": run.id, "task_id": task.id, "case_count": len(case_ids), "status": "running"}
 
 
