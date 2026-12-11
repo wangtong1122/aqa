@@ -71,6 +71,20 @@ def init_db(url: str | None = None) -> Engine:
                 conn.execute(text("ALTER TABLE agent_tasks ADD COLUMN execution_mode VARCHAR(24) DEFAULT 'local'"))
             if "container_ref" not in existing_cols:
                 conn.execute(text("ALTER TABLE agent_tasks ADD COLUMN container_ref VARCHAR(128) DEFAULT ''"))
+    if insp.has_table("project_databases"):
+        existing_db_cols = {c["name"] for c in insp.get_columns("project_databases")}
+        db_upgrades = [
+            ("db_type", "VARCHAR(24) DEFAULT 'mysql'"),
+            ("host", "VARCHAR(256) DEFAULT ''"),
+            ("port", "INTEGER DEFAULT 3306"),
+            ("database", "VARCHAR(128) DEFAULT ''"),
+            ("username", "VARCHAR(128) DEFAULT ''"),
+            ("password_encrypted", "TEXT DEFAULT ''"),
+        ]
+        with eng.begin() as conn:
+            for col_name, col_ddl in db_upgrades:
+                if col_name not in existing_db_cols:
+                    conn.execute(text(f"ALTER TABLE project_databases ADD COLUMN {col_name} {col_ddl}"))
     return eng
 
 

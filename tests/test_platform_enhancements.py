@@ -175,3 +175,122 @@ def test_seed_only_creates_accounts_without_demo_projects(tmp_path: Path, monkey
         users = client.get("/api/v1/auth/users", headers=headers).json()
         assert {u["username"] for u in users} == {"admin", "qa_wang"}
 
+
+def test_multi_repos_and_structured_multi_databases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证单项目配置多个代码库 + 多个数据库（地址/端口/库名/用户名/加密密码）的 CRUD、DSN 安全组装与运行期汇聚。"""
+    from aqa.db.session import session_scope
+    from aqa.secrets import generate_master_key
+    from aqa.workflows_db import db_to_project_config
+
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'multi.db'}")
+    monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
+    reset_engine()
+
+    repo_a = tmp_path / "repo-order"
+    repo_b = tmp_path / "repo-web"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    from aqa.api.app import create_app
+
+    with TestClient(create_app()) as client:
+        tok = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"}).json()["access_token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        r = client.post("/api/v1/projects", headers=headers, json={"id": "mall", "code": "MALL", "name": "多仓多库电商项目"})
+        assert r.status_code == 200, r.text
+
+        # 1. 创建 2 个独立代码库并编辑其中一个
+        r1 = client.post(
+            "/api/v1/projects/mall/repos",
+            headers=headers,
+            json={"name": "order-service", "repo_type": "backend", "local_path": str(repo_a), "branch": "develop", "docs_dir": "doc"},
+        )
+        r2 = client.post(
+            "/api/v1/projects/mall/repos",
+            headers=headers,
+            json={"name": "mall-web", "repo_type": "frontend", "local_path": str(repo_b), "git_url": "https://git.local/mall/web.git"},
+        )
+        assert r1.status_code == 200 and r2.status_code == 200
+        upd_r1 = client.put(
+            f"/api/v1/projects/mall/repos/{r1.json()['id']}",
+            headers=headers,
+            json={"name": "order-service-v2", "repo_type": "backend", "local_path": str(repo_a), "branch": "main", "docs_dir": "docs"},
+        )
+        assert upd_r1.status_code == 200 and upd_r1.json()["name"] == "order-service-v2"
+
+        # 2. 创建 2 个结构化数据库（MySQL + PostgreSQL，含特殊字符密码），验证不泄露明文且编辑留空密码保留原密文
+        db1 = client.post(
+            "/api/v1/projects/mall/databases",
+            headers=headers,
+            json={
+                "name": "order_db",
+                "db_type": "mysql",
+                "host": "10.20.1.50",
+                "port": 3306,
+                "database": "mall_order",
+                "username": "ro_order",
+                "password": "P@ss#123/abc",
+                "description": "订单只读库",
+            },
+        )
+        db2 = client.post(
+            "/api/v1/projects/mall/databases",
+            headers=headers,
+            json={
+                "name": "audit_pg",
+                "db_type": "postgres",
+                "host": "10.20.1.51",
+                "port": 5432,
+                "database": "mall_audit",
+                "username": "ro_audit",
+                "password": "PgSecret!9",
+                "description": "审计库",
+            },
+        )
+        assert db1.status_code == 200 and db2.status_code == 200
+        assert db1.json()["has_password"] is True
+        assert "password" not in db1.json()
+        assert db1.json()["host"] == "10.20.1.50"
+
+        # 编辑 db1 留空密码，验证密码仍保留且端口更新生效
+        db1_upd = client.put(
+            f"/api/v1/projects/mall/databases/{db1.json()['id']}",
+            headers=headers,
+            json={
+                "name": "order_db",
+                "db_type": "mysql",
+                "host": "10.20.1.50",
+                "port": 3307,
+                "database": "mall_order",
+                "username": "ro_order",
+                "password": "",
+                "description": "订单只读库（新端口）",
+            },
+        )
+        assert db1_upd.status_code == 200
+        assert db1_upd.json()["port"] == 3307 and db1_upd.json()["has_password"] is True
+
+        detail = client.get("/api/v1/projects/mall", headers=headers).json()
+        assert detail["repo_count"] == 2 and len(detail["repos"]) == 2
+        assert detail["database_count"] == 2 and len(detail["databases"]) == 2
+
+        # 3. 验证运行期 db_to_project_config 正确汇聚 2 个代码库并安全 URL 编码组装 2 条 DSN
+        with session_scope() as db:
+            cfg, extra_env = db_to_project_config(db, "mall")
+        assert {rp.name for rp in cfg.repos} == {"order-service-v2", "mall-web"}
+        assert set(cfg.databases.keys()) == {"order_db", "audit_pg"}
+        mysql_dsn = extra_env[cfg.databases["order_db"].dsn_env]
+        pg_dsn = extra_env[cfg.databases["audit_pg"].dsn_env]
+        assert mysql_dsn == "mysql+pymysql://ro_order:P%40ss%23123%2Fabc@10.20.1.50:3307/mall_order"
+        assert pg_dsn == "postgresql://ro_audit:PgSecret%219@10.20.1.51:5432/mall_audit"
+
+        # 4. 删除其中一个仓库与一个数据库
+        assert client.delete(f"/api/v1/projects/mall/repos/{r2.json()['id']}", headers=headers).status_code == 200
+        assert client.delete(f"/api/v1/projects/mall/databases/{db2.json()['id']}", headers=headers).status_code == 200
+        detail2 = client.get("/api/v1/projects/mall", headers=headers).json()
+        assert len(detail2["repos"]) == 1 and len(detail2["databases"]) == 1
+
+

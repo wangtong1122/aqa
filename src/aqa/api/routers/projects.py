@@ -23,6 +23,7 @@ from aqa.db.tables import (
     ProjectAccountRow,
     ProjectDatabaseRow,
     ProjectMemberRow,
+    ProjectRepoRow,
     ProjectRow,
     SurfaceContractRow,
     UserRow,
@@ -81,8 +82,25 @@ class AccountIn(BaseModel):
     credentials: dict[str, str] = Field(default_factory=dict)
 
 
+class RepoIn(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    repo_type: str = Field(default="backend", pattern="^(backend|frontend|fullstack|docs|other)$")
+    local_path: str = ""
+    git_url: str = ""
+    branch: str = "main"
+    docs_dir: str = "docs"
+    surface_code: str = ""
+    description: str = ""
+
+
 class DatabaseIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
+    db_type: str = Field(default="mysql", pattern="^(mysql|postgres)$")
+    host: str = ""
+    port: int = Field(default=3306, ge=1, le=65535)
+    database: str = ""
+    username: str = ""
+    password: str = ""
     dsn: str = ""
     dsn_env: str = ""
     description: str = ""
@@ -106,16 +124,27 @@ class VersionIn(BaseModel):
 
 def _project_summary(db: Session, p: ProjectRow) -> dict[str, Any]:
     surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == p.id)).all()
+    repos = db.scalars(select(ProjectRepoRow).where(ProjectRepoRow.project_id == p.id)).all()
     accounts = db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == p.id)).all()
+    dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == p.id)).all()
     versions = db.scalars(select(VersionRow).where(VersionRow.project_id == p.id).order_by(VersionRow.created_at.desc())).all()
     return {
         "id": p.id, "code": p.code, "name": p.name, "description": p.description,
         "data_prefix": p.data_prefix, "default_auth": p.default_auth, "default_headers": p.default_headers,
         "allowed_hosts": p.allowed_hosts, "timeout_s": p.timeout_s,
         "auto_confirm_repro_defect": p.auto_confirm_repro_defect,
-        "surface_count": len(surfaces), "account_count": len(accounts), "version_count": len(versions),
+        "surface_count": len(surfaces), "repo_count": len(repos), "account_count": len(accounts),
+        "database_count": len(dbs), "version_count": len(versions),
         "latest_version": {"id": versions[0].id, "name": versions[0].name} if versions else None,
         "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+    }
+
+
+def _repo_view(r: ProjectRepoRow) -> dict[str, Any]:
+    return {
+        "id": r.id, "name": r.name, "repo_type": r.repo_type, "local_path": r.local_path,
+        "git_url": r.git_url, "branch": r.branch, "docs_dir": r.docs_dir,
+        "surface_code": r.surface_code, "description": r.description,
     }
 
 
@@ -137,8 +166,18 @@ def _account_view(a: ProjectAccountRow) -> dict[str, Any]:
 
 def _db_view(d: ProjectDatabaseRow) -> dict[str, Any]:
     return {
-        "id": d.id, "name": d.name, "dsn_env": d.dsn_env, "has_dsn": bool(d.dsn_encrypted),
-        "description": d.description, "max_rows": d.max_rows,
+        "id": d.id,
+        "name": d.name,
+        "db_type": d.db_type or "mysql",
+        "host": d.host or "",
+        "port": d.port or (5432 if (d.db_type or "").startswith("postgres") else 3306),
+        "database": d.database or "",
+        "username": d.username or "",
+        "has_password": bool(d.password_encrypted),
+        "dsn_env": d.dsn_env,
+        "has_dsn": bool(d.dsn_encrypted),
+        "description": d.description,
+        "max_rows": d.max_rows,
     }
 
 
@@ -183,6 +222,7 @@ def create_project(body: ProjectIn, user: UserRow = Depends(require_qa), db: Ses
 def get_project(project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> dict:
     p = assert_project_access(db, user, project_id)
     surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
+    repos = db.scalars(select(ProjectRepoRow).where(ProjectRepoRow.project_id == project_id).order_by(ProjectRepoRow.created_at)).all()
     accounts = db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all()
     dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id)).all()
     contracts = db.scalars(select(SurfaceContractRow).where(SurfaceContractRow.project_id == project_id)).all()
@@ -190,6 +230,7 @@ def get_project(project_id: str, user: UserRow = Depends(get_current_user), db: 
     return {
         **_project_summary(db, p),
         "surfaces": [_surface_view(s) for s in surfaces],
+        "repos": [_repo_view(r) for r in repos],
         "accounts": [_account_view(a) for a in accounts],
         "databases": [_db_view(d) for d in dbs],
         "contracts": [_contract_view(c) for c in contracts],
@@ -287,15 +328,91 @@ def delete_account(project_id: str, account_id: str, user: UserRow = Depends(req
     return {"deleted": account_id}
 
 
-# ---- 只读数据库
+# ---- 多代码库配置
+@router.post("/{project_id}/repos")
+def create_repo(project_id: str, body: RepoIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
+    assert_project_access(db, user, project_id)
+    r = ProjectRepoRow(project_id=project_id, **body.model_dump())
+    db.add(r)
+    db.commit()
+    return _repo_view(r)
+
+
+@router.put("/{project_id}/repos/{repo_id}")
+def update_repo(project_id: str, repo_id: str, body: RepoIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
+    assert_project_access(db, user, project_id)
+    r = db.get(ProjectRepoRow, repo_id)
+    if not r or r.project_id != project_id:
+        raise HTTPException(status_code=404, detail="代码库不存在")
+    for k, v in body.model_dump().items():
+        setattr(r, k, v)
+    db.commit()
+    return _repo_view(r)
+
+
+@router.delete("/{project_id}/repos/{repo_id}")
+def delete_repo(project_id: str, repo_id: str, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
+    assert_project_access(db, user, project_id)
+    r = db.get(ProjectRepoRow, repo_id)
+    if r and r.project_id == project_id:
+        db.delete(r)
+        db.commit()
+    return {"deleted": repo_id}
+
+
+# ---- 只读数据库（支持多库 + 地址/端口/库名/用户名/密码结构化配置，兼容旧 DSN/环境变量）
 @router.post("/{project_id}/databases")
 def create_database(project_id: str, body: DatabaseIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
     assert_project_access(db, user, project_id)
+    if db.scalar(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id, ProjectDatabaseRow.name == body.name)):
+        raise HTTPException(status_code=409, detail=f"数据库名称 {body.name} 已存在")
     row = ProjectDatabaseRow(
-        project_id=project_id, name=body.name, dsn_encrypted=maybe_encrypt(body.dsn) if body.dsn else "",
-        dsn_env=body.dsn_env, description=body.description, max_rows=body.max_rows,
+        project_id=project_id,
+        name=body.name.strip(),
+        db_type=body.db_type,
+        host=body.host.strip(),
+        port=body.port,
+        database=body.database.strip(),
+        username=body.username.strip(),
+        password_encrypted=maybe_encrypt(body.password) if body.password else "",
+        dsn_encrypted=maybe_encrypt(body.dsn) if body.dsn else "",
+        dsn_env=body.dsn_env.strip(),
+        description=body.description,
+        max_rows=body.max_rows,
     )
     db.add(row)
+    db.commit()
+    return _db_view(row)
+
+
+@router.put("/{project_id}/databases/{db_id}")
+def update_database(project_id: str, db_id: str, body: DatabaseIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
+    assert_project_access(db, user, project_id)
+    row = db.get(ProjectDatabaseRow, db_id)
+    if not row or row.project_id != project_id:
+        raise HTTPException(status_code=404, detail="数据库配置不存在")
+    dup = db.scalar(
+        select(ProjectDatabaseRow).where(
+            ProjectDatabaseRow.project_id == project_id,
+            ProjectDatabaseRow.name == body.name.strip(),
+            ProjectDatabaseRow.id != db_id,
+        )
+    )
+    if dup:
+        raise HTTPException(status_code=409, detail=f"数据库名称 {body.name} 已存在")
+    row.name = body.name.strip()
+    row.db_type = body.db_type
+    row.host = body.host.strip()
+    row.port = body.port
+    row.database = body.database.strip()
+    row.username = body.username.strip()
+    if body.password:
+        row.password_encrypted = maybe_encrypt(body.password)
+    if body.dsn:
+        row.dsn_encrypted = maybe_encrypt(body.dsn)
+    row.dsn_env = body.dsn_env.strip()
+    row.description = body.description
+    row.max_rows = body.max_rows
     db.commit()
     return _db_view(row)
 

@@ -24,6 +24,7 @@ import type {
   ProjectAccount,
   ProjectDatabase,
   ProjectDetail,
+  ProjectRepo,
   ProjectSummary,
   ProjectVersion,
   ReportTemplate,
@@ -104,6 +105,14 @@ export const projectsApi = {
   deleteSurface: (projectId: string, surfaceId: string) =>
     request<{ deleted: string }>(`/projects/${projectId}/surfaces/${surfaceId}`, { method: 'DELETE' }),
 
+  // 多代码库配置
+  createRepo: (projectId: string, payload: Omit<ProjectRepo, 'id'>) =>
+    request<ProjectRepo>(`/projects/${projectId}/repos`, { method: 'POST', body: payload }),
+  updateRepo: (projectId: string, repoId: string, payload: Omit<ProjectRepo, 'id'>) =>
+    request<ProjectRepo>(`/projects/${projectId}/repos/${repoId}`, { method: 'PUT', body: payload }),
+  deleteRepo: (projectId: string, repoId: string) =>
+    request<{ deleted: string }>(`/projects/${projectId}/repos/${repoId}`, { method: 'DELETE' }),
+
   // 多账号
   createAccount: (
     projectId: string,
@@ -133,11 +142,40 @@ export const projectsApi = {
   deleteAccount: (projectId: string, accountId: string) =>
     request<{ deleted: string }>(`/projects/${projectId}/accounts/${accountId}`, { method: 'DELETE' }),
 
-  // 只读数据库
+  // 只读数据库（支持结构化地址/端口/库名/用户名/密码 + 兼容旧 DSN/环境变量）
   createDatabase: (
     projectId: string,
-    payload: { name: string; dsn: string; dsn_env: string; description: string; max_rows: number }
+    payload: {
+      name: string
+      db_type: 'mysql' | 'postgres'
+      host: string
+      port: number
+      database: string
+      username: string
+      password: string
+      dsn?: string
+      dsn_env?: string
+      description: string
+      max_rows: number
+    }
   ) => request<ProjectDatabase>(`/projects/${projectId}/databases`, { method: 'POST', body: payload }),
+  updateDatabase: (
+    projectId: string,
+    dbId: string,
+    payload: {
+      name: string
+      db_type: 'mysql' | 'postgres'
+      host: string
+      port: number
+      database: string
+      username: string
+      password: string
+      dsn?: string
+      dsn_env?: string
+      description: string
+      max_rows: number
+    }
+  ) => request<ProjectDatabase>(`/projects/${projectId}/databases/${dbId}`, { method: 'PUT', body: payload }),
   deleteDatabase: (projectId: string, dbId: string) =>
     request<{ deleted: string }>(`/projects/${projectId}/databases/${dbId}`, { method: 'DELETE' }),
   testDatabase: (projectId: string, dbId: string) =>

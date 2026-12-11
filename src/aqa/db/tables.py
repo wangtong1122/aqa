@@ -99,6 +99,24 @@ class ProjectAccountRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
+class ProjectRepoRow(Base):
+    """项目关联的多个代码仓库（支持微服务多仓、前后端多仓、文档库，无需伪造系统入口）。"""
+
+    __tablename__ = "project_repos"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(String(64), ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(128))
+    repo_type: Mapped[str] = mapped_column(String(24), default="backend")  # backend | frontend | fullstack | docs | other
+    local_path: Mapped[str] = mapped_column(String(512), default="")
+    git_url: Mapped[str] = mapped_column(String(512), default="")
+    branch: Mapped[str] = mapped_column(String(128), default="main")
+    docs_dir: Mapped[str] = mapped_column(String(128), default="docs")
+    surface_code: Mapped[str] = mapped_column(String(48), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
 class ProjectDatabaseRow(Base):
     __tablename__ = "project_databases"
     __table_args__ = (UniqueConstraint("project_id", "name", name="uq_project_db_name"),)
@@ -106,6 +124,12 @@ class ProjectDatabaseRow(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     project_id: Mapped[str] = mapped_column(String(64), ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(64))
+    db_type: Mapped[str] = mapped_column(String(24), default="mysql")  # mysql | postgres
+    host: Mapped[str] = mapped_column(String(256), default="")
+    port: Mapped[int] = mapped_column(Integer, default=3306)
+    database: Mapped[str] = mapped_column(String(128), default="")
+    username: Mapped[str] = mapped_column(String(128), default="")
+    password_encrypted: Mapped[str] = mapped_column(Text, default="")
     dsn_encrypted: Mapped[str] = mapped_column(Text, default="")
     dsn_env: Mapped[str] = mapped_column(String(128), default="")
     description: Mapped[str] = mapped_column(Text, default="")

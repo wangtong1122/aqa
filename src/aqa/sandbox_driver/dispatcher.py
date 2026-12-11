@@ -18,11 +18,11 @@ from sqlalchemy import select
 
 from aqa.config import RuntimeSettings
 from aqa.db.session import session_scope
-from aqa.db.tables import AgentTaskRow, AppSurfaceRow, ProjectDatabaseRow, ProjectRow
+from aqa.db.tables import AgentTaskRow, ProjectDatabaseRow, ProjectRow
+from aqa.db.utils import build_database_dsn, collect_project_repos, db_env_key
 from aqa.sandbox_driver.base import SandboxConfig, SandboxDriver, TaskLaunchSpec
 from aqa.sandbox_driver.docker_driver import DockerSandboxDriver
 from aqa.sandbox_driver.k8s_driver import KubernetesSandboxDriver
-from aqa.secrets import decrypt_value
 
 
 class LocalSandboxDriver(SandboxDriver):
@@ -87,20 +87,19 @@ def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
         if not row:
             raise KeyError(f"任务不存在: {task_id}")
         proj = db.get(ProjectRow, row.project_id)
-        surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == row.project_id)).all()
         dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == row.project_id)).all()
 
-        repo_paths = [Path(s.repo_path) for s in surfaces if s.repo_path]
+        repo_paths = [Path(r["local_path"]) for r in collect_project_repos(db, row.project_id) if r["local_path"]]
         secret_env: dict[str, str] = {}
         for k in ("AQA_TASK_TOKEN_SECRET", "AQA_SECRET_KEY"):
             if os.environ.get(k):
                 secret_env[k] = os.environ[k]
-        # 项目只读库 DSN 与自定义鉴权插件引用的 *_env 环境变量
+        # 项目只读库 DSN（支持地址/用户名/密码自动组装与旧 DSN）与自定义鉴权插件引用的 *_env 环境变量
         for d in dbs:
-            if d.dsn_env and os.environ.get(d.dsn_env):
-                secret_env[d.dsn_env] = os.environ[d.dsn_env]
-            elif d.dsn_encrypted and d.dsn_env:
-                secret_env[d.dsn_env] = decrypt_value(d.dsn_encrypted)
+            env_key = db_env_key(d)
+            resolved_dsn = build_database_dsn(d)
+            if resolved_dsn:
+                secret_env[env_key] = resolved_dsn
         if proj and isinstance(proj.default_auth, dict):
             for k, v in (proj.default_auth.get("options") or {}).items():
                 if k.endswith("_env") and isinstance(v, str) and os.environ.get(v):

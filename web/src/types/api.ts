@@ -76,7 +76,9 @@ export interface ProjectSummary {
   timeout_s: number
   auto_confirm_repro_defect: boolean
   surface_count: number
+  repo_count?: number
   account_count: number
+  database_count?: number
   version_count: number
   latest_version: { id: string; name: string } | null
   updated_at: string | null
@@ -107,9 +109,29 @@ export interface ProjectAccount {
   credentials_masked: Record<string, string>
 }
 
+export type RepoType = 'backend' | 'frontend' | 'fullstack' | 'docs' | 'other'
+
+export interface ProjectRepo {
+  id: string
+  name: string
+  repo_type: RepoType
+  local_path: string
+  git_url: string
+  branch: string
+  docs_dir: string
+  surface_code: string
+  description: string
+}
+
 export interface ProjectDatabase {
   id: string
   name: string
+  db_type: 'mysql' | 'postgres'
+  host: string
+  port: number
+  database: string
+  username: string
+  has_password: boolean
   dsn_env: string
   has_dsn: boolean
   description: string
@@ -137,6 +159,7 @@ export interface ProjectVersion {
 
 export interface ProjectDetail extends ProjectSummary {
   surfaces: AppSurface[]
+  repos: ProjectRepo[]
   accounts: ProjectAccount[]
   databases: ProjectDatabase[]
   contracts: SurfaceContract[]

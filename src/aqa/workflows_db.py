@@ -56,11 +56,11 @@ from aqa.db.tables import (
     TestRunRow,
     TestScriptRow,
 )
+from aqa.db.utils import build_database_dsn, collect_project_repos, db_env_key
 from aqa.execution import run_pytest
 from aqa.guard.assertions import analyze_script, compare_for_heal
 from aqa.ingest.parser import scan_local_repo_summary
 from aqa.models import AssertionRef, Expectation, TestPoint
-from aqa.secrets import decrypt_value
 
 # ---------------------------------------------------------------- 实时事件总线（SSE）
 
@@ -136,19 +136,25 @@ def db_to_project_config(db: Session, project_id: str) -> tuple[ProjectConfig, d
     if not base_urls:
         base_urls = {"api": _rw_url("http://127.0.0.1:9000")}
 
-    repos_seen: set[str] = set()
     repos: list[RepoConfig] = []
-    for s in surfaces:
-        if s.repo_path and s.repo_path not in repos_seen:
-            repos_seen.add(s.repo_path)
-            repos.append(RepoConfig(name=s.repo_name or s.code, path=Path(s.repo_path), docs_dir=s.docs_dir or "docs", git_url=s.repo_git_url or None))
+    for item in collect_project_repos(db, project_id):
+        if item["local_path"]:
+            repos.append(
+                RepoConfig(
+                    name=item["name"],
+                    path=Path(item["local_path"]),
+                    docs_dir=item["docs_dir"] or "docs",
+                    git_url=item["git_url"] or None,
+                )
+            )
 
     extra_env: dict[str, str] = {}
     db_cfgs: dict[str, DatabaseConfig] = {}
     for d in dbs:
-        env_key = d.dsn_env or f"AQA_DB_{re.sub(r'[^A-Za-z0-9]', '_', d.name).upper()}_DSN"
-        if d.dsn_encrypted:
-            extra_env[env_key] = _rw_url(decrypt_value(d.dsn_encrypted))
+        env_key = db_env_key(d)
+        resolved_dsn = build_database_dsn(d)
+        if resolved_dsn:
+            extra_env[env_key] = _rw_url(resolved_dsn)
         db_cfgs[d.name] = DatabaseConfig(dsn_env=env_key, description=d.description, max_rows=d.max_rows)
 
     auth_raw = proj.default_auth or {}
@@ -273,22 +279,23 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
             proj = db.get(ProjectRow, project_id)
             if not proj:
                 raise KeyError(f"项目不存在: {project_id}")
-            surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
             scanned_docs: list[str] = []
             if scan_repos:
-                seen: set[str] = set()
-                for s in surfaces:
-                    if s.repo_path and s.repo_path not in seen:
-                        seen.add(s.repo_path)
-                        summary_md = scan_local_repo_summary(Path(s.repo_path))
+                for repo_item in collect_project_repos(db, project_id):
+                    if repo_item["local_path"]:
+                        summary_md = scan_local_repo_summary(Path(repo_item["local_path"]))
                         kd = KnowledgeDocRow(
-                            project_id=project_id, title=f"代码库扫描：{s.repo_name or s.code}",
-                            category="code_scan", content_md=summary_md, source_file=s.repo_path, updated_by="aqa-w0",
+                            project_id=project_id,
+                            title=f"代码库扫描：{repo_item['name']}",
+                            category="code_scan",
+                            content_md=summary_md,
+                            source_file=repo_item["local_path"],
+                            updated_by="aqa-w0",
                         )
                         db.add(kd)
                         db.flush()
                         scanned_docs.append(kd.id)
-                        emit_task_event(task_id, "progress", f"已扫描代码库 {s.repo_name or s.code}")
+                        emit_task_event(task_id, "progress", f"已扫描代码库 {repo_item['name']}")
 
             docs = db.scalars(
                 select(KnowledgeDocRow).where(

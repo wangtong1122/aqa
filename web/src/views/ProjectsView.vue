@@ -18,7 +18,9 @@ import type {
   ProjectAccount,
   ProjectDatabase,
   ProjectDetail,
+  ProjectRepo,
   ProjectVersion,
+  RepoType,
   SurfaceContract,
 } from '@/types/api'
 import {
@@ -145,7 +147,36 @@ async function saveBasicInfo() {
   }
 }
 
-// ---- 新建项目弹窗（极简模式：默认 AI 自动看页面登录，支持一步顺手填网址和测试账号）
+const REPO_TYPE_OPTIONS: Array<{ value: RepoType; label: string }> = [
+  { value: 'backend', label: '后端服务' },
+  { value: 'frontend', label: '前端应用' },
+  { value: 'fullstack', label: '前后端一体' },
+  { value: 'docs', label: '文档库' },
+  { value: 'other', label: '其他仓库' },
+]
+
+function repoTypeLabel(t: string): string {
+  return REPO_TYPE_OPTIONS.find((x) => x.value === t)?.label || t || '后端服务'
+}
+
+// ---- 新建项目弹窗（极简模式：默认 AI 自动看页面登录，支持一次配置多个代码库和多个测试数据库）
+interface QuickRepoDraft {
+  name: string
+  repo_type: RepoType
+  local_path: string
+  git_url: string
+}
+
+interface QuickDbDraft {
+  name: string
+  db_type: 'mysql' | 'postgres'
+  host: string
+  port: number
+  database: string
+  username: string
+  password: string
+}
+
 const createProjDialog = ref(false)
 const creatingProj = ref(false)
 const createProjAdvanced = ref<string[]>([])
@@ -156,15 +187,45 @@ const createProjForm = reactive({
   description: '',
   data_prefix: '[AQA-TEST]',
   base_url: '',
-  repo_path: '',
   login_hint: '',
   first_phone: '',
   first_username: '',
   first_sms_code: '',
   first_password: '',
   first_token: '',
+  repos: [] as QuickRepoDraft[],
+  databases: [] as QuickDbDraft[],
   default_auth: { strategy: 'ai_auto', plugin: null, options: {} } as AuthConfigDto,
 })
+
+function addQuickRepo() {
+  createProjForm.repos.push({ name: '', repo_type: 'backend', local_path: '', git_url: '' })
+}
+
+function removeQuickRepo(idx: number) {
+  createProjForm.repos.splice(idx, 1)
+}
+
+function addQuickDb() {
+  createProjForm.databases.push({
+    name: '',
+    db_type: 'mysql',
+    host: '',
+    port: 3306,
+    database: '',
+    username: '',
+    password: '',
+  })
+}
+
+function removeQuickDb(idx: number) {
+  createProjForm.databases.splice(idx, 1)
+}
+
+function onQuickDbTypeChange(row: QuickDbDraft) {
+  if (row.db_type === 'postgres' && row.port === 3306) row.port = 5432
+  if (row.db_type === 'mysql' && row.port === 5432) row.port = 3306
+}
 
 function openCreateProject() {
   createProjForm.id = ''
@@ -173,13 +234,14 @@ function openCreateProject() {
   createProjForm.description = ''
   createProjForm.data_prefix = '[AQA-TEST]'
   createProjForm.base_url = ''
-  createProjForm.repo_path = ''
   createProjForm.login_hint = ''
   createProjForm.first_phone = ''
   createProjForm.first_username = ''
   createProjForm.first_sms_code = ''
   createProjForm.first_password = ''
   createProjForm.first_token = ''
+  createProjForm.repos = [{ name: '', repo_type: 'backend', local_path: '', git_url: '' }]
+  createProjForm.databases = []
   createProjForm.default_auth = { strategy: 'ai_auto', plugin: null, options: {} }
   createProjAdvanced.value = []
   createProjDialog.value = true
@@ -220,19 +282,59 @@ async function submitCreateProject() {
       default_auth: authPayload,
     })
 
-    // 若填了测试地址或代码路径，顺手创建默认入口
-    if (createProjForm.base_url.trim() || createProjForm.repo_path.trim()) {
+    // 若填了测试地址，顺手创建默认入口
+    if (createProjForm.base_url.trim()) {
       await projectsApi.createSurface(created.id, {
         code: 'web',
         name: '默认入口',
         kind: 'web',
         base_url: createProjForm.base_url.trim(),
-        repo_name: created.id,
-        repo_path: createProjForm.repo_path.trim(),
+        repo_name: '',
+        repo_path: '',
         repo_git_url: '',
         repo_branch: 'main',
         docs_dir: 'docs',
         default_auth: null,
+      })
+    }
+
+    // 批量创建多代码库
+    for (let i = 0; i < createProjForm.repos.length; i += 1) {
+      const r = createProjForm.repos[i]
+      if (!r.local_path.trim() && !r.git_url.trim() && !r.name.trim()) continue
+      const inferredName =
+        r.name.trim() ||
+        r.local_path.trim().split('/').filter(Boolean).pop() ||
+        r.git_url.trim().split('/').pop()?.replace(/\.git$/, '') ||
+        `repo-${i + 1}`
+      await projectsApi.createRepo(created.id, {
+        name: inferredName,
+        repo_type: r.repo_type,
+        local_path: r.local_path.trim(),
+        git_url: r.git_url.trim(),
+        branch: 'main',
+        docs_dir: 'docs',
+        surface_code: '',
+        description: '',
+      })
+    }
+
+    // 批量创建多数据库
+    for (let i = 0; i < createProjForm.databases.length; i += 1) {
+      const d = createProjForm.databases[i]
+      if (!d.host.trim() && !d.name.trim()) continue
+      await projectsApi.createDatabase(created.id, {
+        name: d.name.trim() || d.database.trim() || `db_${i + 1}`,
+        db_type: d.db_type,
+        host: d.host.trim(),
+        port: Number(d.port) || (d.db_type === 'postgres' ? 5432 : 3306),
+        database: d.database.trim(),
+        username: d.username.trim(),
+        password: d.password,
+        dsn: '',
+        dsn_env: '',
+        description: '',
+        max_rows: 200,
       })
     }
 
@@ -524,41 +626,161 @@ async function removeAccount(row: ProjectAccount) {
   }
 }
 
-// ---- 只读数据库 CRUD + 测试连接
+// ---- 多代码库（ProjectRepo）CRUD
+const repoDialog = ref(false)
+const savingRepo = ref(false)
+const editingRepoId = ref('')
+const repoForm = reactive<Omit<ProjectRepo, 'id'>>({
+  name: '',
+  repo_type: 'backend',
+  local_path: '',
+  git_url: '',
+  branch: 'main',
+  docs_dir: 'docs',
+  surface_code: '',
+  description: '',
+})
+
+function openRepoModal(row?: ProjectRepo) {
+  editingRepoId.value = row?.id || ''
+  repoForm.name = row?.name || ''
+  repoForm.repo_type = row?.repo_type || 'backend'
+  repoForm.local_path = row?.local_path || ''
+  repoForm.git_url = row?.git_url || ''
+  repoForm.branch = row?.branch || 'main'
+  repoForm.docs_dir = row?.docs_dir || 'docs'
+  repoForm.surface_code = row?.surface_code || ''
+  repoForm.description = row?.description || ''
+  repoDialog.value = true
+}
+
+async function submitRepo() {
+  if (!detail.value || !repoForm.name.trim()) {
+    ElMessage.warning('请填写代码库名称')
+    return
+  }
+  if (!repoForm.local_path.trim() && !repoForm.git_url.trim()) {
+    ElMessage.warning('请至少填写本地代码路径或 Git 仓库地址之一')
+    return
+  }
+  savingRepo.value = true
+  const payload = {
+    ...repoForm,
+    name: repoForm.name.trim(),
+    local_path: repoForm.local_path.trim(),
+    git_url: repoForm.git_url.trim(),
+    branch: repoForm.branch.trim() || 'main',
+    docs_dir: repoForm.docs_dir.trim() || 'docs',
+    description: repoForm.description.trim(),
+  }
+  try {
+    if (editingRepoId.value) {
+      await projectsApi.updateRepo(detail.value.id, editingRepoId.value, payload)
+    } else {
+      await projectsApi.createRepo(detail.value.id, payload)
+    }
+    repoDialog.value = false
+    await loadProjectDetail(detail.value.id)
+    await store.loadProjects()
+    ElMessage.success('代码库配置已保存')
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '保存代码库失败')
+  } finally {
+    savingRepo.value = false
+  }
+}
+
+async function removeRepo(row: ProjectRepo) {
+  if (!detail.value) return
+  try {
+    await ElMessageBox.confirm(`确认删除代码库「${row.name}」？`, '删除确认', { type: 'warning' })
+    await projectsApi.deleteRepo(detail.value.id, row.id)
+    await loadProjectDetail(detail.value.id)
+    await store.loadProjects()
+    ElMessage.success('已删除代码库')
+  } catch (err) {
+    if (err !== 'cancel') ElMessage.error(err instanceof Error ? err.message : '删除失败')
+  }
+}
+
+// ---- 只读数据库 CRUD + 测试连接（地址/端口/库名/用户名/密码结构化表单，兼容旧 DSN）
 const dbDialog = ref(false)
 const savingDb = ref(false)
+const editingDbId = ref('')
+const dbAdvanced = ref<string[]>([])
 const testingDbId = ref('')
 const dbTestResult = ref<Record<string, { ok: boolean; msg: string }>>({})
 const dbForm = reactive({
   name: '',
+  db_type: 'mysql' as 'mysql' | 'postgres',
+  host: '',
+  port: 3306,
+  database: '',
+  username: '',
+  password: '',
   dsn: '',
   dsn_env: '',
   description: '',
   max_rows: 200,
 })
 
-function openDbModal() {
-  dbForm.name = ''
+function onDbTypeChange() {
+  if (dbForm.db_type === 'postgres' && dbForm.port === 3306) dbForm.port = 5432
+  if (dbForm.db_type === 'mysql' && dbForm.port === 5432) dbForm.port = 3306
+}
+
+function openDbModal(row?: ProjectDatabase) {
+  editingDbId.value = row?.id || ''
+  dbForm.name = row?.name || ''
+  dbForm.db_type = row?.db_type || 'mysql'
+  dbForm.host = row?.host || ''
+  dbForm.port = row?.port || (dbForm.db_type === 'postgres' ? 5432 : 3306)
+  dbForm.database = row?.database || ''
+  dbForm.username = row?.username || ''
+  dbForm.password = ''
   dbForm.dsn = ''
-  dbForm.dsn_env = ''
-  dbForm.description = ''
-  dbForm.max_rows = 200
+  dbForm.dsn_env = row?.dsn_env || ''
+  dbForm.description = row?.description || ''
+  dbForm.max_rows = row?.max_rows || 200
+  dbAdvanced.value = row && !row.host && (row.has_dsn || row.dsn_env) ? ['adv'] : []
   dbDialog.value = true
 }
 
 async function submitDatabase() {
   if (!detail.value || !dbForm.name.trim()) {
-    ElMessage.warning('请填写数据库标识名称')
+    ElMessage.warning('请填写数据库名称')
+    return
+  }
+  if (!dbForm.host.trim() && !dbForm.dsn.trim() && !dbForm.dsn_env.trim() && !editingDbId.value) {
+    ElMessage.warning('请填写数据库地址（或在高级选项中填写连接串/环境变量）')
     return
   }
   savingDb.value = true
+  const payload = {
+    name: dbForm.name.trim(),
+    db_type: dbForm.db_type,
+    host: dbForm.host.trim(),
+    port: Number(dbForm.port) || (dbForm.db_type === 'postgres' ? 5432 : 3306),
+    database: dbForm.database.trim(),
+    username: dbForm.username.trim(),
+    password: dbForm.password,
+    dsn: dbForm.dsn.trim(),
+    dsn_env: dbForm.dsn_env.trim(),
+    description: dbForm.description.trim(),
+    max_rows: dbForm.max_rows,
+  }
   try {
-    await projectsApi.createDatabase(detail.value.id, { ...dbForm, name: dbForm.name.trim() })
+    if (editingDbId.value) {
+      await projectsApi.updateDatabase(detail.value.id, editingDbId.value, payload)
+    } else {
+      await projectsApi.createDatabase(detail.value.id, payload)
+    }
     dbDialog.value = false
     await loadProjectDetail(detail.value.id)
-    ElMessage.success('只读数据库已添加')
+    await store.loadProjects()
+    ElMessage.success(editingDbId.value ? '数据库配置已更新' : '测试数据库已添加')
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '添加数据库失败')
+    ElMessage.error(err instanceof Error ? err.message : '保存数据库失败')
   } finally {
     savingDb.value = false
   }
@@ -722,7 +944,7 @@ const surfaceNameMap = computed(() => {
             </div>
             <div class="project-item-meta">
               <span>{{ authStrategyLabel(p.default_auth?.strategy) }}</span>
-              <span class="num">{{ p.surface_count }} 端 · {{ p.account_count }} 账号 · {{ p.version_count }} 版本</span>
+              <span class="num">{{ p.repo_count ?? 0 }} 仓 · {{ p.database_count ?? 0 }} 库 · {{ p.account_count }} 账号</span>
             </div>
           </button>
           <el-empty v-if="!store.projects.length" description="暂无项目，点击右上角新建" :image-size="60" />
@@ -801,10 +1023,10 @@ const surfaceNameMap = computed(() => {
                 </el-form>
               </el-tab-pane>
 
-              <!-- Tab 2: 系统入口与代码库 -->
-              <el-tab-pane :label="`系统入口与代码库 (${detail.surfaces.length})`" name="surfaces">
+              <!-- Tab 2: 系统入口 -->
+              <el-tab-pane :label="`系统入口 (${detail.surfaces.length})`" name="surfaces">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">配置 PC 后台、H5 手机端、接口服务、小程序等不同入口地址及各自的代码仓库。</span>
+                  <span class="tab-hint">配置 PC 后台、H5 手机端、接口服务、小程序等测试环境访问地址。</span>
                   <el-button type="primary" size="small" :icon="Plus" @click="openSurfaceModal()">新增系统入口</el-button>
                 </div>
                 <el-table :data="detail.surfaces" border stripe>
@@ -817,19 +1039,56 @@ const surfaceNameMap = computed(() => {
                       <span class="status-pill pill-primary">{{ row.kind.toUpperCase() }}</span>
                     </template>
                   </el-table-column>
-                  <el-table-column prop="base_url" label="访问地址" min-width="180" show-overflow-tooltip>
+                  <el-table-column prop="base_url" label="访问地址" min-width="200" show-overflow-tooltip>
                     <template #default="{ row }"><span class="mono">{{ row.base_url || '-' }}</span></template>
                   </el-table-column>
-                  <el-table-column label="关联代码仓库" min-width="200" show-overflow-tooltip>
+                  <el-table-column label="绑定代码库（可选）" min-width="180" show-overflow-tooltip>
                     <template #default="{ row }">
-                      <div>{{ row.repo_name || '-' }}</div>
-                      <div class="mono" style="color: var(--text-muted)">{{ row.repo_path || row.repo_git_url || '未绑定路径' }}</div>
+                      <div class="mono" style="color: var(--text-muted)">{{ row.repo_path || row.repo_git_url || '可在「代码库」页签统一管理' }}</div>
                     </template>
                   </el-table-column>
                   <el-table-column label="操作" width="130" align="right">
                     <template #default="{ row }">
                       <el-button text type="primary" size="small" :icon="Edit" @click="openSurfaceModal(row)">编辑</el-button>
                       <el-button text type="danger" size="small" :icon="Delete" @click="removeSurface(row)">删除</el-button>
+                    </template>
+                  </el-table-column>
+                </el-table>
+              </el-tab-pane>
+
+              <!-- Tab 3: 多代码库 -->
+              <el-tab-pane :label="`代码库 (${detail.repos?.length || 0})`" name="repos">
+                <div class="tab-toolbar">
+                  <span class="tab-hint">一个项目可配置多个代码仓库（前端仓、多个后端微服务仓、文档仓），AI 扫描提炼规则与改动回归圈选会自动覆盖全部仓库。</span>
+                  <el-button type="primary" size="small" :icon="Plus" @click="openRepoModal()">新增代码库</el-button>
+                </div>
+                <el-table :data="detail.repos || []" border stripe>
+                  <el-table-column prop="name" label="代码库名称" min-width="150">
+                    <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.name }}</span></template>
+                  </el-table-column>
+                  <el-table-column label="类型" width="100" align="center">
+                    <template #default="{ row }">
+                      <span class="status-pill pill-primary">{{ repoTypeLabel(row.repo_type) }}</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="本地路径 / Git 地址" min-width="260" show-overflow-tooltip>
+                    <template #default="{ row }">
+                      <div v-if="row.local_path" class="mono">{{ row.local_path }}</div>
+                      <div v-if="row.git_url" class="mono" style="color: var(--text-muted); font-size: 12px">{{ row.git_url }}</div>
+                      <span v-if="!row.local_path && !row.git_url" style="color: var(--text-muted)">-</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="分支 / 文档目录" width="140">
+                    <template #default="{ row }">
+                      <span class="mono">{{ row.branch || 'main' }}</span>
+                      <span style="color: var(--text-muted); margin-left: 6px; font-size: 12px">{{ row.docs_dir || 'docs' }}</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="description" label="用途说明" min-width="150" show-overflow-tooltip />
+                  <el-table-column label="操作" width="130" align="right">
+                    <template #default="{ row }">
+                      <el-button text type="primary" size="small" :icon="Edit" @click="openRepoModal(row)">编辑</el-button>
+                      <el-button text type="danger" size="small" :icon="Delete" @click="removeRepo(row)">删除</el-button>
                     </template>
                   </el-table-column>
                 </el-table>
@@ -914,22 +1173,35 @@ const surfaceNameMap = computed(() => {
               <!-- Tab 5: 测试数据库（仅查不改） -->
               <el-tab-pane :label="`测试数据库（只读） (${detail.databases.length})`" name="databases">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">用于测试后核对数据库数据是否正确，平台强制只允许查询（SELECT），严禁修改或删除库表数据。</span>
-                  <el-button type="primary" size="small" :icon="Plus" @click="openDbModal">新增只读库</el-button>
+                  <span class="tab-hint">支持配置多个业务数据库，直接填地址、端口、库名与用户名密码即可（密码加密存库，平台强制只允许 SELECT 查询）。</span>
+                  <el-button type="primary" size="small" :icon="Plus" @click="openDbModal()">新增测试数据库</el-button>
                 </div>
                 <el-table :data="detail.databases" border stripe>
-                  <el-table-column prop="name" label="数据库名称" width="160">
+                  <el-table-column prop="name" label="数据库名称" width="140">
                     <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.name }}</span></template>
                   </el-table-column>
-                  <el-table-column label="连接方式" min-width="200">
+                  <el-table-column label="类型" width="105" align="center">
                     <template #default="{ row }">
-                      <span v-if="row.has_dsn" class="status-pill pill-success">已加密保存连接串</span>
-                      <span v-if="row.dsn_env" class="mono" style="margin-left: 8px">环境变量: {{ row.dsn_env }}</span>
+                      <span class="status-pill pill-primary">{{ row.db_type === 'postgres' ? 'PostgreSQL' : 'MySQL' }}</span>
                     </template>
                   </el-table-column>
-                  <el-table-column prop="max_rows" label="单次最大行数" width="120" align="right" />
-                  <el-table-column prop="description" label="用途说明" min-width="180" />
-                  <el-table-column label="连接测试结果" min-width="180">
+                  <el-table-column label="数据库地址" min-width="210" show-overflow-tooltip>
+                    <template #default="{ row }">
+                      <span v-if="row.host" class="mono">{{ row.host }}:{{ row.port }}{{ row.database ? `/${row.database}` : '' }}</span>
+                      <span v-else-if="row.has_dsn" class="status-pill pill-success">已加密保存连接串</span>
+                      <span v-else-if="row.dsn_env" class="mono">环境变量: {{ row.dsn_env }}</span>
+                      <span v-else style="color: var(--text-muted)">未配置地址</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="账号" min-width="140">
+                    <template #default="{ row }">
+                      <span v-if="row.username" class="mono">{{ row.username }}</span>
+                      <span v-if="row.has_password" class="status-pill pill-success" style="margin-left: 6px">已存密码</span>
+                      <span v-if="!row.username && !row.has_password" style="color: var(--text-muted)">-</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="description" label="用途说明" min-width="140" show-overflow-tooltip />
+                  <el-table-column label="连接测试结果" min-width="160">
                     <template #default="{ row }">
                       <span
                         v-if="dbTestResult[row.id]"
@@ -941,7 +1213,7 @@ const surfaceNameMap = computed(() => {
                       <span v-else style="color: var(--text-muted); font-size: 12px">未测试</span>
                     </template>
                   </el-table-column>
-                  <el-table-column label="操作" width="160" align="right">
+                  <el-table-column label="操作" width="210" align="right">
                     <template #default="{ row }">
                       <el-button
                         text
@@ -951,8 +1223,9 @@ const surfaceNameMap = computed(() => {
                         :loading="testingDbId === row.id"
                         @click="handleTestDb(row)"
                       >
-                        测试连接
+                        测连通
                       </el-button>
+                      <el-button text type="primary" size="small" :icon="Edit" @click="openDbModal(row)">编辑</el-button>
                       <el-button text type="danger" size="small" :icon="Delete" @click="removeDatabase(row)">删除</el-button>
                     </template>
                   </el-table-column>
@@ -1001,8 +1274,8 @@ const surfaceNameMap = computed(() => {
       </section>
     </div>
 
-    <!-- 新建项目弹窗（极简：填项目名 + 网址 + 测试账号即可，登录由 AI 自动看页面完成） -->
-    <el-dialog v-model="createProjDialog" title="新建测试项目" width="640px" destroy-on-close>
+    <!-- 新建项目弹窗（极简：支持一次添加多个代码库、多个数据库和默认测试账号） -->
+    <el-dialog v-model="createProjDialog" title="新建测试项目" width="720px" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
           <el-form-item label="项目名称" required>
@@ -1020,13 +1293,60 @@ const surfaceNameMap = computed(() => {
             <el-input v-model="createProjForm.base_url" placeholder="例如 http://10.20.1.100:8080" />
           </el-form-item>
         </div>
-        <div class="two-col">
-          <el-form-item label="本地代码仓库路径（可选，供 AI 读代码）">
-            <el-input v-model="createProjForm.repo_path" placeholder="例如 /Users/xxx/work/my-app" />
-          </el-form-item>
-          <el-form-item label="项目简介（可选）">
-            <el-input v-model="createProjForm.description" placeholder="一句话说明这是什么业务系统" />
-          </el-form-item>
+        <el-form-item label="项目简介（可选）">
+          <el-input v-model="createProjForm.description" placeholder="一句话说明这是什么业务系统" />
+        </el-form-item>
+
+        <!-- 多代码库动态列表 -->
+        <div class="quick-auth-card" style="margin-bottom: 12px">
+          <div class="quick-list-head">
+            <div>
+              <div class="quick-auth-head">代码库（可添加多个，如前端仓 + 多个后端微服务仓）</div>
+              <div class="quick-auth-sub">供 AI 读取代码提炼业务规则与按改动圈选回归，创建后随时可继续增删。</div>
+            </div>
+            <el-button size="small" plain type="primary" :icon="Plus" @click="addQuickRepo">添加代码库</el-button>
+          </div>
+          <div v-for="(repo, idx) in createProjForm.repos" :key="idx" class="quick-row-box">
+            <div class="quick-row-top">
+              <el-input v-model="repo.name" size="small" placeholder="代码库名称（如 order-service）" />
+              <el-select v-model="repo.repo_type" size="small" style="width: 130px">
+                <el-option v-for="t in REPO_TYPE_OPTIONS" :key="t.value" :label="t.label" :value="t.value" />
+              </el-select>
+              <el-button text type="danger" size="small" :icon="Delete" @click="removeQuickRepo(idx)" />
+            </div>
+            <div class="two-col" style="margin-top: 6px; gap: 8px">
+              <el-input v-model="repo.local_path" size="small" placeholder="本地代码路径，如 /Users/xxx/work/order-service" />
+              <el-input v-model="repo.git_url" size="small" placeholder="Git 仓库地址（可选）" />
+            </div>
+          </div>
+        </div>
+
+        <!-- 多测试数据库动态列表 -->
+        <div class="quick-auth-card" style="margin-bottom: 12px">
+          <div class="quick-list-head">
+            <div>
+              <div class="quick-auth-head">测试数据库（可选，支持多个只读库，直接填地址和用户名密码）</div>
+              <div class="quick-auth-sub">密码全程加密保存，平台强制只允许 SELECT 查询。</div>
+            </div>
+            <el-button size="small" plain type="primary" :icon="Plus" @click="addQuickDb">添加测试数据库</el-button>
+          </div>
+          <div v-for="(dbItem, idx) in createProjForm.databases" :key="idx" class="quick-row-box">
+            <div class="quick-db-row1">
+              <el-input v-model="dbItem.name" size="small" placeholder="别名（如 核心库）" />
+              <el-select v-model="dbItem.db_type" size="small" @change="onQuickDbTypeChange(dbItem)">
+                <el-option label="MySQL" value="mysql" />
+                <el-option label="PostgreSQL" value="postgres" />
+              </el-select>
+              <el-input v-model="dbItem.host" size="small" placeholder="数据库地址（IP 或域名）" />
+              <el-input-number v-model="dbItem.port" size="small" :min="1" :max="65535" :controls="false" placeholder="端口" />
+              <el-button text type="danger" size="small" :icon="Delete" @click="removeQuickDb(idx)" />
+            </div>
+            <div class="quick-db-row2">
+              <el-input v-model="dbItem.database" size="small" placeholder="库名（如 biz_core）" />
+              <el-input v-model="dbItem.username" size="small" placeholder="用户名（建议只读账号）" />
+              <el-input v-model="dbItem.password" size="small" type="password" show-password placeholder="密码（加密保存）" />
+            </div>
+          </div>
         </div>
 
         <div class="quick-auth-card">
@@ -1070,6 +1390,50 @@ const surfaceNameMap = computed(() => {
       <template #footer>
         <el-button @click="createProjDialog = false">取消</el-button>
         <el-button type="primary" :loading="creatingProj" @click="submitCreateProject">创建项目</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 多代码库弹窗 -->
+    <el-dialog v-model="repoDialog" :title="editingRepoId ? '编辑代码库' : '新增代码库'" width="580px" destroy-on-close>
+      <el-form label-position="top">
+        <div class="two-col">
+          <el-form-item label="代码库名称" required>
+            <el-input v-model="repoForm.name" placeholder="例如 worknumber-order-service" />
+          </el-form-item>
+          <el-form-item label="代码库类型">
+            <el-select v-model="repoForm.repo_type" style="width: 100%">
+              <el-option v-for="t in REPO_TYPE_OPTIONS" :key="t.value" :label="t.label" :value="t.value" />
+            </el-select>
+          </el-form-item>
+        </div>
+        <el-form-item label="本地代码路径（供 AI 扫描提炼规则与改动回归圈选）">
+          <el-input v-model="repoForm.local_path" placeholder="例如 /Users/xxx/work/order-service" />
+        </el-form-item>
+        <div class="two-col">
+          <el-form-item label="Git 仓库地址（可选）">
+            <el-input v-model="repoForm.git_url" placeholder="https://git.internal/org/order-service.git" />
+          </el-form-item>
+          <el-form-item label="默认分支">
+            <el-input v-model="repoForm.branch" placeholder="main" />
+          </el-form-item>
+        </div>
+        <div class="two-col">
+          <el-form-item label="需求/设计文档目录">
+            <el-input v-model="repoForm.docs_dir" placeholder="docs" />
+          </el-form-item>
+          <el-form-item label="关联系统入口（可选）">
+            <el-select v-model="repoForm.surface_code" clearable placeholder="不限 / 通用微服务" style="width: 100%">
+              <el-option v-for="s in detail?.surfaces || []" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
+            </el-select>
+          </el-form-item>
+        </div>
+        <el-form-item label="用途说明（可选）">
+          <el-input v-model="repoForm.description" placeholder="例如：订单与审批核心后端微服务" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="repoDialog = false">取消</el-button>
+        <el-button type="primary" :loading="savingRepo" @click="submitRepo">保存代码库</el-button>
       </template>
     </el-dialog>
 
@@ -1242,30 +1606,62 @@ const surfaceNameMap = computed(() => {
       </template>
     </el-dialog>
 
-    <!-- 测试数据库弹窗 -->
-    <el-dialog v-model="dbDialog" title="新增测试数据库（只读）" width="520px" destroy-on-close>
+    <!-- 测试数据库弹窗（直接填地址、端口、库名、用户名、密码） -->
+    <el-dialog v-model="dbDialog" :title="editingDbId ? '编辑测试数据库（只读）' : '新增测试数据库（只读）'" width="580px" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
-          <el-form-item label="数据库名称" required>
-            <el-input v-model="dbForm.name" placeholder="例如 main_core" />
+          <el-form-item label="数据库别名" required>
+            <el-input v-model="dbForm.name" placeholder="例如 核心业务库 / order_db" />
+          </el-form-item>
+          <el-form-item label="数据库类型">
+            <el-select v-model="dbForm.db_type" style="width: 100%" @change="onDbTypeChange">
+              <el-option label="MySQL" value="mysql" />
+              <el-option label="PostgreSQL" value="postgres" />
+            </el-select>
+          </el-form-item>
+        </div>
+        <div class="db-addr-grid">
+          <el-form-item label="数据库地址（IP 或域名）" required>
+            <el-input v-model="dbForm.host" placeholder="例如 10.20.1.50" />
+          </el-form-item>
+          <el-form-item label="端口">
+            <el-input-number v-model="dbForm.port" :min="1" :max="65535" :controls="false" style="width: 100%" />
+          </el-form-item>
+          <el-form-item label="数据库名（Schema）">
+            <el-input v-model="dbForm.database" placeholder="例如 biz_core" />
+          </el-form-item>
+        </div>
+        <div class="two-col">
+          <el-form-item label="用户名（建议使用只读账号）">
+            <el-input v-model="dbForm.username" placeholder="例如 ro_tester" />
+          </el-form-item>
+          <el-form-item :label="editingDbId ? '密码（留空则保留原密码）' : '密码（加密保存）'">
+            <el-input v-model="dbForm.password" type="password" show-password placeholder="加密存储，AI 不可见" />
+          </el-form-item>
+        </div>
+        <div class="two-col">
+          <el-form-item label="用途说明（可选）">
+            <el-input v-model="dbForm.description" placeholder="例如 订单与账务库（仅查不改）" />
           </el-form-item>
           <el-form-item label="单次最大查询行数">
             <el-input-number v-model="dbForm.max_rows" :min="10" :max="2000" style="width: 100%" />
           </el-form-item>
         </div>
-        <el-form-item label="环境变量名（可选，推荐服务器部署使用）">
-          <el-input v-model="dbForm.dsn_env" placeholder="例如 APP_RO_DSN" />
-        </el-form-item>
-        <el-form-item label="直接填写只读数据库连接地址（可选，将加密保存）">
-          <el-input v-model="dbForm.dsn" type="password" show-password placeholder="mysql+pymysql://ro_user:pass@host:3306/db" />
-        </el-form-item>
-        <el-form-item label="用途说明">
-          <el-input v-model="dbForm.description" placeholder="例如 核心业务库（仅查不改）" />
-        </el-form-item>
+
+        <el-collapse v-model="dbAdvanced">
+          <el-collapse-item title="高级选项：使用环境变量或手写完整连接串（一般无需展开）" name="adv">
+            <el-form-item label="环境变量名（可选，适合 K8s Secret 注入）">
+              <el-input v-model="dbForm.dsn_env" placeholder="例如 APP_RO_DSN" />
+            </el-form-item>
+            <el-form-item label="手写完整连接串 DSN（可选，填地址时无需填写）">
+              <el-input v-model="dbForm.dsn" type="password" show-password placeholder="mysql+pymysql://ro_user:pass@host:3306/db" />
+            </el-form-item>
+          </el-collapse-item>
+        </el-collapse>
       </el-form>
       <template #footer>
         <el-button @click="dbDialog = false">取消</el-button>
-        <el-button type="primary" :loading="savingDb" @click="submitDatabase">保存</el-button>
+        <el-button type="primary" :loading="savingDb" @click="submitDatabase">保存数据库</el-button>
       </template>
     </el-dialog>
 
@@ -1442,5 +1838,57 @@ const surfaceNameMap = computed(() => {
   font-size: 12px;
   color: var(--text-muted);
   line-height: 1.5;
+}
+
+.quick-list-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.quick-row-box {
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.quick-row-top {
+  display: grid;
+  grid-template-columns: 1fr 130px auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.quick-db-row1 {
+  display: grid;
+  grid-template-columns: 1.1fr 115px 1.5fr 80px auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.quick-db-row2 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.db-addr-grid {
+  display: grid;
+  grid-template-columns: 1.8fr 100px 1.2fr;
+  gap: 0 12px;
+}
+
+@media (max-width: 760px) {
+  .quick-row-top,
+  .quick-db-row1,
+  .quick-db-row2,
+  .db-addr-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

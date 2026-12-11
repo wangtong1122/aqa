@@ -18,7 +18,6 @@ from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.db.session import get_session
 from aqa.db.tables import (
     AgentTaskRow,
-    AppSurfaceRow,
     BusinessRuleRow,
     RequirementRow,
     ReviewChecklistRow,
@@ -28,6 +27,7 @@ from aqa.db.tables import (
     UserRow,
     VersionRow,
 )
+from aqa.db.utils import collect_project_repos
 from aqa.guard.assertions import analyze_script
 from aqa.sandbox_driver import dispatch_task
 from aqa.workflows_db import (
@@ -401,18 +401,18 @@ def select_regression_by_diff(
 ) -> dict[str, Any]:
     """根据关联代码仓库的近期改动文件（或手动粘贴的改动文件清单）智能圈选受影响的回归用例 + P0 核心必跑用例。"""
     assert_project_access(db, user, project_id)
-    surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
+    repo_entries = collect_project_repos(db, project_id)
     changed_files: list[str] = [f.strip() for f in body.changed_files if f.strip()]
     changed_surfaces: set[str] = set()
     repo_notes: list[str] = []
 
     if not changed_files:
-        for s in surfaces:
-            if not s.repo_path:
+        for repo in repo_entries:
+            if not repo["local_path"]:
                 continue
-            rp = Path(s.repo_path)
+            rp = Path(repo["local_path"])
             if not (rp / ".git").exists():
-                repo_notes.append(f"{s.name}：路径未初始化 Git 仓库（{s.repo_path}）")
+                repo_notes.append(f"{repo['name']}：路径未初始化 Git 仓库（{repo['local_path']}）")
                 continue
             r = subprocess.run(["git", "-C", str(rp), "diff", "--name-only", body.base_ref], capture_output=True, text=True, timeout=10, check=False)
             files = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()] if r.returncode == 0 else []
@@ -420,11 +420,13 @@ def select_regression_by_diff(
                 r2 = subprocess.run(["git", "-C", str(rp), "status", "--porcelain"], capture_output=True, text=True, timeout=10, check=False)
                 files = [ln[3:].strip() for ln in r2.stdout.splitlines() if len(ln) > 3]
             if files:
-                changed_surfaces.add(s.code)
-                changed_files.extend(f"{s.code}:{f}" for f in files)
-                repo_notes.append(f"{s.name}：检测到 {len(files)} 个改动文件")
+                if repo["surface_code"]:
+                    changed_surfaces.add(repo["surface_code"])
+                tag = repo["surface_code"] or repo["name"]
+                changed_files.extend(f"{tag}:{f}" for f in files)
+                repo_notes.append(f"{repo['name']}：检测到 {len(files)} 个改动文件")
             else:
-                repo_notes.append(f"{s.name}：未检测到相对 {body.base_ref} 的代码改动")
+                repo_notes.append(f"{repo['name']}：未检测到相对 {body.base_ref} 的代码改动")
 
     reg_cases = db.scalars(
         select(TestCaseRow).where(
