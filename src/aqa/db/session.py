@@ -35,13 +35,16 @@ def get_engine(url: str | None = None) -> Engine:
     global _engine, _session_factory
     target = url or database_url()
     if _engine is None or str(_engine.url) != target:
-        connect_args = {"check_same_thread": False} if target.startswith("sqlite") else {}
+        connect_args = {"check_same_thread": False, "timeout": 30} if target.startswith("sqlite") else {}
         _engine = create_engine(target, future=True, pool_pre_ping=True, connect_args=connect_args)
         if target.startswith("sqlite"):
             @event.listens_for(_engine, "connect")
-            def _enable_fk(dbapi_conn, _conn_record):  # type: ignore[no-untyped-def]
+            def _configure_sqlite(dbapi_conn, _conn_record):  # type: ignore[no-untyped-def]
                 cur = dbapi_conn.cursor()
                 cur.execute("PRAGMA foreign_keys=ON")
+                cur.execute("PRAGMA journal_mode=WAL")
+                cur.execute("PRAGMA synchronous=NORMAL")
+                cur.execute("PRAGMA busy_timeout=30000")
                 cur.close()
         _session_factory = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False, class_=Session)
     return _engine

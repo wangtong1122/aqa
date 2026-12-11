@@ -425,4 +425,49 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
         assert upd3.json()["providers"]["cangqiong"]["has_inline_key"] is False
 
 
+def test_w0_scan_multiple_repos_no_sqlite_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证在 SQLite 下扫描多个代码库并写入进度事件不会发生 database is locked 嵌套事务自锁。"""
+    import asyncio
+
+    from aqa.db.session import init_db, session_scope
+    from aqa.db.tables import AgentTaskRow, KnowledgeDocRow, ProjectRepoRow, ProjectRow
+    from aqa.workflows_db import run_w0_cold_start
+
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'w0_lock.db'}")
+    monkeypatch.delenv("AQA_TASK_TOKEN_SECRET", raising=False)
+    reset_engine()
+    init_db()
+
+    r1 = tmp_path / "backend"
+    r2 = tmp_path / "frontend"
+    (r1 / "src").mkdir(parents=True)
+    (r2 / "src").mkdir(parents=True)
+    (r1 / "src" / "main.py").write_text("print('backend')\n", encoding="utf-8")
+    (r2 / "src" / "App.vue").write_text("<template>ok</template>\n", encoding="utf-8")
+
+    with session_scope() as db:
+        db.add(ProjectRow(id="locktest", code="LOCK", name="并发防锁测试"))
+        db.flush()
+        db.add(ProjectRepoRow(project_id="locktest", name="后端", repo_type="backend", local_path=str(r1)))
+        db.add(ProjectRepoRow(project_id="locktest", name="前端", repo_type="frontend", local_path=str(r2)))
+        task = AgentTaskRow(project_id="locktest", workflow="w0_import", status="running", created_by="admin")
+        db.add(task)
+        db.flush()
+        tid = task.id
+
+    asyncio.run(run_w0_cold_start(tid, "locktest", [], True, None))
+
+    with session_scope() as db:
+        t = db.get(AgentTaskRow, tid)
+        assert t is not None
+        assert t.status == "completed", f"任务异常: {t.error}"
+        docs = db.query(KnowledgeDocRow).filter(KnowledgeDocRow.project_id == "locktest").all()
+        assert len(docs) == 2
+        assert any("已扫描代码库 后端" in (e.get("message") or "") for e in (t.events or []))
+        assert any("已扫描代码库 前端" in (e.get("message") or "") for e in (t.events or []))
+
+
+
 

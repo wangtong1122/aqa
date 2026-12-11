@@ -90,13 +90,22 @@ class EventBus:
 event_bus = EventBus()
 
 
-def emit_task_event(task_id: str, kind: str, message: str, data: dict[str, Any] | None = None) -> None:
+def emit_task_event(
+    task_id: str, kind: str, message: str, data: dict[str, Any] | None = None, *, db: Session | None = None
+) -> None:
     ev = {"type": kind, "message": message, "data": data or {}, "ts": datetime.now(UTC).isoformat()}
     event_bus.publish(f"task:{task_id}", ev)
     if os.environ.get("AQA_WORKER_STDOUT_EVENTS") == "1":
         print(f"@@AQA_EVENT@@{json.dumps(ev, ensure_ascii=False)}", flush=True)
-    with session_scope() as db:
+    if db is not None:
         row = db.get(AgentTaskRow, task_id)
+        if row:
+            events = list(row.events or [])
+            events.append(ev)
+            row.events = events[-200:]
+        return
+    with session_scope() as s:
+        row = s.get(AgentTaskRow, task_id)
         if row:
             events = list(row.events or [])
             events.append(ev)
@@ -225,9 +234,8 @@ def _next_code(db: Session, model_cls: Any, project_id: str, prefix: str) -> str
     return f"{prefix}-{max(nums) + 1:04d}"
 
 
-def _run_pytest_with_db_project(db: Session, project_id: str, files: list[Path], kind: str) -> Any:
-    """将数据库项目配置物化到临时目录后运行隔离 pytest，复用全部运行期插件与守卫。"""
-    cfg, extra_env = db_to_project_config(db, project_id)
+def _run_pytest_with_project_cfg(cfg: ProjectConfig, extra_env: dict[str, str], project_id: str, files: list[Path], kind: str) -> Any:
+    """将数据库项目配置物化到临时目录后运行隔离 pytest，复用全部运行期插件与守卫（不跨线程持有数据库会话）。"""
     with tempfile.TemporaryDirectory(prefix="aqa-proj-") as tmp:
         tmp_cfg_dir = Path(tmp) / "config"
         pdir = tmp_cfg_dir / "projects" / project_id
@@ -273,30 +281,34 @@ def _text(payload: Any, is_error: bool = False) -> dict[str, Any]:
 
 
 async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: list[str], scan_repos: bool, model: str | None) -> None:
-    emit_task_event(task_id, "started", "开始 W0 历史资产整理与业务规则沉淀")
+    emit_task_event(task_id, "started", "开始整理历史资料、扫描代码库并提炼业务规则")
     try:
         with session_scope() as db:
             proj = db.get(ProjectRow, project_id)
             if not proj:
                 raise KeyError(f"项目不存在: {project_id}")
-            scanned_docs: list[str] = []
-            if scan_repos:
-                for repo_item in collect_project_repos(db, project_id):
-                    if repo_item["local_path"]:
-                        summary_md = scan_local_repo_summary(Path(repo_item["local_path"]))
-                        kd = KnowledgeDocRow(
-                            project_id=project_id,
-                            title=f"代码库扫描：{repo_item['name']}",
-                            category="code_scan",
-                            content_md=summary_md,
-                            source_file=repo_item["local_path"],
-                            updated_by="aqa-w0",
-                        )
-                        db.add(kd)
-                        db.flush()
-                        scanned_docs.append(kd.id)
-                        emit_task_event(task_id, "progress", f"已扫描代码库 {repo_item['name']}")
+            repo_entries = collect_project_repos(db, project_id) if scan_repos else []
 
+        scanned_docs: list[str] = []
+        for repo_item in repo_entries:
+            if not repo_item["local_path"]:
+                continue
+            summary_md = await asyncio.to_thread(scan_local_repo_summary, Path(repo_item["local_path"]))
+            with session_scope() as db:
+                kd = KnowledgeDocRow(
+                    project_id=project_id,
+                    title=f"代码库扫描：{repo_item['name']}",
+                    category="code_scan",
+                    content_md=summary_md,
+                    source_file=repo_item["local_path"],
+                    updated_by="aqa-w0",
+                )
+                db.add(kd)
+                db.flush()
+                scanned_docs.append(kd.id)
+            emit_task_event(task_id, "progress", f"已扫描代码库 {repo_item['name']}")
+
+        with session_scope() as db:
             docs = db.scalars(
                 select(KnowledgeDocRow).where(
                     KnowledgeDocRow.project_id == project_id,
@@ -740,20 +752,26 @@ async def run_w3_execute_run(
                     run_row.status = "failed"
                     run_row.summary = {"total": 0, "error": 1, "note": "所选测试用例尚未生成可执行脚本"}
                     run_row.finished_at = datetime.now(UTC)
-                _finish_task(task_id, "failed", {}, error="所选测试用例尚未生成可执行脚本，请先点击“生成脚本”")
-                return
+            else:
+                cfg, extra_env = db_to_project_config(db, project_id)
 
-            with tempfile.TemporaryDirectory(prefix="aqa-run-") as tmp:
-                files: list[Path] = []
-                for sc in script_map.values():
-                    f = Path(tmp) / sc.filename
-                    f.write_text(sc.source_code, encoding="utf-8")
-                    files.append(f)
-                emit_task_event(task_id, "executing", f"正在沙箱执行 {len(files)} 个脚本文件…")
-                exec_rec = await asyncio.to_thread(_run_pytest_with_db_project, db, project_id, files, run_kind)
+        if not script_map:
+            _finish_task(task_id, "failed", {}, error="所选测试用例尚未生成可执行脚本，请先点击“生成脚本”")
+            return
 
-            # 写入每条用例的执行详情
-            failed_results: list[tuple[TestResultRow, TestCaseRow, TestScriptRow]] = []
+        with tempfile.TemporaryDirectory(prefix="aqa-run-") as tmp:
+            files: list[Path] = []
+            for sc in script_map.values():
+                f = Path(tmp) / sc.filename
+                f.write_text(sc.source_code, encoding="utf-8")
+                files.append(f)
+            emit_task_event(task_id, "executing", f"正在沙箱执行 {len(files)} 个脚本文件…")
+            exec_rec = await asyncio.to_thread(_run_pytest_with_project_cfg, cfg, extra_env, project_id, files, run_kind)
+
+        # 写入每条用例的执行详情（短事务提交后再派发进度事件，避免 SQLite 嵌套锁）
+        failed_results: list[tuple[TestResultRow, TestCaseRow, TestScriptRow]] = []
+        result_events: list[str] = []
+        with session_scope() as db:
             for o in exec_rec.outcomes:
                 tc = case_by_code.get(o.test_point_id or "")
                 sc = script_map.get(tc.id) if tc else None
@@ -765,7 +783,7 @@ async def run_w3_execute_run(
                 )
                 db.add(res_row)
                 db.flush()
-                emit_task_event(task_id, "case_result", f"{res_row.test_case_code} -> {res_row.outcome} ({res_row.duration_s}s)")
+                result_events.append(f"{res_row.test_case_code} -> {res_row.outcome} ({res_row.duration_s}s)")
                 if o.outcome != "passed" and tc and sc:
                     failed_results.append((res_row, tc, sc))
 
@@ -774,6 +792,9 @@ async def run_w3_execute_run(
                 run_row.status = "completed"
                 run_row.summary = {"total": len(exec_rec.outcomes), **exec_rec.summary}
                 run_row.finished_at = datetime.now(UTC)
+
+        for msg in result_events:
+            emit_task_event(task_id, "case_result", msg)
 
         # 失败根因诊断与缺陷自动沉淀
         created_defects: list[str] = []
@@ -793,6 +814,7 @@ async def run_w3_execute_run(
                 root_cause = diag.get("root_cause") or root_cause
                 healed_ver = diag.get("healed_script_version")
 
+            created_defect_msg: str | None = None
             with session_scope() as db2:
                 r_db = db2.get(TestResultRow, res_row.id)
                 if r_db:
@@ -818,7 +840,9 @@ async def run_w3_execute_run(
                     db2.add(defect)
                     db2.flush()
                     created_defects.append(defect.code)
-                    emit_task_event(task_id, "defect_created", f"已自动记录缺陷 {dcode}（{defect_type}）")
+                    created_defect_msg = f"已自动记录缺陷 {dcode}（{defect_type}）"
+            if created_defect_msg:
+                emit_task_event(task_id, "defect_created", created_defect_msg)
 
         _finish_task(task_id, "completed", {"run_id": run_id, "failed": len(failed_results), "defects": created_defects})
     except Exception as exc:  # noqa: BLE001
