@@ -166,6 +166,162 @@ export interface ProjectDetail extends ProjectSummary {
   versions: ProjectVersion[]
 }
 
+// ---- 项目原生挂载上下文状态与清单 (.aqa-context/)
+
+export interface RepoGitStatus {
+  name?: string
+  repo_type?: RepoType | string
+  local_path?: string
+  path?: string
+  exists?: boolean
+  is_git?: boolean
+  is_git_repo?: boolean
+  branch?: string
+  head?: string
+  head_sha?: string
+  head_short?: string
+  commit?: string
+  commit_message?: string
+  head_subject?: string
+  author?: string
+  head_author?: string
+  committed_at?: string
+  commit_time?: string
+  head_date?: string
+  dirty?: boolean
+  is_dirty?: boolean
+  dirty_count?: number
+  changed_files_count?: number
+  modified_files_count?: number
+  untracked_files_count?: number
+  changed_files?: number | string[]
+  uncommitted_count?: number
+  status?: string
+  error?: string
+  note?: string
+  [k: string]: unknown
+}
+
+export interface CodeMapStatus {
+  cached?: boolean
+  from_cache?: boolean
+  cache_hits?: number
+  files_scanned?: number
+  scanned_files?: number
+  backend_apis?: number | Array<Record<string, unknown>>
+  backend_apis_count?: number
+  backend_api_count?: number
+  apis_count?: number
+  frontend_routes?: number | Array<Record<string, unknown>>
+  frontend_routes_count?: number
+  frontend_route_count?: number
+  routes_count?: number
+  openapi_surfaces?: string[] | number
+  openapi_count?: number
+  openapi_specs?: Array<Record<string, unknown> | string>
+  openapi_probes?: Array<Record<string, unknown>>
+  openapi_files?: string[]
+  openapi?: Record<string, unknown> | Array<Record<string, unknown>> | string[]
+  repos?: Array<{
+    name?: string
+    head_sha?: string
+    cached?: boolean
+    cache_hit?: boolean
+    files_scanned?: number
+    backend_apis?: number
+    backend_apis_count?: number
+    backend_api_count?: number
+    frontend_routes?: number
+    frontend_routes_count?: number
+    frontend_route_count?: number
+    tech_stacks?: string[]
+    cached_at?: string
+    error?: string
+    [k: string]: unknown
+  }>
+  cached_at?: string
+  generated_at?: string
+  updated_at?: string
+  error?: string
+  [k: string]: unknown
+}
+
+export interface DbSchemaCacheStatus {
+  name?: string
+  db_name?: string
+  db_type?: 'mysql' | 'postgres' | 'sqlite' | string
+  dialect?: string
+  description?: string
+  cached?: boolean
+  cache_hit?: boolean
+  exists?: boolean
+  stale?: boolean
+  expired?: boolean
+  status?: string
+  table_count?: number
+  tables_count?: number
+  tables?: number | string[]
+  view_count?: number
+  views_count?: number
+  dictionary_count?: number
+  dictionaries_count?: number
+  dict_tables_count?: number
+  dict_count?: number
+  dictionaries?: number | string[]
+  has_account_data_map?: boolean
+  account_data_mapped?: boolean
+  account_matches_count?: number
+  account_data_count?: number
+  dirty_rows_total?: number
+  dirty_rows?: number
+  dirty_rows_count?: number
+  dirty_data_count?: number
+  dirty_count?: number
+  dirty_records?: number
+  dirty_tables?: number | Array<string | Record<string, unknown>> | Record<string, number>
+  cached_at?: string
+  collected_at?: string
+  generated_at?: string
+  updated_at?: string
+  ttl_s?: number
+  ttl_seconds?: number
+  age_s?: number
+  age_seconds?: number | null
+  error?: string
+  warnings?: string[]
+  [k: string]: unknown
+}
+
+export interface ProjectContextStatus {
+  project_id?: string
+  repos?: RepoGitStatus[]
+  code_map?: CodeMapStatus
+  databases?: DbSchemaCacheStatus[]
+  assets?: Record<string, number | undefined>
+  counts?: Record<string, number | undefined>
+  total_files?: number
+  total_bytes?: number
+  checked_at?: string
+  generated_at?: string
+  [k: string]: unknown
+}
+
+export interface ContextManifestSummary {
+  context_dir?: string
+  repos?: Array<RepoGitStatus | string>
+  code_map?: CodeMapStatus
+  databases?: Array<DbSchemaCacheStatus | string>
+  valid_db_tables?: string[]
+  assets?: Record<string, number | undefined>
+  counts?: Record<string, number | undefined>
+  total_files?: number
+  total_bytes?: number
+  checked_at?: string
+  generated_at?: string
+  extra_read_roots?: string[]
+  [k: string]: unknown
+}
+
 // ---- 业务规则与知识库
 
 export interface BusinessRule {
@@ -234,7 +390,8 @@ export interface RequirementItem {
 
 export type CaseDimension = 'functional' | 'ux' | 'unit' | 'security' | 'integration'
 export type CasePriority = 'P0' | 'P1' | 'P2' | 'P3'
-export type CaseStatus = 'draft' | 'in_review' | 'approved' | 'rule_changed'
+export type CaseStatus = 'draft' | 'in_review' | 'approved' | 'rule_changed' | 'rejected'
+export type ScriptVerificationStatus = 'passed' | 'product_defect' | 'unverified'
 
 export interface CaseExpectation {
   id: string
@@ -251,6 +408,8 @@ export interface TestScriptSummary {
   source_code: string
   assertions: Array<{ expectation_id?: string; op?: string; expected?: string }>
   change_reason?: string
+  verification_status?: ScriptVerificationStatus
+  verification_note?: string
 }
 
 export interface TestCaseItem {
@@ -273,6 +432,7 @@ export interface TestCaseItem {
   teardown_steps: string[]
   expectations: CaseExpectation[]
   rule_ids: string[]
+  trace?: Record<string, unknown>
   rationale: string
   status: CaseStatus
   in_regression: boolean
@@ -590,6 +750,7 @@ export interface ModelDef {
   upstream_url: string
   upstream_model: string
   enable_thinking?: boolean
+  supports_vision?: boolean
   api_key_env?: string
   has_api_key?: boolean
   has_env_key?: boolean
@@ -633,7 +794,44 @@ export interface RuntimeStatusResp {
   error?: string
 }
 
-export type TaskScope = 'rules' | 'test_cases' | 'regression' | 'exploration'
+export type TaskScope = 'rules' | 'test_cases' | 'regression' | 'exploration' | 'autopilot'
+
+export type AutopilotStageStatus = 'pending' | 'running' | 'completed' | 'skipped' | 'warning' | 'failed'
+
+export interface AutopilotStageItem {
+  key: string
+  label: string
+  status: AutopilotStageStatus
+  child_task_id?: string | null
+  summary?: string
+  metrics?: Record<string, unknown>
+}
+
+export interface AutopilotTriggerPayload {
+  version_id?: string | null
+  requirement_ids?: string[]
+  dimensions?: CaseDimension[]
+  target_cases?: number
+  custom_prompt?: string
+  script_kind?: 'executable' | 'regression_api'
+  run_rule_extraction?: boolean
+  run_case_review?: boolean
+  run_script_and_execute?: boolean
+  run_exploration?: boolean
+  exploration_personas?: string[]
+  exploration_max_steps?: number
+  generate_report?: boolean
+  model?: string | null
+  force?: boolean
+}
+
+export interface AutopilotTriggerResp {
+  task_id: string
+  project_id: string
+  version_id: string
+  version_name: string
+  status: string
+}
 
 export interface SubAgentTelemetry {
   label: string
@@ -667,6 +865,7 @@ export interface AgentTelemetry {
   skills?: string[]
   final_summary?: string
   sub_agents?: SubAgentTelemetry[]
+  context_manifest?: ContextManifestSummary
 }
 
 export interface AgentTaskItem {
@@ -679,7 +878,15 @@ export interface AgentTaskItem {
   execution_mode?: 'local' | 'docker' | 'kubernetes' | string
   container_ref?: string
   payload?: Record<string, unknown>
-  result: Record<string, unknown> & { agent_telemetry?: AgentTelemetry }
+  result: Record<string, unknown> & {
+    agent_telemetry?: AgentTelemetry
+    stages?: AutopilotStageItem[]
+    counts?: Record<string, number>
+    run_id?: string
+    report_id?: string
+    exploration_session_ids?: string[]
+    child_task_ids?: string[]
+  }
   error: string | null
   events: TaskEventItem[]
   event_count?: number
@@ -706,6 +913,7 @@ export interface ExplorationStepLog {
   revisited: boolean
   console_errors: string[]
   failed_requests: Array<{ status: number; method: string; url: string; body?: string }>
+  business_errors?: Array<Record<string, unknown>>
   note?: string
   ts: string
 }

@@ -3,6 +3,8 @@ import type {
   AgentTaskItem,
   AppSurface,
   AuthConfigDto,
+  AutopilotTriggerPayload,
+  AutopilotTriggerResp,
   BusinessRule,
   CaseDimension,
   CaseExpectation,
@@ -22,6 +24,7 @@ import type {
   ModelPingResp,
   ModelsConfigResp,
   ProjectAccount,
+  ProjectContextStatus,
   ProjectDatabase,
   ProjectDetail,
   ProjectRepo,
@@ -34,6 +37,7 @@ import type {
   RuntimeStatusResp,
   SkillItem,
   SurfaceContract,
+  TaskScope,
   TestCaseItem,
   TestReportItem,
   TestReviewRecord,
@@ -199,6 +203,25 @@ export const projectsApi = {
     request<ProjectVersion>(`/projects/${projectId}/versions/${versionId}`, { method: 'PUT', body: payload }),
   deleteVersion: (projectId: string, versionId: string) =>
     request<{ deleted: string }>(`/projects/${projectId}/versions/${versionId}`, { method: 'DELETE' }),
+
+  // 智能体原生挂载上下文状态与缓存刷新 (.aqa-context/)
+  contextStatus: (projectId: string) =>
+    request<ProjectContextStatus>(`/projects/${projectId}/context-status`),
+  refreshContext: (
+    projectId: string,
+    payload?: { db_names?: string[]; refresh_code_map?: boolean }
+  ) =>
+    request<ProjectContextStatus>(`/projects/${projectId}/context-refresh`, {
+      method: 'POST',
+      body: payload ?? {},
+    }),
+
+  // 一键全自动 AI 测试（7 阶段全智能体串联）
+  startAutopilot: (projectId: string, payload?: AutopilotTriggerPayload) =>
+    request<AutopilotTriggerResp>(`/projects/${projectId}/autopilot`, {
+      method: 'POST',
+      body: payload ?? {},
+    }),
 }
 
 export const rulesApi = {
@@ -334,6 +357,7 @@ export interface TestCasePayload {
   teardown_steps: string[]
   expectations: CaseExpectation[]
   rule_ids: string[]
+  trace?: Record<string, unknown>
   rationale: string
   regression_kind: 'api' | 'ui'
 }
@@ -630,7 +654,7 @@ export type TaskListQuery = {
   project_id?: string
   version_id?: string
   workflow?: string
-  scope?: 'rules' | 'test_cases' | 'regression' | 'exploration'
+  scope?: TaskScope
   limit?: number
 }
 
@@ -648,7 +672,7 @@ export const tasksApi = {
   cleanup: (body: {
     project_id: string
     version_id?: string | null
-    scope?: 'rules' | 'test_cases' | 'regression' | 'exploration'
+    scope?: TaskScope
   }) => request<{ deleted_count: number }>('/tasks/cleanup', { method: 'POST', body }),
 }
 

@@ -339,7 +339,9 @@ async function handleMessages(ctx: ProxyContext, rc: RequestContext, body: Recor
   const requestedModel = resolution.requested;
 
   if (resolution.model.protocol === "openai_chat") {
-    const translated = translateAnthropicRequestToOpenAiChat(body, resolution.model.upstream_model);
+    const translated = translateAnthropicRequestToOpenAiChat(body, resolution.model.upstream_model, {
+      supportsVision: resolution.model.supports_vision,
+    });
     applyThinkingSetting(translated, resolution.model.enable_thinking, true);
     await forward(ctx, {
       rc,

@@ -123,6 +123,9 @@ class DockerSandboxDriver(SandboxDriver):
             "AQA_REWRITE_LOCALHOST": "host.docker.internal",
             "AQA_SANDBOX": "1",
             "AQA_WORKER_STDOUT_EVENTS": "1",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "safe.directory",
+            "GIT_CONFIG_VALUE_0": "*",
             "TZ": os.environ.get("TZ", "Asia/Shanghai"),
         }
         if (root / "src" / "aqa").is_dir():
@@ -149,6 +152,9 @@ class DockerSandboxDriver(SandboxDriver):
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
         tail_lines: list[str] = []
+        timeout_s = self.cfg.timeout_s
+        if spec.workflow == "full_auto":
+            timeout_s = max(self.cfg.timeout_s, int(os.environ.get("AQA_AUTOPILOT_TIMEOUT_S", "7200")))
         try:
             async def _read_stream() -> None:
                 if proc.stdout is None:
@@ -167,13 +173,13 @@ class DockerSandboxDriver(SandboxDriver):
                         if len(tail_lines) > 40:
                             tail_lines.pop(0)
 
-            await asyncio.wait_for(_read_stream(), timeout=self.cfg.timeout_s)
+            await asyncio.wait_for(_read_stream(), timeout=timeout_s)
             rc = await proc.wait()
             if rc != 0:
                 raise RuntimeError(f"沙箱容器 {cname} 异常退出（code={rc}）：{' | '.join(tail_lines[-5:])}")
         except TimeoutError as exc:
             await self.cancel_task(spec.task_id, cname)
-            raise RuntimeError(f"沙箱容器 {cname} 执行超时（{self.cfg.timeout_s}s）并已销毁") from exc
+            raise RuntimeError(f"沙箱容器 {cname} 执行超时（{timeout_s}s）并已销毁") from exc
         finally:
             self._active.pop(spec.task_id, None)
         return cname

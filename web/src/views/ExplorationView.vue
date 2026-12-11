@@ -56,7 +56,7 @@ const form = reactive({
   actor: '',
   requirement_id: '' as string,
   start_path: '/',
-  max_steps: 20,
+  max_steps: 30,
   allow_destructive: false,
   model: '',
 })
@@ -155,7 +155,7 @@ async function openLaunchDialog() {
   form.actor = accounts.value[0]?.alias || ''
   form.requirement_id = ''
   form.start_path = '/'
-  form.max_steps = 20
+  form.max_steps = 30
   form.allow_destructive = false
   form.model = ''
   launchErrors.title = ''
@@ -188,7 +188,7 @@ function applySuggestion(s: ExplorationCharterSuggestion) {
   form.actor = s.actor || form.actor
   form.requirement_id = s.requirement_id || ''
   form.start_path = s.start_path || '/'
-  form.max_steps = s.max_steps || 20
+  form.max_steps = s.max_steps || 30
   launchErrors.title = ''
   launchErrors.charter = ''
 }
@@ -285,6 +285,24 @@ function openPreview(fn: string) {
   if (!url) return
   previewUrl.value = url
   previewVisible.value = true
+}
+
+function formatBusinessError(be: Record<string, unknown>): string {
+  const parts: string[] = []
+  const method = String(be.method || '').trim()
+  const status = be.status !== undefined && be.status !== null ? `HTTP ${be.status}` : ''
+  const url = String(be.url || '').trim()
+  const codeVal = be.code ?? be.errCode ?? be.error_code ?? be.biz_code
+  const msgVal = be.message ?? be.msg ?? be.error ?? be.detail ?? be.reason
+  if (status || method) parts.push([status, method].filter(Boolean).join(' '))
+  if (codeVal !== undefined && codeVal !== null && String(codeVal) !== '') {
+    parts.push(`[业务码 ${String(codeVal)}]`)
+  }
+  if (msgVal !== undefined && msgVal !== null && String(msgVal).trim()) {
+    parts.push(String(msgVal).trim())
+  }
+  if (url) parts.push(url)
+  return parts.length ? parts.join(' · ') : JSON.stringify(be)
 }
 
 watch(
@@ -487,6 +505,9 @@ watch(
                   <span v-if="st.failed_requests?.length" class="status-pill pill-warning">
                     异常接口 {{ st.failed_requests.length }}
                   </span>
+                  <span v-if="st.business_errors?.length" class="status-pill pill-danger">
+                    业务异常 {{ st.business_errors.length }}
+                  </span>
                 </div>
                 <div class="step-url">{{ st.title || '无标题' }} · {{ st.url }}</div>
                 <p v-if="st.note" class="step-note">{{ st.note }}</p>
@@ -498,6 +519,11 @@ watch(
                 <div v-if="st.failed_requests?.length" class="err-box">
                   <div v-for="(fr, i) in st.failed_requests.slice(0, 3)" :key="i" class="err-line">
                     HTTP {{ fr.status }} {{ fr.method }} {{ fr.url }}
+                  </div>
+                </div>
+                <div v-if="st.business_errors?.length" class="err-box biz-err-box">
+                  <div v-for="(be, i) in st.business_errors.slice(0, 5)" :key="i" class="err-line">
+                    <el-icon><WarningFilled /></el-icon> {{ formatBusinessError(be) }}
                   </div>
                 </div>
               </div>
@@ -578,8 +604,11 @@ watch(
               <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
             </el-select>
           </el-form-item>
-          <el-form-item label="最多点击操作步数（3~60）">
-            <el-input-number v-model="form.max_steps" :min="3" :max="60" style="width: 100%" />
+          <el-form-item label="最多点击操作步数（3~200）">
+            <div style="width: 100%">
+              <el-input-number v-model="form.max_steps" :min="3" :max="200" style="width: 100%" />
+              <el-slider v-model="form.max_steps" :min="3" :max="200" size="small" style="margin-top: 2px" />
+            </div>
           </el-form-item>
         </div>
 
@@ -841,6 +870,11 @@ watch(
   background: #fef3f2;
   color: var(--danger);
   font-size: 12px;
+}
+.biz-err-box {
+  background: var(--warning-soft);
+  border: 1px solid var(--warning-border);
+  color: var(--warning);
 }
 .err-line {
   display: flex;

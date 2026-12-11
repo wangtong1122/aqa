@@ -13,10 +13,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
+from aqa.config import RuntimeSettings, load_models
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import AgentTaskRow, BusinessRuleRow, KnowledgeDocRow, TestCaseRow, UserRow
 from aqa.ingest.parser import parse_file
 from aqa.sandbox_driver import dispatch_task
+from aqa.secrets import sign_task_token
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["Rules & Knowledge"])
 
@@ -164,6 +166,23 @@ def delete_knowledge(project_id: str, doc_id: str, user: UserRow = Depends(requi
     return {"deleted": doc_id}
 
 
+def _vision_params(project_id: str) -> tuple[str | None, str | None, str | None]:
+    try:
+        models = load_models()
+        v_alias = models.routes.get("vision")
+        if not v_alias or v_alias not in models.models:
+            return None, None, None
+        settings = RuntimeSettings()
+        tok = (
+            sign_task_token(settings.task_token_secret, task_id="vision", project=project_id, workflow="ingest", model=v_alias)
+            if settings.task_token_secret
+            else None
+        )
+        return settings.proxy_url, tok, v_alias
+    except Exception:  # noqa: BLE001
+        return None, None, None
+
+
 @router.post("/knowledge/import-files")
 async def import_history_files(
     project_id: str,
@@ -176,12 +195,13 @@ async def import_history_files(
     assert_project_access(db, user, project_id)
     dest_dir = storage_root() / project_id / "knowledge"
     dest_dir.mkdir(parents=True, exist_ok=True)
+    v_url, v_tok, v_model = _vision_params(project_id)
     imported = []
     for uf in files:
         fname = uf.filename or f"upload-{uuid.uuid4().hex[:6]}.txt"
         saved = dest_dir / f"{uuid.uuid4().hex[:8]}_{fname}"
         saved.write_bytes(await uf.read())
-        parsed = parse_file(saved)
+        parsed = parse_file(saved, vision_endpoint=v_url, vision_token=v_tok, vision_model=v_model)
         row = KnowledgeDocRow(
             project_id=project_id, title=fname, category=category,
             content_md=parsed.markdown or f"解析失败：{parsed.error}",

@@ -322,6 +322,8 @@ class TestScriptRow(Base):
     filename: Mapped[str] = mapped_column(String(200))
     source_code: Mapped[str] = mapped_column(Text)
     assertions: Mapped[list] = mapped_column(JSON, default=list)
+    verification_status: Mapped[str] = mapped_column(String(24), default="passed")  # passed | product_defect | unverified
+    verification_note: Mapped[str] = mapped_column(Text, default="")
     change_reason: Mapped[str] = mapped_column(Text, default="")
     created_by: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
@@ -387,7 +389,7 @@ class DefectRow(Base):
     evidence: Mapped[list] = mapped_column(JSON, default=list)
     repro_count: Mapped[int] = mapped_column(Integer, default=0)
     repro_total: Mapped[int] = mapped_column(Integer, default=0)
-    source_kind: Mapped[str] = mapped_column(String(24), default="executable")  # executable|regression|exploration|manual
+    source_kind: Mapped[str] = mapped_column(String(24), default="executable")  # executable|regression|exploration|manual|spec_conflict
     created_by: Mapped[dict] = mapped_column(JSON, default=dict)
     confirmed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     closed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)

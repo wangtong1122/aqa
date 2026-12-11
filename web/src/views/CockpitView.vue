@@ -8,6 +8,7 @@ import {
   CircleCheck,
   CircleClose,
   Download,
+  MagicStick,
   Refresh,
   Stamp,
   WarningFilled,
@@ -302,6 +303,9 @@ function handleRunRowClick(row: { id: string }) {
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" @click="loadCockpit">刷新数据</el-button>
+        <el-button type="primary" plain :icon="MagicStick" @click="router.push('/projects?autopilot=1')">
+          一键全自动 AI 测试
+        </el-button>
         <el-button :icon="Stamp" :disabled="!data?.version" @click="openRecordDecision">记录上线结论</el-button>
         <el-button type="primary" :icon="Download" :loading="exporting" :disabled="!data?.version" @click="handleExportReport">
           一键导出版本报告

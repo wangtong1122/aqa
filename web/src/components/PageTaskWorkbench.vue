@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowDown,
@@ -8,22 +9,44 @@ import {
   Check,
   CircleClose,
   Close,
+  Compass,
   CopyDocument,
   Cpu,
+  DataAnalysis,
   Delete,
   Document,
+  Files,
+  FolderOpened,
+  List,
   Loading,
+  MagicStick,
   Operation,
   Refresh,
   Timer,
   Warning,
+  WarningFilled,
 } from '@element-plus/icons-vue'
 import { tasksApi } from '@/api'
 import { subscribeTaskStream } from '@/api/client'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import { useAppStore } from '@/stores/app'
-import type { AgentTaskItem, AgentTelemetry, TaskEventItem, TaskScope } from '@/types/api'
-import { WORKFLOW_LABELS, formatNumber, formatTime, normalizeWorkflow } from '@/utils/labels'
+import type {
+  AgentTaskItem,
+  AgentTelemetry,
+  AutopilotStageItem,
+  AutopilotStageStatus,
+  ContextManifestSummary,
+  TaskEventItem,
+  TaskScope,
+} from '@/types/api'
+import {
+  GATE_DECISION_MAP,
+  WORKFLOW_LABELS,
+  formatBytes,
+  formatNumber,
+  formatTime,
+  normalizeWorkflow,
+} from '@/utils/labels'
 
 const props = withDefaults(
   defineProps<{
@@ -45,6 +68,7 @@ const emit = defineEmits<{
   'task-progress': [event: TaskEventItem]
 }>()
 
+const router = useRouter()
 const store = useAppStore()
 
 const loadingList = ref(false)
@@ -80,11 +104,24 @@ const PROGRESS_EVENT_TYPES = new Set([
   'script_saved',
   'case_result',
   'defect_created',
+  'spec_conflict_reported',
   'step',
   'defect_found',
   'case_proposed',
   'triage_submitted',
+  'autopilot_stage',
+  'report_generated',
 ])
+
+const DEFAULT_AUTOPILOT_STAGES: AutopilotStageItem[] = [
+  { key: 'context_warmup', label: '原生上下文与代码/库表图谱预热', status: 'pending' },
+  { key: 'rule_extraction', label: '业务规则与多端契约提炼', status: 'pending' },
+  { key: 'case_design', label: '五维用例生成与红蓝对抗补漏', status: 'pending' },
+  { key: 'case_review_and_lock', label: '全版本综合评审修订与自动锁定', status: 'pending' },
+  { key: 'script_generation', label: '自动化脚本生成与语法校验', status: 'pending' },
+  { key: 'test_execution', label: '沙箱执行、失败诊断与自愈', status: 'pending' },
+  { key: 'exploration_and_report', label: '多人设灰盒自主探索与版本测试报告', status: 'pending' },
+]
 
 function clientMatchesScope(task: AgentTaskItem, scope: TaskScope, versionId?: string): boolean {
   if (props.projectId && task.project_id !== props.projectId) return false
@@ -92,6 +129,9 @@ function clientMatchesScope(task: AgentTaskItem, scope: TaskScope, versionId?: s
   const payload = task.payload || {}
   if (scope === 'rules') {
     return wf === 'rule_extraction'
+  }
+  if (scope === 'autopilot') {
+    return wf === 'full_auto'
   }
   if (versionId && task.version_id && task.version_id !== versionId) {
     return false
@@ -279,7 +319,7 @@ async function loadScopedTasks(autoSelect = true): Promise<void> {
   try {
     const raw = await tasksApi.list({
       project_id: props.projectId,
-      version_id: props.scope !== 'rules' && props.versionId ? props.versionId : undefined,
+      version_id: props.scope !== 'rules' && props.scope !== 'autopilot' && props.versionId ? props.versionId : undefined,
       scope: props.scope,
       limit: 40,
     })
@@ -357,6 +397,110 @@ const hasContent = computed(() => {
   return tasks.value.length > 0 || Boolean(activeTask.value)
 })
 
+const isFullAutoTask = computed(() => normalizeWorkflow(activeTask.value?.workflow) === 'full_auto')
+
+const autopilotStages = computed<AutopilotStageItem[]>(() => {
+  if (!isFullAutoTask.value) return []
+  let eventStages: AutopilotStageItem[] | null = null
+  for (let i = taskEvents.value.length - 1; i >= 0; i -= 1) {
+    const ev = taskEvents.value[i]
+    if (ev.type === 'autopilot_stage' && Array.isArray(ev.data?.stages) && ev.data.stages.length > 0) {
+      eventStages = ev.data.stages as AutopilotStageItem[]
+      break
+    }
+  }
+  const resStages =
+    Array.isArray(activeTask.value?.result?.stages) && activeTask.value.result.stages.length > 0
+      ? (activeTask.value.result.stages as AutopilotStageItem[])
+      : null
+
+  if (activeTask.value?.status !== 'running' && resStages) {
+    return resStages
+  }
+  return eventStages || resStages || DEFAULT_AUTOPILOT_STAGES
+})
+
+const autopilotProgress = computed(() => {
+  const stages = autopilotStages.value
+  const total = stages.length || 7
+  const doneCount = stages.filter((s) => s.status === 'completed' || s.status === 'skipped' || s.status === 'warning').length
+  const failedCount = stages.filter((s) => s.status === 'failed').length
+  const runningIdx = stages.findIndex((s) => s.status === 'running')
+  const runningStage = runningIdx >= 0 ? stages[runningIdx] : null
+  let percent = 0
+  if (activeTask.value?.status === 'completed') {
+    percent = 100
+  } else {
+    const progressUnits = doneCount + failedCount + (runningStage ? 0.45 : 0)
+    percent = Math.min(100, Math.round((progressUnits / Math.max(1, total)) * 100))
+  }
+  return {
+    total,
+    doneCount,
+    failedCount,
+    runningStage,
+    runningIndex: runningIdx >= 0 ? runningIdx + 1 : 0,
+    percent,
+  }
+})
+
+const autopilotReportMeta = computed(() => {
+  if (!isFullAutoTask.value) return null
+  for (let i = taskEvents.value.length - 1; i >= 0; i -= 1) {
+    const ev = taskEvents.value[i]
+    if (ev.type === 'report_generated' && ev.data) {
+      const decision = String(ev.data.gate_decision || '')
+      return {
+        reportId: String(ev.data.report_id || ''),
+        qualityScore: typeof ev.data.quality_score === 'number' ? ev.data.quality_score : null,
+        gateDecision: decision,
+        gateMeta: decision ? GATE_DECISION_MAP[decision] || null : null,
+      }
+    }
+  }
+  const reportId = activeTask.value?.result?.report_id
+  if (reportId) {
+    return { reportId: String(reportId), qualityScore: null, gateDecision: '', gateMeta: null }
+  }
+  return null
+})
+
+function autopilotStageMeta(status?: AutopilotStageStatus | string): { label: string; pill: string; cardClass: string } {
+  switch (status) {
+    case 'running':
+      return { label: '进行中', pill: 'pill-primary', cardClass: 'stage-running' }
+    case 'completed':
+      return { label: '已完成', pill: 'pill-success', cardClass: 'stage-completed' }
+    case 'skipped':
+      return { label: '已跳过', pill: 'pill-muted', cardClass: 'stage-skipped' }
+    case 'warning':
+      return { label: '有告警', pill: 'pill-warning', cardClass: 'stage-warning' }
+    case 'failed':
+      return { label: '失败', pill: 'pill-danger', cardClass: 'stage-failed' }
+    default:
+      return { label: '等待中', pill: 'pill-muted', cardClass: 'stage-pending' }
+  }
+}
+
+async function navigateAutopilotTarget(path: string) {
+  const task = activeTask.value
+  try {
+    if (task?.project_id && store.activeProjectId !== task.project_id) {
+      await store.selectProject(task.project_id)
+    }
+    if (task?.version_id && store.activeVersionId !== task.version_id) {
+      if (store.versions.some((v) => v.id === task.version_id)) {
+        store.selectVersion(task.version_id)
+      } else {
+        await store.refreshVersions(task.version_id)
+      }
+    }
+  } catch {
+    // 忽略上下文切换异常，继续跳转目标页
+  }
+  await router.push(path)
+}
+
 const latestInitEvent = computed(() => {
   for (let i = taskEvents.value.length - 1; i >= 0; i -= 1) {
     if (taskEvents.value[i].type === 'agent_init') return taskEvents.value[i]
@@ -370,6 +514,141 @@ const telemetry = computed<AgentTelemetry | null>(() => {
     return res.agent_telemetry as AgentTelemetry
   }
   return null
+})
+
+const contextManifest = computed<ContextManifestSummary | null>(() => {
+  const fromTel = telemetry.value?.context_manifest
+  if (fromTel && typeof fromTel === 'object') return fromTel
+  const fromInit = latestInitEvent.value?.data?.context_manifest
+  if (fromInit && typeof fromInit === 'object') return fromInit as ContextManifestSummary
+  return null
+})
+
+function countField(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) return val
+  if (Array.isArray(val)) return val.length
+  return undefined
+}
+
+const contextManifestView = computed(() => {
+  const m = contextManifest.value
+  if (!m) return null
+
+  const repos = (Array.isArray(m.repos) ? m.repos : []).map((r) => {
+    if (typeof r === 'string') {
+      return { name: r, branch: '', headShort: '', isDirty: false }
+    }
+    const name = r.name || (r.local_path || r.path || '').split('/').filter(Boolean).pop() || 'repo'
+    const headRaw = String(r.head_short || r.head_sha || r.head || r.commit || '')
+    return {
+      name,
+      branch: r.branch || '',
+      headShort: headRaw ? headRaw.slice(0, 8) : '',
+      isDirty: Boolean(
+        r.dirty ||
+        r.is_dirty ||
+        (typeof r.changed_files_count === 'number' && r.changed_files_count > 0) ||
+        (typeof r.dirty_count === 'number' && r.dirty_count > 0)
+      ),
+    }
+  })
+
+  const cm = m.code_map
+  const cmRepos = Array.isArray(cm?.repos) ? cm.repos : []
+  const backendApis =
+    cm?.backend_apis_count ??
+    cm?.backend_api_count ??
+    cm?.apis_count ??
+    countField(cm?.backend_apis) ??
+    cmRepos.reduce((acc, r) => acc + (r.backend_apis_count ?? r.backend_api_count ?? r.backend_apis ?? 0), 0)
+  const frontendRoutes =
+    cm?.frontend_routes_count ??
+    cm?.frontend_route_count ??
+    cm?.routes_count ??
+    countField(cm?.frontend_routes) ??
+    cmRepos.reduce((acc, r) => acc + (r.frontend_routes_count ?? r.frontend_route_count ?? r.frontend_routes ?? 0), 0)
+  const openApiCount =
+    typeof cm?.openapi_count === 'number'
+      ? cm.openapi_count
+      : Array.isArray(cm?.openapi_specs)
+        ? cm.openapi_specs.length
+        : typeof cm?.openapi_surfaces === 'number'
+          ? cm.openapi_surfaces
+          : Array.isArray(cm?.openapi_surfaces)
+            ? cm.openapi_surfaces.length
+            : Array.isArray(cm?.openapi_files)
+              ? cm.openapi_files.length
+              : Array.isArray(cm?.openapi)
+                ? cm.openapi.length
+                : cm?.openapi && typeof cm.openapi === 'object'
+                  ? Object.keys(cm.openapi).length
+                  : 0
+
+  const databases = (Array.isArray(m.databases) ? m.databases : []).map((d) => {
+    if (typeof d === 'string') {
+      return { name: d, tableCount: 0, dictCount: 0, dirtyRows: 0, accountMatchesCount: 0 }
+    }
+    const name = d.name || d.db_name || 'db'
+    const tableCount = d.table_count ?? d.tables_count ?? countField(d.tables) ?? 0
+    const dictCount =
+      d.dictionary_count ?? d.dictionaries_count ?? d.dict_tables_count ?? d.dict_count ?? countField(d.dictionaries) ?? 0
+    const dirtyRows =
+      d.dirty_rows_total ?? d.dirty_rows ?? d.dirty_rows_count ?? d.dirty_data_count ?? d.dirty_count ?? d.dirty_records ?? 0
+    const accountMatchesCount = d.account_matches_count ?? d.account_data_count ?? 0
+    return { name, tableCount, dictCount, dirtyRows, accountMatchesCount }
+  })
+
+  const totalDbTables =
+    Array.isArray(m.valid_db_tables) && m.valid_db_tables.length > 0
+      ? m.valid_db_tables.length
+      : databases.reduce((acc, d) => acc + d.tableCount, 0)
+
+  const src = {
+    ...(m.assets || {}),
+    ...(m.counts || {}),
+  } as Record<string, unknown>
+
+  const pickCount = (...keys: string[]): number | null => {
+    for (const k of keys) {
+      const v = src[k]
+      if (typeof v === 'number' && Number.isFinite(v)) return v
+    }
+    return null
+  }
+
+  const countDefs: Array<{ label: string; keys: string[] }> = [
+    { label: '业务规则', keys: ['rules', 'active_rules', 'business_rules'] },
+    { label: '跨端契约', keys: ['contracts', 'surface_contracts'] },
+    { label: '知识库', keys: ['knowledge', 'knowledge_docs'] },
+    { label: '需求条目', keys: ['requirements'] },
+    { label: '需求附件', keys: ['requirement_files'] },
+    { label: '原型/内嵌图', keys: ['images', 'embedded_images', 'requirement_images'] },
+    { label: '测试用例', keys: ['test_cases', 'cases'] },
+    { label: '参考脚本', keys: ['reference_scripts', 'passed_scripts'] },
+    { label: '历史缺陷', keys: ['defects'] },
+    { label: '缺陷模式', keys: ['defect_patterns'] },
+    { label: '运行证据', keys: ['evidence_runs', 'evidence', 'evidence_files'] },
+  ]
+
+  const counts = countDefs
+    .map((def) => {
+      const val = pickCount(...def.keys)
+      return val !== null ? { label: def.label, value: val } : null
+    })
+    .filter((x): x is { label: string; value: number } => x !== null)
+
+  return {
+    repos,
+    backendApis,
+    frontendRoutes,
+    openApiCount,
+    databases,
+    totalDbTables,
+    counts,
+    totalFiles: typeof m.total_files === 'number' ? m.total_files : null,
+    totalBytes: typeof m.total_bytes === 'number' ? m.total_bytes : null,
+    generatedAt: m.generated_at || m.checked_at || '',
+  }
 })
 
 const liveMetrics = computed(() => {
@@ -580,6 +859,18 @@ const payloadSummaryEntries = computed(() => {
     start_path: '起始路径',
     max_steps: '最大探索步数',
     model: '指定模型',
+    version_id: '目标版本 ID',
+    requirement_ids: '指定需求列表',
+    target_cases: '目标用例条数',
+    script_kind: '脚本类型',
+    run_rule_extraction: '执行规则与契约提炼',
+    run_case_review: '执行综合评审与锁定',
+    run_script_and_execute: '执行脚本生成与沙箱运行',
+    run_exploration: '执行多人设浏览器探索',
+    exploration_personas: '探索人设列表',
+    exploration_max_steps: '探索最大步数',
+    generate_report: '自动生成版本报告',
+    force: '强制并行启动',
   }
   return Object.entries(p)
     .filter(([, v]) => v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && v.length === 0))
@@ -645,6 +936,11 @@ function summarizePayloadShort(task: AgentTaskItem): string {
   if (wf === 'exploration') {
     return `${p.surface_code || 'web'} · 上限 ${p.max_steps || 20} 步`
   }
+  if (wf === 'full_auto') {
+    const dims = Array.isArray(p.dimensions) ? p.dimensions.length : 5
+    const target = p.target_cases ?? 15
+    return `${dims} 维度 · 目标 ${target} 条 · 7 阶段全自动`
+  }
   return ''
 }
 
@@ -673,10 +969,13 @@ function eventMeta(type: string): { label: string; pill: string } {
     executing: { label: '沙箱执行脚本', pill: 'pill-primary' },
     case_result: { label: '用例执行结果', pill: 'pill-muted' },
     defect_created: { label: '自动记录缺陷', pill: 'pill-danger' },
+    spec_conflict_reported: { label: '上报需求/源码冲突', pill: 'pill-warning' },
     browser_start: { label: '启动无头浏览器', pill: 'pill-primary' },
     step: { label: '浏览器操作步', pill: 'pill-primary' },
     defect_found: { label: '发现探索缺陷', pill: 'pill-danger' },
     case_proposed: { label: '沉淀用例草稿', pill: 'pill-success' },
+    autopilot_stage: { label: '全自动流水线阶段', pill: 'pill-primary' },
+    report_generated: { label: '版本测试报告已生成', pill: 'pill-success' },
     done: { label: '任务结束', pill: 'pill-success' },
     failed: { label: '执行失败', pill: 'pill-danger' },
     error: { label: '错误', pill: 'pill-danger' },
@@ -790,7 +1089,7 @@ async function handleCleanupFinished() {
   try {
     const res = await tasksApi.cleanup({
       project_id: props.projectId,
-      version_id: props.scope !== 'rules' ? props.versionId || null : null,
+      version_id: props.scope !== 'rules' && props.scope !== 'autopilot' ? props.versionId || null : null,
       scope: props.scope,
     })
     ElMessage.success(`已清理 ${res.deleted_count} 条已结束任务记录`)
@@ -947,6 +1246,105 @@ async function handleCleanupFinished() {
 
       <!-- 选中任务的大模型与智能体深度监控面板 -->
       <template v-if="activeTask">
+        <!-- 7 阶段全自动智能体流水线进度条（仅 full_auto 展示） -->
+        <div v-if="isFullAutoTask" class="autopilot-pipeline-panel">
+          <div class="autopilot-pipeline-head">
+            <div class="autopilot-pipeline-title-wrap">
+              <div class="autopilot-pipeline-title">
+                <el-icon><MagicStick /></el-icon>
+                <span>7 阶段全自动智能体流水线进度</span>
+                <span class="status-pill pill-primary num">
+                  {{ autopilotProgress.doneCount }} / {{ autopilotProgress.total }} 阶段
+                </span>
+                <span
+                  v-if="autopilotReportMeta?.gateMeta"
+                  class="status-pill"
+                  :class="autopilotReportMeta.gateMeta.pill"
+                >
+                  {{ autopilotReportMeta.gateMeta.label }}
+                  <template v-if="autopilotReportMeta.qualityScore !== null">
+                    · 评分 {{ autopilotReportMeta.qualityScore }}
+                  </template>
+                </span>
+              </div>
+              <div class="autopilot-pipeline-sub">
+                <template v-if="autopilotProgress.runningStage">
+                  当前执行第 {{ autopilotProgress.runningIndex }} 阶段：{{ autopilotProgress.runningStage.label }}
+                  <template v-if="autopilotProgress.runningStage.summary">
+                    — {{ autopilotProgress.runningStage.summary }}
+                  </template>
+                </template>
+                <template v-else-if="activeTask.status === 'completed'">
+                  全自动测试流水线已执行完毕，可通过右侧快捷按钮查看各环节产出。
+                </template>
+                <template v-else-if="activeTask.status === 'failed'">
+                  流水线运行出现异常，可展开下方轨迹或阶段卡片定位具体环节。
+                </template>
+                <template v-else-if="activeTask.status === 'cancelled'">
+                  流水线已被手动终止，已完成阶段的测试资产已自动保留。
+                </template>
+                <template v-else>
+                  正在初始化全自动智能体流水线编排…
+                </template>
+              </div>
+            </div>
+
+            <div class="autopilot-quick-nav">
+              <el-button size="small" plain :icon="List" @click="navigateAutopilotTarget('/test-cases')">
+                查看用例
+              </el-button>
+              <el-button size="small" plain :icon="WarningFilled" @click="navigateAutopilotTarget('/defects')">
+                查看缺陷
+              </el-button>
+              <el-button size="small" plain :icon="Compass" @click="navigateAutopilotTarget('/exploration')">
+                查看探索
+              </el-button>
+              <el-button size="small" plain :icon="Files" @click="navigateAutopilotTarget('/reports')">
+                查看报告
+              </el-button>
+              <el-button size="small" type="primary" plain :icon="DataAnalysis" @click="navigateAutopilotTarget('/cockpit')">
+                质量驾驶舱
+              </el-button>
+            </div>
+          </div>
+
+          <el-progress
+            :percentage="autopilotProgress.percent"
+            :status="
+              activeTask.status === 'failed'
+                ? 'exception'
+                : activeTask.status === 'completed'
+                  ? 'success'
+                  : undefined
+            "
+            :stroke-width="6"
+            :show-text="false"
+            style="margin: 10px 0 12px"
+          />
+
+          <div class="autopilot-stage-grid">
+            <div
+              v-for="(stage, idx) in autopilotStages"
+              :key="stage.key || idx"
+              class="autopilot-stage-card"
+              :class="autopilotStageMeta(stage.status).cardClass"
+            >
+              <div class="autopilot-stage-top">
+                <span class="autopilot-stage-num num">{{ idx + 1 }}</span>
+                <span class="status-pill" :class="autopilotStageMeta(stage.status).pill">
+                  <el-icon v-if="stage.status === 'running'" class="is-loading"><Loading /></el-icon>
+                  <span v-else class="status-dot" />
+                  {{ autopilotStageMeta(stage.status).label }}
+                </span>
+              </div>
+              <div class="autopilot-stage-label">{{ stage.label }}</div>
+              <div class="autopilot-stage-summary" :title="stage.summary || ''">
+                {{ stage.summary || (stage.status === 'pending' ? '等待前置阶段完成' : '-') }}
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 6 维实时指标卡 -->
         <div class="telemetry-grid">
           <!-- 1. 大模型与路由 -->
@@ -1228,6 +1626,71 @@ async function handleCleanupFinished() {
 
             <!-- Tab 2: 上下文与 Prompt -->
             <el-tab-pane label="上下文与提示词 (Prompt)" name="context">
+              <!-- 原生挂载项目上下文 (.aqa-context/) 全景卡片 -->
+              <div v-if="contextManifestView" class="manifest-card">
+                <div class="manifest-head">
+                  <div class="ctx-title" style="margin-bottom: 0">
+                    <el-icon><FolderOpened /></el-icon>
+                    原生挂载项目上下文 (<code class="mono">.aqa-context/</code>)
+                  </div>
+                  <div class="manifest-meta num">
+                    <span v-if="contextManifestView.totalFiles !== null">
+                      共 {{ formatNumber(contextManifestView.totalFiles) }} 文件
+                    </span>
+                    <span v-if="contextManifestView.totalBytes !== null">
+                      · {{ formatBytes(contextManifestView.totalBytes) }}
+                    </span>
+                    <span v-if="liveMetrics.finalToolCalls.Task">
+                      · 子智能体 Task ×{{ liveMetrics.finalToolCalls.Task }}
+                    </span>
+                    <span v-if="contextManifestView.generatedAt">
+                      · {{ formatTime(contextManifestView.generatedAt) }}
+                    </span>
+                  </div>
+                </div>
+
+                <div class="manifest-summary-grid">
+                  <div class="manifest-metric">
+                    <div class="manifest-metric-k">挂载代码仓</div>
+                    <div class="manifest-metric-v num">{{ contextManifestView.repos.length }} 个</div>
+                    <div v-if="contextManifestView.repos.length" class="manifest-tags">
+                      <span v-for="r in contextManifestView.repos" :key="r.name" class="manifest-tag mono">
+                        {{ r.name }}<template v-if="r.branch"> ({{ r.branch }}<template v-if="r.headShort">@{{ r.headShort }}</template>)</template>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div class="manifest-metric">
+                    <div class="manifest-metric-k">语义图谱 (code_map)</div>
+                    <div class="manifest-metric-v num">
+                      {{ formatNumber(contextManifestView.backendApis) }} 接口 · {{ formatNumber(contextManifestView.frontendRoutes) }} 路由
+                    </div>
+                    <div class="manifest-metric-sub">
+                      {{ contextManifestView.openApiCount > 0 ? `OpenAPI 已抓取 ${contextManifestView.openApiCount} 端` : '静态全仓提取' }}
+                    </div>
+                  </div>
+
+                  <div class="manifest-metric">
+                    <div class="manifest-metric-k">只读数据库画像</div>
+                    <div class="manifest-metric-v num">
+                      {{ contextManifestView.databases.length }} 库 · {{ formatNumber(contextManifestView.totalDbTables) }} 表
+                    </div>
+                    <div v-if="contextManifestView.databases.length" class="manifest-tags">
+                      <span v-for="d in contextManifestView.databases" :key="d.name" class="manifest-tag mono">
+                        {{ d.name }}<template v-if="d.tableCount"> ({{ d.tableCount }}表)</template><template v-if="d.dirtyRows > 0"> · 脏数据 {{ d.dirtyRows }}</template>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="contextManifestView.counts.length" class="manifest-counts-row">
+                  <span v-for="c in contextManifestView.counts" :key="c.label" class="manifest-count-chip">
+                    <span class="manifest-count-k">{{ c.label }}</span>
+                    <strong class="manifest-count-v num">{{ formatNumber(c.value) }}</strong>
+                  </span>
+                </div>
+              </div>
+
               <div class="context-grid">
                 <div class="context-card">
                   <div class="ctx-title">
@@ -1694,6 +2157,187 @@ async function handleCleanupFinished() {
   border-color: var(--primary-border);
 }
 
+.trace-row.trace-kind-autopilot_stage {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+}
+
+.trace-row.trace-kind-report_generated {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+}
+
+/* 7 阶段全自动智能体流水线进度面板 */
+.autopilot-pipeline-panel {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--primary-border);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+}
+
+.autopilot-pipeline-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.autopilot-pipeline-title-wrap {
+  min-width: 0;
+  flex: 1;
+}
+
+.autopilot-pipeline-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.autopilot-pipeline-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.autopilot-quick-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.autopilot-stage-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 1520px) {
+  .autopilot-stage-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1080px) {
+  .autopilot-stage-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .autopilot-stage-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.autopilot-stage-card {
+  padding: 10px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-hover);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.autopilot-stage-card.stage-running {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.autopilot-stage-card.stage-completed {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+}
+
+.autopilot-stage-card.stage-warning {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+}
+
+.autopilot-stage-card.stage-failed {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.autopilot-stage-card.stage-skipped {
+  opacity: 0.85;
+}
+
+.autopilot-stage-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.autopilot-stage-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-strong);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.stage-running .autopilot-stage-num {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #ffffff;
+}
+
+.stage-completed .autopilot-stage-num {
+  border-color: var(--success);
+  background: var(--success);
+  color: #ffffff;
+}
+
+.stage-warning .autopilot-stage-num {
+  border-color: var(--warning);
+  background: var(--warning);
+  color: #ffffff;
+}
+
+.stage-failed .autopilot-stage-num {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #ffffff;
+}
+
+.autopilot-stage-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+  line-height: 1.4;
+}
+
+.autopilot-stage-summary {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
 .trace-row-head {
   display: flex;
   align-items: center;
@@ -1849,6 +2493,108 @@ async function handleCleanupFinished() {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg-hover);
+}
+
+.manifest-card {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--primary-border);
+  border-radius: var(--radius-md);
+  background: var(--primary-soft);
+}
+
+.manifest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.manifest-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.manifest-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 960px) {
+  .manifest-summary-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.manifest-metric {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.manifest-metric-k {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.manifest-metric-v {
+  margin-top: 2px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.manifest-metric-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-subtle);
+}
+
+.manifest-tags {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.manifest-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.manifest-counts-row {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.manifest-count-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: 12px;
+}
+
+.manifest-count-k {
+  color: var(--text-muted);
+}
+
+.manifest-count-v {
+  color: var(--text-strong);
+  font-weight: 600;
 }
 
 .ctx-title {

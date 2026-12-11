@@ -1,21 +1,30 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Check,
   Connection,
+  Cpu,
   Delete,
   Edit,
+  MagicStick,
   Plus,
   Refresh,
   Right,
+  VideoPlay,
+  WarningFilled,
 } from '@element-plus/icons-vue'
-import { projectsApi } from '@/api'
+import { modelsApi, projectsApi } from '@/api'
+import { ApiError } from '@/api/client'
 import { useAppStore } from '@/stores/app'
 import type {
   AppSurface,
   AuthConfigDto,
+  AutopilotTriggerPayload,
+  CaseDimension,
   ProjectAccount,
+  ProjectContextStatus,
   ProjectDatabase,
   ProjectDetail,
   ProjectRepo,
@@ -24,19 +33,282 @@ import type {
   SurfaceContract,
 } from '@/types/api'
 import {
+  DIMENSION_OPTIONS,
   SURFACE_KIND_OPTIONS,
   VERSION_STATUS_MAP,
   authStrategyLabel,
+  formatBytes,
+  formatNumber,
   formatTime,
 } from '@/utils/labels'
 import AuthStrategyFields from '@/components/AuthStrategyFields.vue'
+import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
+const route = useRoute()
+const router = useRouter()
 const store = useAppStore()
+const autopilotWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
 const loadingDetail = ref(false)
 const selectedProjectId = ref('')
 const detail = ref<ProjectDetail | null>(null)
 const activeTab = ref('basic')
+
+// ---- 智能体原生挂载上下文状态 (.aqa-context/)
+const loadingContext = ref(false)
+const refreshingContext = ref(false)
+const contextStatus = ref<ProjectContextStatus | null>(null)
+const contextError = ref('')
+
+async function loadContextStatus(pid: string) {
+  if (!pid) {
+    contextStatus.value = null
+    contextError.value = ''
+    return
+  }
+  loadingContext.value = true
+  contextError.value = ''
+  try {
+    contextStatus.value = await projectsApi.contextStatus(pid)
+  } catch (err) {
+    contextStatus.value = null
+    contextError.value = err instanceof Error ? err.message : '加载原生上下文状态失败'
+  } finally {
+    loadingContext.value = false
+  }
+}
+
+async function handleRefreshContext() {
+  if (!detail.value) return
+  refreshingContext.value = true
+  try {
+    const res = await projectsApi.refreshContext(detail.value.id, { refresh_code_map: true })
+    if (res && (res.repos || res.code_map || res.databases)) {
+      contextStatus.value = res
+    } else {
+      await loadContextStatus(detail.value.id)
+    }
+    ElMessage.success('已强制刷新代码语义图谱与只读库深层画像缓存')
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '刷新上下文缓存失败')
+  } finally {
+    refreshingContext.value = false
+  }
+}
+
+function countFromUnknown(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) return val
+  if (Array.isArray(val)) return val.length
+  return undefined
+}
+
+const codeMapSummary = computed(() => {
+  const cm = contextStatus.value?.code_map
+  if (!cm) {
+    return {
+      backendApis: 0,
+      frontendRoutes: 0,
+      filesScanned: 0,
+      openApiCount: 0,
+      openApiNames: [] as string[],
+      cached: false,
+      updatedAt: '',
+      error: '',
+    }
+  }
+  const perRepo = Array.isArray(cm.repos) ? cm.repos : []
+  const backendApis =
+    cm.backend_apis_count ??
+    cm.backend_api_count ??
+    cm.apis_count ??
+    countFromUnknown(cm.backend_apis) ??
+    perRepo.reduce((acc, r) => acc + (r.backend_apis_count ?? r.backend_api_count ?? r.backend_apis ?? 0), 0)
+  const frontendRoutes =
+    cm.frontend_routes_count ??
+    cm.frontend_route_count ??
+    cm.routes_count ??
+    countFromUnknown(cm.frontend_routes) ??
+    perRepo.reduce((acc, r) => acc + (r.frontend_routes_count ?? r.frontend_route_count ?? r.frontend_routes ?? 0), 0)
+  const filesScanned =
+    cm.files_scanned ??
+    cm.scanned_files ??
+    perRepo.reduce((acc, r) => acc + (r.files_scanned ?? 0), 0)
+
+  const openApiNames: string[] = []
+  if (Array.isArray(cm.openapi_specs)) {
+    for (const item of cm.openapi_specs) {
+      if (typeof item === 'string') openApiNames.push(item)
+      else if (item && typeof item === 'object') {
+        openApiNames.push(String(item.surface || item.name || item.file || 'openapi'))
+      }
+    }
+  } else if (Array.isArray(cm.openapi_surfaces)) {
+    for (const s of cm.openapi_surfaces) openApiNames.push(String(s))
+  } else if (Array.isArray(cm.openapi_files)) {
+    for (const f of cm.openapi_files) openApiNames.push(String(f))
+  } else if (Array.isArray(cm.openapi)) {
+    for (const item of cm.openapi) {
+      if (typeof item === 'string') openApiNames.push(item)
+      else if (item && typeof item === 'object') {
+        openApiNames.push(String((item as Record<string, unknown>).surface || (item as Record<string, unknown>).name || 'openapi'))
+      }
+    }
+  } else if (cm.openapi && typeof cm.openapi === 'object') {
+    for (const k of Object.keys(cm.openapi)) openApiNames.push(k)
+  }
+  const openApiCount =
+    typeof cm.openapi_count === 'number'
+      ? cm.openapi_count
+      : typeof cm.openapi_surfaces === 'number'
+        ? cm.openapi_surfaces
+        : openApiNames.length
+
+  return {
+    backendApis,
+    frontendRoutes,
+    filesScanned,
+    openApiCount,
+    openApiNames,
+    cached: Boolean(cm.cached ?? cm.from_cache ?? (typeof cm.cache_hits === 'number' && cm.cache_hits > 0)),
+    updatedAt: cm.generated_at || cm.cached_at || cm.updated_at || '',
+    error: cm.error || '',
+  }
+})
+
+const repoStatusRows = computed(() => {
+  return (contextStatus.value?.repos || []).map((r) => {
+    const path = r.local_path || r.path || ''
+    const name = r.name || path.split('/').filter(Boolean).pop() || '未命名仓库'
+    const exists = r.exists !== false
+    const isGit = r.is_git !== false && r.is_git_repo !== false
+    const dirtyCount =
+      typeof r.changed_files_count === 'number'
+        ? r.changed_files_count
+        : typeof r.dirty_count === 'number'
+          ? r.dirty_count
+          : typeof r.uncommitted_count === 'number'
+            ? r.uncommitted_count
+            : Array.isArray(r.changed_files)
+              ? r.changed_files.length
+              : typeof r.changed_files === 'number'
+                ? r.changed_files
+                : 0
+    const isDirty = Boolean(r.dirty || r.is_dirty || dirtyCount > 0)
+    const headRaw = String(r.head_short || r.head_sha || r.head || r.commit || '')
+    return {
+      name,
+      repoType: r.repo_type || '',
+      path,
+      exists,
+      isGit,
+      branch: r.branch || '-',
+      headShort: headRaw ? headRaw.slice(0, 8) : '-',
+      dirtyCount,
+      isDirty,
+      note: r.error || r.note || r.head_subject || r.commit_message || '',
+    }
+  })
+})
+
+const dbStatusRows = computed(() => {
+  return (contextStatus.value?.databases || []).map((d) => {
+    const name = d.name || d.db_name || '-'
+    const dialect = d.db_type || d.dialect || ''
+    const cached = Boolean(
+      d.cached ?? d.cache_hit ?? d.exists ?? (d.status === 'cached' || d.status === 'fresh' || d.status === 'ready')
+    )
+    const stale = Boolean(d.stale || d.expired || d.status === 'stale' || d.status === 'expired')
+    const tableCount =
+      d.table_count ??
+      d.tables_count ??
+      countFromUnknown(d.tables) ??
+      0
+    const dictCount =
+      d.dictionary_count ??
+      d.dictionaries_count ??
+      d.dict_tables_count ??
+      d.dict_count ??
+      countFromUnknown(d.dictionaries) ??
+      0
+    const accountMatchesCount =
+      typeof d.account_matches_count === 'number'
+        ? d.account_matches_count
+        : typeof d.account_data_count === 'number'
+          ? d.account_data_count
+          : 0
+    const hasAccountMap = Boolean(
+      accountMatchesCount > 0 ||
+      d.has_account_data_map ||
+      d.account_data_mapped
+    )
+    let dirtyRows = 0
+    if (typeof d.dirty_rows_total === 'number') dirtyRows = d.dirty_rows_total
+    else if (typeof d.dirty_rows === 'number') dirtyRows = d.dirty_rows
+    else if (typeof d.dirty_rows_count === 'number') dirtyRows = d.dirty_rows_count
+    else if (typeof d.dirty_data_count === 'number') dirtyRows = d.dirty_data_count
+    else if (typeof d.dirty_count === 'number') dirtyRows = d.dirty_count
+    else if (typeof d.dirty_records === 'number') dirtyRows = d.dirty_records
+    else if (typeof d.dirty_tables === 'number') dirtyRows = d.dirty_tables
+    else if (Array.isArray(d.dirty_tables)) dirtyRows = d.dirty_tables.length
+    else if (d.dirty_tables && typeof d.dirty_tables === 'object') {
+      dirtyRows = Object.values(d.dirty_tables).reduce((acc, v) => acc + Number(v || 0), 0)
+    }
+    const cachedAt = d.cached_at || d.collected_at || d.generated_at || d.updated_at || ''
+    const error = d.error || (Array.isArray(d.warnings) && d.warnings.length ? d.warnings.join('；') : '')
+    return {
+      name,
+      dialect,
+      cached,
+      stale,
+      tableCount,
+      dictCount,
+      accountMatchesCount,
+      hasAccountMap,
+      dirtyRows,
+      cachedAt,
+      error,
+    }
+  })
+})
+
+const totalDirtyRows = computed(() => dbStatusRows.value.reduce((acc, d) => acc + d.dirtyRows, 0))
+
+const platformAssetStats = computed(() => {
+  const src = {
+    ...(contextStatus.value?.counts || {}),
+    ...(contextStatus.value?.assets || {}),
+  } as Record<string, unknown>
+  const groups: Array<{ keys: string[]; label: string }> = [
+    { keys: ['rules', 'active_rules', 'business_rules'], label: '业务规则' },
+    { keys: ['contracts', 'surface_contracts'], label: '跨端契约' },
+    { keys: ['knowledge', 'knowledge_docs'], label: '知识库文档' },
+    { keys: ['requirements'], label: '需求条目' },
+    { keys: ['requirement_files'], label: '需求附件' },
+    { keys: ['images', 'embedded_images', 'requirement_images'], label: '原型/内嵌图' },
+    { keys: ['test_cases', 'cases'], label: '测试用例' },
+    { keys: ['passed_scripts'], label: '双跑通过脚本' },
+    { keys: ['reference_scripts'], label: '参考脚本池' },
+    { keys: ['defects'], label: '历史缺陷' },
+    { keys: ['defect_patterns'], label: '缺陷模式' },
+  ]
+  const usedKeys = new Set<string>()
+  const items: Array<{ label: string; value: number }> = []
+  for (const g of groups) {
+    for (const k of g.keys) {
+      if (typeof src[k] === 'number') {
+        items.push({ label: g.label, value: src[k] as number })
+        for (const ak of g.keys) usedKeys.add(ak)
+        break
+      }
+    }
+  }
+  for (const [k, v] of Object.entries(src)) {
+    if (!usedKeys.has(k) && typeof v === 'number') {
+      items.push({ label: k, value: v })
+    }
+  }
+  return items
+})
 
 // ---- 基础信息表单
 const savingBasic = ref(false)
@@ -69,6 +341,8 @@ function syncBasicForm(d: ProjectDetail) {
 async function loadProjectDetail(pid: string) {
   if (!pid) {
     detail.value = null
+    contextStatus.value = null
+    contextError.value = ''
     return
   }
   loadingDetail.value = true
@@ -76,6 +350,7 @@ async function loadProjectDetail(pid: string) {
     const res = await projectsApi.get(pid)
     detail.value = res
     syncBasicForm(res)
+    void loadContextStatus(pid)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '加载项目详情失败')
   } finally {
@@ -179,6 +454,7 @@ interface QuickDbDraft {
 
 const createProjDialog = ref(false)
 const creatingProj = ref(false)
+const creatingProjMode = ref<'create' | 'autopilot' | ''>('')
 const createProjAdvanced = ref<string[]>([])
 const createProjForm = reactive({
   id: '',
@@ -247,12 +523,13 @@ function openCreateProject() {
   createProjDialog.value = true
 }
 
-async function submitCreateProject() {
+async function submitCreateProject(autoStartAutopilot = false) {
   if (!createProjForm.id.trim() || !createProjForm.code.trim() || !createProjForm.name.trim()) {
     ElMessage.warning('请填写项目 ID、编号前缀和项目名称')
     return
   }
   creatingProj.value = true
+  creatingProjMode.value = autoStartAutopilot ? 'autopilot' : 'create'
   try {
     const authPayload: AuthConfigDto = {
       strategy: createProjForm.default_auth.strategy || 'ai_auto',
@@ -361,11 +638,32 @@ async function submitCreateProject() {
     await store.loadProjects()
     await store.selectProject(created.id)
     selectedProjectId.value = created.id
-    ElMessage.success(`项目「${created.name}」已创建（默认启用 AI 自动看页面登录）`)
+    await loadProjectDetail(created.id)
+
+    if (!autoStartAutopilot) {
+      ElMessage.success(`项目「${created.name}」已创建（默认启用 AI 自动看页面登录）`)
+      return
+    }
+
+    try {
+      const resp = await projectsApi.startAutopilot(created.id, {})
+      await store.refreshVersions(resp.version_id)
+      await loadProjectDetail(created.id)
+      await nextTick()
+      await autopilotWorkbenchRef.value?.watchTask(resp.task_id)
+      ElMessage.success(`项目「${created.name}」已创建，全自动 AI 测试已启动（版本 ${resp.version_name}）`)
+    } catch (autoErr) {
+      const reason =
+        autoErr instanceof Error
+          ? autoErr.message
+          : '请至少补充一个代码库、系统访问地址、测试数据库或项目简介后再启动全自动测试'
+      ElMessage.warning(`项目「${created.name}」已创建成功，但暂未启动全自动 AI 测试：${reason}`)
+    }
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '创建项目失败')
   } finally {
     creatingProj.value = false
+    creatingProjMode.value = ''
   }
 }
 
@@ -906,6 +1204,183 @@ const surfaceNameMap = computed(() => {
   }
   return m
 })
+
+// ---- 一键全自动 AI 测试（7 阶段全智能体串联）
+const AUTOPILOT_PERSONA_OPTIONS = [
+  { id: 'security_auditor', label: '越权与权限检查员' },
+  { id: 'ux_inspector', label: '全站报错巡检员' },
+  { id: 'boundary_breaker', label: '表单边界挑刺员' },
+  { id: 'flow_walker', label: '主流程体验员' },
+  { id: 'cross_surface', label: '跨端联动测试员' },
+] as const
+
+const autopilotDialog = ref(false)
+const startingAutopilot = ref(false)
+const availableModels = ref<string[]>([])
+const autopilotForm = reactive({
+  version_id: '' as string,
+  dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
+  target_cases: 15,
+  script_kind: 'executable' as 'executable' | 'regression_api',
+  run_rule_extraction: true,
+  run_case_review: true,
+  run_script_and_execute: true,
+  run_exploration: true,
+  exploration_personas: ['security_auditor', 'ux_inspector'] as string[],
+  exploration_max_steps: 25,
+  generate_report: true,
+  model: '',
+  custom_prompt: '',
+})
+
+const autopilotReadiness = computed(() => {
+  const d = detail.value
+  const repos = d?.repos || []
+  const surfaces = d?.surfaces || []
+  const accounts = d?.accounts || []
+  const databases = d?.databases || []
+  const hasWebSurface = surfaces.some(
+    (s) => (s.kind === 'web' || s.kind === 'h5' || s.kind === 'miniapp') && Boolean(s.base_url?.trim())
+  )
+  const hasAnySurfaceSource = surfaces.some(
+    (s) => Boolean(s.base_url?.trim() || s.repo_path?.trim() || s.repo_git_url?.trim())
+  )
+  const hasBasicInfoSource =
+    repos.length > 0 || hasAnySurfaceSource || databases.length > 0 || Boolean(d?.description?.trim())
+  return {
+    repoCount: repos.length,
+    surfaceCount: surfaces.length,
+    accountCount: accounts.length,
+    databaseCount: databases.length,
+    hasWebSurface,
+    hasBasicInfoSource,
+  }
+})
+
+async function openAutopilotDialog() {
+  if (!detail.value) {
+    ElMessage.warning('请先选择一个测试项目')
+    return
+  }
+  const versions = detail.value.versions || []
+  const matchActive = versions.some((v) => v.id === store.activeVersionId)
+  autopilotForm.version_id = matchActive ? store.activeVersionId : ''
+  autopilotForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
+  autopilotForm.target_cases = 15
+  autopilotForm.script_kind = 'executable'
+  autopilotForm.run_rule_extraction = true
+  autopilotForm.run_case_review = true
+  autopilotForm.run_script_and_execute = true
+  autopilotForm.run_exploration = true
+  autopilotForm.exploration_personas = ['security_auditor', 'ux_inspector']
+  autopilotForm.exploration_max_steps = 25
+  autopilotForm.generate_report = true
+  autopilotForm.model = ''
+  autopilotForm.custom_prompt = ''
+  autopilotDialog.value = true
+  try {
+    const cfg = await modelsApi.get()
+    availableModels.value = Object.keys(cfg.models || {})
+  } catch {
+    availableModels.value = []
+  }
+}
+
+async function triggerAutopilotRequest(force = false) {
+  if (!detail.value) return
+  const dims: CaseDimension[] = autopilotForm.dimensions.length
+    ? [...autopilotForm.dimensions]
+    : ['functional', 'ux', 'unit', 'security', 'integration']
+  const payload: AutopilotTriggerPayload = {
+    version_id: autopilotForm.version_id || null,
+    dimensions: dims,
+    target_cases: autopilotForm.target_cases,
+    custom_prompt: autopilotForm.custom_prompt.trim(),
+    script_kind: autopilotForm.script_kind,
+    run_rule_extraction: autopilotForm.run_rule_extraction,
+    run_case_review: autopilotForm.run_case_review,
+    run_script_and_execute: autopilotForm.run_script_and_execute,
+    run_exploration: autopilotForm.run_exploration,
+    exploration_personas: autopilotForm.exploration_personas.length
+      ? [...autopilotForm.exploration_personas]
+      : ['security_auditor', 'ux_inspector'],
+    exploration_max_steps: autopilotForm.exploration_max_steps,
+    generate_report: autopilotForm.generate_report,
+    model: autopilotForm.model || null,
+    force,
+  }
+  const projectId = detail.value.id
+  const resp = await projectsApi.startAutopilot(projectId, payload)
+  autopilotDialog.value = false
+  if (store.activeProjectId !== projectId) {
+    await store.selectProject(projectId)
+  }
+  await store.refreshVersions(resp.version_id)
+  await loadProjectDetail(projectId)
+  await nextTick()
+  await autopilotWorkbenchRef.value?.watchTask(resp.task_id)
+  ElMessage.success(`全自动 AI 测试已启动（版本 ${resp.version_name}），7 阶段智能体正在串联运行`)
+}
+
+async function submitStartAutopilot() {
+  if (!detail.value) return
+  startingAutopilot.value = true
+  try {
+    await triggerAutopilotRequest(false)
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      try {
+        await ElMessageBox.confirm(
+          `${err.message || '当前项目已有运行中的全自动 AI 测试任务'}，是否强制并行启动新的全自动测试？`,
+          '已有运行中的全自动任务',
+          {
+            type: 'warning',
+            confirmButtonText: '强制并行启动',
+            cancelButtonText: '取消',
+          }
+        )
+        await triggerAutopilotRequest(true)
+      } catch (forceErr) {
+        if (forceErr !== 'cancel') {
+          ElMessage.error(forceErr instanceof Error ? forceErr.message : '启动全自动 AI 测试失败')
+        }
+      }
+    } else {
+      ElMessage.error(err instanceof Error ? err.message : '启动全自动 AI 测试失败')
+    }
+  } finally {
+    startingAutopilot.value = false
+  }
+}
+
+function onAutopilotCompleted() {
+  if (!detail.value) return
+  void loadProjectDetail(detail.value.id)
+  void store.refreshVersions()
+}
+
+function consumeAutopilotQuery() {
+  if (route.query.autopilot !== '1') return
+  if (loadingDetail.value || store.loadingContext) return
+  const restQuery = { ...route.query }
+  delete restQuery.autopilot
+  if (detail.value) {
+    void router.replace({ path: route.path, query: restQuery })
+    void openAutopilotDialog()
+  } else if (!store.projects.length) {
+    void router.replace({ path: route.path, query: restQuery })
+    ElMessage.info('暂无测试项目，请先新建项目并在底部直接启动全自动 AI 测试')
+    openCreateProject()
+  }
+}
+
+watch(
+  () => [route.query.autopilot, detail.value?.id, loadingDetail.value, store.loadingContext],
+  () => {
+    consumeAutopilotQuery()
+  },
+  { immediate: true }
+)
 </script>
 
 <template>
@@ -951,7 +1426,8 @@ const surfaceNameMap = computed(() => {
         </div>
       </aside>
 
-      <!-- 右侧项目配置详情 -->
+      <!-- 右侧项目配置详情与原生上下文状态 -->
+      <div class="project-right-col">
       <section v-loading="loadingDetail" class="panel project-editor-pane">
         <template v-if="detail">
           <div class="panel-header">
@@ -962,9 +1438,14 @@ const surfaceNameMap = computed(() => {
                 <span class="mono" style="font-size: 12px; color: var(--text-muted)">ID: {{ detail.id }}</span>
               </h2>
             </div>
-            <el-button type="danger" plain size="small" :icon="Delete" @click="handleDeleteProject(detail.id, detail.name)">
-              删除项目
-            </el-button>
+            <div class="detail-head-actions">
+              <el-button type="primary" size="small" :icon="MagicStick" @click="openAutopilotDialog">
+                一键全自动 AI 测试
+              </el-button>
+              <el-button type="danger" plain size="small" :icon="Delete" @click="handleDeleteProject(detail.id, detail.name)">
+                删除项目
+              </el-button>
+            </div>
           </div>
 
           <div class="editor-tabs-wrap">
@@ -1272,6 +1753,207 @@ const surfaceNameMap = computed(() => {
         </template>
         <el-empty v-else description="请在左侧选择一个项目进行配置" />
       </section>
+
+      <!-- 项目全自动 AI 测试流水线工作台（全智能体串联） -->
+      <PageTaskWorkbench
+        v-if="detail"
+        ref="autopilotWorkbenchRef"
+        :project-id="detail.id"
+        scope="autopilot"
+        title="项目全自动 AI 测试流水线（全智能体串联）"
+        @task-completed="onAutopilotCompleted"
+      />
+
+      <!-- 智能体原生挂载上下文状态面板 (.aqa-context/) -->
+      <section v-if="detail" v-loading="loadingContext" class="panel context-status-panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">
+              <el-icon><Cpu /></el-icon>
+              智能体原生挂载上下文状态 (<code class="mono">.aqa-context/</code>)
+            </h2>
+            <div v-if="contextStatus?.checked_at || contextStatus?.generated_at" class="ctx-sub-time num">
+              最近检查：{{ formatTime(contextStatus.checked_at || contextStatus.generated_at) }}
+              <template v-if="contextStatus.total_files">
+                · 累计 {{ formatNumber(contextStatus.total_files) }} 文件
+              </template>
+              <template v-if="contextStatus.total_bytes">
+                · {{ formatBytes(contextStatus.total_bytes) }}
+              </template>
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <span v-if="totalDirtyRows > 0" class="status-pill pill-danger">
+              <el-icon><WarningFilled /></el-icon>
+              残留 {{ formatNumber(totalDirtyRows) }} 条 {{ detail.data_prefix || '[AQA-TEST]' }} 脏数据
+            </span>
+            <el-button size="small" :icon="Refresh" :loading="loadingContext" @click="loadContextStatus(detail.id)">
+              重新检测
+            </el-button>
+            <el-button
+              type="primary"
+              size="small"
+              :icon="Refresh"
+              :loading="refreshingContext"
+              @click="handleRefreshContext"
+            >
+              一键刷新上下文缓存
+            </el-button>
+          </div>
+        </div>
+
+        <div class="panel-body">
+          <div v-if="contextError" class="callout-box callout-warning" style="margin-bottom: 12px">
+            <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
+            <div>{{ contextError }}</div>
+          </div>
+
+          <template v-if="contextStatus">
+            <!-- 1. 代码语义图谱 (code_map) 与平台资产总览 -->
+            <div class="ctx-kpi-grid">
+              <div class="ctx-kpi-box">
+                <div class="ctx-kpi-label">后端接口图谱 (code_map)</div>
+                <div class="ctx-kpi-val num">{{ formatNumber(codeMapSummary.backendApis) }}</div>
+                <div class="ctx-kpi-meta">
+                  <span v-if="codeMapSummary.filesScanned" class="num">已扫描 {{ formatNumber(codeMapSummary.filesScanned) }} 文件</span>
+                  <span v-else>全仓静态接口/权限提取</span>
+                </div>
+              </div>
+
+              <div class="ctx-kpi-box">
+                <div class="ctx-kpi-label">前端路由图谱 (code_map)</div>
+                <div class="ctx-kpi-val num">{{ formatNumber(codeMapSummary.frontendRoutes) }}</div>
+                <div class="ctx-kpi-meta">
+                  <span class="status-pill" :class="codeMapSummary.cached ? 'pill-success' : 'pill-muted'">
+                    {{ codeMapSummary.cached ? 'Commit 缓存命中' : '待索引/实时生成' }}
+                  </span>
+                </div>
+              </div>
+
+              <div class="ctx-kpi-box">
+                <div class="ctx-kpi-label">在线 OpenAPI 契约</div>
+                <div class="ctx-kpi-val">
+                  <span class="status-pill" :class="codeMapSummary.openApiCount > 0 ? 'pill-success' : 'pill-muted'">
+                    {{ codeMapSummary.openApiCount > 0 ? `已抓取 ${codeMapSummary.openApiCount} 端` : '未探测到' }}
+                  </span>
+                </div>
+                <div class="ctx-kpi-meta mono">
+                  {{ codeMapSummary.openApiNames.length ? codeMapSummary.openApiNames.join(', ') : '仅对白名单地址只读探测' }}
+                </div>
+              </div>
+
+              <div class="ctx-kpi-box">
+                <div class="ctx-kpi-label">代码仓 / 只读库</div>
+                <div class="ctx-kpi-val num">
+                  {{ repoStatusRows.length }} 仓 · {{ dbStatusRows.length }} 库
+                </div>
+                <div class="ctx-kpi-meta">
+                  <span v-if="codeMapSummary.updatedAt" class="num">图谱缓存 {{ formatTime(codeMapSummary.updatedAt) }}</span>
+                  <span v-else>任务启动前自动全量挂载</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. 平台资产统计 -->
+            <div v-if="platformAssetStats.length" class="ctx-section">
+              <div class="ctx-section-title">平台业务与测试资产总量</div>
+              <div class="ctx-asset-chips">
+                <span v-for="stat in platformAssetStats" :key="stat.label" class="ctx-asset-chip">
+                  <span class="ctx-asset-k">{{ stat.label }}</span>
+                  <strong class="ctx-asset-v num">{{ formatNumber(stat.value) }}</strong>
+                </span>
+              </div>
+            </div>
+
+            <!-- 3. 各本地代码仓 Git 状态 -->
+            <div class="ctx-section">
+              <div class="ctx-section-title">本地代码仓 Git 只读状态（{{ repoStatusRows.length }}）</div>
+              <el-table v-if="repoStatusRows.length" :data="repoStatusRows" size="small" border stripe>
+                <el-table-column label="代码库" min-width="150">
+                  <template #default="{ row }">
+                    <span class="mono" style="font-weight: 600">{{ row.name }}</span>
+                    <span v-if="row.repoType" class="ctx-inline-meta">{{ repoTypeLabel(row.repoType) }}</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="分支 / HEAD" width="180">
+                  <template #default="{ row }">
+                    <span class="mono">{{ row.branch }}</span>
+                    <span class="mono ctx-inline-meta">@{{ row.headShort }}</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="工作区状态" width="160" align="center">
+                  <template #default="{ row }">
+                    <span v-if="!row.exists" class="status-pill pill-danger">路径不存在</span>
+                    <span v-else-if="!row.isGit" class="status-pill pill-muted">非 Git 目录</span>
+                    <span v-else-if="row.isDirty" class="status-pill pill-warning">
+                      有未提交改动{{ row.dirtyCount ? ` (${row.dirtyCount})` : '' }}
+                    </span>
+                    <span v-else class="status-pill pill-success">工作区干净</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="本地路径 / 备注" min-width="220" show-overflow-tooltip>
+                  <template #default="{ row }">
+                    <div v-if="row.path" class="mono">{{ row.path }}</div>
+                    <div v-if="row.note" style="font-size: 12px; color: var(--text-muted)">{{ row.note }}</div>
+                  </template>
+                </el-table-column>
+              </el-table>
+              <div v-else class="ctx-empty-hint">暂未配置本地代码仓，可在上方「代码库」页签添加</div>
+            </div>
+
+            <!-- 4. 只读数据库深层画像缓存 -->
+            <div class="ctx-section">
+              <div class="ctx-section-title">只读数据库深层画像缓存（{{ dbStatusRows.length }}）</div>
+              <el-table v-if="dbStatusRows.length" :data="dbStatusRows" size="small" border stripe>
+                <el-table-column label="数据库" min-width="140">
+                  <template #default="{ row }">
+                    <span class="mono" style="font-weight: 600">{{ row.name }}</span>
+                    <span v-if="row.dialect" class="ctx-inline-meta">{{ row.dialect }}</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="缓存状态" width="120" align="center">
+                  <template #default="{ row }">
+                    <span v-if="row.error" class="status-pill pill-danger" :title="row.error">采集异常</span>
+                    <span v-else-if="!row.cached" class="status-pill pill-muted">未缓存</span>
+                    <span v-else-if="row.stale" class="status-pill pill-warning">缓存已过期</span>
+                    <span v-else class="status-pill pill-success">缓存有效</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="表 / 字典小表" min-width="190">
+                  <template #default="{ row }">
+                    <span class="num">{{ formatNumber(row.tableCount) }} 表</span>
+                    <span class="num ctx-inline-meta">· {{ formatNumber(row.dictCount) }} 字典</span>
+                    <span v-if="row.hasAccountMap" class="status-pill pill-primary" style="margin-left: 6px">
+                      账号画像{{ row.accountMatchesCount > 0 ? ` (${row.accountMatchesCount})` : '' }}
+                    </span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="[AQA-TEST] 残留脏数据" width="175" align="center">
+                  <template #default="{ row }">
+                    <span v-if="row.dirtyRows > 0" class="status-pill pill-danger">
+                      <el-icon><WarningFilled /></el-icon>
+                      残留 {{ formatNumber(row.dirtyRows) }} 行
+                    </span>
+                    <span v-else-if="row.cached" class="status-pill pill-success">无残留</span>
+                    <span v-else style="font-size: 12px; color: var(--text-muted)">待扫描</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="缓存时间 / 说明" min-width="170" show-overflow-tooltip>
+                  <template #default="{ row }">
+                    <div class="num">{{ row.cachedAt ? formatTime(row.cachedAt) : '-' }}</div>
+                    <div v-if="row.error" style="font-size: 12px; color: var(--danger)">{{ row.error }}</div>
+                  </template>
+                </el-table-column>
+              </el-table>
+              <div v-else class="ctx-empty-hint">暂未配置只读测试数据库，可在上方「测试数据库（只读）」页签添加</div>
+            </div>
+          </template>
+          <div v-else-if="!loadingContext && !contextError" class="ctx-empty-hint">
+            暂无上下文状态数据，可点击右上角「一键刷新上下文缓存」立即采集。
+          </div>
+        </div>
+      </section>
+      </div>
     </div>
 
     <!-- 新建项目弹窗（极简：支持一次添加多个代码库、多个数据库和默认测试账号） -->
@@ -1388,8 +2070,216 @@ const surfaceNameMap = computed(() => {
         </el-collapse>
       </el-form>
       <template #footer>
-        <el-button @click="createProjDialog = false">取消</el-button>
-        <el-button type="primary" :loading="creatingProj" @click="submitCreateProject">创建项目</el-button>
+        <el-button :disabled="creatingProj" @click="createProjDialog = false">取消</el-button>
+        <el-button
+          type="primary"
+          plain
+          :loading="creatingProj && creatingProjMode === 'create'"
+          :disabled="creatingProj"
+          @click="submitCreateProject(false)"
+        >
+          创建项目
+        </el-button>
+        <el-button
+          type="success"
+          :icon="MagicStick"
+          :loading="creatingProj && creatingProjMode === 'autopilot'"
+          :disabled="creatingProj"
+          @click="submitCreateProject(true)"
+        >
+          创建并启动全自动 AI 测试
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 启动项目全自动 AI 测试弹窗 -->
+    <el-dialog v-model="autopilotDialog" title="启动项目全自动 AI 测试" width="740px" destroy-on-close>
+      <template v-if="detail">
+        <!-- 项目就绪度总览 -->
+        <div class="autopilot-readiness-grid">
+          <div class="autopilot-ready-box">
+            <span class="autopilot-ready-k">代码库</span>
+            <strong class="autopilot-ready-v num">{{ autopilotReadiness.repoCount }} 个</strong>
+          </div>
+          <div class="autopilot-ready-box">
+            <span class="autopilot-ready-k">系统入口</span>
+            <strong class="autopilot-ready-v num">{{ autopilotReadiness.surfaceCount }} 个</strong>
+          </div>
+          <div class="autopilot-ready-box">
+            <span class="autopilot-ready-k">测试账号</span>
+            <strong class="autopilot-ready-v num">{{ autopilotReadiness.accountCount }} 个</strong>
+          </div>
+          <div class="autopilot-ready-box">
+            <span class="autopilot-ready-k">只读数据库</span>
+            <strong class="autopilot-ready-v num">{{ autopilotReadiness.databaseCount }} 个</strong>
+          </div>
+        </div>
+
+        <div v-if="!autopilotReadiness.hasBasicInfoSource" class="callout-box callout-warning" style="margin-bottom: 14px">
+          <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
+          <div>
+            当前项目暂未配置代码库、系统入口、只读库或项目简介。如也未录入知识库或需求文档，后台预检将拦截并提示补充信息。
+          </div>
+        </div>
+
+        <el-form label-position="top">
+          <div class="two-col">
+            <el-form-item label="目标测试版本（留空自动选用最新活跃版本，无版本将自动创建 v1.0.0）">
+              <el-select v-model="autopilotForm.version_id" clearable placeholder="自动选择或创建 v1.0.0" style="width: 100%">
+                <el-option
+                  v-for="v in detail.versions"
+                  :key="v.id"
+                  :label="`${v.name}（${VERSION_STATUS_MAP[v.status]?.label || v.status}）`"
+                  :value="v.id"
+                />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="指定大模型（可选，留空按系统路由自动调度）">
+              <el-select v-model="autopilotForm.model" clearable placeholder="按系统路由自动分配各阶段模型" style="width: 100%">
+                <el-option v-for="m in availableModels" :key="m" :label="m" :value="m" />
+              </el-select>
+            </el-form-item>
+          </div>
+
+          <!-- 7 阶段全自动智能体开关与参数 -->
+          <div class="autopilot-stage-config">
+            <div class="autopilot-section-title">7 阶段全自动智能体串联编排</div>
+
+            <div class="autopilot-toggle-row">
+              <div class="autopilot-toggle-info">
+                <div class="autopilot-toggle-name">
+                  <span class="stage-idx-chip num">1</span>
+                  原生上下文与代码/库表图谱预热
+                </div>
+                <div class="autopilot-toggle-desc">自动刷新 .aqa-context/ 代码语义图谱、OpenAPI 探测与只读库深层画像。</div>
+              </div>
+              <span class="status-pill pill-success">默认开启</span>
+            </div>
+
+            <div class="autopilot-toggle-row">
+              <div class="autopilot-toggle-info">
+                <div class="autopilot-toggle-name">
+                  <span class="stage-idx-chip num">2</span>
+                  业务规则与多端契约提炼
+                </div>
+                <div class="autopilot-toggle-desc">扫描已挂载代码库与历史知识库文档，自动沉淀业务规则与跨端契约。</div>
+              </div>
+              <el-switch v-model="autopilotForm.run_rule_extraction" />
+            </div>
+
+            <div class="autopilot-toggle-row autopilot-toggle-row--col">
+              <div class="autopilot-toggle-top">
+                <div class="autopilot-toggle-info">
+                  <div class="autopilot-toggle-name">
+                    <span class="stage-idx-chip num">3</span>
+                    五维用例设计 + 红蓝对抗补漏
+                  </div>
+                  <div class="autopilot-toggle-desc">
+                    有活跃需求时逐条覆盖，无需求时基于项目代码/入口/库表自主设计五维测试用例。
+                  </div>
+                </div>
+                <div class="autopilot-inline-ctrl">
+                  <span class="autopilot-inline-label">目标条数</span>
+                  <el-input-number v-model="autopilotForm.target_cases" :min="3" :max="60" size="small" style="width: 104px" />
+                </div>
+              </div>
+              <el-checkbox-group v-model="autopilotForm.dimensions" class="autopilot-dim-group">
+                <el-checkbox v-for="dim in DIMENSION_OPTIONS" :key="dim.value" :value="dim.value">
+                  {{ dim.label }}
+                </el-checkbox>
+              </el-checkbox-group>
+            </div>
+
+            <div class="autopilot-toggle-row">
+              <div class="autopilot-toggle-info">
+                <div class="autopilot-toggle-name">
+                  <span class="stage-idx-chip num">4</span>
+                  综合评审与自动锁定
+                </div>
+                <div class="autopilot-toggle-desc">按检查清单自动挑刺与修订草稿用例，并锁定有效用例（P0/P1 自动纳入回归池）。</div>
+              </div>
+              <el-switch v-model="autopilotForm.run_case_review" />
+            </div>
+
+            <div class="autopilot-toggle-row autopilot-toggle-row--col">
+              <div class="autopilot-toggle-top">
+                <div class="autopilot-toggle-info">
+                  <div class="autopilot-toggle-name">
+                    <span class="stage-idx-chip num">5-6</span>
+                    自动化脚本生成与沙箱执行自愈
+                  </div>
+                  <div class="autopilot-toggle-desc">
+                    为锁定用例生成 pytest 脚本并经 AST 守卫校验，在沙箱实跑并自动根因诊断、自愈与提缺陷。
+                  </div>
+                </div>
+                <el-switch v-model="autopilotForm.run_script_and_execute" />
+              </div>
+              <div v-if="autopilotForm.run_script_and_execute" class="autopilot-sub-row">
+                <span class="autopilot-inline-label">脚本类型：</span>
+                <el-radio-group v-model="autopilotForm.script_kind" size="small">
+                  <el-radio-button value="executable">全栈可执行脚本 (API + UI)</el-radio-button>
+                  <el-radio-button value="regression_api">纯接口回归脚本</el-radio-button>
+                </el-radio-group>
+              </div>
+            </div>
+
+            <div class="autopilot-toggle-row autopilot-toggle-row--col">
+              <div class="autopilot-toggle-top">
+                <div class="autopilot-toggle-info">
+                  <div class="autopilot-toggle-name">
+                    <span class="stage-idx-chip num">7a</span>
+                    多人设灰盒浏览器自主探索
+                    <span v-if="!autopilotReadiness.hasWebSurface" class="status-pill pill-warning">
+                      无 Web/H5 入口，将自动跳过
+                    </span>
+                  </div>
+                  <div class="autopilot-toggle-desc">
+                    驱动真实无头浏览器以多人设巡检页面报错、500 接口与越权风险，并沉淀缺陷与用例草稿。
+                  </div>
+                </div>
+                <el-switch v-model="autopilotForm.run_exploration" />
+              </div>
+              <div v-if="autopilotForm.run_exploration" class="autopilot-sub-row autopilot-sub-row--wrap">
+                <el-checkbox-group v-model="autopilotForm.exploration_personas" class="autopilot-dim-group">
+                  <el-checkbox v-for="p in AUTOPILOT_PERSONA_OPTIONS" :key="p.id" :value="p.id">
+                    {{ p.label }}
+                  </el-checkbox>
+                </el-checkbox-group>
+                <div class="autopilot-inline-ctrl">
+                  <span class="autopilot-inline-label">单人设最大步数</span>
+                  <el-input-number v-model="autopilotForm.exploration_max_steps" :min="5" :max="200" size="small" style="width: 100px" />
+                </div>
+              </div>
+            </div>
+
+            <div class="autopilot-toggle-row">
+              <div class="autopilot-toggle-info">
+                <div class="autopilot-toggle-name">
+                  <span class="stage-idx-chip num">7b</span>
+                  自动生成版本测试报告
+                </div>
+                <div class="autopilot-toggle-desc">汇总发布门禁评估、质量评分、缺陷与探索发现，自动生成并落库版本测试报告。</div>
+              </div>
+              <el-switch v-model="autopilotForm.generate_report" />
+            </div>
+          </div>
+
+          <el-form-item label="补充测试重点提示（可选）" style="margin-top: 12px; margin-bottom: 0">
+            <el-input
+              v-model="autopilotForm.custom_prompt"
+              type="textarea"
+              :rows="2"
+              placeholder="例如：重点覆盖订单支付回调幂等性、跨租户越权访问以及核心导出接口边界条件"
+            />
+          </el-form-item>
+        </el-form>
+      </template>
+
+      <template #footer>
+        <el-button :disabled="startingAutopilot" @click="autopilotDialog = false">取消</el-button>
+        <el-button type="primary" :icon="VideoPlay" :loading="startingAutopilot" @click="submitStartAutopilot">
+          立即启动全部智能体
+        </el-button>
       </template>
     </el-dialog>
 
@@ -1698,6 +2588,111 @@ const surfaceNameMap = computed(() => {
   align-items: start;
 }
 
+.project-right-col {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.ctx-sub-time {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ctx-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+@media (max-width: 1180px) {
+  .ctx-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.ctx-kpi-box {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ctx-kpi-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ctx-kpi-val {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-strong);
+  line-height: 1.3;
+}
+
+.ctx-kpi-meta {
+  font-size: 12px;
+  color: var(--text-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-section {
+  margin-top: 14px;
+}
+
+.ctx-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  margin-bottom: 8px;
+}
+
+.ctx-asset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ctx-asset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: 12px;
+}
+
+.ctx-asset-k {
+  color: var(--text-muted);
+}
+
+.ctx-asset-v {
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.ctx-inline-meta {
+  margin-left: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ctx-empty-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 8px 0;
+}
+
 @media (max-width: 1040px) {
   .projects-layout {
     grid-template-columns: 1fr;
@@ -1890,5 +2885,155 @@ const surfaceNameMap = computed(() => {
   .db-addr-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.detail-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.autopilot-readiness-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+@media (max-width: 680px) {
+  .autopilot-readiness-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.autopilot-ready-box {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.autopilot-ready-k {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.autopilot-ready-v {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.autopilot-stage-config {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.autopilot-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.autopilot-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.autopilot-toggle-row--col {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.autopilot-toggle-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.autopilot-toggle-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.autopilot-toggle-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.autopilot-toggle-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.stage-idx-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.autopilot-dim-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+
+.autopilot-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.autopilot-sub-row--wrap {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.autopilot-inline-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.autopilot-inline-label {
+  font-size: 12px;
+  color: var(--text-muted);
 }
 </style>

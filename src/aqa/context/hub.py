@@ -1,0 +1,1345 @@
+"""统一项目原生上下文物化引擎（ProjectContextHub）与资产溯源硬校验器（verify_asset_trace）。
+
+职责：
+1. 在短事务内一次性快照平台数据库资产为纯 Python 字典并立即释放连接，避免 SQLite 锁竞争；
+2. 将多仓源码软链、全仓语义图谱 `code_map`、只读 Git 快照、深层数据库画像、无截断业务资产、
+   需求文档与原图/内嵌图、参考脚本、运行证据完整物化至 `<workdir>/.aqa-context/`；
+3. 提供项目上下文状态巡检（`inspect_project_context_status`）与一键缓存刷新（`refresh_project_context`）；
+4. 提供确定性 `verify_asset_trace()` 校验器，阻断大模型编造不存在的代码路径或库表名。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from aqa.config import (
+    Account,
+    AuthConfig,
+    DatabaseConfig,
+    EnvironmentConfig,
+    ProjectConfig,
+    RepoConfig,
+    workspace_root,
+)
+from aqa.context.code_map_collector import collect_repo_code_map, get_code_map_cache_status
+from aqa.context.db_schema_collector import collect_project_db_schemas, get_db_cache_status
+from aqa.context.git_collector import collect_repo_git_snapshot, inspect_repo_git
+from aqa.db.session import session_scope, storage_root
+from aqa.db.tables import (
+    AppSurfaceRow,
+    BusinessRuleRow,
+    DefectPatternRow,
+    DefectRow,
+    KnowledgeDocRow,
+    ProjectAccountRow,
+    ProjectDatabaseRow,
+    ProjectRow,
+    RequirementFileRow,
+    RequirementRow,
+    ReviewChecklistRow,
+    SurfaceContractRow,
+    TestCaseRow,
+    TestScriptRow,
+)
+from aqa.db.utils import build_database_dsn, collect_project_repos, db_env_key
+from aqa.ingest.parser import IMAGE_EXTENSIONS
+from aqa.store import Store
+
+
+def _safe_slug(name: str, fallback: str = "item") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff_.\-]+", "_", (name or "").strip()).strip("_")
+    return cleaned[:96] or fallback
+
+
+def _safe_symlink(link_path: Path, target: Path) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink() or link_path.exists():
+        if link_path.is_dir() and not link_path.is_symlink():
+            shutil.rmtree(link_path)
+        else:
+            link_path.unlink()
+    os.symlink(str(target), str(link_path))
+
+
+def _build_project_config_and_env(db: Session, project_id: str) -> tuple[ProjectConfig, dict[str, str], list[dict[str, Any]]]:
+    """在当前 DB 会话内构造运行期 ProjectConfig、解密后的 dsn_overrides 与去重后的多仓列表。"""
+    proj = db.get(ProjectRow, project_id)
+    if not proj:
+        raise KeyError(f"项目不存在: {project_id}")
+
+    surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
+    accounts = db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all()
+    dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id)).all()
+    repos_info = collect_project_repos(db, project_id)
+
+    rewrite_host = os.environ.get("AQA_REWRITE_LOCALHOST", "").strip()
+
+    def _rw_url(u: str) -> str:
+        if not rewrite_host:
+            return u
+        return (
+            u.replace("://127.0.0.1", f"://{rewrite_host}")
+            .replace("://localhost", f"://{rewrite_host}")
+            .replace("@127.0.0.1", f"@{rewrite_host}")
+            .replace("@localhost", f"@{rewrite_host}")
+        )
+
+    base_urls = {s.code: _rw_url(s.base_url) for s in surfaces if s.base_url}
+    if not base_urls:
+        base_urls = {"api": _rw_url("http://127.0.0.1:9000")}
+
+    repo_cfgs: list[RepoConfig] = []
+    for item in repos_info:
+        if item.get("local_path"):
+            repo_cfgs.append(
+                RepoConfig(
+                    name=item["name"],
+                    path=Path(item["local_path"]),
+                    docs_dir=item.get("docs_dir") or "docs",
+                    git_url=item.get("git_url") or None,
+                )
+            )
+
+    extra_env: dict[str, str] = {}
+    db_cfgs: dict[str, DatabaseConfig] = {}
+    for d in dbs:
+        env_key = db_env_key(d)
+        resolved_dsn = build_database_dsn(d)
+        if resolved_dsn:
+            extra_env[env_key] = _rw_url(resolved_dsn)
+        db_cfgs[d.name] = DatabaseConfig(dsn_env=env_key, description=d.description, max_rows=d.max_rows)
+
+    auth_raw = proj.default_auth or {}
+    auth_cfg = AuthConfig(
+        strategy=auth_raw.get("strategy", "ai_auto"),
+        plugin=auth_raw.get("plugin"),
+        options=auth_raw.get("options") or {},
+    )
+    acc_models = [
+        Account(
+            alias=a.alias,
+            role=a.role,
+            surface=a.surface_code,
+            description=a.description,
+            auth_override=a.auth_override,
+            attributes=a.attributes or {},
+            credentials=a.credentials_encrypted or {},
+        )
+        for a in accounts
+    ]
+    allowed_hosts = list(proj.allowed_hosts or [])
+    if rewrite_host and rewrite_host not in allowed_hosts:
+        allowed_hosts.append(rewrite_host)
+
+    cfg = ProjectConfig(
+        id=proj.id,
+        code=proj.code,
+        name=proj.name,
+        description=proj.description,
+        repos=repo_cfgs,
+        environment=EnvironmentConfig(
+            base_urls=base_urls,
+            allowed_hosts=allowed_hosts,
+            data_prefix=proj.data_prefix or "[AQA-TEST]",
+            default_headers=proj.default_headers or {},
+            timeout_s=proj.timeout_s or 20.0,
+        ),
+        databases=db_cfgs,
+        auth=auth_cfg,
+        accounts=acc_models,
+    )
+    return cfg, extra_env, repos_info
+
+
+def _snapshot_project_assets(
+    *,
+    project_id: str,
+    version_id: str | None = None,
+    requirement_id: str | None = None,
+) -> tuple[ProjectConfig, dict[str, str], dict[str, Any]]:
+    """在短事务内一次性读取项目全量平台资产并转换为纯 Python 字典，随后立即释放数据库会话。"""
+    with session_scope() as db:
+        proj = db.get(ProjectRow, project_id)
+        if not proj:
+            raise KeyError(f"项目不存在: {project_id}")
+
+        cfg, dsn_overrides, repos_info = _build_project_config_and_env(db, project_id)
+
+        surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
+        accounts = db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all()
+        databases = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id)).all()
+        contracts = db.scalars(select(SurfaceContractRow).where(SurfaceContractRow.project_id == project_id)).all()
+        rules = db.scalars(
+            select(BusinessRuleRow)
+            .where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")
+            .order_by(BusinessRuleRow.code)
+        ).all()
+        knowledge_docs = db.scalars(
+            select(KnowledgeDocRow)
+            .where(KnowledgeDocRow.project_id == project_id)
+            .order_by(KnowledgeDocRow.updated_at.desc())
+        ).all()
+
+        req_stmt = select(RequirementRow).where(RequirementRow.project_id == project_id)
+        if version_id:
+            req_stmt = req_stmt.where(RequirementRow.version_id == version_id)
+        req_rows = list(db.scalars(req_stmt.order_by(RequirementRow.created_at.desc())).all())
+        if requirement_id and all(r.id != requirement_id for r in req_rows):
+            explicit_req = db.get(RequirementRow, requirement_id)
+            if explicit_req and explicit_req.project_id == project_id:
+                req_rows.insert(0, explicit_req)
+
+        req_ids = [r.id for r in req_rows]
+        req_files_by_req: dict[str, list[dict[str, Any]]] = {}
+        if req_ids:
+            all_rfiles = db.scalars(
+                select(RequirementFileRow)
+                .where(RequirementFileRow.requirement_id.in_(req_ids))
+                .order_by(RequirementFileRow.created_at)
+            ).all()
+            for rf in all_rfiles:
+                req_files_by_req.setdefault(rf.requirement_id, []).append(
+                    {
+                        "id": rf.id,
+                        "filename": rf.filename,
+                        "file_role": rf.file_role,
+                        "ext": rf.ext,
+                        "content_type": rf.content_type,
+                        "storage_path": rf.storage_path,
+                        "size_bytes": rf.size_bytes,
+                        "parsed_md": rf.parsed_md or "",
+                        "parse_status": rf.parse_status,
+                        "parse_error": rf.parse_error or "",
+                    }
+                )
+
+        tc_stmt = select(TestCaseRow).where(
+            TestCaseRow.project_id == project_id,
+            TestCaseRow.status.notin_(("deprecated", "rejected")),
+        )
+        if version_id:
+            tc_stmt = tc_stmt.where(TestCaseRow.version_id == version_id)
+        test_cases = db.scalars(tc_stmt.order_by(TestCaseRow.code)).all()
+
+        # 近期最多 15 个双跑幂等通过的参考脚本（verification_status == "passed"）
+        ref_script_rows = db.execute(
+            select(TestScriptRow, TestCaseRow.code, TestCaseRow.title, TestCaseRow.kinds, TestCaseRow.surfaces)
+            .join(TestCaseRow, TestScriptRow.test_case_id == TestCaseRow.id)
+            .where(
+                TestCaseRow.project_id == project_id,
+                TestScriptRow.verification_status == "passed",
+            )
+            .order_by(TestScriptRow.created_at.desc())
+            .limit(15)
+        ).all()
+
+        defects = db.scalars(
+            select(DefectRow)
+            .where(DefectRow.project_id == project_id, DefectRow.status != "rejected_fp")
+            .order_by(DefectRow.created_at.desc())
+        ).all()
+        defect_patterns = db.scalars(
+            select(DefectPatternRow)
+            .where(DefectPatternRow.project_id == project_id)
+            .order_by(DefectPatternRow.occurrence_count.desc())
+        ).all()
+        checklists = db.scalars(
+            select(ReviewChecklistRow).where(
+                (ReviewChecklistRow.project_id == project_id) | (ReviewChecklistRow.project_id.is_(None))
+            )
+        ).all()
+
+        snapshot: dict[str, Any] = {
+            "project": {
+                "id": proj.id,
+                "code": proj.code,
+                "name": proj.name,
+                "description": proj.description or "",
+                "data_prefix": proj.data_prefix or "[AQA-TEST]",
+                "default_headers": dict(proj.default_headers or {}),
+                "allowed_hosts": list(cfg.environment.allowed_hosts),
+                "timeout_s": proj.timeout_s,
+            },
+            "surfaces": [
+                {
+                    "code": s.code,
+                    "name": s.name,
+                    "kind": s.kind,
+                    "base_url": cfg.environment.base_urls.get(s.code, s.base_url),
+                    "repo_name": s.repo_name,
+                    "repo_path": s.repo_path,
+                    "repo_branch": s.repo_branch,
+                    "docs_dir": s.docs_dir,
+                }
+                for s in surfaces
+            ],
+            "repos": repos_info,
+            # 严格只暴露公开视图，绝不输出任何密文/凭证
+            "accounts": [
+                {
+                    "alias": a.alias,
+                    "role": a.role,
+                    "surface": a.surface_code,
+                    "description": a.description or "",
+                    "attributes": dict(a.attributes or {}),
+                }
+                for a in accounts
+            ],
+            # 严格不输出 password_encrypted / dsn_encrypted / 明文连接串
+            "databases": [
+                {
+                    "name": d.name,
+                    "db_type": d.db_type,
+                    "description": d.description or "",
+                    "max_rows": d.max_rows,
+                }
+                for d in databases
+            ],
+            "contracts": [
+                {
+                    "id": c.id,
+                    "name": c.name,
+                    "source_surface": c.source_surface,
+                    "target_surface": c.target_surface,
+                    "shared_apis": list(c.shared_apis or []),
+                    "shared_tables": list(c.shared_tables or []),
+                    "description": c.description or "",
+                }
+                for c in contracts
+            ],
+            "rules": [
+                {
+                    "id": r.id,
+                    "code": r.code,
+                    "title": r.title,
+                    "module": r.module or "",
+                    "surface_code": r.surface_code or "",
+                    "category": r.category or "business",
+                    "content": r.content or "",
+                    "trace": dict(r.trace or {}),
+                    "source": r.source or "",
+                    "version": r.version,
+                }
+                for r in rules
+            ],
+            "knowledge_docs": [
+                {
+                    "id": k.id,
+                    "title": k.title,
+                    "category": k.category or "domain",
+                    "content_md": k.content_md or "",
+                    "source_file": k.source_file or "",
+                    "updated_at": k.updated_at.isoformat() if k.updated_at else "",
+                }
+                for k in knowledge_docs
+            ],
+            "requirements": [
+                {
+                    "id": r.id,
+                    "code": r.code or "",
+                    "version_id": r.version_id,
+                    "title": r.title,
+                    "summary": r.summary or "",
+                    "acceptance_criteria_md": r.acceptance_criteria_md or "",
+                    "repo_doc_paths": list(r.repo_doc_paths or []),
+                    "status": r.status,
+                    "files": req_files_by_req.get(r.id, []),
+                }
+                for r in req_rows
+            ],
+            "test_cases": [
+                {
+                    "id": tc.id,
+                    "code": tc.code,
+                    "version_id": tc.version_id,
+                    "requirement_id": tc.requirement_id,
+                    "title": tc.title,
+                    "module": tc.module or "",
+                    "dimension": tc.dimension or "functional",
+                    "priority": tc.priority or "P1",
+                    "kinds": list(tc.kinds or []),
+                    "surfaces": list(tc.surfaces or []),
+                    "actor": tc.actor or "",
+                    "actors": list(tc.actors or []),
+                    "preconditions": list(tc.preconditions or []),
+                    "setup_steps": list(tc.setup_steps or []),
+                    "steps": list(tc.steps or []),
+                    "teardown_steps": list(tc.teardown_steps or []),
+                    "expectations": list(tc.expectations or []),
+                    "rule_ids": list(tc.rule_ids or []),
+                    "trace": dict(tc.trace or {}),
+                    "rationale": tc.rationale or "",
+                    "status": tc.status,
+                    "in_regression": bool(tc.in_regression),
+                    "version": tc.version,
+                }
+                for tc in test_cases
+            ],
+            "reference_scripts": [
+                {
+                    "id": s.id,
+                    "test_case_id": s.test_case_id,
+                    "test_case_code": tc_code,
+                    "test_case_title": tc_title,
+                    "kinds": list(tc_kinds or []),
+                    "surfaces": list(tc_surfaces or []),
+                    "version": s.version,
+                    "filename": s.filename,
+                    "source_code": s.source_code or "",
+                    "verification_status": s.verification_status,
+                    "verification_note": s.verification_note or "",
+                }
+                for s, tc_code, tc_title, tc_kinds, tc_surfaces in ref_script_rows
+            ],
+            "defects": [
+                {
+                    "id": d.id,
+                    "code": d.code,
+                    "title": d.title,
+                    "severity": d.severity,
+                    "defect_type": d.defect_type,
+                    "status": d.status,
+                    "source_kind": d.source_kind,
+                    "steps": list(d.steps or []),
+                    "expected": d.expected or "",
+                    "actual": d.actual or "",
+                    "root_cause": d.root_cause or "",
+                    "repro_count": d.repro_count,
+                    "repro_total": d.repro_total,
+                }
+                for d in defects
+            ],
+            "defect_patterns": [
+                {
+                    "id": dp.id,
+                    "title": dp.title,
+                    "defect_type": dp.defect_type,
+                    "severity": dp.severity,
+                    "symptom": dp.symptom or "",
+                    "root_cause_pattern": dp.root_cause_pattern or "",
+                    "prevention_rule": dp.prevention_rule or "",
+                    "occurrence_count": dp.occurrence_count,
+                }
+                for dp in defect_patterns
+            ],
+            "review_checklists": [
+                {
+                    "id": cl.id,
+                    "name": cl.name,
+                    "description": cl.description or "",
+                    "prompt_instructions": cl.prompt_instructions or "",
+                    "items": list(cl.items or []),
+                    "is_default": bool(cl.is_default),
+                }
+                for cl in checklists
+            ],
+        }
+        return cfg, dsn_overrides, snapshot
+
+
+# ---------------------------------------------------------------- 溯源硬校验器
+
+
+_LINE_SUFFIX_RE = re.compile(r"(?:#|:)L?\d+(?:\s*[-–]\s*L?\d+)?$")
+
+
+def _parse_code_ref(raw_ref: str) -> tuple[str | None, str]:
+    """解析 code_ref，剥离可选 `<repo>:` 前缀与 `:L10`/`:10-20`/`#L10-L20` 行号后缀。"""
+    s = raw_ref.strip()
+    if not s:
+        return None, ""
+    s = _LINE_SUFFIX_RE.sub("", s).strip()
+    # 兼容智能体写成 .aqa-context/repos/<repo>/...
+    for marker in (".aqa-context/repos/", "repos/"):
+        if s.startswith(marker):
+            rest = s[len(marker) :].lstrip("/")
+            if "/" in rest:
+                repo_hint, rel = rest.split("/", 1)
+                return repo_hint.strip(), rel.strip()
+    # 剥离 `<repo>:<path>`（排除 Windows 盘符如 C:\...）
+    if ":" in s and not re.match(r"^[A-Za-z]:[/\\]", s):
+        prefix, rest = s.split(":", 1)
+        if "/" not in prefix and "\\" not in prefix and rest.strip():
+            return prefix.strip(), rest.strip().lstrip("/")
+    return None, s.strip()
+
+
+def _code_ref_exists(repo_hint: str | None, rel_path: str, existing_repos: list[Path]) -> bool:
+    if not rel_path:
+        return False
+    p = Path(rel_path)
+    if p.is_absolute():
+        resolved = p.resolve()
+        if not resolved.exists():
+            return False
+        return any(resolved == rp or rp in resolved.parents for rp in existing_repos)
+
+    # 先检查与 repo_hint 名称匹配的仓库，再回退检查全部仓库（逻辑仓名可能与目录名不同）
+    ordered_repos = existing_repos
+    if repo_hint:
+        hint_low = repo_hint.lower()
+        preferred = [rp for rp in existing_repos if rp.name.lower() == hint_low]
+        others = [rp for rp in existing_repos if rp not in preferred]
+        ordered_repos = [*preferred, *others]
+
+    for rp in ordered_repos:
+        candidates = [rp / rel_path]
+        if rel_path.startswith(f"{rp.name}/"):
+            candidates.append(rp / rel_path[len(rp.name) + 1 :])
+        for cand in candidates:
+            try:
+                resolved = cand.resolve()
+            except OSError:
+                continue
+            if resolved.exists() and (resolved == rp or rp in resolved.parents):
+                return True
+    return False
+
+
+def verify_asset_trace(
+    trace: dict[str, Any] | None,
+    *,
+    repo_paths: list[Path],
+    valid_db_tables: set[str] | None = None,
+    require_non_empty: bool = True,
+) -> list[str]:
+    """确定性校验业务规则或测试用例的 `trace` 溯源字段，返回中文错误列表（空列表表示通过）。"""
+    errors: list[str] = []
+    if trace is None:
+        trace_dict: dict[str, Any] = {}
+    elif isinstance(trace, dict):
+        trace_dict = trace
+    else:
+        return ["trace 必须是对象（dict），包含 code_refs / api_endpoints / db_tables / doc_refs"]
+
+    def _norm_str_list(key: str) -> list[str]:
+        val = trace_dict.get(key)
+        if val is None:
+            return []
+        if isinstance(val, str):
+            s = val.strip()
+            return [s] if s else []
+        if isinstance(val, list):
+            out: list[str] = []
+            for item in val:
+                if item is None:
+                    continue
+                s = str(item).strip()
+                if s:
+                    out.append(s)
+            return out
+        errors.append(f"trace.{key} 必须是字符串数组")
+        return []
+
+    code_refs = _norm_str_list("code_refs")
+    api_endpoints = _norm_str_list("api_endpoints")
+    db_tables = _norm_str_list("db_tables")
+    doc_refs = _norm_str_list("doc_refs")
+
+    if require_non_empty and not (code_refs or api_endpoints or db_tables or doc_refs):
+        errors.append("trace 不能为空：至少需要填写一项有效的 code_refs / api_endpoints / db_tables / doc_refs 溯源依据")
+        return errors
+
+    existing_repos: list[Path] = []
+    for rp in repo_paths or []:
+        if not rp:
+            continue
+        p = Path(rp)
+        if p.exists() and p.is_dir():
+            existing_repos.append(p.resolve())
+
+    if existing_repos:
+        for ref in code_refs:
+            repo_hint, rel = _parse_code_ref(ref)
+            if not _code_ref_exists(repo_hint, rel, existing_repos):
+                errors.append(f"trace.code_refs 引用了不存在的源码路径: {ref!r}")
+
+    for ep in api_endpoints:
+        if "/" not in ep:
+            errors.append(f"trace.api_endpoints 格式无效（缺少路径斜杠 '/'）: {ep!r}")
+
+    if valid_db_tables:
+        valid_lower = {t.strip().lower() for t in valid_db_tables if t and t.strip()}
+        if valid_lower:
+            for tbl in db_tables:
+                tl = tbl.strip().lower()
+                short_tl = tl.split(".")[-1]
+                if tl not in valid_lower and short_tl not in valid_lower:
+                    errors.append(f"trace.db_tables 引用了数据库 Schema 中不存在的表: {tbl!r}")
+
+    return errors
+
+
+# ---------------------------------------------------------------- 上下文物化引擎
+
+
+def _count_context_files(ctx_dir: Path) -> tuple[int, int]:
+    """统计 `.aqa-context/` 自身物化的文件数与字节数（不递归进入 repos/ 软链仓库）。"""
+    total_files = 0
+    total_bytes = 0
+    for root, dirs, files in os.walk(ctx_dir, followlinks=False):
+        root_p = Path(root)
+        # 避免遍历任何指向宿主机目录的软链
+        dirs[:] = [d for d in dirs if not (root_p / d).is_symlink()]
+        for fn in files:
+            fp = root_p / fn
+            total_files += 1
+            try:
+                if not fp.is_symlink():
+                    total_bytes += fp.stat().st_size
+            except OSError:
+                continue
+    return total_files, total_bytes
+
+
+class ProjectContextHub:
+    """工作流智能体统一上下文物化、状态巡检与缓存刷新中心。"""
+
+    @classmethod
+    def materialize_task_context(
+        cls,
+        *,
+        project_id: str,
+        workdir: Path,
+        version_id: str | None = None,
+        requirement_id: str | None = None,
+        evidence_run_ids: list[str] | None = None,
+        evidence_dirs: dict[str, Path] | None = None,
+        extra_files: dict[str, Any] | None = None,
+        force_refresh_db: bool = False,
+    ) -> dict[str, Any]:
+        # 1. 短事务快照全量平台数据，随后立即释放数据库会话
+        cfg, dsn_overrides, snap = _snapshot_project_assets(
+            project_id=project_id,
+            version_id=version_id,
+            requirement_id=requirement_id,
+        )
+
+        ctx_dir = Path(workdir) / ".aqa-context"
+        ctx_dir.mkdir(parents=True, exist_ok=True)
+        extra_read_roots: list[str] = []
+
+        def _add_read_root(p: Path | str | None) -> None:
+            if not p:
+                return
+            try:
+                resolved = Path(p).resolve()
+            except OSError:
+                return
+            if resolved.exists():
+                s = str(resolved)
+                if s not in extra_read_roots:
+                    extra_read_roots.append(s)
+
+        # 项目存储根目录（含上传原型图及 PDF/Docx 提取的 _assets 目录）
+        proj_storage = storage_root() / project_id
+        if proj_storage.exists():
+            _add_read_root(proj_storage)
+
+        # 2. project.json（严格无凭证/无密钥）
+        project_json = {
+            "project": snap["project"],
+            "surfaces": snap["surfaces"],
+            "repos": [
+                {
+                    "name": r["name"],
+                    "repo_type": r.get("repo_type", ""),
+                    "local_path": r.get("local_path", ""),
+                    "branch": r.get("branch", ""),
+                    "surface_code": r.get("surface_code", ""),
+                    "description": r.get("description", ""),
+                }
+                for r in snap["repos"]
+            ],
+            "accounts": snap["accounts"],
+            "databases": snap["databases"],
+            "contracts_count": len(snap["contracts"]),
+        }
+        (ctx_dir / "project.json").write_text(
+            json.dumps(project_json, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        # 3. repos/ 软链 + git/<repo_name>/ 只读快照
+        repos_dir = ctx_dir / "repos"
+        repos_dir.mkdir(parents=True, exist_ok=True)
+        git_base = ctx_dir / "git"
+        git_base.mkdir(parents=True, exist_ok=True)
+
+        repo_readme_lines = [
+            "# 挂载的本地代码仓库（只读）\n",
+            "> 所有代码仓均以只读方式软链挂载，禁止对仓库内任何文件执行写/删/改操作。\n",
+            "| 仓库名 | 类型 | 软链路径 | 宿主机路径 | 分支 | HEAD | 状态 |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        repos_manifest: list[dict[str, Any]] = []
+        used_repo_slugs: set[str] = set()
+
+        for r in snap["repos"]:
+            base_slug = _safe_slug(r["name"], "repo")
+            slug = base_slug
+            suffix = 2
+            while slug in used_repo_slugs:
+                slug = f"{base_slug}_{suffix}"
+                suffix += 1
+            used_repo_slugs.add(slug)
+
+            lp = r.get("local_path") or ""
+            git_info = collect_repo_git_snapshot(Path(lp) if lp else Path(""), git_base / slug)
+            mounted = False
+            if lp and Path(lp).exists() and Path(lp).is_dir():
+                rp = Path(lp).resolve()
+                _add_read_root(rp)
+                _safe_symlink(repos_dir / slug, rp)
+                mounted = True
+
+            repo_entry = {
+                "name": r["name"],
+                "slug": slug,
+                "repo_type": r.get("repo_type", ""),
+                "surface_code": r.get("surface_code", ""),
+                "local_path": lp,
+                "mounted": mounted,
+                "symlink": f".aqa-context/repos/{slug}" if mounted else "",
+                "git_dir": f".aqa-context/git/{slug}",
+                "is_git_repo": git_info.get("is_git_repo", False),
+                "branch": git_info.get("branch", ""),
+                "head_sha": git_info.get("head_sha", ""),
+                "head_short": git_info.get("head_short", ""),
+                "head_subject": git_info.get("head_subject", ""),
+                "dirty": git_info.get("dirty", False),
+                "changed_files_count": git_info.get("changed_files_count", 0),
+                "error": git_info.get("error", ""),
+            }
+            repos_manifest.append(repo_entry)
+            status_txt = "已挂载" if mounted else f"不可用（{git_info.get('error') or '路径缺失'}）"
+            repo_readme_lines.append(
+                f"| `{r['name']}` | {r.get('repo_type') or '-'} | `{repo_entry['symlink'] or '-'}` | "
+                f"`{lp or '-'}` | `{repo_entry['branch'] or '-'}` | `{repo_entry['head_short'] or '-'}` | {status_txt} |"
+            )
+        (repos_dir / "README.md").write_text("\n".join(repo_readme_lines) + "\n", encoding="utf-8")
+
+        # 4. code_map/ 全仓无截断语义图谱（Commit 缓存复用 + 可选 OpenAPI 探测）
+        code_map_res = collect_repo_code_map(
+            repos=snap["repos"],
+            out_dir=ctx_dir / "code_map",
+            project_id=project_id,
+            base_urls=cfg.environment.base_urls,
+            allowed_hosts=cfg.environment.allowed_hosts,
+            force_refresh=False,
+        )
+
+        # 5. db/<db_name>/ 深层只读数据库画像
+        db_results = collect_project_db_schemas(
+            cfg=cfg,
+            dsn_overrides=dsn_overrides,
+            out_dir=ctx_dir / "db",
+            project_id=project_id,
+            force_refresh=force_refresh_db,
+        )
+        valid_db_tables = sorted(
+            {
+                t
+                for d in db_results
+                for t in (d.get("tables") or [])
+                if isinstance(t, str) and t.strip()
+            }
+        )
+
+        # 6. rules/ 无截断业务规则
+        rules_dir = ctx_dir / "rules"
+        rules_dir.mkdir(parents=True, exist_ok=True)
+        rules_by_cat: dict[str, list[dict[str, Any]]] = {}
+        all_rules_lines = [f"# 项目全量启用业务规则（共 {len(snap['rules'])} 条，无截断）\n"]
+        if not snap["rules"]:
+            all_rules_lines.append("> 当前项目尚未沉淀启用中的业务规则。\n")
+        for r in snap["rules"]:
+            rules_by_cat.setdefault(r["category"] or "business", []).append(r)
+            trace_s = json.dumps(r["trace"], ensure_ascii=False) if r["trace"] else "{}"
+            block = (
+                f"## {r['code']} {r['title']}\n\n"
+                f"- ID: `{r['id']}` | 分类: `{r['category']}` | 模块: `{r['module'] or '-'}` | "
+                f"端: `{r['surface_code'] or '-'}` | 版本: v{r['version']} | 来源: `{r['source']}`\n"
+                f"- 溯源 `trace`: `{trace_s}`\n\n"
+                f"{r['content']}\n"
+            )
+            all_rules_lines.append(block)
+        (rules_dir / "all_rules.md").write_text("\n".join(all_rules_lines), encoding="utf-8")
+        for cat, items in rules_by_cat.items():
+            cat_lines = [f"# 业务规则分类：{cat}（共 {len(items)} 条）\n"]
+            for r in items:
+                trace_s = json.dumps(r["trace"], ensure_ascii=False) if r["trace"] else "{}"
+                cat_lines.append(
+                    f"## {r['code']} {r['title']}\n\n"
+                    f"- 模块: `{r['module'] or '-'}` | 端: `{r['surface_code'] or '-'}` | `trace`: `{trace_s}`\n\n"
+                    f"{r['content']}\n"
+                )
+            (rules_dir / f"{_safe_slug(cat, 'business')}.md").write_text("\n".join(cat_lines), encoding="utf-8")
+
+        # 7. contracts/contracts.md
+        contracts_dir = ctx_dir / "contracts"
+        contracts_dir.mkdir(parents=True, exist_ok=True)
+        contract_lines = [f"# 多端交互契约清单（共 {len(snap['contracts'])} 条）\n"]
+        if not snap["contracts"]:
+            contract_lines.append("> 尚未登记多端交互契约。\n")
+        for c in snap["contracts"]:
+            contract_lines.append(
+                f"## {c['name']}（`{c['source_surface']}` → `{c['target_surface']}`）\n\n"
+                f"- 共享接口：`{', '.join(c['shared_apis']) or '-'}`\n"
+                f"- 共享库表：`{', '.join(c['shared_tables']) or '-'}`\n\n"
+                f"{c['description']}\n"
+            )
+        (contracts_dir / "contracts.md").write_text("\n".join(contract_lines), encoding="utf-8")
+
+        # 8. knowledge/ 无截断知识库 + 内嵌图/原图
+        kd_dir = ctx_dir / "knowledge"
+        kd_dir.mkdir(parents=True, exist_ok=True)
+        kd_img_dir = kd_dir / "images"
+        kd_img_dir.mkdir(parents=True, exist_ok=True)
+        kd_index_lines = [f"# 项目知识库索引（共 {len(snap['knowledge_docs'])} 份文档，全量无截断）\n"]
+        images_count = 0
+
+        for idx, k in enumerate(snap["knowledge_docs"], start=1):
+            fname = f"{idx:03d}_{_safe_slug(k['title'], 'doc')}.md"
+            embedded_links: list[str] = []
+            src_file = k.get("source_file") or ""
+            if src_file:
+                sp = Path(src_file)
+                if sp.exists():
+                    _add_read_root(sp.parent)
+                    if sp.suffix.lower() in IMAGE_EXTENSIONS:
+                        link_name = f"kd_{idx:03d}_{_safe_slug(sp.name, 'img')}"
+                        _safe_symlink(kd_img_dir / link_name, sp.resolve())
+                        embedded_links.append(f".aqa-context/knowledge/images/{link_name}")
+                        images_count += 1
+                    assets_dir = sp.parent / f"{sp.stem}_assets"
+                    if assets_dir.exists() and assets_dir.is_dir():
+                        _add_read_root(assets_dir)
+                        for img_f in sorted(assets_dir.iterdir()):
+                            if img_f.is_file() and img_f.suffix.lower() in IMAGE_EXTENSIONS:
+                                link_name = f"kd_{idx:03d}_{_safe_slug(img_f.name, 'img')}"
+                                _safe_symlink(kd_img_dir / link_name, img_f.resolve())
+                                embedded_links.append(f".aqa-context/knowledge/images/{link_name}")
+                                images_count += 1
+
+            doc_header = [
+                f"# {k['title']}\n",
+                f"- 分类：`{k['category']}` | 更新时间：`{k['updated_at']}`",
+            ]
+            if src_file:
+                doc_header.append(f"- 源文件：`{src_file}`")
+            if embedded_links:
+                doc_header.append("- 关联图片：" + "、".join(f"`{p}`" for p in embedded_links))
+            doc_header.append("\n---\n")
+            doc_header.append(k["content_md"])
+            (kd_dir / fname).write_text("\n".join(doc_header) + "\n", encoding="utf-8")
+            kd_index_lines.append(
+                f"- `{fname}` — **[{k['category']}] {k['title']}**（{len(k['content_md'])} 字符"
+                + (f"，含 {len(embedded_links)} 张图片" if embedded_links else "")
+                + "）"
+            )
+        (kd_dir / "INDEX.md").write_text("\n".join(kd_index_lines) + "\n", encoding="utf-8")
+
+        # 9. requirements/ 无截断需求文档 + CURRENT_REQUIREMENT.md + 原图与 _assets 内嵌图
+        req_dir = ctx_dir / "requirements"
+        req_dir.mkdir(parents=True, exist_ok=True)
+        req_img_dir = req_dir / "images"
+        req_img_dir.mkdir(parents=True, exist_ok=True)
+        req_index_lines = [f"# 需求文档清单（共 {len(snap['requirements'])} 条，全量无截断）\n"]
+        req_files_count = 0
+        current_req_sections: list[str] = []
+
+        for r in snap["requirements"]:
+            slug = _safe_slug(f"{r['code'] or 'REQ'}_{r['id'][:6]}", f"req_{r['id'][:6]}")
+            one_dir = req_dir / slug
+            files_dir = one_dir / "files"
+            files_dir.mkdir(parents=True, exist_ok=True)
+
+            req_images: list[str] = []
+            file_entries_md: list[str] = []
+            full_files_md: list[str] = []
+
+            for fidx, f in enumerate(r["files"], start=1):
+                req_files_count += 1
+                f_md_name = f"{fidx:02d}_{_safe_slug(Path(f['filename']).stem, 'file')}.md"
+                f_md_content = (
+                    f"# 需求附件：{f['filename']}\n\n"
+                    f"- 角色：`{f['file_role']}` | 格式：`{f['ext']}` | 解析状态：`{f['parse_status']}`\n"
+                    f"- 原始存储路径：`{f['storage_path']}`\n\n"
+                    f"---\n\n"
+                    f"{f['parsed_md']}\n"
+                )
+                (files_dir / f_md_name).write_text(f_md_content, encoding="utf-8")
+                file_entries_md.append(
+                    f"- `{f['filename']}` ({f['file_role']}, {len(f['parsed_md'])} 字符) → `files/{f_md_name}`"
+                )
+                full_files_md.append(f"## 附件 {fidx}：{f['filename']}（{f['file_role']}）\n\n{f['parsed_md']}\n")
+
+                # 原始原型图与 PDF/Docx 内嵌图软链
+                sp = Path(f["storage_path"]) if f.get("storage_path") else None
+                if sp and sp.exists():
+                    _add_read_root(sp.parent)
+                    if sp.suffix.lower() in IMAGE_EXTENSIONS:
+                        link_name = f"{slug}_{fidx:02d}_{_safe_slug(sp.name, 'img')}"
+                        _safe_symlink(req_img_dir / link_name, sp.resolve())
+                        rel_img = f".aqa-context/requirements/images/{link_name}"
+                        req_images.append(rel_img)
+                        images_count += 1
+                    assets_dir = sp.parent / f"{sp.stem}_assets"
+                    if assets_dir.exists() and assets_dir.is_dir():
+                        _add_read_root(assets_dir)
+                        for img_f in sorted(assets_dir.iterdir()):
+                            if img_f.is_file() and img_f.suffix.lower() in IMAGE_EXTENSIONS:
+                                link_name = f"{slug}_{fidx:02d}_{_safe_slug(img_f.name, 'img')}"
+                                _safe_symlink(req_img_dir / link_name, img_f.resolve())
+                                rel_img = f".aqa-context/requirements/images/{link_name}"
+                                req_images.append(rel_img)
+                                images_count += 1
+
+            req_md_parts = [
+                f"# {r['code']} {r['title']}\n",
+                f"- ID：`{r['id']}` | 版本：`{r['version_id']}` | 状态：`{r['status']}`",
+            ]
+            if r["repo_doc_paths"]:
+                req_md_parts.append("- 关联仓库文档：" + "、".join(f"`{p}`" for p in r["repo_doc_paths"]))
+            if req_images:
+                req_md_parts.append("- 关联原型/内嵌图片：" + "、".join(f"`{p}`" for p in req_images))
+            req_md_parts.append(f"\n## 需求概要\n\n{r['summary'] or '（无）'}\n")
+            req_md_parts.append(f"## 验收标准\n\n{r['acceptance_criteria_md'] or '（无）'}\n")
+            if file_entries_md:
+                req_md_parts.append("## 附件全文索引\n\n" + "\n".join(file_entries_md) + "\n")
+            (one_dir / "requirement.md").write_text("\n".join(req_md_parts), encoding="utf-8")
+
+            req_index_lines.append(
+                f"- `{slug}/requirement.md` — **{r['code']} {r['title']}**（附件 {len(r['files'])} 份，图片 {len(req_images)} 张）"
+            )
+
+            if requirement_id and r["id"] == requirement_id:
+                current_req_sections = [
+                    *req_md_parts,
+                    "---\n",
+                    *full_files_md,
+                ]
+
+        (req_dir / "index.md").write_text("\n".join(req_index_lines) + "\n", encoding="utf-8")
+        if current_req_sections:
+            (req_dir / "CURRENT_REQUIREMENT.md").write_text("\n".join(current_req_sections), encoding="utf-8")
+
+        # 10. assets/ 测试用例、已通过参考脚本、缺陷与缺陷模式、评审检查清单
+        assets_dir = ctx_dir / "assets"
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        (assets_dir / "test_cases.json").write_text(
+            json.dumps(snap["test_cases"], ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        tc_lines = [f"# 项目未废弃测试用例清单（共 {len(snap['test_cases'])} 条，无截断）\n"]
+        for tc in snap["test_cases"]:
+            tc_lines.append(
+                f"## {tc['code']} {tc['title']}\n\n"
+                f"- 维度：`{tc['dimension']}` | 优先级：`{tc['priority']}` | 状态：`{tc['status']}` | "
+                f"模块：`{tc['module'] or '-'}` | 类型：`{', '.join(tc['kinds'])}` | "
+                f"端：`{', '.join(tc['surfaces'])}` | 账号：`{tc['actor'] or '-'}`\n"
+                f"- 规则：`{', '.join(tc['rule_ids']) or '-'}` | 溯源 `trace`：`{json.dumps(tc['trace'], ensure_ascii=False)}`\n"
+            )
+            if tc["preconditions"]:
+                tc_lines.append("- 前置条件：" + "；".join(str(x) for x in tc["preconditions"]))
+            if tc["setup_steps"]:
+                tc_lines.append("- 数据准备：" + "；".join(str(x) for x in tc["setup_steps"]))
+            if tc["steps"]:
+                tc_lines.append("- 执行步骤：\n" + "\n".join(f"  {i}. {st}" for i, st in enumerate(tc["steps"], 1)))
+            if tc["expectations"]:
+                tc_lines.append(
+                    "- 预期结果：\n"
+                    + "\n".join(
+                        f"  - `{e.get('id', '')}` [{e.get('check', '')}] {e.get('text', '')} (key_values={e.get('key_values', [])})"
+                        for e in tc["expectations"]
+                    )
+                )
+            if tc["teardown_steps"]:
+                tc_lines.append("- 清理步骤：" + "；".join(str(x) for x in tc["teardown_steps"]))
+            tc_lines.append("")
+        (assets_dir / "test_cases.md").write_text("\n".join(tc_lines), encoding="utf-8")
+
+        # reference_scripts/（最多 15 个 verification_status == "passed"）
+        ref_dir = assets_dir / "reference_scripts"
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        ref_readme = [
+            f"# 同项目已通过参考脚本范例（共 {len(snap['reference_scripts'])} 份，`verification_status == passed`）\n",
+            "> 编写新脚本前可参考这些真实双跑幂等通过脚本的登录、接口调用、数据库对账与清理写法。\n",
+        ]
+        for rs in snap["reference_scripts"]:
+            safe_fn = f"{_safe_slug(rs['test_case_code'], 'case')}_v{rs['version']}_{_safe_slug(rs['filename'], 'test.py')}"
+            if not safe_fn.endswith(".py"):
+                safe_fn += ".py"
+            (ref_dir / safe_fn).write_text(rs["source_code"], encoding="utf-8")
+            ref_readme.append(
+                f"- `{safe_fn}` — `{rs['test_case_code']}` {rs['test_case_title']} "
+                f"(kinds={rs['kinds']}, surfaces={rs['surfaces']})"
+            )
+        (ref_dir / "README.md").write_text("\n".join(ref_readme) + "\n", encoding="utf-8")
+
+        # defects.md & defect_patterns.md
+        def_lines = [f"# 历史有效缺陷清单（共 {len(snap['defects'])} 条）\n"]
+        for d in snap["defects"]:
+            def_lines.append(
+                f"## {d['code']} [{d['severity']}] {d['title']}\n\n"
+                f"- 状态：`{d['status']}` | 类型：`{d['defect_type']}` | 来源：`{d['source_kind']}` | "
+                f"复现：`{d['repro_count']}/{d['repro_total']}`\n"
+                f"- 预期：{d['expected']}\n"
+                f"- 实际：{d['actual']}\n"
+                f"- 根因：{d['root_cause']}\n"
+            )
+        (assets_dir / "defects.md").write_text("\n".join(def_lines), encoding="utf-8")
+
+        dp_lines = [f"# 项目缺陷模式库（共 {len(snap['defect_patterns'])} 条历史错题本）\n"]
+        for dp in snap["defect_patterns"]:
+            dp_lines.append(
+                f"## {dp['title']}（发生 {dp['occurrence_count']} 次，{dp['severity']} / {dp['defect_type']}）\n\n"
+                f"- 典型症状：{dp['symptom']}\n"
+                f"- 根因模式：{dp['root_cause_pattern']}\n"
+                f"- 预防/测试规则：{dp['prevention_rule']}\n"
+            )
+        (assets_dir / "defect_patterns.md").write_text("\n".join(dp_lines), encoding="utf-8")
+
+        if snap["review_checklists"]:
+            cl_lines = [f"# 用例评审检查清单（共 {len(snap['review_checklists'])} 套）\n"]
+            for cl in snap["review_checklists"]:
+                cl_lines.append(f"## {cl['name']}{'（默认）' if cl['is_default'] else ''}\n")
+                if cl["description"]:
+                    cl_lines.append(cl["description"] + "\n")
+                if cl["prompt_instructions"]:
+                    cl_lines.append(cl["prompt_instructions"] + "\n")
+                for it in cl["items"]:
+                    if isinstance(it, dict) and it.get("enabled", True):
+                        cl_lines.append(f"- [{it.get('severity', 'advisory')}] **{it.get('title', '')}**: {it.get('rule', '')}")
+                cl_lines.append("")
+            (assets_dir / "review_checklists.md").write_text("\n".join(cl_lines), encoding="utf-8")
+
+        # 11. evidence/<run_id>/ 完整运行证据挂载
+        evidence_base = ctx_dir / "evidence"
+        evidence_base.mkdir(parents=True, exist_ok=True)
+        evidence_count = 0
+        store = Store(project_id)
+        for run_id in evidence_run_ids or []:
+            rid = str(run_id or "").strip()
+            if not rid:
+                continue
+            src_run = store.path("runs", rid)
+            if src_run.exists() and src_run.is_dir():
+                shutil.copytree(src_run, evidence_base / _safe_slug(rid, "run"), dirs_exist_ok=True)
+                evidence_count += 1
+        for lbl, src_dir in (evidence_dirs or {}).items():
+            sp = Path(src_dir)
+            if sp.exists() and sp.is_dir():
+                shutil.copytree(sp, evidence_base / _safe_slug(lbl, "ev"), dirs_exist_ok=True)
+                evidence_count += 1
+
+        # 12. extra_files 写入（防越界）
+        ctx_resolved = ctx_dir.resolve()
+        for rel_name, content in (extra_files or {}).items():
+            clean_rel = str(rel_name).lstrip("/")
+            if not clean_rel:
+                continue
+            dest = (ctx_dir / clean_rel).resolve()
+            if ctx_resolved not in dest.parents and dest != ctx_resolved:
+                raise ValueError(f"extra_files 路径不允许越出 .aqa-context/: {rel_name!r}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, (dict, list)):
+                dest.write_text(json.dumps(content, ensure_ascii=False, indent=2), encoding="utf-8")
+            elif isinstance(content, bytes):
+                dest.write_bytes(content)
+            else:
+                dest.write_text(str(content), encoding="utf-8")
+
+        # 13. 生成全景导航 INDEX.md
+        counts = {
+            "repos": len(snap["repos"]),
+            "surfaces": len(snap["surfaces"]),
+            "accounts": len(snap["accounts"]),
+            "databases": len(snap["databases"]),
+            "backend_apis": code_map_res["backend_apis_count"],
+            "frontend_routes": code_map_res["frontend_routes_count"],
+            "openapi_specs": len(code_map_res["openapi_specs"]),
+            "db_tables": len(valid_db_tables),
+            "rules": len(snap["rules"]),
+            "contracts": len(snap["contracts"]),
+            "knowledge_docs": len(snap["knowledge_docs"]),
+            "requirements": len(snap["requirements"]),
+            "requirement_files": req_files_count,
+            "images": images_count,
+            "test_cases": len(snap["test_cases"]),
+            "reference_scripts": len(snap["reference_scripts"]),
+            "defects": len(snap["defects"]),
+            "defect_patterns": len(snap["defect_patterns"]),
+            "evidence_runs": evidence_count,
+        }
+
+        index_lines = [
+            f"# `.aqa-context/` 项目全量原生上下文全景导航 — {snap['project']['name']} (`{project_id}`)\n",
+            (
+                "> **真值优先级铁律**：\n"
+                "> - **怎么调（接口路径/HTTP 方法/入参结构/选择器/库表列名）**：以 `code_map/`、只读源码 `repos/` 和 `db/` 为 100% 事实基准；\n"
+                "> - **测什么（业务规则/权限隔离/计算口径/状态机/安全边界）**：以 `requirements/` + `rules/` + 安全基线为最高真值，**绝不顺从有缺陷的代码改弱预期**；发现需求与源码冲突立即调用 `report_spec_conflict`。\n"
+            ),
+            "## 目录清单与资产统计\n",
+            "| 路径 | 说明 | 数量 / 状态 |",
+            "| --- | --- | --- |",
+            f"| `project.json` | 项目信息、多端入口、公开测试账号（无密钥）、数据库列表 | {counts['surfaces']} 端 / {counts['accounts']} 账号 / {counts['databases']} 库 |",
+            f"| `repos/` | 宿主机本地多仓只读软链 | {counts['repos']} 个代码仓 |",
+            f"| `code_map/` | 全仓无截断前后端接口/权限/DTO/路由语义图谱 + OpenAPI | {counts['backend_apis']} 后端接口 / {counts['frontend_routes']} 前端路由 / {counts['openapi_specs']} OpenAPI |",
+            f"| `git/<repo>/` | 分支、HEAD、近 40 次提交、TOP 50 热点文件与近期 Diff | {counts['repos']} 个仓库快照 |",
+            f"| `db/<db>/` | DDL、脱敏样例、枚举 DISTINCT 分布、字典小表、账号数据画像与脏数据报告 | {counts['databases']} 个库 / {counts['db_tables']} 张表视图 |",
+            f"| `rules/` | 全量启用业务规则（`all_rules.md` 与按分类拆分） | {counts['rules']} 条 |",
+            f"| `contracts/contracts.md` | 多端共享接口与库表契约 | {counts['contracts']} 条 |",
+            f"| `knowledge/` | 项目全量知识库文档（无截断）与内嵌图片 | {counts['knowledge_docs']} 份文档 |",
+            f"| `requirements/` | 需求全文、`CURRENT_REQUIREMENT.md`、附件解析与原图/内嵌图 | {counts['requirements']} 条需求 / {counts['requirement_files']} 附件 / {counts['images']} 图片 |",
+            f"| `assets/` | 未废弃测试用例、已通过参考脚本、历史缺陷与缺陷模式库 | {counts['test_cases']} 用例 / {counts['reference_scripts']} 参考脚本 / {counts['defects']} 缺陷 / {counts['defect_patterns']} 模式 |",
+            f"| `evidence/` | 关联运行证据目录（`http.jsonl` / `db.jsonl` / 截图 / `outcomes.json`） | {counts['evidence_runs']} 次运行 |",
+            "",
+            "## 建议阅读顺序\n",
+            "1. 先读 `requirements/CURRENT_REQUIREMENT.md`（若存在）与 `rules/all_rules.md` 确立业务真值；",
+            "2. 查阅 `code_map/SUMMARY.md`、`backend_apis.md`、`frontend_routes.md` 定位准确接口、权限注解与组件源码；",
+            "3. 查阅 `db/<db>/SUMMARY.md`、`account_data_map.md`、`dirty_data_report.md` 摸清数据归属与脏数据；",
+            "4. 若多仓源码庞大，使用 `Task` 子智能体按模块/仓库并行深挖源码细节，主智能体汇总决策。\n",
+        ]
+        (ctx_dir / "INDEX.md").write_text("\n".join(index_lines), encoding="utf-8")
+
+        # 14. 统计文件数与字节数，写入 MANIFEST.json
+        # 预写入占位后计算准确统计，最终再写入完整 MANIFEST.json
+        total_files, total_bytes = _count_context_files(ctx_dir)
+        manifest: dict[str, Any] = {
+            "project_id": project_id,
+            "version_id": version_id,
+            "requirement_id": requirement_id,
+            "context_dir": str(ctx_dir),
+            "extra_read_roots": extra_read_roots,
+            "repos": repos_manifest,
+            "code_map": {
+                "backend_apis_count": code_map_res["backend_apis_count"],
+                "frontend_routes_count": code_map_res["frontend_routes_count"],
+                "openapi_count": len(code_map_res["openapi_specs"]),
+                "openapi_specs": code_map_res["openapi_specs"],
+                "cache_hits": code_map_res["cache_hits"],
+                "repos": code_map_res["repos"],
+            },
+            "databases": [
+                {
+                    "name": d.get("name", ""),
+                    "dialect": d.get("dialect", ""),
+                    "tables_count": int(d.get("tables_count") or 0),
+                    "views_count": int(d.get("views_count") or 0),
+                    "dictionaries_count": int(d.get("dictionaries_count") or 0),
+                    "dirty_rows_total": int(d.get("dirty_rows_total") or 0),
+                    "cache_hit": bool(d.get("cache_hit")),
+                    "collected_at": d.get("collected_at", ""),
+                    "error": d.get("error", ""),
+                }
+                for d in db_results
+            ],
+            "valid_db_tables": valid_db_tables,
+            "counts": counts,
+            "total_files": total_files + 1,  # +1 for MANIFEST.json itself
+            "total_bytes": total_bytes,
+            "generated_at": datetime.now(UTC).isoformat(),
+        }
+        manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2)
+        manifest["total_bytes"] = total_bytes + len(manifest_text.encode("utf-8"))
+        (ctx_dir / "MANIFEST.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return manifest
+
+    @classmethod
+    def inspect_project_context_status(cls, db: Session, project_id: str) -> dict[str, Any]:
+        """巡检项目的原生上下文挂载状态（多仓 Git、code_map 缓存、只读库缓存与平台资产计数）。"""
+        proj = db.get(ProjectRow, project_id)
+        if not proj:
+            raise KeyError(f"项目不存在: {project_id}")
+
+        repos_info = collect_project_repos(db, project_id)
+        repo_statuses: list[dict[str, Any]] = []
+        for r in repos_info:
+            lp = r.get("local_path") or ""
+            git_info = inspect_repo_git(Path(lp)) if lp else {
+                "name": r["name"],
+                "path": "",
+                "exists": False,
+                "is_git_repo": False,
+                "branch": r.get("branch", ""),
+                "head_sha": "",
+                "head_short": "",
+                "head_subject": "",
+                "head_author": "",
+                "head_date": "",
+                "dirty": False,
+                "changed_files_count": 0,
+                "modified_files_count": 0,
+                "untracked_files_count": 0,
+                "error": "未配置本地仓库路径",
+            }
+            repo_statuses.append(
+                {
+                    **git_info,
+                    "name": r["name"],
+                    "repo_type": r.get("repo_type", ""),
+                    "local_path": lp,
+                    "surface_code": r.get("surface_code", ""),
+                }
+            )
+
+        code_map_status = get_code_map_cache_status(project_id, repo_statuses)
+
+        db_rows = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id)).all()
+        db_meta_map = {d.name: d for d in db_rows}
+        db_statuses = []
+        for st in get_db_cache_status(project_id, [d.name for d in db_rows]):
+            drow = db_meta_map.get(st["name"])
+            db_statuses.append(
+                {
+                    **st,
+                    "db_type": drow.db_type if drow else "",
+                    "description": drow.description if drow else "",
+                }
+            )
+
+        rules_cnt = int(
+            db.scalar(
+                select(func.count()).select_from(BusinessRuleRow).where(
+                    BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active"
+                )
+            )
+            or 0
+        )
+        contracts_cnt = int(
+            db.scalar(
+                select(func.count()).select_from(SurfaceContractRow).where(SurfaceContractRow.project_id == project_id)
+            )
+            or 0
+        )
+        kd_cnt = int(
+            db.scalar(
+                select(func.count()).select_from(KnowledgeDocRow).where(KnowledgeDocRow.project_id == project_id)
+            )
+            or 0
+        )
+        req_cnt = int(
+            db.scalar(
+                select(func.count()).select_from(RequirementRow).where(RequirementRow.project_id == project_id)
+            )
+            or 0
+        )
+        req_files_cnt = int(
+            db.scalar(
+                select(func.count())
+                .select_from(RequirementFileRow)
+                .join(RequirementRow, RequirementFileRow.requirement_id == RequirementRow.id)
+                .where(RequirementRow.project_id == project_id)
+            )
+            or 0
+        )
+        cases_cnt = int(
+            db.scalar(
+                select(func.count())
+                .select_from(TestCaseRow)
+                .where(
+                    TestCaseRow.project_id == project_id,
+                    TestCaseRow.status.notin_(("deprecated", "rejected")),
+                )
+            )
+            or 0
+        )
+        passed_scripts_cnt = int(
+            db.scalar(
+                select(func.count())
+                .select_from(TestScriptRow)
+                .join(TestCaseRow, TestScriptRow.test_case_id == TestCaseRow.id)
+                .where(
+                    TestCaseRow.project_id == project_id,
+                    TestScriptRow.verification_status == "passed",
+                )
+            )
+            or 0
+        )
+        defects_cnt = int(
+            db.scalar(
+                select(func.count())
+                .select_from(DefectRow)
+                .where(DefectRow.project_id == project_id, DefectRow.status != "rejected_fp")
+            )
+            or 0
+        )
+        patterns_cnt = int(
+            db.scalar(
+                select(func.count()).select_from(DefectPatternRow).where(DefectPatternRow.project_id == project_id)
+            )
+            or 0
+        )
+
+        return {
+            "project_id": project_id,
+            "repos": repo_statuses,
+            "code_map": code_map_status,
+            "databases": db_statuses,
+            "assets": {
+                "rules": rules_cnt,
+                "contracts": contracts_cnt,
+                "knowledge_docs": kd_cnt,
+                "requirements": req_cnt,
+                "requirement_files": req_files_cnt,
+                "test_cases": cases_cnt,
+                "passed_scripts": passed_scripts_cnt,
+                "reference_scripts": min(passed_scripts_cnt, 15),
+                "defects": defects_cnt,
+                "defect_patterns": patterns_cnt,
+            },
+            "checked_at": datetime.now(UTC).isoformat(),
+        }
+
+    @classmethod
+    def refresh_project_context(
+        cls,
+        project_id: str,
+        db_names: list[str] | None = None,
+        refresh_code_map: bool = True,
+    ) -> dict[str, Any]:
+        """强制刷新项目的 code_map 语义图谱与只读数据库深层画像缓存，并返回最新状态。"""
+        with session_scope() as db:
+            cfg, dsn_overrides, repos_info = _build_project_config_and_env(db, project_id)
+
+        code_map_refreshed: dict[str, Any] | None = None
+        if refresh_code_map:
+            latest_cm_dir = workspace_root() / "context_cache" / project_id / "code_map" / "_latest"
+            code_map_refreshed = collect_repo_code_map(
+                repos=repos_info,
+                out_dir=latest_cm_dir,
+                project_id=project_id,
+                base_urls=cfg.environment.base_urls,
+                allowed_hosts=cfg.environment.allowed_hosts,
+                force_refresh=True,
+            )
+
+        db_cache_root = workspace_root() / "context_cache" / project_id / "db"
+        db_results = collect_project_db_schemas(
+            cfg=cfg,
+            dsn_overrides=dsn_overrides,
+            out_dir=db_cache_root,
+            project_id=project_id,
+            force_refresh=True,
+            db_filter=db_names,
+        )
+
+        with session_scope() as db:
+            status = cls.inspect_project_context_status(db, project_id)
+
+        status["refreshed"] = {
+            "code_map": bool(refresh_code_map),
+            "backend_apis_count": code_map_refreshed["backend_apis_count"] if code_map_refreshed else status["code_map"]["backend_apis_count"],
+            "frontend_routes_count": code_map_refreshed["frontend_routes_count"] if code_map_refreshed else status["code_map"]["frontend_routes_count"],
+            "databases": [d.get("name", "") for d in db_results],
+        }
+        return status

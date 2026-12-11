@@ -26,20 +26,33 @@ type OpenAiChatMessage = {
   tool_call_id?: string;
 };
 
+export type TranslateAnthropicRequestOptions = {
+  /** 是否将 tool_result 中的图片块提取并追加为紧随其后的 user image_url 消息（默认 false）。 */
+  supportsVision?: boolean;
+};
+
+const TOOL_RESULT_IMAGE_ATTACHED_PLACEHOLDER = "[image attached in following user message]";
+const TOOL_RESULT_IMAGE_OMITTED_HINT =
+  "[image omitted in tool result: 当前主模型未开启 supports_vision，请调用 mcp__aqa__inspect_image 查看或比对该图片]";
+
 /**
  * 将 Anthropic Messages API 请求体转换为 OpenAI Chat Completions 请求体。
  *
  * 用于 Claude Code 复用平台现有苍穹 / OpenAI Chat Completions 模型：
  * - system 数组合并并剥离 cache_control；
  * - user 消息中的 tool_result 拆分为独立的 role="tool" 消息；
+ * - supportsVision=true 时，tool_result 中的图片块提取并追加为紧随其后的 role="user" image_url 消息；
+ * - supportsVision=false/未传时，tool_result 中的图片块替换为引导调用 mcp__aqa__inspect_image 的提示；
  * - assistant 消息中的 tool_use 转为 OpenAI tool_calls；
- * - base64 image 转为 data URL image_url；
+ * - 顶层 user 消息中的 base64/url image 始终转为 image_url；
  * - tools[].input_schema 清洗后映射为 OpenAI function tools。
  */
 export function translateAnthropicRequestToOpenAiChat(
   rawBody: Record<string, unknown>,
-  fallbackModelName?: string
+  fallbackModelName?: string,
+  options?: TranslateAnthropicRequestOptions
 ): Record<string, unknown> {
+  const supportsVision = options?.supportsVision === true;
   const messages: OpenAiChatMessage[] = [];
 
   const systemText = extractAnthropicSystemText(rawBody.system);
@@ -57,7 +70,7 @@ export function translateAnthropicRequestToOpenAiChat(
     if (role === "assistant") {
       messages.push(...convertAnthropicAssistantMessage(message.content));
     } else {
-      messages.push(...convertAnthropicUserMessage(message.content));
+      messages.push(...convertAnthropicUserMessage(message.content, supportsVision));
     }
   }
 
@@ -506,7 +519,10 @@ function extractAnthropicSystemText(system: unknown): string | undefined {
   return parts.length ? parts.join("\n\n") : undefined;
 }
 
-function convertAnthropicUserMessage(content: unknown): OpenAiChatMessage[] {
+function convertAnthropicUserMessage(
+  content: unknown,
+  supportsVision: boolean
+): OpenAiChatMessage[] {
   if (typeof content === "string") {
     return [{ role: "user", content }];
   }
@@ -515,6 +531,7 @@ function convertAnthropicUserMessage(content: unknown): OpenAiChatMessage[] {
   }
 
   const toolMessages: OpenAiChatMessage[] = [];
+  const toolResultImageParts: Array<Record<string, unknown>> = [];
   const userParts: Array<Record<string, unknown>> = [];
 
   for (const rawBlock of content) {
@@ -522,12 +539,19 @@ function convertAnthropicUserMessage(content: unknown): OpenAiChatMessage[] {
     const block = rawBlock as AnthropicContentBlock;
     if (block.type === "tool_result") {
       const toolCallId = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
-      const resultText = formatAnthropicToolResultContent(block.content, block.is_error === true);
+      const { text: resultText, images } = formatAnthropicToolResultContent(
+        block.content,
+        block.is_error === true,
+        supportsVision
+      );
       toolMessages.push({
         role: "tool",
         tool_call_id: toolCallId,
         content: resultText,
       });
+      if (images.length > 0) {
+        toolResultImageParts.push(...images);
+      }
       continue;
     }
     if (block.type === "text" && typeof block.text === "string") {
@@ -543,7 +567,16 @@ function convertAnthropicUserMessage(content: unknown): OpenAiChatMessage[] {
   }
 
   const result: OpenAiChatMessage[] = [...toolMessages];
-  if (userParts.length > 0) {
+  if (toolResultImageParts.length > 0) {
+    result.push({
+      role: "user",
+      content: [
+        { type: "text", text: "Tool result image(s):" },
+        ...toolResultImageParts,
+        ...userParts,
+      ],
+    });
+  } else if (userParts.length > 0) {
     const onlyText = userParts.every((part) => part.type === "text");
     result.push({
       role: "user",
@@ -603,30 +636,59 @@ function convertAnthropicAssistantMessage(content: unknown): OpenAiChatMessage[]
   return [message];
 }
 
-function formatAnthropicToolResultContent(content: unknown, isError: boolean): string {
+function formatAnthropicToolResultContent(
+  content: unknown,
+  isError: boolean,
+  supportsVision: boolean
+): { text: string; images: Array<Record<string, unknown>> } {
   let body = "";
+  const images: Array<Record<string, unknown>> = [];
+
   if (typeof content === "string") {
     body = content;
   } else if (Array.isArray(content)) {
-    body = content
-      .map((item) => {
-        if (typeof item === "string") return item;
-        if (item && typeof item === "object") {
-          const obj = item as Record<string, unknown>;
-          if (obj.type === "text" && typeof obj.text === "string") {
-            return obj.text;
-          }
-          if (obj.type === "image") {
-            return "[image omitted in tool result]";
-          }
+    const textParts: string[] = [];
+    for (const item of content) {
+      if (typeof item === "string") {
+        textParts.push(item);
+        continue;
+      }
+      if (item && typeof item === "object") {
+        const obj = item as Record<string, unknown>;
+        if (obj.type === "text" && typeof obj.text === "string") {
+          textParts.push(obj.text);
+          continue;
         }
-        return stringifyUnknownContent(item);
-      })
-      .join("\n");
+        if (obj.type === "image") {
+          if (supportsVision) {
+            if (obj.source && typeof obj.source === "object" && !Array.isArray(obj.source)) {
+              const imagePart = convertAnthropicImageBlock(obj.source as Record<string, unknown>);
+              if (imagePart) {
+                images.push(imagePart);
+                continue;
+              }
+            }
+            textParts.push("[image omitted in tool result]");
+          } else {
+            textParts.push(TOOL_RESULT_IMAGE_OMITTED_HINT);
+          }
+          continue;
+        }
+      }
+      textParts.push(stringifyUnknownContent(item));
+    }
+    body = textParts.join("\n");
+    if (images.length > 0 && !body.trim()) {
+      body = TOOL_RESULT_IMAGE_ATTACHED_PLACEHOLDER;
+    }
   } else {
     body = stringifyUnknownContent(content);
   }
-  return isError ? `[tool_error] ${body}` : body;
+
+  return {
+    text: isError ? `[tool_error] ${body}` : body,
+    images,
+  };
 }
 
 function convertAnthropicImageBlock(source: Record<string, unknown>) {

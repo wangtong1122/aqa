@@ -104,6 +104,13 @@ def init_db(url: str | None = None) -> Engine:
             for col_name, col_ddl in db_upgrades:
                 if col_name not in existing_db_cols:
                     conn.execute(text(f"ALTER TABLE project_databases ADD COLUMN {col_name} {col_ddl}"))
+    if insp.has_table("test_scripts"):
+        existing_script_cols = {c["name"] for c in insp.get_columns("test_scripts")}
+        with eng.begin() as conn:
+            if "verification_status" not in existing_script_cols:
+                conn.execute(text("ALTER TABLE test_scripts ADD COLUMN verification_status VARCHAR(24) DEFAULT 'passed'"))
+            if "verification_note" not in existing_script_cols:
+                conn.execute(text("ALTER TABLE test_scripts ADD COLUMN verification_note TEXT DEFAULT ''"))
     # 兼容旧库：将 test_reviews.requirement_id 放开为可空，以支持无需求文档的自主用例评审
     if insp.has_table("test_reviews"):
         rev_cols = {c["name"]: c for c in insp.get_columns("test_reviews")}

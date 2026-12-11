@@ -4,13 +4,15 @@
 - 模型请求一律经 Provider Proxy：ANTHROPIC_BASE_URL + 任务 token；所有模型档位封死为当前别名；
 - CLI 子进程环境变量白名单：SDK 会继承父进程环境，因此把白名单外的变量全部覆盖为空串；
 - CLAUDE_CONFIG_DIR 指向会话目录，不读用户本机的 Claude 配置；setting_sources 只加载工作目录；
-- PreToolUse 守卫限制读写范围与命令；关闭遥测、自动升级与非必要外联。
+- PreToolUse 守卫限制读写范围与命令；放开受控 Task 子智能体（继承同一套模型锁定与安全护栏）；
+- 通过 prepare_workdir_hook 在 work/ 下无截断物化 .aqa-context/ 原生项目上下文并写入 CLAUDE.md 导航。
 """
 
 from __future__ import annotations
 
 import contextlib
 import dataclasses
+import inspect
 import json
 import os
 import shutil
@@ -41,7 +43,7 @@ from aqa.secrets import sign_task_token
 from aqa.store import Store, new_id
 
 AGENT_ENV_ALLOWLIST = {"PATH", "LANG", "LC_ALL", "TZ", "TERM", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "TMPDIR"}
-DISABLED_TOOLS = ["WebFetch", "WebSearch", "Task", "NotebookEdit", "KillShell", "BashOutput"]
+DISABLED_TOOLS = ["WebFetch", "WebSearch", "NotebookEdit", "KillShell", "BashOutput"]
 
 
 @dataclass
@@ -60,6 +62,8 @@ class AgentTask:
     label: str = ""
     task_id: str = field(default_factory=lambda: new_id("TASK"))
     on_event: Callable[[str, str, dict[str, Any]], None] | None = None
+    context_manifest: dict[str, Any] | None = None
+    prepare_workdir_hook: Callable[[Path], Any] | None = None
 
 
 @dataclass
@@ -82,6 +86,7 @@ class AgentResult:
     total_cost_usd: float | None = None
     model_usage: dict[str, Any] = field(default_factory=dict)
     stop_reason: str = ""
+    context_manifest: dict[str, Any] | None = None
 
 
 def resolve_model_metadata(models_cfg: ModelsConfig, workflow: str, override: str | None = None) -> dict[str, str]:
@@ -170,6 +175,12 @@ def _summarize_tool_call(tool_name: str, tool_input: Any) -> str:
     if tool_name == "Read":
         path = str(inp.get("file_path") or inp.get("path") or "")
         return f"读取文件 {path}" if path else "读取文件"
+    if tool_name == "Write":
+        path = str(inp.get("file_path") or inp.get("path") or "")
+        return f"写入文件 {path}" if path else "写入文件"
+    if tool_name in ("Edit", "MultiEdit"):
+        path = str(inp.get("file_path") or inp.get("path") or "")
+        return f"编辑文件 {path}" if path else "编辑文件"
     if tool_name == "Grep":
         pat = str(inp.get("pattern") or "")
         path = str(inp.get("path") or "")
@@ -180,6 +191,10 @@ def _summarize_tool_call(tool_name: str, tool_input: Any) -> str:
     if tool_name == "Skill":
         sk = str(inp.get("skill") or inp.get("name") or "")
         return f"加载技能规范 {sk}".strip()
+    if tool_name == "Task":
+        desc = str(inp.get("description") or inp.get("subagent_type") or inp.get("prompt") or "").strip()
+        short_desc = desc if len(desc) <= 60 else desc[:60] + "…"
+        return f"派发子智能体：{short_desc}" if short_desc else "派发只读子智能体并行分析"
     if tool_name == "Bash":
         cmd = str(inp.get("command") or "").strip()
         short_cmd = cmd if len(cmd) <= 80 else cmd[:80] + "…"
@@ -189,29 +204,77 @@ def _summarize_tool_call(tool_name: str, tool_input: Any) -> str:
         return f"批量保存业务规则（{count} 条）"
     if tool_name == "mcp__aqa__create_business_rule":
         return f"保存业务规则：{inp.get('title') or ''}".strip()
+    if tool_name == "mcp__aqa__save_surface_contracts":
+        count = len(inp.get("contracts") or [])
+        return f"保存多端交互契约（{count} 条）"
     if tool_name == "mcp__aqa__save_test_cases":
         count = len(inp.get("test_cases") or [])
         return f"批量保存测试用例（{count} 条）"
     if tool_name == "mcp__aqa__submit_review":
         count = len(inp.get("items") or [])
-        return f"提交用例评审结论（{count} 条）"
+        missing = len(inp.get("missing_scenarios") or [])
+        extra = f"，补漏 {missing} 项" if missing else ""
+        return f"提交用例评审结论（{count} 条{extra}）"
     if tool_name == "mcp__aqa__save_verified_script":
-        return "提交自动化脚本进行 AST 断言守卫校验"
+        verdict = str(inp.get("verdict") or "passed")
+        return f"提交自动化脚本进行门禁验证（verdict={verdict}）"
     if tool_name == "mcp__aqa__submit_diagnosis":
         return f"提交失败根因诊断结论（{inp.get('category') or '待归因'}）"
+    if tool_name == "mcp__aqa__run_tests":
+        files = inp.get("files") or []
+        return f"执行自动化测试脚本（{len(files)} 个文件）"
     if tool_name == "mcp__aqa__query_readonly_db":
         db_name = str(inp.get("database") or inp.get("db") or "")
         return f"查询只读数据库 {db_name}".strip()
+    if tool_name == "mcp__aqa__describe_db_schema":
+        db_name = str(inp.get("database") or "")
+        tbl = str(inp.get("table") or "")
+        detail = f"{db_name}.{tbl}" if db_name and tbl else (db_name or tbl)
+        return f"查看数据库表结构 {detail}".strip()
+    if tool_name == "mcp__aqa__list_databases":
+        return "列出可查询只读数据库清单"
     if tool_name == "mcp__aqa__list_accounts":
         return "读取托管测试账号别名清单"
+    if tool_name == "mcp__aqa__git_inspect":
+        repo = str(inp.get("repo") or "")
+        act = str(inp.get("action") or "")
+        path = str(inp.get("path") or "")
+        return f"只读查询 Git {repo} {act} {path}".strip()
+    if tool_name == "mcp__aqa__probe_api":
+        method = str(inp.get("method") or "GET").upper()
+        path = str(inp.get("path") or inp.get("url") or "")
+        return f"探测白名单接口 {method} {path}".strip()
+    if tool_name == "mcp__aqa__probe_ui_page":
+        surface = str(inp.get("surface") or "")
+        path = str(inp.get("path") or "/")
+        return f"只读探测实时页面 {surface} {path}".strip()
+    if tool_name == "mcp__aqa__inspect_image":
+        imgs = inp.get("image_paths") or inp.get("paths") or []
+        return f"调用多模态视觉模型分析图片（{len(imgs)} 张）"
+    if tool_name == "mcp__aqa__search_project_assets":
+        q = str(inp.get("query") or inp.get("keyword") or "")
+        return f"检索项目上下文资产「{q}」"
+    if tool_name == "mcp__aqa__report_spec_conflict":
+        return f"上报需求与源码冲突：{inp.get('title') or ''}".strip()
     if tool_name == "mcp__aqa__browser_snapshot":
-        return "采集当前页面 DOM 与控件快照"
+        return "采集当前页面分层 DOM 与控件快照"
     if tool_name == "mcp__aqa__browser_goto":
         return f"浏览器跳转至 {inp.get('path') or ''}"
     if tool_name == "mcp__aqa__browser_click":
         return f"点击页面元素 {inp.get('target') or ''}"
     if tool_name == "mcp__aqa__browser_fill":
         return f"在控件 {inp.get('target') or ''} 输入内容"
+    if tool_name == "mcp__aqa__browser_select":
+        return f"下拉选择控件 {inp.get('target') or ''} -> {inp.get('value') or ''}".strip()
+    if tool_name == "mcp__aqa__browser_hover":
+        return f"悬停页面元素 {inp.get('target') or ''}".strip()
+    if tool_name == "mcp__aqa__browser_handle_dialog":
+        return f"预置浏览器弹窗动作（accept={inp.get('accept', True)}）"
+    if tool_name == "mcp__aqa__browser_upload":
+        return f"向控件 {inp.get('target') or ''} 上传测试文件"
+    if tool_name == "mcp__aqa__browser_network_log":
+        flt = str(inp.get("url_filter") or "")
+        return f"检索浏览器 XHR/Fetch 日志{(' (' + flt + ')') if flt else ''}"
     if tool_name == "mcp__aqa__browser_press":
         return f"发送键盘按键 {inp.get('key') or ''}"
     if tool_name == "mcp__aqa__browser_scroll":
@@ -296,34 +359,78 @@ def build_agent_env(settings: RuntimeSettings, token: str, model: str, config_di
     return env
 
 
-def render_claude_md(project: ProjectConfig, workflow: str) -> str:
+def render_claude_md(
+    project: ProjectConfig,
+    workflow: str,
+    context_manifest: dict[str, Any] | None = None,
+) -> str:
+    wf = normalize_workflow(workflow)
     lines = [
-        f"# 被测项目：{project.name}（{project.id}）",
+        f"# 被测项目：{project.name}（{project.id}） · 工作流 `{wf}`",
         "",
         project.description or "",
         "",
-        "## 代码库（只读）",
     ]
+
+    if context_manifest:
+        counts = context_manifest.get("counts") or {}
+        repos_meta = context_manifest.get("repos") or []
+        code_map_meta = context_manifest.get("code_map") or {}
+        dbs_meta = context_manifest.get("databases") or []
+        total_files = context_manifest.get("total_files", 0)
+        total_bytes = context_manifest.get("total_bytes", 0)
+
+        lines += [
+            "## 原生挂载项目上下文（`.aqa-context/`，无截断全量挂载）",
+            f"- 挂载概况：共 **{total_files}** 个文件（约 {round(total_bytes / 1024, 1)} KB）；请先阅读 `.aqa-context/INDEX.md` 快速掌握全局地图。",
+            "- `.aqa-context/project.json`：项目概况、多端入口 `surfaces`、多端契约与测试账号公开属性（绝不含凭证）。",
+            "- `.aqa-context/repos/<repo_name>`：各代码仓只读软链（支持 `Read` / `Grep` / `Glob` / 只读 `git`）。",
+            f"- `.aqa-context/code_map/`：全仓语义图谱（后端接口 {code_map_meta.get('backend_apis', counts.get('backend_apis', 0))} 个、前端路由 {code_map_meta.get('frontend_routes', counts.get('frontend_routes', 0))} 个及在线 OpenAPI 快照）。",
+            f"- `.aqa-context/git/<repo_name>/`：只读 Git 现状、近 40 条提交、高频热点文件 `hotspots.md` 与 `recent_diff.patch`（{len(repos_meta)} 个代码仓）。",
+            f"- `.aqa-context/db/<db_name>/`：只读库深层画像（DDL、脱敏样例、状态枚举 `DISTINCT` 分布、字典小表、`account_data_map.md`、`dirty_data_report.md`；已挂载 {len(dbs_meta)} 个库）。",
+            f"- `.aqa-context/rules/` & `.aqa-context/contracts/`：全量启用业务规则（{counts.get('rules', 0)} 条）与多端交互契约（{counts.get('contracts', 0)} 条）。",
+            f"- `.aqa-context/knowledge/` & `.aqa-context/requirements/`：无截断知识库（{counts.get('knowledge', 0)} 份）、需求原文与原型图/内嵌图（{counts.get('requirements', 0)} 个需求，图片 {counts.get('images', 0)} 张；看图/比对请用 `mcp__aqa__inspect_image`）。",
+            f"- `.aqa-context/assets/`：全量历史测试用例（{counts.get('test_cases', 0)} 条）、双跑通过参考脚本（{counts.get('reference_scripts', 0)} 份）、历史缺陷（{counts.get('defects', 0)} 条）与缺陷模式（{counts.get('defect_patterns', 0)} 条）。",
+            "- `.aqa-context/evidence/<run_id>/`：试跑或失败复现的完整运行证据（`http.jsonl` / `db.jsonl` / `screenshot-*.png` / `dom-*.html` / `outcomes.json`）。",
+            "",
+        ]
+
+    lines += ["## 代码库（只读）"]
     for repo in project.repos:
-        lines.append(f"- `{repo.name}`：`{repo.path}`，需求/设计文档目录 `{repo.path / repo.docs_dir}`")
+        lines.append(f"- `{repo.name}`：`{repo.path}`（工作区软链 `.aqa-context/repos/{repo.name}`），文档目录 `{repo.path / repo.docs_dir}`")
     lines += ["", "## 被测环境", *[f"- {k}: {v}" for k, v in project.environment.base_urls.items()]]
-    lines += [f"- 测试数据统一前缀：`{project.environment.data_prefix}`", "", "## 测试账号（只能用别名，凭证由平台托管）"]
+    lines += [f"- 测试数据统一前缀：`{project.environment.data_prefix}`", "", "## 测试账号（仅使用别名，凭证由平台托管）"]
     for acc in project.accounts:
         attrs = ", ".join(f"{k}={v}" for k, v in acc.attributes.items())
-        lines.append(f"- `{acc.alias}`（{acc.role}）{acc.description} {('[' + attrs + ']') if attrs else ''}")
+        surf = f" [{acc.surface}]" if acc.surface else ""
+        lines.append(f"- `{acc.alias}`（{acc.role}{surf}）{acc.description} {('[' + attrs + ']') if attrs else ''}".strip())
     if project.databases:
-        lines += ["", "## 只读数据库（通过 mcp__aqa__query_readonly_db 访问）"]
+        lines += ["", "## 只读数据库（通过 `mcp__aqa__describe_db_schema` / `mcp__aqa__query_readonly_db` 访问）"]
         lines += [f"- `{n}`：{c.description}" for n, c in project.databases.items()]
-    for rel in project.knowledge_files:
-        path = project.resolve(rel)
-        if path.exists():
-            lines += ["", f"## 项目知识库：{path.name}", path.read_text(encoding="utf-8")[:20000]]
+
+    # 若未启用 .aqa-context/ 物化（兼容旧 CLI 模式），完整内联本地知识库文件（不做 [:20000] 截断）
+    if not context_manifest:
+        for rel in project.knowledge_files:
+            path = project.resolve(rel)
+            if path.exists():
+                lines += ["", f"## 项目知识库：{path.name}", path.read_text(encoding="utf-8")]
+
     lines += [
         "",
-        "## 通用规则",
-        "- 被测代码库只读；只在当前工作目录写文件。",
-        "- 不要尝试获取账号密码、token、数据库连接串；需要登录或查库时使用平台工具和运行时夹具。",
-        "- 全程使用中文输出。",
+        "## 真值优先级铁律（严防白盒顺从洗白 Bug）",
+        "1. **「怎么调」100% 以源码、`code_map`、只读库表与实时探针为准**：接口 URL、HTTP 方法、请求参数/DTO 字段名、响应结构、页面元素定位器、数据库表名与枚举值必须查证真实代码与库表，严禁凭空编造。",
+        "2. **「测什么」以需求文档 + 业务规则中心 + 安全边界基线为最高真值**：权限隔离、角色拦截、金额/账期计算口径、状态机流转、异常边界校验必须按正确业务语义设定预期，**绝不允许顺从有缺陷的源码改弱预期**（例如源码漏写 `@PreAuthorize` 时绝不能把预期写成 200）。",
+        "3. **发现冲突或静态代码隐患走双通道**：一旦发现源码与需求/规则矛盾，或源码明显缺失鉴权/校验/终态保护，既要按正确预期设计抓 Bug 用例，又必须立即调用 `mcp__aqa__report_spec_conflict` 登记待确认冲突单并附上 `repo:file:line` 证据。",
+        "",
+        "## `Task` 受控子智能体并行深挖规范",
+        "- 本会话已开放 `Task` 工具；当任务涉及多个代码仓、前后端跨端链路、大量业务表或长篇需求文档时，应主动按「仓 / 模块 / 库表 / 端」拆分子任务派发 `Task` 只读子智能体并行深挖，要求子智能体返回带精确 `repo:file:line`、接口路径与表名的结构化摘要后再由主智能体汇总决策，避免单上下文长轮次失焦。",
+        "- 子智能体天然继承与主智能体完全一致的模型环境与 `PreToolUse` 安全护栏，严禁修改任何被测代码仓。",
+        "",
+        "## 4 条安全底线（不可突破）",
+        "1. **被测代码仓严格只读**：只能在当前工作目录写临时文件或脚本，禁止通过任何文件工具或 Bash 命令修改被测代码仓（含 `.aqa-context/repos/*` 软链目标与修改类 `git` 命令）。",
+        "2. **数据库严格只读**：仅允许通过 `mcp__aqa__describe_db_schema` / `mcp__aqa__query_readonly_db` 执行单条只读查询，严禁调用数据库客户端或写操作 SQL。",
+        "3. **账号凭证与系统密钥永不可见**：严禁读取 `.env`、密钥文件、`config/projects/` 或探测环境变量；需要鉴权探测或执行测试时一律使用托管账号别名调用 `mcp__aqa__probe_api` / `mcp__aqa__probe_ui_page` / `mcp__aqa__run_tests`。",
+        "4. **禁止提权、容器逃逸与未授权外联**：严禁使用 `curl`/`wget`/`ssh`/`docker`/`sudo` 等工具或访问项目白名单 `allowed_hosts` 之外的地址；全程使用中文输出。",
     ]
     return "\n".join(lines)
 
@@ -338,10 +445,24 @@ def _prepare_workdir(store: Store, task: AgentTask) -> tuple[Path, Path]:
         src = skills_src / name
         if src.exists():
             shutil.copytree(src, skills_dst / name, dirs_exist_ok=True)
-    (work / "CLAUDE.md").write_text(render_claude_md(task.project, task.workflow), encoding="utf-8")
+    (work / "CLAUDE.md").write_text(
+        render_claude_md(task.project, task.workflow, context_manifest=task.context_manifest),
+        encoding="utf-8",
+    )
     cfg_dir = session_dir / ".claude-config"
     (cfg_dir / "home").mkdir(parents=True, exist_ok=True)
     return session_dir, work
+
+
+def _dedupe_paths(paths: list[Path]) -> list[Path]:
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in paths:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
 
 
 async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) -> AgentResult:
@@ -351,6 +472,23 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
     model = meta["alias"]
     store = Store(task.project.id)
     session_dir, work = _prepare_workdir(store, task)
+
+    manifest: dict[str, Any] | None = task.context_manifest
+    if task.prepare_workdir_hook is not None:
+        hook_res = task.prepare_workdir_hook(work)
+        if inspect.isawaitable(hook_res):
+            hook_res = await hook_res
+        if isinstance(hook_res, dict):
+            manifest = hook_res
+            task.context_manifest = manifest
+
+    # 将物化上下文返回的额外只读目录（如原型图与内嵌图 storage 目录）并入读取边界
+    manifest_read_roots = [Path(p) for p in (manifest or {}).get("extra_read_roots", []) if p]
+    merged_extra_read_roots = _dedupe_paths([*task.extra_read_roots, *manifest_read_roots])
+    (work / "CLAUDE.md").write_text(
+        render_claude_md(task.project, task.workflow, context_manifest=manifest),
+        encoding="utf-8",
+    )
 
     if not settings.task_token_secret:
         raise RuntimeError("未设置 AQA_TASK_TOKEN_SECRET（与 Provider Proxy 共用）")
@@ -363,8 +501,8 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
             with contextlib.suppress(Exception):
                 task.on_event(kind, msg, data or {})
 
-    read_roots = [r.path for r in task.project.repos] + task.extra_read_roots
-    write_roots = [work] + task.extra_write_roots
+    read_roots = _dedupe_paths([r.path for r in task.project.repos] + merged_extra_read_roots)
+    write_roots = _dedupe_paths([work] + task.extra_write_roots)
     policy = GuardPolicy(
         read_roots=read_roots,
         write_roots=write_roots,
@@ -414,6 +552,7 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
         upstream_model=meta["upstream_model"],
         provider=meta["provider"],
         protocol=meta["protocol"],
+        context_manifest=manifest,
     )
     transcript = (session_dir / "transcript.jsonl").open("a", encoding="utf-8")
     started = time.monotonic()
@@ -433,6 +572,7 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
             "builtin_tools": list(task.builtin_tools),
             "mcp_tools": mcp_names,
             "read_roots": [str(p) for p in read_roots],
+            "context_manifest": manifest,
             "prompt_chars": len(task.prompt),
             "prompt_preview": task.prompt[:2400],
             "system_append": task.system_append[:1000],

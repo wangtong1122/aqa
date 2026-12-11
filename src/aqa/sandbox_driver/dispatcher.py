@@ -172,6 +172,7 @@ async def execute_task_in_process(task_id: str) -> None:
         run_case_design,
         run_case_review,
         run_exploration,
+        run_full_auto_pipeline,
         run_rule_extraction,
         run_script_generation,
         run_test_execution,
@@ -210,5 +211,7 @@ async def execute_task_in_process(task_id: str) -> None:
         )
     elif wf == "exploration":
         await run_exploration(task_id, p["session_id"], model)
+    elif wf == "full_auto":
+        await run_full_auto_pipeline(task_id, pid, vid, p, model)
     else:
         raise ValueError(f"未知工作流类型: {wf}")

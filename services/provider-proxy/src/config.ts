@@ -97,6 +97,8 @@ const modelSchema = z.object({
   upstream_model: z.string().min(1),
   /** true：注入 chat_template_kwargs.enable_thinking=true；false：移除 chat_template_kwargs。 */
   enable_thinking: z.boolean().default(false),
+  /** true：原生支持多模态识图，将 tool_result 中的图片提取并追加为紧随其后的 user image_url 消息；false：输出引导调用 inspect_image 的文本提示。 */
+  supports_vision: z.boolean().default(false),
   /** 可选：模型独立 API Key（支持 enc:v1:... 密文或明文；苍穹平台模型可作为独立 app_id），优先于 provider 密钥。 */
   api_key: optionalSecretSchema,
   /** 可选：模型独立密钥对应的环境变量名。 */
@@ -146,7 +148,10 @@ export const modelsConfigSchema = z
 
 export type ModelsConfig = z.infer<typeof modelsConfigSchema>;
 export type ProviderConfig = z.infer<typeof providerSchema>;
-export type ModelConfig = z.infer<typeof modelSchema>;
+export type ParsedModelConfig = z.infer<typeof modelSchema>;
+export type ModelConfig = Omit<ParsedModelConfig, "supports_vision"> & {
+  supports_vision?: boolean;
+};
 
 /** 运行期配置：校验后的 YAML + 解析后的路径与密钥。 */
 export type LoadedConfig = {
@@ -299,7 +304,7 @@ export function providerSecretEnvNames(provider: ProviderConfig): string[] {
 
 export type ResolvedModel = {
   alias: string;
-  model: ModelConfig;
+  model: ParsedModelConfig;
   providerName: string;
   provider: ProviderConfig;
 };

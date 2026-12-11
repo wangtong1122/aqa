@@ -72,6 +72,7 @@ const modelForm = reactive({
   clear_api_key: false,
   existing_key_masked: '',
   enable_thinking: false,
+  supports_vision: false,
 })
 
 // ---- 平台共享密钥弹窗
@@ -185,6 +186,7 @@ const modelRows = computed(() => {
     upstream_model: def.upstream_model || '-',
     upstream_url: def.upstream_url || '-',
     enable_thinking: Boolean(def.enable_thinking),
+    supports_vision: Boolean(def.supports_vision),
     has_api_key: Boolean(def.has_api_key),
     api_key_masked: def.api_key_masked || '',
     api_key_env: def.api_key_env || '',
@@ -303,6 +305,7 @@ function openModelDialog(row?: { alias: string; raw: ModelDef }) {
   modelForm.clear_api_key = false
   modelForm.existing_key_masked = row?.raw.api_key_masked || ''
   modelForm.enable_thinking = Boolean(row?.raw.enable_thinking)
+  modelForm.supports_vision = Boolean(row?.raw.supports_vision)
   modelDialog.value = true
 }
 
@@ -322,6 +325,7 @@ async function submitModel() {
         upstream_url: v.upstream_url,
         upstream_model: v.upstream_model,
         enable_thinking: Boolean(v.enable_thinking),
+        supports_vision: Boolean(v.supports_vision),
         api_key_env: v.api_key_env || '',
       }
     }
@@ -334,6 +338,7 @@ async function submitModel() {
       upstream_model: modelForm.upstream_model.trim(),
       upstream_url: modelForm.upstream_url.trim(),
       enable_thinking: modelForm.enable_thinking,
+      supports_vision: modelForm.supports_vision,
       api_key_env: modelForm.api_key_env.trim(),
       ...(modelForm.api_key.trim() ? { api_key: modelForm.api_key.trim() } : {}),
       ...(modelForm.clear_api_key ? { clear_api_key: true } : {}),
@@ -668,8 +673,13 @@ function protocolText(proto: string): string {
                 </div>
               </div>
               <el-table :data="modelRows" stripe border>
-                <el-table-column prop="alias" label="模型名称" width="150">
-                  <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.alias }}</span></template>
+                <el-table-column prop="alias" label="模型名称" min-width="170">
+                  <template #default="{ row }">
+                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                      <span class="mono" style="font-weight: 600">{{ row.alias }}</span>
+                      <span v-if="row.supports_vision" class="status-pill pill-success">原生多模态</span>
+                    </div>
+                  </template>
                 </el-table-column>
                 <el-table-column prop="provider" label="所属平台" width="120" />
                 <el-table-column label="接口类型" width="135">
@@ -695,6 +705,13 @@ function protocolText(proto: string): string {
                   <template #default="{ row }">
                     <span class="status-pill" :class="row.enable_thinking ? 'pill-primary' : 'pill-muted'">
                       {{ row.enable_thinking ? '开启' : '关闭' }}
+                    </span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="原生识图" width="110" align="center">
+                  <template #default="{ row }">
+                    <span class="status-pill" :class="row.supports_vision ? 'pill-success' : 'pill-muted'">
+                      {{ row.supports_vision ? '支持直读' : '纯文本' }}
                     </span>
                   </template>
                 </el-table-column>
@@ -920,6 +937,14 @@ function protocolText(proto: string): string {
             <el-switch v-model="modelForm.enable_thinking" />
           </el-form-item>
         </div>
+        <el-form-item label="支持原生多模态直读图片 (supports_vision)">
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <el-switch v-model="modelForm.supports_vision" />
+            <span style="font-size: 12px; color: var(--text-muted)">
+              开启后，代理层会向该模型直接透传 Read 工具读取的截图与原型图；纯文本模型请关闭（自动引导调用 inspect_image）。
+            </span>
+          </div>
+        </el-form-item>
         <div class="form-tip">
           密钥将使用 AES-256-GCM 加密保存，保存后模型连接服务自动热加载，无需重启即可直接点击「测连通」验证。
         </div>

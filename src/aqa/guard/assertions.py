@@ -1,4 +1,4 @@
-"""断言守卫：静态分析生成的 pytest 脚本，保证“测什么”不被削弱。
+"""断言守卫：静态分析生成的 pytest 脚本与运行期核验，保证“测什么”不被削弱且真实命中。
 
 约定（见 skills/pytest-script/SKILL.md）：脚本中每条预期必须用运行时提供的
   check("E1", actual, "==", expected)            # 通用断言
@@ -6,8 +6,10 @@
 来表达，第一个参数是测试点里的预期编号。守卫据此检查：
   1. 每条已锁定的预期至少有一条断言；不出现未知编号；
   2. 预期的 key_values 必须出现在对应断言的期望值里（防止把 403 改成 200）；
+     当函数内使用 db.query/db.scalar 且 check() 与非字面量变量/属性对账时，允许在完整调用表达式与该函数 DB SQL 字面量中核验锚点；
   3. 不允许 skip/xfail、不允许用 try/except 吞掉断言失败；
-  4. 自愈前后同一预期的 (操作符, 期望值) 集合必须完全一致。
+  4. 自愈前后同一预期的 (操作符, 期望值) 集合必须完全一致；
+  5. 运行期核验 verify_runtime_execution：每条预期实际命中 >= 1 次且全部 passed=True，cleanup_results 全部 ok=True。
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import ast
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import Any
 
 from aqa.models import AssertionRef, TestPoint
 
@@ -25,6 +28,7 @@ CHECK_OPS = {
 }
 UI_STATES = {"visible", "hidden", "text", "contains_text", "count", "enabled", "disabled", "value", "url_contains"}
 CHECK_FUNCS = {"check": 2, "check_ui": 2}  # 函数名 -> op 参数位置
+DB_QUERY_METHODS = {"query", "scalar"}
 
 
 @dataclass
@@ -36,6 +40,13 @@ class ScriptAnalysis:
     @property
     def ok(self) -> bool:
         return not self.errors
+
+
+@dataclass
+class _CheckDetail:
+    ref: AssertionRef
+    call_src: str
+    expected_is_dynamic: bool
 
 
 def _func_name(node: ast.AST) -> str | None:
@@ -63,11 +74,41 @@ def _normalize(text: str) -> str:
     return text.replace('"', "").replace("'", "").replace(" ", "")
 
 
+def _is_literal_expr(node: ast.AST | None) -> bool:
+    """判断 AST 表达式是否为纯字面量（常量、字面量容器、一元常量）。"""
+    if node is None:
+        return True
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not, ast.Invert)):
+        return _is_literal_expr(node.operand)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_literal_expr(e) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            (k is None or _is_literal_expr(k)) and _is_literal_expr(v)
+            for k, v in zip(node.keys, node.values, strict=False)
+        )
+    return False
+
+
+def _extract_string_literals(node: ast.AST) -> list[str]:
+    out: list[str] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            out.append(sub.value)
+    return out
+
+
 class _Visitor(ast.NodeVisitor):
     def __init__(self, result: ScriptAnalysis):
         self.result = result
         self.func_stack: list[str] = []
         self.try_depth: list[ast.Try] = []
+        self.check_details: list[_CheckDetail] = []
+        self.func_uses_db: set[str] = set()
+        self.func_db_sql_literals: dict[str, list[str]] = {}
+        self._func_str_vars: dict[str, dict[str, list[str]]] = {}
 
     # -- 结构
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -76,10 +117,21 @@ class _Visitor(ast.NodeVisitor):
             if any(k in src for k in ("mark.skip", "mark.xfail", "mark.skipif")):
                 self.result.errors.append(f"{node.name}: 不允许使用 {src}")
         self.func_stack.append(node.name)
+        self._func_str_vars.setdefault(node.name, {})
         self.generic_visit(node)
         self.func_stack.pop()
 
     visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        if self.func_stack:
+            fn = self.func_stack[-1]
+            lits = _extract_string_literals(node.value)
+            if lits:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        self._func_str_vars.setdefault(fn, {})[tgt.id] = lits
+        self.generic_visit(node)
 
     def visit_Try(self, node: ast.Try) -> None:
         swallowing = False
@@ -104,6 +156,14 @@ class _Visitor(ast.NodeVisitor):
         name = _func_name(node.func)
         if name in ("skip", "xfail") and isinstance(node.func, ast.Attribute) and _func_name(node.func.value) == "pytest":
             self.result.errors.append(f"{self._where(node)}: 不允许调用 pytest.{name}()")
+        if name in DB_QUERY_METHODS and isinstance(node.func, ast.Attribute):
+            fn = self.func_stack[-1] if self.func_stack else "<module>"
+            self.func_uses_db.add(fn)
+            bucket = self.func_db_sql_literals.setdefault(fn, [])
+            for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+                bucket.extend(_extract_string_literals(arg))
+                if isinstance(arg, ast.Name):
+                    bucket.extend(self._func_str_vars.get(fn, {}).get(arg.id, []))
         if name in CHECK_FUNCS:
             self._record_check(name, node)
         self.generic_visit(node)
@@ -132,13 +192,19 @@ class _Visitor(ast.NodeVisitor):
                 self.result.errors.append(f"{self._where(node)}: check_ui() 状态必须是字面量且属于 {sorted(UI_STATES)}")
                 return
         expected_src = ast.unparse(expected_node) if expected_node is not None else ""
-        self.result.assertions.append(
-            AssertionRef(
-                expectation_id=exp_id,
-                function=self.func_stack[-1] if self.func_stack else "<module>",
-                line=node.lineno,
-                op=f"{name}:{op}",
-                expected=expected_src,
+        ref = AssertionRef(
+            expectation_id=exp_id,
+            function=self.func_stack[-1] if self.func_stack else "<module>",
+            line=node.lineno,
+            op=f"{name}:{op}",
+            expected=expected_src,
+        )
+        self.result.assertions.append(ref)
+        self.check_details.append(
+            _CheckDetail(
+                ref=ref,
+                call_src=ast.unparse(node),
+                expected_is_dynamic=(name == "check" and expected_node is not None and not _is_literal_expr(expected_node)),
             )
         )
 
@@ -150,30 +216,39 @@ def analyze_script(source: str, tp: TestPoint) -> ScriptAnalysis:
     except SyntaxError as exc:
         result.errors.append(f"语法错误: {exc}")
         return result
-    _Visitor(result).visit(tree)
+    visitor = _Visitor(result)
+    visitor.visit(tree)
 
     tests = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")]
     if not tests:
         result.errors.append("脚本中没有 test_ 开头的测试函数")
 
     known = {e.id: e for e in tp.expectations}
-    by_exp: dict[str, list[AssertionRef]] = {}
-    for a in result.assertions:
+    by_exp: dict[str, list[_CheckDetail]] = {}
+    for detail in visitor.check_details:
+        a = detail.ref
         if a.expectation_id not in known:
             result.errors.append(f"L{a.line}: 未知预期编号 {a.expectation_id}（测试点只有 {sorted(known)}）")
             continue
-        by_exp.setdefault(a.expectation_id, []).append(a)
+        by_exp.setdefault(a.expectation_id, []).append(detail)
 
     for exp_id, expectation in known.items():
-        refs = by_exp.get(exp_id, [])
-        if not refs:
+        details = by_exp.get(exp_id, [])
+        if not details:
             result.errors.append(f"预期 {exp_id} 没有任何 check()/check_ui() 断言：{expectation.text}")
             continue
-        haystack = _normalize(" ".join(r.expected for r in refs))
+        haystack_parts = [d.ref.expected for d in details]
+        # 当测试函数调用了 db.query/db.scalar 且 check() 将期望值写成非字面量变量/属性表达式时，
+        # 允许在完整调用表达式与该函数内 DB SQL 字面量中核验 key_values 锚点（同时仍严格拒绝字面量削弱如 403 -> 200）。
+        for d in details:
+            if d.expected_is_dynamic and d.ref.function in visitor.func_uses_db:
+                haystack_parts.append(d.call_src)
+                haystack_parts.extend(visitor.func_db_sql_literals.get(d.ref.function, []))
+        haystack = _normalize(" ".join(haystack_parts))
         for kv in expectation.key_values:
             if _normalize(kv) not in haystack:
                 result.errors.append(
-                    f"预期 {exp_id} 的关键值 {kv!r} 没有出现在任何断言的期望值中（当前: {[r.expected for r in refs]}）"
+                    f"预期 {exp_id} 的关键值 {kv!r} 没有出现在任何断言的期望值中（当前: {[d.ref.expected for d in details]}）"
                 )
     return result
 
@@ -196,3 +271,83 @@ def compare_for_heal(old: list[AssertionRef], new: list[AssertionRef]) -> list[s
             added = [f"{op} {val}" for op, val in sorted(n - o)]
             problems.append(f"预期 {exp_id} 的断言发生变化：删除 {removed}，新增 {added}")
     return problems
+
+
+def _attr(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def verify_runtime_execution(tp: TestPoint, run: Any) -> list[str]:
+    """运行期执行核验：防止空循环/未命中分支 0 执行假通过及 cleanup 报错漏放。
+
+    校验规则：
+    1. run.outcomes 非空，且每条 outcome.outcome == "passed"（同时若 exit_code 非 None 则必须为 0）；
+    2. tp.expectations 中每条预期 exp.id 在 expectation_results 中至少真实命中 1 次且所有记录 passed is True；
+    3. 所有 cleanup_results 中每项 ok is True。
+    返回中文错误列表（空列表表示全部校验通过）。
+    """
+    if run is None:
+        return ["缺少脚本运行记录（run 为空），无法核验运行期断言命中情况"]
+
+    errors: list[str] = []
+    outcomes = _attr(run, "outcomes", None) or []
+    if not outcomes:
+        return ["运行记录中没有任何 pytest 用例结果（outcomes 为空），无法确认脚本已真实执行"]
+
+    exit_code = _attr(run, "exit_code", None)
+    if exit_code not in (None, 0):
+        errors.append(f"pytest 退出码非 0（exit_code={exit_code}），脚本未干净通过")
+
+    hit_counts: Counter[str] = Counter()
+    pass_counts: Counter[str] = Counter()
+    fail_counts: Counter[str] = Counter()
+
+    for o in outcomes:
+        nodeid = str(_attr(o, "nodeid", "<unknown>"))
+        outcome = str(_attr(o, "outcome", ""))
+        if outcome != "passed":
+            errors.append(f"用例 {nodeid} 运行结果未通过（outcome={outcome}）")
+
+        exp_results = _attr(o, "expectation_results", None) or []
+        for rec in exp_results:
+            eid = str(_attr(rec, "expectation_id", "") or _attr(rec, "id", ""))
+            passed = _attr(rec, "passed", None)
+            if eid:
+                hit_counts[eid] += 1
+                if passed is True:
+                    pass_counts[eid] += 1
+                else:
+                    fail_counts[eid] += 1
+            elif passed is not True:
+                errors.append(f"用例 {nodeid} 存在未通过的匿名断言记录（passed={passed}）")
+
+        cleanups = _attr(o, "cleanup_results", None) or []
+        for item in cleanups:
+            ok_val = _attr(item, "ok", None)
+            if ok_val is not True:
+                label = str(_attr(item, "label", "") or "cleanup")
+                err_msg = str(_attr(item, "error", "") or "未知清理异常")
+                errors.append(f"用例 {nodeid} 的数据清理回调「{label}」失败：{err_msg}")
+
+    known_ids = {exp.id for exp in tp.expectations}
+    for exp in tp.expectations:
+        eid = exp.id
+        hits = hit_counts.get(eid, 0)
+        passes = pass_counts.get(eid, 0)
+        fails = fail_counts.get(eid, 0)
+        if hits == 0:
+            errors.append(
+                f"预期 {eid} 运行期实际执行次数为 0（疑似位于空循环或未命中的 if 分支中，禁止 0 执行假通过）：{exp.text}"
+            )
+        elif fails > 0:
+            errors.append(f"预期 {eid} 运行期存在失败记录（共命中 {hits} 次，失败 {fails} 次）：{exp.text}")
+        elif passes < 1:
+            errors.append(f"预期 {eid} 运行期未产生 passed=True 的有效命中记录：{exp.text}")
+
+    for eid, fails in fail_counts.items():
+        if eid not in known_ids and fails > 0:
+            errors.append(f"运行期存在未登记预期 {eid} 的失败断言记录（失败 {fails} 次）")
+
+    return errors

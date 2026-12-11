@@ -1,24 +1,53 @@
 ---
 name: exploration
-description: AI 自主探索测试手册：模拟真实用户逛页面、关注控制台报错/异常接口/权限越权/表单边界与跨端协同，发现问题自动上报缺陷并沉淀高价值回归用例草稿。
+description: 源码+数据库+全量 XHR 抓包驱动的深度灰盒 AI 自主探索手册：先读 .aqa-context/code_map、git 热点与 account_data_map 制定狩猎清单，利用弹窗优先无盲截快照、完备交互动作、HTTP 200 业务异常与敏感字段越权泄露审计，发现高价值缺陷当场实证复现并沉淀可重放用例与脚本。自主探索工作流使用。
 ---
 
-# AI 自主探索测试手册
+# 深度灰盒 AI 自主探索测试手册
 
-## 核心原则
-1. **围绕章程目标探索**：不要无头苍蝇般乱点，先读清本次探索章程（目标功能、角色、关注风险）以及相关业务规则。
-2. **先看快照再动手**：每次操作后会收到 `browser_snapshot`（当前 URL、标题、状态是否重复访问、`console_errors`、`failed_requests`、带编号 `[0] [1]...` 的可交互控件清单、正文摘录）。
-3. **避免死循环**：如果 `revisited=true` 或连续两步页面无变化，立刻换路径、返回上一页，或切换其他菜单/角色。
-4. **守住安全护栏**：写表单时输入内容务必带 `[AQA-TEST]` 前缀；不要强行绕过危险按钮守卫；数据库连接只读。
+## 灰盒探索总方针：先读图谱再狩猎，发现即实证
+你不是盲目乱点的黑盒爬虫，而是拥有**全仓源码语义图谱 + Git 热点 + 只读库画像 + 全量 XHR 抓包 + 实时接口/脚本复现能力**的资深灰盒探索测试专家。探索步数上限已充分放开（最高 200 步），请系统、深入地挖掘真 Bug！
 
-## 重点狩猎目标（发现即核实）
-- **控制台与接口异常**：`console_errors` 出现未捕获 JS 报错、白屏、`failed_requests` 出现 HTTP 500 或接口参数校验失效。
-- **权限与数据泄露**：低权限/跨部门角色看到了不该看到的菜单、按钮、敏感字段（如原始单价）或跨部门数据；直接访问受限路由未被拦截（可用 `browser_goto` 试探受限页面路径，或用 `browser_switch_actor` 切换账号对比同一页面）。
-- **表单边界与交互体验**：空提交、超长输入、负数/非法字符、重复点击、未保存离开无提示、分页/筛选失效、H5 布局错位或弹窗遮挡。
-- **数据对账**：页面展示的计数/汇总与 `mcp__aqa__query_readonly_db` 查出的真实库表明显不符。
-- **多端协同**：在企管端/PC 端执行操作后，用 `browser_switch_actor` 切到员工端/H5 验证状态是否同步。
+### 第一阶段：出发前制定灰盒狩猎清单（必做）
+在开始点击之前，先用 `Read` / `Grep` 或派发 `Task` 只读子智能体快速梳理 `.aqa-context/`：
+1. **读地图与入口**：`.aqa-context/INDEX.md`、`.aqa-context/project.json`、`.aqa-context/code_map/frontend_routes.md`（全部路由、meta 权限、`v-permission`/`v-hasPermi` 隐藏按钮）、`.aqa-context/code_map/backend_apis.md`（后端接口与鉴权注解）；
+2. **找高危热点**：`.aqa-context/git/<repo>/hotspots.md` 与 `recent_diff.patch`（近期刚改过、高频变更的模块最易藏 Bug）；
+3. **找越权靶标与状态边界**：`.aqa-context/db/<db>/account_data_map.md`（各测试账号归属数据与跨部门/跨租户靶标 ID）、`dictionaries/`、`tables/*.md` 的状态枚举分布；
+4. **对齐业务规则与缺陷模式**：`.aqa-context/rules/all_rules.md`、`.aqa-context/contracts/contracts.md`、`.aqa-context/assets/defect_patterns.md`；
+5. 结合本次探索章程与测试人设，列出 5~15 个高价值狩猎靶点后再启动浏览。
 
-## 产出要求
-- 发现**有明确证据**的真实问题（不是自己的误操作）：立刻调用 `mcp__aqa__report_finding`，写清严重度、缺陷类型（`参数校验未生效`/`接口直抛500`/`越权放行`/`数据不一致`/`状态流转异常`/`页面布局调整`/`操作交互优化`/`性能超时`/`其他`）、复现步骤、预期 vs 实际和初步根因。
-- 探索到**高价值业务路径**（无论是否发现 Bug，只要值得长期回归）：调用 `mcp__aqa__propose_test_case` 沉淀为待审核测试用例草稿。
-- 达到探索目标或剩余步数不足 2 步时，用中文给出简明探索总结（逛了哪些页面、发现了什么问题、沉淀了哪些用例、还有哪些未覆盖区域）。
+## 浏览器感知与完备交互工具箱
+- **弹窗优先分层快照 (`browser_snapshot`)**：
+  - 每次动作返回的快照会自动把当前激活的 Modal / Drawer / Popover 控件排在最前面并标 `[modal]`，同时提取 `toasts_and_alerts`（提示消息）、`form_errors`（表单红字报错）、`tables_summary`（表格列头与行数）、`console_errors`、`failed_requests`（HTTP >= 400）、**`business_errors`（HTTP 200 JSON 业务错误码）** 与 `recent_api_responses`；
+  - 遇到超长页面/复杂工作台，支持传入 `scope_selector`（如 `.el-dialog`、`main`）或 `element_offset` / `element_limit` 分页深挖，杜绝遗漏控件。
+- **完备页面操作**：
+  - `browser_goto`（直达路由，特别适合越权直跳受限 URL）、`browser_click`、`browser_fill`、`browser_select`（兼容原生 `<select>` 与 Element Plus / Ant Design 下拉选择）、`browser_hover`（触发悬停菜单/气泡/隐藏操作）、`browser_upload`（上传工作区构造的 `[AQA-TEST]` 测试文件）、`browser_handle_dialog`（预置 `alert/confirm/prompt` 处理策略）、`browser_press`、`browser_scroll`、`browser_back`、`browser_switch_actor`（切换账号或 PC/H5 端对比验证）。
+- **全量 XHR/Fetch 抓包检索 (`browser_network_log`)**：
+  - 每一步触发的 XHR/Fetch/JSON 请求都已脱敏落盘至 `http.jsonl`，随时可调用 `browser_network_log(url_filter=..., include_body=True)` 审查完整请求体与 HTTP 200 JSON 响应体！
+- **多模态视觉走查 (`mcp__aqa__inspect_image`)**：
+  - 发现疑似布局错位、弹窗遮挡、图表空白或文案重叠时，调用 `mcp__aqa__inspect_image` 直接查看步骤截图（也可与 `.aqa-context/requirements/*/images/` 中的需求原型图并排比对）。
+
+## 六大重点狩猎目标（按人设侧重执行）
+1. **HTTP 200 业务异常与隐性报错**：
+   - 密切关注快照中的 `business_errors`（如 `{"code": 500, "msg": "..."}`、`success: false`、`errCode` 非空）、`toasts_and_alerts` 与 `console_errors`，揪出前端静默吞错、报错栈原文暴露或空态假成功。
+2. **前端隐藏但后端明文越权泄露（`security_auditor` 重点）**：
+   - 切低权/跨部门账号进入业务页后，**务必调用 `browser_network_log` 逐项审查 HTTP 200 JSON 响应体**：检查是否存在前端界面没展示、但后端 JSON 仍明文返回了敏感字段（如原始底价、手机号/身份证原文、他人审批备注）或跨部门/跨租户记录！
+   - 结合 `code_map/frontend_routes.md` 与 `backend_apis.md`，用 `browser_goto` 直跳受限路由，并用 `mcp__aqa__probe_api` 直接以低权账号试探管理写接口与跨部门 ID 查询接口。
+3. **表单边界、状态流转与幂等异常**：
+   - 用 `[AQA-TEST]` 前缀测试必填空提交、超长文本、负数/0/小数精度溢出、特殊字符、快速重复提交、非法状态跳步与终态修改。
+4. **前后端与数据库真实对账**：
+   - 页面展示的汇总金额、记录条数、状态标签与 `mcp__aqa__query_readonly_db` 查出的真实库表是否一致。
+5. **跨端/多角色协同**：
+   - 用 `browser_switch_actor` 在管理端与员工端/H5 之间切换，验证下发、审批、驳回、撤销等状态与数据是否实时同步。
+6. **需求与源码静态冲突**：
+   - 探索中核对源码若发现明显缺失鉴权或违背业务规则，除上报探索缺陷外，也可调用 `mcp__aqa__report_spec_conflict` 登记源码隐患。
+
+## 发现即实证 & 资产沉淀规范
+1. **避免死循环**：若 `revisited=true` 或连续两步页面无实质变化，立即换路由、切菜单、切账号或转向狩猎清单下一靶点。
+2. **当场实证复现（大幅提升缺陷含金量）**：
+   - 发现高价值接口、权限、数据或业务异常缺陷后，**立即调用 `mcp__aqa__probe_api` 二次核验，或直接在工作区编写最小可复现 pytest 脚本调用 `mcp__aqa__run_tests` 现场实证**，确认稳定可复现并拿齐 `http.jsonl` / `db.jsonl` 证据！
+3. **高质量上报缺陷 (`mcp__aqa__report_finding`)**：
+   - 仅上报证据确凿的真实问题（非自身误操作），写清标题、严重度、缺陷类型、完整复现步骤、预期 vs 实际、关联代码位置（`repo:file:line`）与实证结论（平台会自动关联当前步骤截图、`http.jsonl` 与控制台/业务错误日志）。
+4. **沉淀回归用例与脚本 (`mcp__aqa__propose_test_case`)**：
+   - 对探索到的核心高价值路径或已实证缺陷，调用 `mcp__aqa__propose_test_case` 沉淀为待审测试用例（务必附带真实 `trace`；若已通过 `run_tests` 实证可复现脚本，一并传入 `verified_script_code` 直接沉淀可重放脚本！）。
+5. **安全守则**：所有写表单输入统一带 `[AQA-TEST]` 前缀并尽量自行清理；不绕过危险按钮守卫；仅访问白名单内地址与只读库；完成探索或剩余步数不足 2 步时，用中文给出结构化探索总结（覆盖页面与狩猎清单达成情况、确认缺陷与实证结果、沉淀用例清单、剩余风险建议）。

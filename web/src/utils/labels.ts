@@ -96,6 +96,13 @@ export const CASE_STATUS_MAP: Record<string, { label: string; pill: string }> = 
   in_review: { label: '待评审', pill: 'pill-primary' },
   approved: { label: '已生效', pill: 'pill-success' },
   rule_changed: { label: '需重新核对', pill: 'pill-warning' },
+  rejected: { label: '已淘汰', pill: 'pill-muted' },
+}
+
+export const SCRIPT_VERIFICATION_MAP: Record<string, { label: string; pill: string }> = {
+  passed: { label: '双跑幂等通过', pill: 'pill-success' },
+  product_defect: { label: '实跑命中缺陷', pill: 'pill-warning' },
+  unverified: { label: '未经实跑验证', pill: 'pill-danger' },
 }
 
 export const SEVERITY_MAP: Record<string, { label: string; pill: string; color: string }> = {
@@ -117,6 +124,7 @@ export const DEFECT_SOURCE_LABELS: Record<string, string> = {
   executable: '可执行用例',
   regression: '回归用例',
   exploration: 'AI 自主探索',
+  spec_conflict: '需求/源码冲突审计',
   manual: '手动录入',
 }
 
@@ -143,6 +151,7 @@ export const WORKFLOW_LABELS: Record<string, string> = {
   test_execution: '执行测试并分析失败原因',
   failure_triage: '失败原因分析与自愈',
   exploration: 'AI 自主逛页面找问题',
+  full_auto: '一键全自动 AI 测试（全智能体串联）',
 }
 
 export const DIAGNOSIS_LABELS: Record<string, { label: string; pill: string }> = {

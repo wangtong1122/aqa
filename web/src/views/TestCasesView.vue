@@ -43,6 +43,7 @@ import {
   DIMENSION_LABELS,
   DIMENSION_OPTIONS,
   PRIORITY_OPTIONS,
+  SCRIPT_VERIFICATION_MAP,
   formatTime,
 } from '@/utils/labels'
 import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
@@ -704,6 +705,7 @@ async function saveCase() {
     teardown_steps: lines(caseForm.teardown_steps_text),
     expectations,
     rule_ids: caseForm.rule_ids,
+    ...(isNewCase.value || !drawerCase.value?.trace ? {} : { trace: drawerCase.value.trace }),
     rationale: caseForm.rationale.trim(),
     regression_kind: caseForm.regression_kind,
   }
@@ -789,6 +791,44 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
   if (p === 'P2') return 'primary'
   return 'info'
 }
+
+function scriptVerificationMeta(status?: string): { label: string; pill: string } {
+  if (status && SCRIPT_VERIFICATION_MAP[status]) {
+    return SCRIPT_VERIFICATION_MAP[status]
+  }
+  return SCRIPT_VERIFICATION_MAP.passed
+}
+
+function toStringList(v: unknown): string[] {
+  if (Array.isArray(v)) return v.map((x) => String(x || '').trim()).filter(Boolean)
+  if (typeof v === 'string' && v.trim()) return [v.trim()]
+  return []
+}
+
+function extractTraceTags(trace?: Record<string, unknown> | null): {
+  codeRefs: string[]
+  apiEndpoints: string[]
+  dbTables: string[]
+} {
+  if (!trace || typeof trace !== 'object') {
+    return { codeRefs: [], apiEndpoints: [], dbTables: [] }
+  }
+  return {
+    codeRefs: toStringList(trace.code_refs),
+    apiEndpoints: toStringList(trace.api_endpoints),
+    dbTables: toStringList(trace.db_tables),
+  }
+}
+
+function hasTrace(trace?: Record<string, unknown> | null): boolean {
+  const t = extractTraceTags(trace)
+  return t.codeRefs.length + t.apiEndpoints.length + t.dbTables.length > 0
+}
+
+function compactRef(refStr: string): string {
+  const parts = refStr.split('/')
+  return parts.length > 2 ? parts.slice(-2).join('/') : refStr
+}
 </script>
 
 <template>
@@ -837,6 +877,7 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
           <el-option label="已生效" value="approved" />
           <el-option label="需重新核对" value="rule_changed" />
           <el-option label="草稿" value="draft" />
+          <el-option label="已淘汰" value="rejected" />
         </el-select>
         <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号/标题/模块" style="width: 180px" />
       </div>
@@ -952,6 +993,53 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
               <span v-if="row.module">{{ row.module }}</span>
               <span v-if="row.requirement_id && reqTitleMap[row.requirement_id]"> · {{ reqTitleMap[row.requirement_id] }}</span>
             </div>
+            <div v-if="hasTrace(row.trace)" class="trace-tags">
+              <span
+                v-for="refItem in extractTraceTags(row.trace).codeRefs.slice(0, 2)"
+                :key="`c-${refItem}`"
+                class="trace-chip trace-chip-code mono"
+                :title="`源码: ${refItem}`"
+              >
+                源码 {{ compactRef(refItem) }}
+              </span>
+              <span
+                v-if="extractTraceTags(row.trace).codeRefs.length > 2"
+                class="trace-chip trace-chip-code mono"
+                :title="extractTraceTags(row.trace).codeRefs.join('\n')"
+              >
+                +{{ extractTraceTags(row.trace).codeRefs.length - 2 }}
+              </span>
+              <span
+                v-for="ep in extractTraceTags(row.trace).apiEndpoints.slice(0, 2)"
+                :key="`a-${ep}`"
+                class="trace-chip trace-chip-api mono"
+                :title="`接口: ${ep}`"
+              >
+                {{ ep }}
+              </span>
+              <span
+                v-if="extractTraceTags(row.trace).apiEndpoints.length > 2"
+                class="trace-chip trace-chip-api mono"
+                :title="extractTraceTags(row.trace).apiEndpoints.join('\n')"
+              >
+                +{{ extractTraceTags(row.trace).apiEndpoints.length - 2 }}
+              </span>
+              <span
+                v-for="tbl in extractTraceTags(row.trace).dbTables.slice(0, 2)"
+                :key="`d-${tbl}`"
+                class="trace-chip trace-chip-db mono"
+                :title="`库表: ${tbl}`"
+              >
+                表 {{ tbl }}
+              </span>
+              <span
+                v-if="extractTraceTags(row.trace).dbTables.length > 2"
+                class="trace-chip trace-chip-db mono"
+                :title="extractTraceTags(row.trace).dbTables.join('\n')"
+              >
+                +{{ extractTraceTags(row.trace).dbTables.length - 2 }}
+              </span>
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="136" align="center">
@@ -962,15 +1050,28 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="回归 / 脚本" width="154">
+        <el-table-column label="回归 / 脚本" width="224">
           <template #default="{ row }">
-            <div style="display: flex; gap: 6px; flex-wrap: wrap">
+            <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center">
               <span v-if="row.in_regression" class="status-pill pill-primary">
                 {{ row.regression_kind === 'api' ? '接口回归' : 'UI 回归' }}
               </span>
-              <span v-if="row.latest_script" class="status-pill pill-success mono">
-                脚本 v{{ row.latest_script.version }}
-              </span>
+              <template v-if="row.latest_script">
+                <span class="status-pill pill-muted mono">v{{ row.latest_script.version }}</span>
+                <el-tooltip
+                  :disabled="!row.latest_script.verification_note"
+                  :content="row.latest_script.verification_note || ''"
+                  placement="top"
+                >
+                  <span
+                    class="status-pill"
+                    :class="scriptVerificationMeta(row.latest_script.verification_status).pill"
+                    :title="row.latest_script.verification_note || scriptVerificationMeta(row.latest_script.verification_status).label"
+                  >
+                    {{ scriptVerificationMeta(row.latest_script.verification_status).label }}
+                  </span>
+                </el-tooltip>
+              </template>
               <span v-else class="status-pill pill-muted">无脚本</span>
             </div>
           </template>
@@ -1323,6 +1424,33 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
               </div>
             </div>
 
+            <div v-if="!isNewCase && hasTrace(drawerCase?.trace)" class="drawer-trace-box">
+              <div class="section-label" style="margin-bottom: 6px">源码 / 接口 / 库表溯源 (trace)</div>
+              <div class="trace-tags">
+                <span
+                  v-for="refItem in extractTraceTags(drawerCase?.trace).codeRefs"
+                  :key="`dc-${refItem}`"
+                  class="trace-chip trace-chip-code mono"
+                >
+                  源码: {{ refItem }}
+                </span>
+                <span
+                  v-for="ep in extractTraceTags(drawerCase?.trace).apiEndpoints"
+                  :key="`da-${ep}`"
+                  class="trace-chip trace-chip-api mono"
+                >
+                  接口: {{ ep }}
+                </span>
+                <span
+                  v-for="tbl in extractTraceTags(drawerCase?.trace).dbTables"
+                  :key="`dd-${tbl}`"
+                  class="trace-chip trace-chip-db mono"
+                >
+                  库表: {{ tbl }}
+                </span>
+              </div>
+            </div>
+
             <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px">
               <el-button @click="caseDrawerOpen = false">关闭</el-button>
               <el-button type="primary" :icon="Check" :loading="savingCase" @click="saveCase">保存测试用例</el-button>
@@ -1332,6 +1460,30 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
 
         <!-- Tab 2: 自动化脚本 -->
         <el-tab-pane label="自动化脚本与检查点保护" name="script" :disabled="isNewCase">
+          <div
+            v-if="drawerCase?.latest_script"
+            class="callout-box"
+            :class="
+              drawerCase.latest_script.verification_status === 'unverified'
+                ? 'callout-danger'
+                : drawerCase.latest_script.verification_status === 'product_defect'
+                  ? 'callout-warning'
+                  : 'callout-success'
+            "
+            style="margin-bottom: 12px; align-items: center"
+          >
+            <span
+              class="status-pill"
+              :class="scriptVerificationMeta(drawerCase.latest_script.verification_status).pill"
+            >
+              {{ scriptVerificationMeta(drawerCase.latest_script.verification_status).label }}
+            </span>
+            <span class="mono">v{{ drawerCase.latest_script.version }}</span>
+            <span v-if="drawerCase.latest_script.verification_note" style="font-size: 12px">
+              {{ drawerCase.latest_script.verification_note }}
+            </span>
+          </div>
+
           <div v-if="guardErrors.length" class="callout-box callout-danger" style="margin-bottom: 12px">
             <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
             <div>
@@ -1473,6 +1625,52 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
   margin-top: 2px;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.trace-tags {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.trace-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 18px;
+  border: 1px solid var(--border);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-chip-code {
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+
+.trace-chip-api {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+  color: var(--primary);
+}
+
+.trace-chip-db {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+  color: var(--success);
+}
+
+.drawer-trace-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
 }
 
 .two-col {

@@ -34,6 +34,7 @@ from aqa.workflows_db import (
     _case_to_test_point,
     _next_code,
     expectation_hash,
+    match_case_trace,
 )
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["Test Cases & Review"])
@@ -55,6 +56,7 @@ class TestCaseIn(BaseModel):
     teardown_steps: list[str] = Field(default_factory=list)
     expectations: list[dict[str, Any]] = Field(min_length=1)
     rule_ids: list[str] = Field(default_factory=list)
+    trace: dict[str, Any] = Field(default_factory=dict)
     rationale: str = ""
     regression_kind: str = Field(default="api", pattern="^(api|ui)$")
 
@@ -126,7 +128,7 @@ def _case_view(db: Session, c: TestCaseRow) -> dict[str, Any]:
         "priority": c.priority, "kinds": c.kinds or [], "surfaces": c.surfaces or [], "actor": c.actor,
         "actors": c.actors or [], "preconditions": c.preconditions or [], "setup_steps": c.setup_steps or [],
         "steps": c.steps or [], "teardown_steps": c.teardown_steps or [], "expectations": c.expectations or [],
-        "rule_ids": c.rule_ids or [], "rationale": c.rationale, "status": c.status,
+        "rule_ids": c.rule_ids or [], "trace": c.trace or {}, "rationale": c.rationale, "status": c.status,
         "in_regression": c.in_regression, "regression_kind": c.regression_kind, "version": c.version,
         "locked_hash": c.locked_hash, "review_feedback": c.review_feedback,
         "reviewed_by": c.reviewed_by, "reviewed_at": c.reviewed_at.isoformat() if c.reviewed_at else None,
@@ -134,6 +136,8 @@ def _case_view(db: Session, c: TestCaseRow) -> dict[str, Any]:
             "id": latest_script.id, "version": latest_script.version, "kind": latest_script.kind,
             "filename": latest_script.filename, "source_code": latest_script.source_code,
             "assertions": latest_script.assertions or [], "change_reason": latest_script.change_reason,
+            "verification_status": getattr(latest_script, "verification_status", "passed") or "passed",
+            "verification_note": getattr(latest_script, "verification_note", "") or "",
         } if latest_script else None,
         "created_at": c.created_at.isoformat(),
     }
@@ -372,6 +376,7 @@ def inherit_regression_cases(
             kinds=old.kinds, surfaces=old.surfaces, actor=old.actor, actors=old.actors,
             preconditions=old.preconditions, setup_steps=old.setup_steps, steps=old.steps,
             teardown_steps=old.teardown_steps, expectations=old.expectations, rule_ids=old.rule_ids,
+            trace=old.trace or {},
             rationale=old.rationale, status="approved", in_regression=True, regression_kind=old.regression_kind,
             version=old.version, locked_hash=old.locked_hash, reviewed_by=old.reviewed_by, reviewed_at=old.reviewed_at,
             created_by={"inherited_from_version": body.from_version_id},
@@ -386,6 +391,8 @@ def inherit_regression_cases(
                 TestScriptRow(
                     test_case_id=new_tc.id, test_case_version=new_tc.version, kind=prev_script.kind, version=1,
                     filename=prev_script.filename, source_code=prev_script.source_code, assertions=prev_script.assertions,
+                    verification_status=getattr(prev_script, "verification_status", "passed") or "passed",
+                    verification_note=getattr(prev_script, "verification_note", "") or "",
                     change_reason=f"继承自版本 {body.from_version_id}", created_by={"user": user.username},
                 )
             )
@@ -431,10 +438,16 @@ def select_regression_by_diff(
             if not (rp / ".git").exists():
                 repo_notes.append(f"{repo['name']}：路径未初始化 Git 仓库（{repo['local_path']}）")
                 continue
-            r = subprocess.run(["git", "-C", str(rp), "diff", "--name-only", body.base_ref], capture_output=True, text=True, timeout=10, check=False)
+            r = subprocess.run(
+                ["git", "-c", "safe.directory=*", "-C", str(rp), "diff", "--name-only", body.base_ref],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
             files = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()] if r.returncode == 0 else []
             if not files:
-                r2 = subprocess.run(["git", "-C", str(rp), "status", "--porcelain"], capture_output=True, text=True, timeout=10, check=False)
+                r2 = subprocess.run(
+                    ["git", "-c", "safe.directory=*", "-C", str(rp), "status", "--porcelain"],
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
                 files = [ln[3:].strip() for ln in r2.stdout.splitlines() if len(ln) > 3]
             if files:
                 if repo["surface_code"]:
@@ -460,23 +473,64 @@ def select_regression_by_diff(
         if len(seg) >= 2 and seg.lower() not in stop_words
     }
 
-    items: list[dict[str, Any]] = []
-    matched_ids: list[str] = []
+    scored_items: list[tuple[int, dict[str, Any]]] = []
     for tc in reg_cases:
         reasons: list[str] = []
+        trace_hits = match_case_trace(tc.trace, changed_files)
+        # 也合并关联业务规则上的 trace 溯源
+        for rid in tc.rule_ids or []:
+            rule_obj = rules.get(rid)
+            if rule_obj and rule_obj.trace:
+                r_hits = match_case_trace(rule_obj.trace, changed_files)
+                for k in ("code_refs", "api_endpoints", "db_tables"):
+                    for val in r_hits[k]:
+                        if val not in trace_hits[k]:
+                            trace_hits[k].append(val)
+
+        has_trace_hit = False
+        if trace_hits["code_refs"]:
+            has_trace_hit = True
+            reasons.append(f"命中源码溯源 trace：{', '.join(trace_hits['code_refs'][:4])}")
+        if trace_hits["api_endpoints"]:
+            has_trace_hit = True
+            reasons.append(f"命中接口溯源 trace：{', '.join(trace_hits['api_endpoints'][:4])}")
+        if trace_hits["db_tables"]:
+            has_trace_hit = True
+            reasons.append(f"命中库表溯源 trace：{', '.join(trace_hits['db_tables'][:4])}")
+
         if body.include_p0 and tc.priority == "P0":
             reasons.append("P0 核心必跑")
         hit_surfaces = [sc for sc in (tc.surfaces or []) if sc in changed_surfaces]
         if hit_surfaces:
             reasons.append(f"涉及改动端：{', '.join(hit_surfaces)}")
-        rule_text = " ".join(f"{rules[rid].title} {rules[rid].module} {rules[rid].content}" for rid in (tc.rule_ids or []) if rid in rules)
-        haystack = f"{tc.module} {tc.title} {tc.rationale} {' '.join(tc.steps or [])} {rule_text}".lower()
-        hit_tokens = sorted({t for t in tokens if t in haystack})
-        if hit_tokens:
-            reasons.append(f"命中改动关键词：{', '.join(hit_tokens[:4])}")
+
+        # 仅在未命中精确 trace 时回退至关键词匹配
+        if not has_trace_hit:
+            rule_text = " ".join(f"{rules[rid].title} {rules[rid].module} {rules[rid].content}" for rid in (tc.rule_ids or []) if rid in rules)
+            haystack = f"{tc.module} {tc.title} {tc.rationale} {' '.join(tc.steps or [])} {rule_text}".lower()
+            hit_tokens = sorted({t for t in tokens if t in haystack})
+            if hit_tokens:
+                reasons.append(f"命中改动关键词：{', '.join(hit_tokens[:4])}")
+
         if reasons:
-            matched_ids.append(tc.id)
-            items.append({"case_id": tc.id, "code": tc.code, "title": tc.title, "priority": tc.priority, "reasons": reasons})
+            rank = 0 if has_trace_hit else (1 if (body.include_p0 and tc.priority == "P0") else 2)
+            scored_items.append(
+                (
+                    rank,
+                    {
+                        "case_id": tc.id,
+                        "code": tc.code,
+                        "title": tc.title,
+                        "priority": tc.priority,
+                        "reasons": reasons,
+                        "match_source": "trace" if has_trace_hit else ("p0" if tc.priority == "P0" and body.include_p0 else "keyword"),
+                    },
+                )
+            )
+
+    scored_items.sort(key=lambda pair: pair[0])
+    items = [it for _, it in scored_items]
+    matched_ids = [it["case_id"] for it in items]
 
     return {
         "changed_files": changed_files,
@@ -520,8 +574,15 @@ def save_manual_script(
     row = TestScriptRow(
         test_case_id=tc.id, test_case_version=tc.version, kind=body.kind, version=(prev or 0) + 1,
         filename=body.filename, source_code=body.source_code, assertions=[a.model_dump() for a in analysis.assertions],
+        verification_status="unverified", verification_note="人工手动编辑保存，待执行验证",
         change_reason=body.change_reason, created_by={"user": user.username},
     )
     db.add(row)
     db.commit()
-    return {"id": row.id, "version": row.version, "assertions": row.assertions}
+    return {
+        "id": row.id,
+        "version": row.version,
+        "assertions": row.assertions,
+        "verification_status": row.verification_status,
+        "verification_note": row.verification_note,
+    }

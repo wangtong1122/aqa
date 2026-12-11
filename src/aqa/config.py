@@ -221,6 +221,7 @@ _ROUTE_FALLBACKS: dict[str, tuple[str, ...]] = {
     "case_review": ("case_design",),
     "exploration": ("case_design",),
     "ai_login": ("failure_triage",),
+    "full_auto": ("case_design",),
 }
 
 
@@ -266,7 +267,7 @@ def load_models() -> ModelsConfig:
 
 
 def _env_int(primary: str, legacy: str, default: int) -> int:
-    raw = os.environ.get(primary) or os.environ.get(legacy)
+    raw = os.environ.get(primary) or (os.environ.get(legacy) if legacy else None)
     return int(raw) if raw else default
 
 
@@ -277,18 +278,27 @@ class RuntimeSettings(BaseModel):
     task_token_secret: str = Field(default_factory=lambda: os.environ.get("AQA_TASK_TOKEN_SECRET", ""))
     claude_cli_path: str | None = Field(default_factory=lambda: os.environ.get("AQA_CLAUDE_CLI_PATH") or None)
     max_turns_rule_extraction: int = Field(
-        default_factory=lambda: _env_int("AQA_MAX_TURNS_RULE_EXTRACTION", "AQA_MAX_TURNS_W0", 60)
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_RULE_EXTRACTION", "AQA_MAX_TURNS_W0", 120)
     )
     max_turns_case_design: int = Field(
-        default_factory=lambda: _env_int("AQA_MAX_TURNS_CASE_DESIGN", "AQA_MAX_TURNS_W1", 80)
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_CASE_DESIGN", "AQA_MAX_TURNS_W1", 140)
+    )
+    max_turns_case_review: int = Field(
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_CASE_REVIEW", "AQA_MAX_TURNS_W15", 100)
     )
     max_turns_script_generation: int = Field(
-        default_factory=lambda: _env_int("AQA_MAX_TURNS_SCRIPT_GENERATION", "AQA_MAX_TURNS_W2", 60)
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_SCRIPT_GENERATION", "AQA_MAX_TURNS_W2", 120)
     )
     max_turns_failure_triage: int = Field(
-        default_factory=lambda: _env_int("AQA_MAX_TURNS_FAILURE_TRIAGE", "AQA_MAX_TURNS_W3", 40)
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_FAILURE_TRIAGE", "AQA_MAX_TURNS_W3", 100)
+    )
+    max_turns_exploration: int = Field(
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_EXPLORATION", "AQA_MAX_TURNS_W4", 160)
     )
     script_max_rounds: int = Field(
-        default_factory=lambda: _env_int("AQA_SCRIPT_MAX_ROUNDS", "AQA_W2_MAX_ROUNDS", 3)
+        default_factory=lambda: _env_int("AQA_SCRIPT_MAX_ROUNDS", "AQA_W2_MAX_ROUNDS", 5)
+    )
+    script_idempotency_runs: int = Field(
+        default_factory=lambda: _env_int("AQA_SCRIPT_IDEMPOTENCY_RUNS", "", 2)
     )
     repro_times: int = Field(default_factory=lambda: int(os.environ.get("AQA_REPRO_TIMES", "2")))

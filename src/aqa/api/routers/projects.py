@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -18,20 +19,25 @@ from aqa.api.deps import (
     maybe_encrypt,
     require_qa,
 )
+from aqa.context import ProjectContextHub
 from aqa.db.session import get_session
 from aqa.db.tables import (
+    AgentTaskRow,
     AppSurfaceRow,
+    KnowledgeDocRow,
     ProjectAccountRow,
     ProjectDatabaseRow,
     ProjectMemberRow,
     ProjectRepoRow,
     ProjectRow,
+    RequirementRow,
     SurfaceContractRow,
     UserRow,
     VersionRow,
 )
-from aqa.db.utils import normalize_local_path
+from aqa.db.utils import collect_project_repos, normalize_local_path
 from aqa.runtime.db import ReadonlyDB
+from aqa.sandbox_driver import dispatch_task
 from aqa.workflows_db import db_to_project_config
 
 router = APIRouter(prefix="/projects", tags=["Projects"])
@@ -122,6 +128,29 @@ class VersionIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     description: str = ""
     status: str = Field(default="active", pattern="^(active|released|archived)$")
+
+
+class ContextRefreshReq(BaseModel):
+    db_names: list[str] | None = None
+    refresh_code_map: bool = True
+
+
+class AutopilotTriggerReq(BaseModel):
+    version_id: str | None = None
+    requirement_ids: list[str] = Field(default_factory=list)
+    dimensions: list[str] = Field(default_factory=lambda: ["functional", "ux", "unit", "security", "integration"])
+    target_cases: int = Field(default=15, ge=3, le=60)
+    custom_prompt: str = ""
+    script_kind: str = Field(default="executable", pattern="^(executable|regression_api)$")
+    run_rule_extraction: bool = True
+    run_case_review: bool = True
+    run_script_and_execute: bool = True
+    run_exploration: bool = True
+    exploration_personas: list[str] = Field(default_factory=lambda: ["security_auditor", "ux_inspector"])
+    exploration_max_steps: int = Field(default=25, ge=5, le=200)
+    generate_report: bool = True
+    model: str | None = None
+    force: bool = False
 
 
 def _project_summary(db: Session, p: ProjectRow) -> dict[str, Any]:
@@ -247,6 +276,127 @@ def update_project(project_id: str, body: ProjectPatch, user: UserRow = Depends(
         setattr(p, k, v)
     db.commit()
     return get_project(project_id, user, db)
+
+
+@router.get("/{project_id}/context-status")
+def get_project_context_status(
+    project_id: str,
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """查询项目原生上下文挂载状态（多仓 Git、code_map 索引、只读库画像与脏数据、平台资产计数）。"""
+    assert_project_access(db, user, project_id)
+    return ProjectContextHub.inspect_project_context_status(db, project_id)
+
+
+@router.post("/{project_id}/context-refresh")
+def refresh_project_context(
+    project_id: str,
+    body: ContextRefreshReq | None = None,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """强制刷新项目全仓 code_map 索引与只读数据库深层画像缓存。"""
+    assert_project_access(db, user, project_id)
+    req = body or ContextRefreshReq()
+    return ProjectContextHub.refresh_project_context(
+        project_id,
+        db_names=req.db_names,
+        refresh_code_map=req.refresh_code_map,
+    )
+
+
+@router.post("/{project_id}/autopilot")
+def start_project_autopilot(
+    project_id: str,
+    bg: BackgroundTasks,
+    body: AutopilotTriggerReq | None = None,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """一键启动项目全自动 AI 测试流水线（7 阶段全智能体串联）。"""
+    proj = assert_project_access(db, user, project_id)
+    req = body or AutopilotTriggerReq()
+
+    # 1. 前置信息充分性校验（至少具备代码库、系统入口地址、只读库、知识库、需求或项目简介之一）
+    has_repo = bool(collect_project_repos(db, project_id))
+    has_surface_url = any(
+        (s.base_url or "").strip()
+        for s in db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
+    )
+    has_db = db.scalar(select(ProjectDatabaseRow.id).where(ProjectDatabaseRow.project_id == project_id).limit(1)) is not None
+    has_doc = db.scalar(select(KnowledgeDocRow.id).where(KnowledgeDocRow.project_id == project_id).limit(1)) is not None
+    has_req = db.scalar(select(RequirementRow.id).where(RequirementRow.project_id == project_id).limit(1)) is not None
+    has_desc = bool((proj.description or "").strip())
+    if not (has_repo or has_surface_url or has_db or has_doc or has_req or has_desc):
+        raise HTTPException(
+            status_code=400,
+            detail="项目信息不足，无法启动全自动 AI 测试：请至少配置代码仓库、系统访问地址、只读数据库、知识库文档、版本需求或项目简介中的一项。",
+        )
+
+    # 2. 解析或自动创建目标版本
+    req_version_id = (req.version_id or "").strip() or None
+    if req_version_id:
+        ver = db.get(VersionRow, req_version_id)
+        if not ver or ver.project_id != project_id:
+            raise HTTPException(status_code=404, detail="版本不存在")
+    else:
+        ver = db.scalar(
+            select(VersionRow)
+            .where(VersionRow.project_id == project_id, VersionRow.status == "active")
+            .order_by(VersionRow.created_at.desc())
+        )
+        if not ver:
+            ver = db.scalar(
+                select(VersionRow)
+                .where(VersionRow.project_id == project_id)
+                .order_by(VersionRow.created_at.desc())
+            )
+        if not ver:
+            ver = VersionRow(
+                project_id=project_id,
+                name="v1.0.0",
+                description="全自动 AI 测试初始版本",
+                status="active",
+            )
+            db.add(ver)
+            db.flush()
+
+    # 3. 并发保护：默认禁止同一项目并发执行多个全自动流水线
+    if not req.force:
+        running_task = db.scalar(
+            select(AgentTaskRow).where(
+                AgentTaskRow.project_id == project_id,
+                AgentTaskRow.workflow == "full_auto",
+                AgentTaskRow.status == "running",
+            )
+        )
+        if running_task:
+            raise HTTPException(
+                status_code=409,
+                detail=f"当前项目已有正在运行的全自动 AI 测试流水线（任务 {running_task.id}），请等待完成或勾选强制启动。",
+            )
+
+    task = AgentTaskRow(
+        project_id=project_id,
+        version_id=ver.id,
+        workflow="full_auto",
+        status="running",
+        model=req.model or "",
+        payload={**req.model_dump(), "version_id": ver.id, "created_by": user.username},
+        created_by=user.username,
+    )
+    db.add(task)
+    db.commit()
+
+    bg.add_task(asyncio.run, dispatch_task(task.id))
+    return {
+        "task_id": task.id,
+        "project_id": project_id,
+        "version_id": ver.id,
+        "version_name": ver.name,
+        "status": "running",
+    }
 
 
 @router.delete("/{project_id}")
@@ -455,21 +605,11 @@ def test_database(project_id: str, db_id: str, user: UserRow = Depends(require_q
     if not row or row.project_id != project_id:
         raise HTTPException(status_code=404, detail="数据库配置不存在")
     cfg, extra_env = db_to_project_config(db, project_id)
-    import os
-
-    old = {k: os.environ.get(k) for k in extra_env}
-    os.environ.update(extra_env)
     try:
-        rows = ReadonlyDB(cfg).query(row.name, "SELECT 1 AS ok")
+        rows = ReadonlyDB(cfg, dsn_overrides=extra_env).query(row.name, "SELECT 1 AS ok")
         return {"ok": True, "sample": rows}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
-    finally:
-        for k, v in old.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
 
 
 # ---- 端间契约（多端交互关联）

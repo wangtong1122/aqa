@@ -16,7 +16,7 @@ import {
 import { runsApi, testCasesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
 import type { DiffSelectResp, TestCaseItem, TestRunDetail, TestRunSummary } from '@/types/api'
-import { CASE_STATUS_MAP, DIAGNOSIS_LABELS, DIMENSION_LABELS, formatTime } from '@/utils/labels'
+import { CASE_STATUS_MAP, DIAGNOSIS_LABELS, DIMENSION_LABELS, SCRIPT_VERIFICATION_MAP, formatTime } from '@/utils/labels'
 import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
@@ -259,6 +259,44 @@ function goCaseDetail(caseId: string) {
 function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
   return Boolean(items?.length) && items!.every((c) => c.ok !== false)
 }
+
+function scriptVerificationMeta(status?: string): { label: string; pill: string } {
+  if (status && SCRIPT_VERIFICATION_MAP[status]) {
+    return SCRIPT_VERIFICATION_MAP[status]
+  }
+  return SCRIPT_VERIFICATION_MAP.passed
+}
+
+function toStringList(v: unknown): string[] {
+  if (Array.isArray(v)) return v.map((x) => String(x || '').trim()).filter(Boolean)
+  if (typeof v === 'string' && v.trim()) return [v.trim()]
+  return []
+}
+
+function extractTraceTags(trace?: Record<string, unknown> | null): {
+  codeRefs: string[]
+  apiEndpoints: string[]
+  dbTables: string[]
+} {
+  if (!trace || typeof trace !== 'object') {
+    return { codeRefs: [], apiEndpoints: [], dbTables: [] }
+  }
+  return {
+    codeRefs: toStringList(trace.code_refs),
+    apiEndpoints: toStringList(trace.api_endpoints),
+    dbTables: toStringList(trace.db_tables),
+  }
+}
+
+function hasTrace(trace?: Record<string, unknown> | null): boolean {
+  const t = extractTraceTags(trace)
+  return t.codeRefs.length + t.apiEndpoints.length + t.dbTables.length > 0
+}
+
+function compactRef(refStr: string): string {
+  const parts = refStr.split('/')
+  return parts.length > 2 ? parts.slice(-2).join('/') : refStr
+}
 </script>
 
 <template>
@@ -366,12 +404,76 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
               <div style="font-size: 12px; color: var(--text-muted)">{{ row.module || '-' }}</div>
             </template>
           </el-table-column>
-          <el-table-column prop="title" label="用例标题" min-width="260" />
-          <el-table-column label="脚本状态" width="120" align="center">
+          <el-table-column prop="title" label="用例标题" min-width="260">
             <template #default="{ row }">
-              <span v-if="row.latest_script" class="status-pill pill-success mono">
-                v{{ row.latest_script.version }} 已就绪
-              </span>
+              <div>{{ row.title }}</div>
+              <div v-if="hasTrace(row.trace)" class="trace-tags">
+                <span
+                  v-for="refItem in extractTraceTags(row.trace).codeRefs.slice(0, 2)"
+                  :key="`c-${refItem}`"
+                  class="trace-chip trace-chip-code mono"
+                  :title="`源码: ${refItem}`"
+                >
+                  源码 {{ compactRef(refItem) }}
+                </span>
+                <span
+                  v-if="extractTraceTags(row.trace).codeRefs.length > 2"
+                  class="trace-chip trace-chip-code mono"
+                  :title="extractTraceTags(row.trace).codeRefs.join('\n')"
+                >
+                  +{{ extractTraceTags(row.trace).codeRefs.length - 2 }}
+                </span>
+                <span
+                  v-for="ep in extractTraceTags(row.trace).apiEndpoints.slice(0, 2)"
+                  :key="`a-${ep}`"
+                  class="trace-chip trace-chip-api mono"
+                  :title="`接口: ${ep}`"
+                >
+                  {{ ep }}
+                </span>
+                <span
+                  v-if="extractTraceTags(row.trace).apiEndpoints.length > 2"
+                  class="trace-chip trace-chip-api mono"
+                  :title="extractTraceTags(row.trace).apiEndpoints.join('\n')"
+                >
+                  +{{ extractTraceTags(row.trace).apiEndpoints.length - 2 }}
+                </span>
+                <span
+                  v-for="tbl in extractTraceTags(row.trace).dbTables.slice(0, 2)"
+                  :key="`d-${tbl}`"
+                  class="trace-chip trace-chip-db mono"
+                  :title="`库表: ${tbl}`"
+                >
+                  表 {{ tbl }}
+                </span>
+                <span
+                  v-if="extractTraceTags(row.trace).dbTables.length > 2"
+                  class="trace-chip trace-chip-db mono"
+                  :title="extractTraceTags(row.trace).dbTables.join('\n')"
+                >
+                  +{{ extractTraceTags(row.trace).dbTables.length - 2 }}
+                </span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="脚本状态" width="210" align="center">
+            <template #default="{ row }">
+              <div v-if="row.latest_script" style="display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: center; align-items: center">
+                <span class="status-pill pill-muted mono">v{{ row.latest_script.version }}</span>
+                <el-tooltip
+                  :disabled="!row.latest_script.verification_note"
+                  :content="row.latest_script.verification_note || ''"
+                  placement="top"
+                >
+                  <span
+                    class="status-pill"
+                    :class="scriptVerificationMeta(row.latest_script.verification_status).pill"
+                    :title="row.latest_script.verification_note || scriptVerificationMeta(row.latest_script.verification_status).label"
+                  >
+                    {{ scriptVerificationMeta(row.latest_script.verification_status).label }}
+                  </span>
+                </el-tooltip>
+              </div>
               <span v-else class="status-pill pill-muted">待生成</span>
             </template>
           </el-table-column>
@@ -604,5 +706,43 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
 .expand-inner {
   padding: 10px 16px;
   background: #fafbfd;
+}
+
+.trace-tags {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.trace-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 18px;
+  border: 1px solid var(--border);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-chip-code {
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+
+.trace-chip-api {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+  color: var(--primary);
+}
+
+.trace-chip-db {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+  color: var(--success);
 }
 </style>

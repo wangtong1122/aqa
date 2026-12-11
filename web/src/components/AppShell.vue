@@ -14,6 +14,7 @@ import {
   Fold,
   FolderOpened,
   List,
+  MagicStick,
   Menu,
   Notebook,
   Plus,
@@ -194,6 +195,15 @@ const allCommands = computed<CommandEntry[]>(() => {
     path: item.path,
   }))
   const actionCmds: CommandEntry[] = [
+    {
+      id: 'act:autopilot',
+      label: '一键启动项目全自动 AI 测试',
+      group: '快捷操作',
+      icon: MagicStick,
+      keywords: '全自动 一键测试 autopilot full_auto 智能体 流水线 ai 测试',
+      type: 'route',
+      path: '/projects?autopilot=1',
+    },
     {
       id: 'act:new-version',
       label: '新建项目版本',

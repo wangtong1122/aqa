@@ -10,6 +10,7 @@ test("models.example.yaml from the repo passes validation", () => {
   const loaded = loadConfig(env, resolve(REPO_ROOT, "config", "models.example.yaml"));
   assert.ok(loaded.config.models["glm-5.1"]);
   assert.equal(loaded.config.models["glm-5.1"]!.protocol, "openai_chat");
+  assert.equal(loaded.config.models["glm-5.1"]!.supports_vision, false);
   assert.equal(loaded.port, 8790);
   assert.equal(loaded.usageLogPath, "/tmp/aqa-home/.aqa/usage/usage.jsonl");
   assert.equal(loaded.trace.dir, "/tmp/aqa-home/.aqa/traces");
@@ -101,7 +102,7 @@ test("absolute paths are kept, relative resolved against AQA_HOME; env overrides
   assert.equal(loaded.host, "127.0.0.1");
 });
 
-test("defaults are applied (enable_thinking=false, authorization_prefix=none, anthropic_version)", () => {
+test("defaults are applied (enable_thinking=false, supports_vision=false, authorization_prefix=none, anthropic_version)", () => {
   const loaded = buildLoadedConfig(
     {
       providers: {
@@ -116,11 +117,27 @@ test("defaults are applied (enable_thinking=false, authorization_prefix=none, an
     env
   );
   assert.equal(loaded.config.models.a!.enable_thinking, false);
+  assert.equal(loaded.config.models.a!.supports_vision, false);
+  assert.equal(loaded.config.models.b!.supports_vision, false);
   assert.equal(loaded.config.proxy.trace.max_preview_bytes, 65536);
   const cq = loaded.config.providers.cq!;
   assert.ok(cq.type === "cangqiong" && cq.authorization_prefix === "none");
   const an = loaded.config.providers.an!;
   assert.ok(an.type === "anthropic" && an.anthropic_version === "2023-06-01");
+});
+
+test("supports_vision accepts explicit boolean and rejects non-boolean values", () => {
+  const raw = baseRawConfig("http://u") as any;
+  raw.models["glm-5.1"].supports_vision = true;
+  raw.models["local-model"].supports_vision = false;
+  const loaded = buildLoadedConfig(raw, env);
+  assert.equal(loaded.config.models["glm-5.1"]!.supports_vision, true);
+  assert.equal(loaded.config.models["local-model"]!.supports_vision, false);
+  assert.equal(loaded.config.models["native-claude"]!.supports_vision, false);
+
+  const invalid = baseRawConfig("http://u") as any;
+  invalid.models["glm-5.1"].supports_vision = "true";
+  assert.throws(() => buildLoadedConfig(invalid, env), /models\.glm-5\.1\.supports_vision/);
 });
 
 test("resolveModelAlias: direct alias, claude-* fallback via token mdl, unknown -> error", () => {

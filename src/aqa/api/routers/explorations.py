@@ -48,7 +48,7 @@ class ExplorationCreateReq(BaseModel):
     actor: str = ""
     requirement_id: str | None = None
     start_path: str = "/"
-    max_steps: int = Field(default=20, ge=3, le=60)
+    max_steps: int = Field(default=30, ge=3, le=200)
     allow_destructive: bool = False
     model: str | None = None
 
@@ -126,7 +126,7 @@ def suggest_charters(
             "surface_code": default_surface,
             "actor": low_actor,
             "start_path": "/",
-            "max_steps": 20,
+            "max_steps": 35,
             "charter": f"以账号 {low_actor or '普通角色'} 自主巡检系统各页面与受限路由，重点验证：{rule_hint}；并切换高权限账号对比界面与返回数据差异。",
             "source": "业务规则中心",
         })
@@ -140,7 +140,7 @@ def suggest_charters(
             "actor": default_actor,
             "requirement_id": r.id,
             "start_path": "/",
-            "max_steps": 20,
+            "max_steps": 30,
             "charter": f"围绕本版本需求「{r.title}」（{r.summary[:120]}）逛对应页面，测试主流程、必填/超长/负数边界提交、未保存关闭提示，并记录控制台报错或 500 接口。",
             "source": f"需求 {r.code}",
         })
@@ -154,7 +154,7 @@ def suggest_charters(
             "surface_code": c.source_surface,
             "actor": default_actor,
             "start_path": "/",
-            "max_steps": 25,
+            "max_steps": 40,
             "charter": f"先在 {c.source_surface} 端完成关键操作，再切换至 {c.target_surface} 端验证状态与数据是否实时同步（关联接口：{', '.join((c.shared_apis or [])[:4])}）。{c.description}",
             "source": "跨端联动关系",
         })
@@ -167,7 +167,7 @@ def suggest_charters(
         "surface_code": default_surface,
         "actor": default_actor,
         "start_path": "/",
-        "max_steps": 20,
+        "max_steps": 35,
         "charter": f"遍历 {default_surface} 端主要菜单和子页签，捕获白屏、JS 控制台报错、HTTP 4xx/5xx 接口异常及交互卡死问题。{pat_hint}",
         "source": "历史避坑库" if patterns else "通用巡检",
     })

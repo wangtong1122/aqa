@@ -46,7 +46,7 @@ from aqa.db.tables import (
 from aqa.reports import collect_version_stats, render_report_docx, render_version_report
 from aqa.sandbox_driver import cancel_dispatched_task, dispatch_task, get_sandbox_driver
 from aqa.secrets import decrypt_value, sign_task_token
-from aqa.workflows_db import event_bus
+from aqa.workflows_db import event_bus, match_case_trace
 
 router = APIRouter(tags=["Cockpit, Evolution, Reports & Models"])
 
@@ -444,6 +444,7 @@ def _sanitize_model(m: dict[str, Any], providers_info: dict[str, dict[str, Any]]
         "upstream_url": str(m.get("upstream_url") or ""),
         "upstream_model": str(m.get("upstream_model") or ""),
         "enable_thinking": bool(m.get("enable_thinking", False)),
+        "supports_vision": bool(m.get("supports_vision", False)),
         "api_key_env": env_name,
         "has_api_key": bool(inline_key and str(inline_key).strip()),
         "has_env_key": has_env,
@@ -545,6 +546,7 @@ def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_qa
                 "upstream_url": str(m.get("upstream_url") or "").strip(),
                 "upstream_model": str(m.get("upstream_model") or "").strip(),
                 "enable_thinking": bool(m.get("enable_thinking", False)),
+                "supports_vision": bool(m.get("supports_vision", prev.get("supports_vision", False))),
             }
             api_key_env = str(m.get("api_key_env") or "").strip()
             if api_key_env:
@@ -682,11 +684,16 @@ def webhook_trigger_run(
     stmt = stmt.where(TestCaseRow.in_regression.is_(True)) if body.kind == "regression" else stmt.where(TestCaseRow.status == "approved")
     candidates = db.scalars(stmt).all()
     if body.changed_files:
-        tokens = {seg.lower() for f in body.changed_files for seg in re.split(r"[/\\._-]+", f) if len(seg) >= 3}
-        picked = [
-            c.id for c in candidates
-            if c.priority == "P0" or any(t in f"{c.module} {c.title} {' '.join(c.surfaces or [])}".lower() for t in tokens)
-        ]
+        tokens = {seg.lower() for f in body.changed_files for seg in re.split(r"[:/\\._-]+", f) if len(seg) >= 3}
+        trace_picked: list[str] = []
+        fallback_picked: list[str] = []
+        for c in candidates:
+            hits = match_case_trace(c.trace, body.changed_files)
+            if hits["code_refs"] or hits["api_endpoints"] or hits["db_tables"]:
+                trace_picked.append(c.id)
+            elif c.priority == "P0" or any(t in f"{c.module} {c.title} {' '.join(c.surfaces or [])}".lower() for t in tokens):
+                fallback_picked.append(c.id)
+        picked = trace_picked + [cid for cid in fallback_picked if cid not in set(trace_picked)]
         case_ids = picked or [c.id for c in candidates]
     else:
         case_ids = [c.id for c in candidates]
@@ -730,6 +737,8 @@ def _task_matches_scope(t: AgentTaskRow, scope: str | None) -> bool:
     payload = t.payload or {}
     if scope == "rules":
         return wf == "rule_extraction"
+    if scope == "autopilot":
+        return wf == "full_auto"
     if scope == "test_cases":
         if wf in ("case_design", "case_review"):
             return True
@@ -787,8 +796,10 @@ def list_tasks(
     if project_id:
         assert_project_access(db, user, project_id)
         stmt = stmt.where(AgentTaskRow.project_id == project_id)
-    if version_id and scope != "rules":
+    if version_id and scope not in ("rules", "autopilot"):
         stmt = stmt.where(AgentTaskRow.version_id == version_id)
+    if scope == "autopilot" and not workflow:
+        stmt = stmt.where(AgentTaskRow.workflow == "full_auto")
     if workflow:
         wfs: list[str] = []
         for w in workflow.split(","):
@@ -849,7 +860,7 @@ def cleanup_tasks(
         AgentTaskRow.project_id == body.project_id,
         AgentTaskRow.status.in_(["completed", "failed", "cancelled"]),
     )
-    if body.version_id and body.scope != "rules":
+    if body.version_id and body.scope not in ("rules", "autopilot"):
         stmt = stmt.where(AgentTaskRow.version_id == body.version_id)
     rows = db.scalars(stmt).all()
     deleted_count = 0

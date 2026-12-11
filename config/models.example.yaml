@@ -47,6 +47,11 @@ providers:
     api_key_env: LOCAL_ANTHROPIC_API_KEY
 
 models:
+  # supports_vision（布尔，默认 false）：标识该模型端点是否原生支持多模态识图。
+  # - true：Anthropic -> OpenAI 协议转换时会将 tool_result（如 Read 截图/原型图）中的图片块
+  #         提取并紧随追加为 user image_url 消息，原生多模态主模型可直接看图；
+  # - false：tool_result 中的图片替换为引导提示，指导 Agent 调用 mcp__aqa__inspect_image 查看或比对
+  #          （避免向纯文本上游发送 image_url 触发 400）。
   # ---- 测试环境：苍穹四模型（PoC 对比对象）----
   glm-5.1:
     provider: cangqiong
@@ -54,24 +59,28 @@ models:
     upstream_url: http://10.20.9.52:9050/groupaceBwaXq/api/v1/glm-51-ep/v1/chat/completions
     upstream_model: GLM-5.1
     enable_thinking: true
+    supports_vision: false
   glm-5.2:
     provider: cangqiong
     protocol: openai_chat
     upstream_url: http://10.35.66.35:9050/groupaceBwaXq/oneapi/v1/chat/completions
     upstream_model: glm/glm-5.2
     enable_thinking: true
+    supports_vision: false
   minimax-m2.7:
     provider: cangqiong
     protocol: openai_chat
     upstream_url: http://10.20.8.47:9050/groupaceBwaXq/api/v1/minimax-m27/v1/chat/completions
     upstream_model: MiniMax-M2.7
     enable_thinking: true
+    supports_vision: false
   deepseek-v4-flash:
     provider: cangqiong
     protocol: openai_chat
     upstream_url: http://10.35.66.35:9050/groupaceBwaXq/api/v1/deepseek-v4-flash-ep/zhisuan/v1/chat/completions
     upstream_model: deepseek-v4-flash-w8a8-mtp
     enable_thinking: true
+    supports_vision: false
 
   # ---- 本机开发示例（按需修改/删除）----
   local-model:
@@ -80,6 +89,15 @@ models:
     upstream_url: https://api.example.com/v1/chat/completions
     upstream_model: your-model-name
     enable_thinking: false
+    supports_vision: false
+  # 若接入支持原生多模态的 VLM 模型，可将 supports_vision 设为 true（并可配置到 routes.vision）：
+  # local-vlm:
+  #   provider: local-openai
+  #   protocol: openai_chat
+  #   upstream_url: https://api.example.com/v1/chat/completions
+  #   upstream_model: your-vlm-model-name
+  #   enable_thinking: false
+  #   supports_vision: true
 
 # 各功能环节 -> 模型别名（未单独配置的环节自动沿用 default；评测对比可用 --model 覆盖）
 routes:
