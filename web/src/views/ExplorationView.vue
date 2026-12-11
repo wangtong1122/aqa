@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -13,6 +13,7 @@ import {
 } from '@element-plus/icons-vue'
 import { explorationsApi, modelsApi, projectsApi, requirementsApi } from '@/api'
 import { getStoredToken } from '@/api/client'
+import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 import { useAppStore } from '@/stores/app'
 import type {
   ExplorationCharterSuggestion,
@@ -25,6 +26,7 @@ import { DIMENSION_LABELS, SEVERITY_MAP, formatTime } from '@/utils/labels'
 
 const router = useRouter()
 const store = useAppStore()
+const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
 const loading = ref(false)
 const sessions = ref<ExplorationSessionItem[]>([])
@@ -206,16 +208,52 @@ async function submitLaunch() {
       model: form.model || null,
     })
     launchOpen.value = false
-    ElMessage.success('已发起 AI 自主探索，正在实时追踪浏览器操作')
-    store.openTaskStream(resp.task_id, () => {
-      loadAll()
-    })
+    ElMessage.success('已发起 AI 自主探索，正在实时追踪大模型决策与浏览器操作')
     await loadAll()
+    await selectSession(resp.session_id)
+    await nextTick()
+    await taskWorkbenchRef.value?.watchTask(resp.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '发起探索失败')
   } finally {
     launching.value = false
   }
+}
+
+async function onExploreTaskProgress() {
+  if (!store.activeProjectId || !store.activeVersionId || !activeSession.value) return
+  try {
+    const sid = activeSession.value.id
+    const detail = await explorationsApi.detail(store.activeProjectId, store.activeVersionId, sid)
+    if (activeSession.value?.id !== sid) return
+    activeSession.value = detail
+    const token = getStoredToken()
+    const shots = (detail.step_logs || [])
+      .map((s) => s.screenshot)
+      .filter((fn): fn is string => typeof fn === 'string' && fn.length > 0 && !screenshotBlobs.value[fn])
+    await Promise.all(
+      shots.map(async (fn) => {
+        try {
+          const url = explorationsApi.screenshotUrl(store.activeProjectId, store.activeVersionId, sid, fn)
+          const res = await fetch(url, {
+            credentials: 'include',
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+          })
+          if (res.ok) {
+            screenshotBlobs.value[fn] = URL.createObjectURL(await res.blob())
+          }
+        } catch {
+          // 忽略单张截图加载异常
+        }
+      })
+    )
+  } catch {
+    // 忽略增量刷新异常
+  }
+}
+
+async function onExploreTaskDone() {
+  await loadAll()
 }
 
 async function removeSession(s: ExplorationSessionItem) {
@@ -320,15 +358,6 @@ watch(
               </div>
               <p class="charter-text">{{ activeSession.charter }}</p>
             </div>
-            <div class="detail-actions">
-              <el-button
-                v-if="activeSession.task_id"
-                size="small"
-                @click="store.openTaskStream(activeSession.task_id)"
-              >
-                查看实时进度
-              </el-button>
-            </div>
           </div>
 
           <div class="kpi-strip tabular-nums">
@@ -362,6 +391,19 @@ watch(
           <div v-if="activeSession.summary" class="callout callout-info" style="margin-bottom: 16px">
             <strong>AI 探索总结：</strong>{{ activeSession.summary }}
           </div>
+
+          <PageTaskWorkbench
+            v-if="activeSession.task_id"
+            ref="taskWorkbenchRef"
+            :project-id="store.activeProjectId"
+            :version-id="store.activeVersionId"
+            scope="exploration"
+            :fixed-task-id="activeSession.task_id"
+            title="大模型探索决策与浏览器智能体运行细节"
+            style="margin-bottom: 16px"
+            @task-completed="onExploreTaskDone"
+            @task-progress="onExploreTaskProgress"
+          />
 
           <!-- 发现缺陷与沉淀用例 -->
           <div v-if="(activeSession.defects?.length || 0) + (activeSession.proposed_cases?.length || 0) > 0" class="outcome-grid">

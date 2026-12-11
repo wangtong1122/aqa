@@ -633,6 +633,42 @@ export interface RuntimeStatusResp {
   error?: string
 }
 
+export type TaskScope = 'rules' | 'test_cases' | 'regression' | 'exploration'
+
+export interface SubAgentTelemetry {
+  label: string
+  status: string
+  num_turns: number
+  duration_ms: number
+  input_tokens: number
+  output_tokens: number
+  total_tokens: number
+  tool_calls: Record<string, number>
+  summary?: string
+}
+
+export interface AgentTelemetry {
+  model_alias: string
+  upstream_model?: string
+  provider?: string
+  protocol?: string
+  total_turns: number
+  duration_ms: number
+  duration_api_ms?: number
+  total_cost_usd?: number | null
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens?: number
+  cache_creation_tokens?: number
+  total_tokens: number
+  tool_calls: Record<string, number>
+  total_tool_calls?: number
+  guard_denials_count?: number
+  skills?: string[]
+  final_summary?: string
+  sub_agents?: SubAgentTelemetry[]
+}
+
 export interface AgentTaskItem {
   id: string
   project_id: string
@@ -642,9 +678,11 @@ export interface AgentTaskItem {
   model: string
   execution_mode?: 'local' | 'docker' | 'kubernetes' | string
   container_ref?: string
-  result: Record<string, unknown>
+  payload?: Record<string, unknown>
+  result: Record<string, unknown> & { agent_telemetry?: AgentTelemetry }
   error: string | null
   events: TaskEventItem[]
+  event_count?: number
   created_by: string
   started_at: string
   finished_at: string | null

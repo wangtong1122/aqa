@@ -709,36 +709,96 @@ def get_runtime_status(_: UserRow = Depends(get_current_user)) -> dict[str, Any]
     return get_sandbox_driver().health()
 
 
+class TaskCleanupReq(BaseModel):
+    project_id: str
+    version_id: str | None = None
+    scope: str | None = None
+
+
+def _task_matches_scope(t: AgentTaskRow, scope: str | None) -> bool:
+    if not scope:
+        return True
+    wf = t.workflow
+    payload = t.payload or {}
+    if scope == "rules":
+        return wf == "w0_import"
+    if scope == "test_cases":
+        if wf in ("w1_design", "w15_review"):
+            return True
+        if wf == "w2_script":
+            return payload.get("kind") != "regression_api"
+        if wf == "w3_run":
+            return payload.get("kind") != "regression"
+        return False
+    if scope == "regression":
+        if wf == "w2_script":
+            return payload.get("kind") == "regression_api"
+        if wf == "w3_run":
+            return payload.get("kind") == "regression"
+        return False
+    if scope == "exploration":
+        return wf == "w4_exploration"
+    return True
+
+
+def _serialize_task(t: AgentTaskRow) -> dict[str, Any]:
+    events = t.events or []
+    return {
+        "id": t.id,
+        "project_id": t.project_id,
+        "version_id": t.version_id,
+        "workflow": t.workflow,
+        "status": t.status,
+        "model": t.model,
+        "execution_mode": t.execution_mode,
+        "container_ref": t.container_ref,
+        "payload": t.payload or {},
+        "result": t.result or {},
+        "error": t.error,
+        "events": events,
+        "event_count": len(events),
+        "created_by": t.created_by,
+        "started_at": t.started_at.isoformat(),
+        "finished_at": t.finished_at.isoformat() if t.finished_at else None,
+    }
+
+
 @router.get("/tasks")
-def list_tasks(project_id: str | None = None, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> list[dict]:
-    stmt = select(AgentTaskRow).order_by(AgentTaskRow.started_at.desc()).limit(50)
+def list_tasks(
+    project_id: str | None = None,
+    version_id: str | None = None,
+    workflow: str | None = None,
+    scope: str | None = None,
+    limit: int = 50,
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> list[dict[str, Any]]:
+    capped_limit = max(1, min(limit, 200))
+    candidate_limit = min(200, capped_limit * 3) if scope else capped_limit
+    stmt = select(AgentTaskRow).order_by(AgentTaskRow.started_at.desc()).limit(candidate_limit)
     if project_id:
         assert_project_access(db, user, project_id)
         stmt = stmt.where(AgentTaskRow.project_id == project_id)
+    if version_id and scope != "rules":
+        stmt = stmt.where(AgentTaskRow.version_id == version_id)
+    if workflow:
+        wfs = [w.strip() for w in workflow.split(",") if w.strip()]
+        if len(wfs) == 1:
+            stmt = stmt.where(AgentTaskRow.workflow == wfs[0])
+        elif wfs:
+            stmt = stmt.where(AgentTaskRow.workflow.in_(wfs))
     rows = db.scalars(stmt).all()
-    return [
-        {"id": t.id, "project_id": t.project_id, "version_id": t.version_id, "workflow": t.workflow,
-         "status": t.status, "model": t.model, "execution_mode": t.execution_mode, "container_ref": t.container_ref,
-         "result": t.result or {}, "error": t.error,
-         "events": t.events or [], "created_by": t.created_by, "started_at": t.started_at.isoformat(),
-         "finished_at": t.finished_at.isoformat() if t.finished_at else None}
-        for t in rows
-    ]
+    matched = [t for t in rows if _task_matches_scope(t, scope)][:capped_limit]
+    return [_serialize_task(t) for t in matched]
 
 
 @router.get("/tasks/{task_id}")
-def get_task(task_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> dict:
+def get_task(task_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> dict[str, Any]:
     t = db.get(AgentTaskRow, task_id)
     if not t:
         raise HTTPException(status_code=404, detail="任务不存在")
     assert_project_access(db, user, t.project_id)
-    return {
-        "id": t.id, "project_id": t.project_id, "version_id": t.version_id, "workflow": t.workflow,
-        "status": t.status, "model": t.model, "execution_mode": t.execution_mode, "container_ref": t.container_ref,
-        "result": t.result or {}, "error": t.error,
-        "events": t.events or [], "created_by": t.created_by, "started_at": t.started_at.isoformat(),
-        "finished_at": t.finished_at.isoformat() if t.finished_at else None,
-    }
+    return _serialize_task(t)
 
 
 @router.post("/tasks/{task_id}/cancel")
@@ -750,6 +810,42 @@ async def cancel_task(task_id: str, user: UserRow = Depends(require_qa), db: Ses
     assert_project_access(db, user, t.project_id)
     ok = await cancel_dispatched_task(task_id)
     return {"cancelled": ok, "task_id": task_id, "container_ref": t.container_ref}
+
+
+@router.delete("/tasks/{task_id}")
+def delete_task(task_id: str, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict[str, str]:
+    """删除单条已结束的 AI 任务记录。"""
+    t = db.get(AgentTaskRow, task_id)
+    if not t:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    assert_project_access(db, user, t.project_id)
+    if t.status == "running":
+        raise HTTPException(status_code=409, detail="任务正在运行中，请先强制终止后再删除记录")
+    db.delete(t)
+    db.commit()
+    return {"deleted": task_id}
+
+
+@router.post("/tasks/cleanup")
+def cleanup_tasks(
+    body: TaskCleanupReq, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)
+) -> dict[str, int]:
+    """按项目/版本/页面作用域批量清理已结束的 AI 任务记录。"""
+    assert_project_access(db, user, body.project_id)
+    stmt = select(AgentTaskRow).where(
+        AgentTaskRow.project_id == body.project_id,
+        AgentTaskRow.status.in_(["completed", "failed", "cancelled"]),
+    )
+    if body.version_id and body.scope != "rules":
+        stmt = stmt.where(AgentTaskRow.version_id == body.version_id)
+    rows = db.scalars(stmt).all()
+    deleted_count = 0
+    for t in rows:
+        if _task_matches_scope(t, body.scope):
+            db.delete(t)
+            deleted_count += 1
+    db.commit()
+    return {"deleted_count": deleted_count}
 
 
 @router.get("/events/tasks/{task_id}")

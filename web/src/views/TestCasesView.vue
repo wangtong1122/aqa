@@ -45,9 +45,22 @@ import {
   formatTime,
 } from '@/utils/labels'
 import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
+import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
 const route = useRoute()
 const store = useAppStore()
+const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
+
+function onTaskDone() {
+  void loadMeta()
+  void loadCases()
+  void loadReviews()
+}
+
+function onTaskProgress() {
+  void loadMeta()
+  void loadCases()
+}
 
 const loading = ref(false)
 const cases = ref<TestCaseItem[]>([])
@@ -213,9 +226,7 @@ async function submitGenerate() {
           ? '已开始按您的文字描述结合已有资料 AI 生成测试用例'
           : '已开始由 AI 根据业务规则、知识库与代码库自主生成测试用例'
     )
-    await store.openTaskStream(res.task_id, () => {
-      void loadCases()
-    })
+    await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '启动 AI 生成用例失败')
   } finally {
@@ -344,10 +355,7 @@ async function submitReview() {
     })
     reviewDialog.value = false
     ElMessage.success('已开始 AI 辅助评审用例')
-    await store.openTaskStream(res.task_id, () => {
-      void loadCases()
-      void loadReviews()
-    })
+    await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '触发评审失败')
   } finally {
@@ -432,9 +440,7 @@ async function handleGenerateScripts() {
       kind: 'executable',
     })
     ElMessage.success(`已开始生成自动化脚本（共 ${ids.length} 条用例）`)
-    await store.openTaskStream(res.task_id, () => {
-      void loadCases()
-    })
+    await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '启动脚本生成失败')
   } finally {
@@ -483,10 +489,7 @@ async function submitRun() {
     const res = await runsApi.trigger(store.activeProjectId, store.activeVersionId, payload)
     runDialog.value = false
     ElMessage.success(`已开始执行测试（共 ${res.case_count} 条用例）`)
-    await store.openTaskStream(res.task_id, () => {
-      void loadMeta()
-      void loadCases()
-    })
+    await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '启动执行失败')
   } finally {
@@ -787,6 +790,16 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
         </el-button>
       </div>
     </div>
+
+    <PageTaskWorkbench
+      ref="taskWorkbenchRef"
+      :project-id="store.activeProjectId"
+      :version-id="store.activeVersionId"
+      scope="test_cases"
+      title="测试用例 AI 任务与智能体运行工作台"
+      @task-completed="onTaskDone"
+      @task-progress="onTaskProgress"
+    />
 
     <!-- 筛选与批量操作栏 -->
     <div class="filter-bar">

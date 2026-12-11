@@ -3,7 +3,6 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
-  Bell,
   Box,
   Compass,
   Cpu,
@@ -23,7 +22,6 @@ import {
 } from '@element-plus/icons-vue'
 import { projectsApi } from '@/api'
 import { useAppStore } from '@/stores/app'
-import TaskDrawer from './TaskDrawer.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -248,12 +246,6 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="topbar-actions">
-          <el-badge :value="store.runningTaskCount" :hidden="store.runningTaskCount === 0" type="primary">
-            <el-button size="small" :icon="Bell" @click="store.openTaskList()">
-              AI 后台任务
-            </el-button>
-          </el-badge>
-
           <el-dropdown trigger="click">
             <button type="button" class="user-menu-btn">
               <span class="user-avatar">
@@ -278,9 +270,6 @@ onBeforeUnmount(() => {
         <router-view />
       </main>
     </div>
-
-    <!-- AI 实时任务流抽屉 -->
-    <TaskDrawer />
 
     <!-- 快速新建版本对话框 -->
     <el-dialog v-model="versionDialogOpen" title="新建项目版本" width="440px" destroy-on-close>

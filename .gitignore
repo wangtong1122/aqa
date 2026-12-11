@@ -19,3 +19,4 @@ config/models.yaml
 .aqa/
 workspace/
 .DS_Store
+.idea/

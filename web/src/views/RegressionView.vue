@@ -18,9 +18,11 @@ import { useAppStore } from '@/stores/app'
 import type { DiffSelectResp, TestCaseItem, TestRunDetail, TestRunSummary } from '@/types/api'
 import { CASE_STATUS_MAP, DIAGNOSIS_LABELS, DIMENSION_LABELS, formatTime } from '@/utils/labels'
 import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
+import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
 const router = useRouter()
 const store = useAppStore()
+const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
 const loading = ref(false)
 const cases = ref<TestCaseItem[]>([])
@@ -87,9 +89,7 @@ async function runDiffMatchedCases() {
     })
     diffDialog.value = false
     ElMessage.success(`已按代码改动圈选并开始执行 ${res.case_count} 条回归用例`)
-    await store.openTaskStream(res.task_id, () => {
-      void loadData()
-    })
+    await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '启动增量回归失败')
   } finally {
@@ -222,9 +222,7 @@ async function handleGenerateApiScripts() {
       kind: 'regression_api',
     })
     ElMessage.success(`已启动自动化脚本生成任务（共 ${targets.length} 条）`)
-    await store.openTaskStream(res.task_id, () => {
-      void loadData()
-    })
+    await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '触发批量生成脚本失败')
   } finally {
@@ -246,9 +244,7 @@ async function handleRunRegression() {
       auto_diagnose: true,
     })
     ElMessage.success(`已触发版本全量回归执行（共 ${res.case_count} 条用例）`)
-    await store.openTaskStream(res.task_id, () => {
-      void loadData()
-    })
+    await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '触发版本回归失败')
   } finally {
@@ -303,6 +299,16 @@ function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
         </el-button>
       </div>
     </div>
+
+    <PageTaskWorkbench
+      ref="taskWorkbenchRef"
+      :project-id="store.activeProjectId"
+      :version-id="store.activeVersionId"
+      scope="regression"
+      title="核心回归 AI 任务与智能体运行工作台"
+      @task-completed="loadData"
+      @task-progress="loadData"
+    />
 
     <!-- 汇总指标条 -->
     <section class="summary-strip">

@@ -25,9 +25,11 @@ import {
   ruleCategoryLabel,
 } from '@/utils/labels'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
+import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
 const router = useRouter()
 const store = useAppStore()
+const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
 const activeTab = ref('rules')
 const loadingRules = ref(false)
@@ -331,15 +333,22 @@ async function submitColdStart() {
     })
     coldStartDialog.value = false
     ElMessage.success('已开始扫描代码库与历史资料，正在自动提炼业务规则')
-    await store.openTaskStream(res.task_id, () => {
-      void loadRules()
-      void loadKnowledge()
-    })
+    await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '启动代码扫描失败')
   } finally {
     triggeringW0.value = false
   }
+}
+
+function onTaskDone() {
+  void loadRules()
+  void loadKnowledge()
+}
+
+function onTaskProgress() {
+  void loadRules()
+  void loadKnowledge()
 }
 
 function onDocSelectionChange(rows: KnowledgeDoc[]) {
@@ -381,6 +390,15 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
         <el-button size="small" text @click="impactedCases = []">关闭提示</el-button>
       </div>
     </div>
+
+    <PageTaskWorkbench
+      ref="taskWorkbenchRef"
+      :project-id="store.activeProjectId"
+      scope="rules"
+      title="规则提炼 AI 任务与智能体运行工作台"
+      @task-completed="onTaskDone"
+      @task-progress="onTaskProgress"
+    />
 
     <div class="panel" style="padding: 8px 18px 18px">
       <el-tabs v-model="activeTab">

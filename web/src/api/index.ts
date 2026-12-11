@@ -626,13 +626,30 @@ export const runtimeApi = {
   status: () => request<RuntimeStatusResp>('/runtime/status'),
 }
 
+export type TaskListQuery = {
+  project_id?: string
+  version_id?: string
+  workflow?: string
+  scope?: 'rules' | 'test_cases' | 'regression' | 'exploration'
+  limit?: number
+}
+
 export const tasksApi = {
-  list: (projectId?: string) => request<AgentTaskItem[]>('/tasks', { query: { project_id: projectId } }),
+  list: (params?: string | TaskListQuery) => {
+    const query = typeof params === 'string' ? { project_id: params } : { ...(params || {}) }
+    return request<AgentTaskItem[]>('/tasks', { query })
+  },
   get: (taskId: string) => request<AgentTaskItem>(`/tasks/${taskId}`),
   cancel: (taskId: string) =>
     request<{ cancelled: boolean; task_id: string; container_ref: string }>(`/tasks/${taskId}/cancel`, {
       method: 'POST',
     }),
+  remove: (taskId: string) => request<{ deleted: string }>(`/tasks/${taskId}`, { method: 'DELETE' }),
+  cleanup: (body: {
+    project_id: string
+    version_id?: string | null
+    scope?: 'rules' | 'test_cases' | 'regression' | 'exploration'
+  }) => request<{ deleted_count: number }>('/tasks/cleanup', { method: 'POST', body }),
 }
 
 

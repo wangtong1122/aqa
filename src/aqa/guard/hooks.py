@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import shlex
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -49,6 +51,7 @@ class GuardPolicy:
     write_roots: list[Path]
     cwd: Path
     events: list[dict[str, Any]] = field(default_factory=list)
+    on_deny: Callable[[str, str, dict[str, Any]], None] | None = None
 
     def _resolve(self, raw: str) -> Path:
         p = Path(raw).expanduser()
@@ -116,7 +119,11 @@ class GuardPolicy:
             tool_input = input_data.get("tool_input") or {}
             reason = self.evaluate(tool_name, tool_input if isinstance(tool_input, dict) else {})
             if reason:
+                input_dict = tool_input if isinstance(tool_input, dict) else {"raw": str(tool_input)}
                 self.events.append({"tool": tool_name, "reason": reason, "input": _preview(tool_input)})
+                if self.on_deny is not None:
+                    with contextlib.suppress(Exception):
+                        self.on_deny(tool_name, reason, input_dict)
                 return {
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
