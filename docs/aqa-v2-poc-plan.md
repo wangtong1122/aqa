@@ -1,8 +1,7 @@
-# AQA v2 · M0 PoC 方案（1~2 周）
+# AQA v2 · M0 四模型 PoC 评测执行手册
 
-> 依据：[aqa-v2-design.md](file:///Users/sunset/.gemini/antigravity/brain/f2f6a9ca-6302-4a82-b641-8c38c4e5f141/aqa-v2-design.md)（已确认）。
-> 新代码仓库：`/Users/sunset/work/AI/aqa-v2`（新建）；旧仓库 `/Users/sunset/work/AI/aqa` 保持不动。
-> 本文只是方案，**暂不写代码**。
+> **当前状态（已更新）**：AQA v2 平台骨架、评测 CLI（`uv run aqa eval`）、模型连接代理（Provider Proxy）、安全守卫、独立容器驱动与完整 11 页 Vue 3 控制台均已在 `/Users/sunset/work/AI/aqa-v2`（`origin/v2` 分支）实现并验证通过；旧仓库 `/Users/sunset/work/AI/aqa` 保持不动。
+> 本文现作为**在测试环境服务器上对比苍穹四模型（GLM-5.1 / GLM-5.2 / MiniMax-M2.7 / DeepSeek-V4-Flash）的标准评测执行手册**使用；配套设计见 [aqa-v2-design.md](aqa-v2-design.md)。
 
 ---
 
@@ -17,7 +16,7 @@
 | Q5 | 在当前版本上端到端运行，能否发现缺陷，误报是否可控？ | AI 上报的缺陷候选中被 QA 确认的数量 + 误报率 |
 | Q6 | 四个模型里谁当主力、谁当便宜档？ | 加权总分 + 硬门槛 |
 
-**不在本次 PoC 范围内**：Web 控制台、数据库存储、K8s 编排、多项目接入、W4 探索、W6 回归选择（M1 再做）。
+**本次评测聚焦模型能力对比**：虽然完整 Web 控制台、数据库存储、每任务独立容器（Docker/K8s）、AI 自主探索与按 Git Diff 圈选回归均已同步建成，但在测试环境服务器跑四模型打分对比时，仍建议通过 CLI（`uv run aqa eval run-w1` / `export-review` / `scorecard`）控制变量，保证横向对比公平可复现。
 
 ---
 
@@ -85,7 +84,14 @@ flowchart LR
 
 ---
 
-## 5. PoC 最小技术搭建（不做平台，只验证能力）
+**快速执行命令（测试环境服务器填入 `CANGQIONG_APP_ID` 后运行）**：
+```bash
+uv run aqa eval run-w1 finops-poc -m glm-5.1 -m glm-5.2 -m minimax-m2.7 -m deepseek-v4-flash --repeats 2
+uv run aqa eval export-review finops
+uv run aqa eval scorecard finops
+```
+
+## 5. 评测底层技术实现（已落库就绪）
 
 | 组件 | PoC 做法 | 复用来源 |
 | :--- | :--- | :--- |

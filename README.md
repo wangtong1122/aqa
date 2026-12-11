@@ -1,27 +1,35 @@
-# AQA v2 — AI 原生智能测试平台（MVP）
+# AQA v2 — AI 原生智能测试平台
 
-> **核心架构**：`项目 → 版本 → 需求` 三级主轴；强 Agent（Claude Agent SDK + Provider Proxy）负责测试设计、自定义规则评审、脚本生成、根因诊断与受控自愈；QA 把关“评审落库锁定预期”与“缺陷确认”；三道确定性硬守卫（SQL 只读 AST、断言防削弱 AST、PreToolUse Hook）与数据自动清理兜底质量红线。
+> **核心理念**：以 `项目 → 版本 → 需求` 为主轴，让强 AI 直接读代码、读文档、逛真实页面完成测试设计、辅助评审、脚本生成、失败原因分析与自主探索；人工只需把关「用例确认生效」与「缺陷确认」两道关卡；底线由三道确定性硬守卫（SQL 只读检查、检查点防篡改保护、工具权限拦截）与测试数据自动清理兜底。
+
+---
 
 ## 1. 平台核心能力一览
 
-- **项目与多端多仓配置**：支持在线编辑项目、配置多个端（Web / H5 / API / 小程序，可绑定不同代码仓库）、维护端间交互契约（如工作号 企管端 → 员工端）、自定义多个测试账号（A/B/C… 密文托管）、内置 **4 种认证策略**（全媒体测试模式直登 / 手机号+固定验证码 / 静态 `Authorization` Token / 自定义插件）及账号级策略覆盖。
-- **质量驾驶舱（按版本）**：版本发布门禁（放行 / 提醒 / 拦截）、质量分、KPI 网格、跨版本缺陷与质量趋势、五维覆盖雷达图（功能/交互/规则单元/安全权限/多端集成）、高风险模块 Top 10、近期批次与模型用量。
-- **业务规则中心 & 历史冷启动导入**：手动新增/编辑/启停业务规则（变更自动标记关联用例为“规则已变更·待复审”）；支持批量导入历史需求、原型图、设计文档、历史用例、缺陷清单（`doc/docx/xlsx/md/csv/pdf/png/jpg/html`）+ 扫描多仓代码沉淀知识库与规则（W0）。
-- **版本需求与测试全闭环**：
-  - 需求按版本目录维护，支持多格式多文件上传解析并自动提炼需求名称与概要；
-  - **W1 多维度用例生成**：关联需求文档与业务规则中心，覆盖功能 / 用户体验交互 / 单元 / 安全 / 集成五大维度；
-  - **W1.5 自定义规则用例评审**：自定义评审检查清单写入 Prompt，触发 AI 评审与一键修订；评审通过落库锁定预期，**P0/P1 自动纳入版本回归测试用例（自动化接口用例）**；
-  - **W2/W3 可执行用例与回归执行**：支持单/多需求执行与版本 P0/P1 回归，强制测试数据准备与 `register_cleanup` 逆序清理，失败自动做根因诊断并记录缺陷到缺陷中心（绑定失败用例）。
-- **缺陷中心、质量进化中心与版本测试报告**：按版本自动同步，区分级别（致命/严重/一般/提示）、类型（参数校验未生效/接口直抛500/越权放行/页面布局调整/操作交互优化等）与状态（待确认/未修复/关闭/误报）；质量进化中心沉淀缺陷模式库、门禁历史与跨版本进化趋势；支持自定义测试报告模板一键生成并导出 HTML / Markdown 版本测试报告。
+- **项目管理与多端配置**：支持在线编辑项目、绑定多个系统入口（PC 后台 / H5 / 接口服务 / 小程序）及各自独立代码仓库、配置**跨端联动关系**（如工作号企管端 → 员工端）、管理多角色测试账号（凭证加密存储，AI 永不可见明文）、内置 **4 种登录方式**（测试模式手机号直登 / 手机号+固定验证码 / 固定 Token / 自定义登录脚本）并支持账号级独立覆盖。
+- **质量驾驶舱（按版本）**：上线质量评估（建议放行 / 有风险需确认 / 暂不建议上线）、质量评分、核心指标卡、多版本缺陷与质量趋势、五维测试覆盖雷达图（功能 / 交互体验 / 规则单元 / 安全权限 / 多端集成）、高风险业务模块 Top 10 与近期测试执行记录。
+- **业务规则与项目知识库**：支持手动维护业务规则（修改后自动把关联旧用例标为「需重新核对」）；支持批量导入历史资料（`doc / docx / xlsx / md / csv / pdf / png / jpg / html`）并让 AI 扫描代码库自动提炼规则——**没有正式需求文档、只有代码库和零散资料也能直接开工**。
+- **需求文档 → 用例生成 → AI 评审 → 执行回归全闭环**：
+  - **需求文档**：按版本维护，支持多格式文档与原型图批量解析自动生成需求概要，配好识图模型后可一键**重新解析**附件；
+  - **测试用例**：关联需求、业务规则与源码生成五维用例；支持自定义评审检查清单触发 **AI 辅助评审**与自动修订；确认通过生效后预期受保护，**P0 / P1 自动加入核心回归测试**（也支持任意用例手动加入/移出）；
+  - **核心回归测试**：支持沿用上个版本回归用例、**按本次代码改动（Git Diff）智能圈选回归范围 + P0 必跑**、批量生成接口自动化脚本与一键回归；所有写操作自动登记数据准备与 `finally` 逆序清理，失败自动分析原因（区分产品 Bug / 脚本需修复 / 环境异常 / 预期过期），脚本问题受控自动修复，确认产品 Bug 自动入缺陷中心。
+- **AI 自主探索（逛页面找 Bug）**：无需编写脚本或需求文档，AI 扮演不同测试角色视角（越权检查员 / 表单边界挑刺员 / 主流程体验员 / 全站报错巡检员 / 跨端联动测试员）操作真实浏览器自主逛页面，保留每步截图与防误删保护，自动抓出 500 接口、JS 报错与越权问题，并沉淀缺陷与用例草稿。
+- **缺陷中心、历史避坑与版本测试报告**：按版本汇总并筛选缺陷；高频 Bug 可收入**历史避坑库**并一键**转为业务规则**或**加入评审检查清单**；版本测试报告支持自定义模板并导出 **Word（`.docx`）/ PDF 打印 / 网页（HTML）/ Markdown**。
+- **AI 模型、测试规范与账号权限**：在线增删改大模型配置并一键**测连通**；在线编辑 5 套 **AI 测试规范（Skills）**（直接粘贴团队自己的用例设计标准即刻生效）；管理员可在线管理团队账号、角色与项目访问权限；提供 `POST /api/v1/webhooks/trigger` 供 CI/提测流水线触发回归。
+- **每任务独立一次性容器隔离**：支持 `local`（本机调试）/ `docker`（每任务一次性加固 `--rm` 容器）/ `kubernetes`（`aqa-sandbox` 命名空间一次性 Job + 临时 Secret，跑完即毁）三种模式，控制台实时查看容器运行态并支持**一键强制终止销毁容器**。
 
-## 2. 独立端口规划（与旧平台和业务系统零冲突）
+---
+
+## 2. 本机端口规划（与旧平台及业务系统零冲突）
 
 | 服务 | 本机地址 | 说明 |
 | :--- | :--- | :--- |
 | **Web 控制台（开发模式）** | `http://127.0.0.1:4811` | Vue 3 + Element Plus + ECharts（自动代理 `/api` 到 `:4810`） |
-| **Platform API（含生产静态托管）** | `http://127.0.0.1:4810` | FastAPI + SSE（Swagger 文档：`/api/v1/docs`；构建 `web/dist` 后可直接访问控制台） |
-| **Provider Proxy** | `http://127.0.0.1:8790` | Node 协议转换代理（复用 `data-agent`，Anthropic ⇄ OpenAI + 苍穹签名 + 用量统计） |
+| **Platform API（含生产静态托管）** | `http://127.0.0.1:4810` | FastAPI + SSE（Swagger 文档：`/api/v1/docs`；构建 `web/dist` 后可直接访问页面） |
+| **模型连接服务（Provider Proxy）** | `http://127.0.0.1:8790` | Node 协议转换代理（复用 `data-agent`，Anthropic ⇄ OpenAI + 苍穹签名 + 用量统计） |
 | **PostgreSQL（Docker Compose）** | `127.0.0.1:5439` | 生产/容器数据库（本机开发不配 `AQA_DATABASE_URL` 时自动使用本地 SQLite） |
+
+---
 
 ## 3. 快速启动（本地开发）
 
@@ -40,38 +48,47 @@ uv run playwright install chromium
 uv run aqa init
 uv run aqa seed
 
-# 3. 一键启动 Provider Proxy (:8790) + Platform API (:4810) + Console Web (:4811)
+# 3. 一键启动模型连接服务 (:8790) + 平台后端 (:4810) + Web 控制台 (:4811)
 ./scripts/platform-ctl.sh start
 ```
 
 打开浏览器访问 `http://127.0.0.1:4811`（或 `http://127.0.0.1:4810`），默认本地账号：
 - 管理员：`admin` / `Admin@123456`
-- 测试账号：`qa_wang` / `Qa@123456`
+- 测试工程师：`qa_wang` / `Qa@123456`
 
-已预置 4 个典型业务示范项目：`finops`（自定义两步握手）、`worknumber`（企管端 → 员工端多端多仓 + 手机号固定验证码 + 静态 Token 覆盖）、`allmedia`（全媒体测试模式直登）、`audit`（智慧审计平台）。
+已预置 4 个典型业务示范项目：`finops`（自定义两步加密登录）、`worknumber`（企管端 → 员工端多端多仓 + 手机号固定验证码 + 固定 Token 覆盖）、`allmedia`（全媒体测试模式直登）、`audit`（智慧审计平台）。
 
-停止服务：`./scripts/platform-ctl.sh stop`。
+停止或查看状态：`./scripts/platform-ctl.sh stop` / `./scripts/platform-ctl.sh status`。
 
-## 4. Docker Compose / Kubernetes 部署
+---
+
+## 4. 启用每任务独立容器（Docker / Kubernetes）
+
+默认 `.env` 中 `AQA_EXECUTION_MODE=local`（本机进程运行，方便零镜像试用）。切换到**每任务独立一次性容器**：
 
 ```bash
-# Docker Compose（PostgreSQL 16 + Provider Proxy + Platform API & Web）
-docker compose up -d --build
-
-# 加固执行沙箱镜像（非 root 10000、只读根文件系统、无 curl/wget）
+# 1. 构建加固执行沙箱镜像（非 root 10000:10000、只读根文件系统、内置 Chromium，无 curl/wget）
 uv run aqa sandbox build
+
+# 2. 在 .env 中设置 AQA_EXECUTION_MODE=docker 并重启平台 API
+# （生产集群设为 AQA_EXECUTION_MODE=kubernetes，详见 deploy/k8s/README.md）
+
+# 如需 Docker Compose 一键拉起 PostgreSQL + 模型代理 + 平台前后端：
+docker compose up -d --build
 ```
 
 Kubernetes 双命名空间生产部署清单与说明见 [deploy/k8s/README.md](deploy/k8s/README.md)。
 
-## 5. CLI 评测与自测命令
+---
+
+## 5. 自测与四模型 PoC 评测命令
 
 ```bash
-# Python 单元与全栈 API 集成测试（含真实 Node Provider Proxy 跨语言联调）
-uv run pytest -v
+# Python 代码检查与全量单测（34 项：含安全守卫、多格式解析、自主探索、Docker/K8s 沙箱驱动、Word 导出与跨语言 Proxy 联调）
 uv run ruff check src tests
+uv run pytest -v
 
-# Provider Proxy 测试（42 项）
+# 模型连接服务（Provider Proxy）测试（42 项）
 (cd services/provider-proxy && npm run typecheck && npm test)
 
 # Vue 3 前端类型检查与生产构建
@@ -83,9 +100,11 @@ uv run aqa eval export-review finops
 uv run aqa eval scorecard finops
 ```
 
+---
+
 ## 6. 文档导航
 
-- [AQA v2 整体设计规划（v2.1）](docs/aqa-v2-design.md)
-- [M0 PoC 评测方案](docs/aqa-v2-poc-plan.md)
-- [Provider Proxy 说明](services/provider-proxy/README.md)
-- [Kubernetes 部署手册](deploy/k8s/README.md)
+- [AQA v2 整体设计规划与落地对照（v2.2）](docs/aqa-v2-design.md)
+- [M0 四模型 PoC 评测执行手册](docs/aqa-v2-poc-plan.md)
+- [模型连接服务（Provider Proxy）技术说明](services/provider-proxy/README.md)
+- [Kubernetes 生产部署指南](deploy/k8s/README.md)

@@ -234,7 +234,7 @@ async function saveRoutes() {
 function openModelDialog(row?: { alias: string; raw: ModelDef }) {
   editingModelAlias.value = row?.alias || ''
   modelForm.alias = row?.alias || ''
-  modelForm.provider = row?.raw.provider || providerNames.value[0] || 'local_openai'
+  modelForm.provider = row?.raw.provider || providerNames.value[0] || 'local-openai'
   modelForm.protocol = row?.raw.protocol || 'openai_chat'
   modelForm.upstream_model = row?.raw.upstream_model || ''
   modelForm.upstream_url = row?.raw.upstream_url || ''
@@ -391,7 +391,7 @@ function roleText(role: string): string {
 
 function protocolText(proto: string): string {
   if (proto === 'openai_chat') return 'OpenAI 通用接口'
-  if (proto === 'anthropic') return 'Anthropic 原生接口'
+  if (proto === 'anthropic_messages' || proto === 'anthropic') return 'Anthropic 原生接口'
   return proto
 }
 </script>
@@ -748,7 +748,7 @@ function protocolText(proto: string): string {
           <el-form-item label="接口类型">
             <el-select v-model="modelForm.protocol" style="width: 100%">
               <el-option label="OpenAI 通用接口 (openai_chat)" value="openai_chat" />
-              <el-option label="Anthropic 原生接口 (anthropic)" value="anthropic" />
+              <el-option label="Anthropic 原生接口 (anthropic_messages)" value="anthropic_messages" />
             </el-select>
           </el-form-item>
           <el-form-item label="实际模型标识" required>

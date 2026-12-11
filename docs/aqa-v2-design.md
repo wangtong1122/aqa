@@ -1,7 +1,7 @@
-# AQA v2 设计规划：AI 原生测试平台（v2.1）
+# AQA v2 设计规划与落地对照（v2.2）
 
-> 本文在初始 grill-me 访谈（32 项决策）基础上，整合了补充产品需求（多认证策略、多端多仓交互、版本维度的质量驾驶舱/进化中心/业务规则中心/多格式文档与原型导入、自定义规则用例评审、数据准备与清理、P0/P1 接口回归、缺陷分类与版本测试报告）。
-> 旧平台（`/Users/sunset/work/AI/aqa`，53 模块 / 约 7.7 万行 TS）**直接废弃、不迁移代码**；仅在前端信息架构上复用旧平台质量驾驶舱与质量进化中心的展示思路。新仓库位于 `/Users/sunset/work/AI/aqa-v2`。
+> 本文在初始 grill-me 访谈（32 项决策）基础上，整合了补充产品需求、**AI 自主探索**、**每任务独立一次性容器隔离（local / docker / kubernetes）**与**全站通俗化交互改造**，并同步标注了当前实现进度。
+> 旧平台（`/Users/sunset/work/AI/aqa`，53 模块 / 约 7.7 万行 TS）**直接废弃、不迁移代码**；新代码位于 `/Users/sunset/work/AI/aqa-v2`（已推送至 `origin/v2` 分支）。
 
 ---
 
@@ -58,33 +58,33 @@
 ```mermaid
 flowchart TB
     subgraph Entry["1. 入口层"]
-        Web["Vue 3 完整控制台<br/>驾驶舱 / 项目与多端 / 规则与知识库 / 需求与用例 / 评审 / 回归 / 缺陷 / 进化 / 报告 / 模型"]
-        CC["Claude Code（QA 交互）<br/>aqa MCP 插件 + Skills"]
-        Hook["Webhook / 平台 API"]
+        Web["Vue 3 完整控制台（11 页）<br/>驾驶舱 / 项目 / 规则与知识库 / 需求 / 用例 / 回归 / 自主探索 / 缺陷 / 避坑复盘 / 报告 / 模型与设置"]
+        CC["Claude Code（QA 交互，M2 扩展）<br/>aqa MCP 插件 + Skills"]
+        Hook["CI 提测 Webhook / 平台 API"]
     end
 
     subgraph Core["2. 平台核心（Python）"]
-        API["aqa-api（FastAPI + SSE）<br/>项目/版本/需求/用例/缺陷/报告/本地鉴权"]
-        Ingest["aqa-ingest（多格式解析管道）<br/>docx/xlsx/csv/pdf/md/html + 原型图(VL/OCR)"]
-        Orch["aqa-orchestrator<br/>工作流状态机 / 队列 / K8s Job 调度"]
-        MCP["aqa-mcp<br/>后台 Agent 与 Claude Code 共用工具"]
+        API["aqa-api（FastAPI + SSE）<br/>项目/版本/需求/用例/探索/缺陷/报告/账号权限/规范管理"]
+        Ingest["aqa-ingest（多格式解析管道）<br/>docx/xlsx/csv/pdf/md/html + 原型图(VL 识图)"]
+        Orch["aqa-sandbox-driver<br/>三模式调度：local / Docker 一次性容器 / K8s Job"]
+        MCP["aqa-agent MCP 工具<br/>后台 Agent 共用平台工具与只读库"]
         Guard["aqa-guard<br/>预期锁 / 断言防削弱 / SQL 只读 / 白名单"]
     end
 
-    subgraph Sandbox["3. K8s 沙箱 Pod（每任务独立，用完即毁）"]
-        SDK["Claude Agent SDK + 内置 CLI<br/>加载多维度 Skills 与 PreToolUse 守卫"]
-        Tools["多仓只读副本 / pytest / Playwright / httpx / DataLifecycle"]
+    subgraph Sandbox["3. 独立一次性容器（每任务独立，跑完即毁）"]
+        SDK["Claude Agent SDK + 内置 CLI<br/>加载 5 套 Skills 与 PreToolUse 守卫"]
+        Tools["多仓只读挂载 / pytest / Playwright / httpx / DataLifecycle"]
     end
 
     subgraph Model["4. 模型通道"]
         Proxy["aqa-provider-proxy（Node，复用 data-agent）<br/>Anthropic ⇄ OpenAI 转换 / 苍穹签名 / 密钥注入 / 按任务用量"]
-        GW["模型后端<br/>主力文本（GLM/MiniMax）+ 便宜档（DeepSeek-Flash）+ 视觉档（原型图 VL）"]
+        GW["模型后端<br/>主力文本（GLM/MiniMax）+ 便宜档（DeepSeek-Flash）+ 原型识图（VL）"]
     end
 
-    subgraph Store["5. 存储"]
-        PG["PostgreSQL<br/>项目 / 端 / 版本 / 需求 / 规则 / 用例 / 评审 / 脚本 / 运行 / 缺陷 / 报告"]
-        OBJ["对象存储（MinIO / S3）<br/>上传文档与原型图 / 截图 / DOM / HAR / Trace / 导出报告"]
-        Q["Redis<br/>任务队列 + 实时执行流 SSE"]
+    subgraph Store["5. 存储与事件"]
+        PG["PostgreSQL（本机开发自动降级 SQLite）<br/>24 张表覆盖全生命周期测试资产"]
+        OBJ["文件存储（本地目录 / K8s PVC；后续可扩展 MinIO/S3）<br/>上传文档与原型图 / 探索截图 / 证据 / 导出报告"]
+        Q["内存事件总线 + 沙箱 stdout 实时转发 SSE<br/>（多副本集群可扩展 Redis Pub/Sub）"]
     end
 
     SUT["被测系统（多端测试环境）<br/>企管端 / 员工端 / Web / H5 / 网关 API / 只读 DB"]
@@ -111,16 +111,16 @@ flowchart TB
 
 | 包 | 职责 |
 | :--- | :--- |
-| `aqa-api` | FastAPI 接口、SSE 实时流、本地账号鉴权、项目级权限、测试报告渲染 |
-| `aqa-web` | Vue 3 + Element Plus + ECharts 控制台（模块蓝图见 §7） |
-| `aqa-provider-proxy` | 模型协议转换代理（Node，已从 `data-agent` 抽出验证）：Anthropic ⇄ OpenAI、苍穹签名、用量与脱敏 trace |
-| `aqa-ingest` | 多格式文档与原型图解析（`doc/docx/xlsx/md/csv/pdf/png/jpg/html`），输出结构化 Markdown/JSON 供 AI 消费 |
-| `aqa-orchestrator` | 工作流编排（W0~W6）、任务队列、K8s Job / 本地 Docker 沙箱双驱动 |
-| `aqa-agent` | Claude Agent SDK 封装：按工作流配置 Prompt、Skills、工具白名单、Hooks |
-| `aqa-mcp` | MCP Server：平台能力统一以工具暴露给后台 Agent 与 Claude Code |
+| `aqa-api` | FastAPI 接口、SSE 实时流、本地账号与项目权限管理、AI 测试规范（Skills）在线编辑、版本报告（MD/HTML/Word）与提测 Webhook |
+| `aqa-web` | Vue 3 + Element Plus + ECharts 控制台（11 页完整工作台，全站通俗化中文表达，见 §7） |
+| `aqa-provider-proxy` | 模型协议转换代理（Node，复用 `data-agent`，42 项测试全过）：Anthropic ⇄ OpenAI、苍穹签名、用量与脱敏 trace |
+| `aqa-ingest` | 多格式文档与原型图解析（`doc/docx/xlsx/md/csv/pdf/png/jpg/webp/html`），支持附件重新解析 |
+| `aqa-sandbox-driver` | 三模式统一任务调度（`local` / `docker` / `kubernetes`）、`aqa worker-exec` 容器内执行入口、`@@AQA_EVENT@@` 日志转发 SSE 与任务强制终止销毁容器 |
+| `aqa-agent` | Claude Agent SDK 封装：按工作流配置 Prompt、5 套 Skills、工具白名单、Hooks |
+| `aqa-exploration` | AI 自主探索浏览器会话引擎（Playwright 无头控制、去重、防误删护栏、JS/HTTP 500 捕获、步进截图与发现沉淀） |
 | `aqa-guard` | 确定性硬守卫：预期哈希锁、断言防削弱 AST 检查、SQL 只读 AST 检查、出口域名白名单 |
-| `aqa-runtime` | 沙箱内 pytest 插件：4 种内置认证策略 + 插件、多端多账号上下文、只读 DB、数据准备/清理登记器、证据自动脱敏 |
-| `aqa-skills` | 可维护的测试技能包：多维度用例生成（功能/交互/单元/安全/集成）、自定义评审模板、脚本编写、根因诊断 |
+| `aqa-runtime` | 沙箱内 pytest 插件：4 种内置认证策略 + 插件、多端多账号上下文、只读 DB、LIFO 数据清理登记器、证据自动脱敏 |
+| `aqa-skills` | 可在控制台在线编辑的 5 套测试规范：`test-design`、`case-review`、`pytest-script`、`triage`、`exploration` |
 
 ---
 
@@ -172,12 +172,12 @@ flowchart LR
 
 项目支持在线编辑，认证策略采用“**项目默认 + 端级/账号级可覆盖**”的两级模型，内置 4 种开箱即用的标准策略 + 1 种自定义插件兜底：
 
-| 策略类型 (`auth_type`) | 适用业务系统示例 | 接口登录方式 (`api()`) | 页面登录方式 (`page_as()`) | 必填配置项 |
+| 策略类型 (`strategy`) | 适用业务系统示例 | 接口登录方式 (`api()`) | 页面登录方式 (`page_as()`) | 主要配置项 (`options`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **`phone_test_mode`** | **全媒体** | 调用测试模式登录接口（仅传手机号）拿到会话 Cookie/Token | 打开登录页 → 切换/勾选“测试模式” → 填手机号 → 点击登录 | `login_url`、`test_mode_selector`、`phone_selector`、`submit_selector` |
-| **`phone_sms`** | **工作号企管/员工端、智慧审计平台、全球通 H5** | POST 手机号 + 固定验证码（支持明文或可配 AES-ECB/CBC/RSA 加密）提取 Token 或 Cookie | 打开登录页 → 填手机号 + 固定验证码（按需勾选协议框）→ 点击登录 | `login_url`、`encrypt_mode`（none/aes_ecb）、`sms_code`、页面选择器 |
-| **`static_token`** | **直接用 `Authorization` Token 的接口/内部项目** | 无需登录握手，直接将配置的 Token 注入请求头（如 `Authorization: Bearer <token>` 或自定义头） | 如需开页面，通过 `localStorage` / Cookie / 路由拦截器注入 Token | `header_name`（默认 `Authorization`）、`scheme`（如 `Bearer ` 或空）、密文 `token` |
-| **`custom_plugin`** | **FinOps 两步握手**或其他复杂鉴权 | 执行项目级 Python 插件 `api_login(...)` | 执行插件 `ui_login(...)` | 插件路径 + 扩展参数 |
+| **`phone_test_mode`** | **全媒体** | 调用测试模式登录接口（传手机号+模式字段）提取 Token/Cookie | 打开登录页 → 点击“测试模式” → 填手机号 → 登录 | `login_path`、`test_mode_text`、`phone_field`、`mode_field`、`mode_value`、`token_jsonpath` |
+| **`phone_sms`** | **工作号企管/员工端、智慧审计平台、全球通 H5** | POST 手机号 + 固定验证码（支持明文或 AES-ECB Base64）提取 Token/Cookie | 打开登录页 → 填手机号 + 固定验证码 → 登录 | `login_path`、`fixed_sms_code`、`encrypt_mode`（`none`/`aes_ecb`）、`aes_key_env`、`token_jsonpath` |
+| **`static_token`** | **直接用固定 Token 的接口/内部项目** | 无需登录握手，直接将密文 Token 注入请求头 | 如需开页面，通过 `localStorage` / Cookie / 路由拦截器注入 Token | `header_name`（默认 `Authorization`）、`scheme`（如 `Bearer `）、`local_storage_key` |
+| **`custom_plugin`** | **FinOps 两步加密登录**或其他复杂协议 | 执行项目级 Python 插件 `api_login(...)` | 执行插件 `ui_login(...)` | `plugin` 文件路径 + `login_path`、`company_info_path`、`aes_key_env` 等扩展参数 |
 
 **多账号与安全隔离**：
 - 每个项目可维护任意个账号（如 `account_a`、`account_b`、`account_c`），每个账号声明：**别名、角色、适用端、覆盖认证策略（可选）、业务属性（部门/租户/权限标记，对 Agent 可见）、加密凭证（AES-GCM 加密存库，主密钥在 K8s Secret，Agent 永不可见）**。
@@ -214,11 +214,11 @@ flowchart LR
 | 文件类型 | 解析方式 | 产出内容 |
 | :--- | :--- | :--- |
 | `md` / `txt` | 原样规范化，提取标题锚点 | 带章节锚点的 Markdown |
-| `doc` / `docx` | `python-docx`（`.doc` 经 LibreOffice 无头转 `.docx`）；同时抽出内嵌图片走图像解析 | 正文 + 表格 Markdown + 内嵌图说明 |
-| `xlsx` / `csv` | `openpyxl` / `csv` 按 Sheet 提取表头与行（历史用例、缺陷清单、字段表） | 结构化表格 JSON / Markdown |
-| `pdf` | `PyMuPDF` 提取文字与表格；页面含原型图/流程图时渲染为图片走图像解析 | 分页文本 + 图示说明 |
-| `html`（含 Axure / 蓝湖导出原型） | 解析 DOM 文本、交互按钮、表单字段、跳转链接；必要时无头浏览器截图走视觉解析 | 页面结构清单 + 交互说明 |
-| `png` / `jpg`（原型图/截图） | 调用配置的**视觉多模态模型（VL）**识别页面布局、字段、校验提示、按钮状态与流程关系（降级方案：本地 OCR） | 结构化页面元素与交互描述 |
+| `doc` / `docx` | `python-docx`（`.doc` 优先调用 LibreOffice 无头转 `.docx`，无 LibreOffice 时降级抽取文本并标记部分解析） | 正文 + 表格 Markdown |
+| `xlsx` / `csv` | `openpyxl` / `csv` 按 Sheet 提取表头与行（历史用例、缺陷清单、字段表） | 结构化表格 Markdown |
+| `pdf` | `pypdf` 逐页提取正文文本（纯扫描图片型 PDF 自动标为部分解析并提示配识图模型或转图） | 分页文本 Markdown |
+| `html`（含 Axure / 蓝湖导出原型） | `BeautifulSoup` 提取页面标题结构、按钮链接、表单字段与正文 | 页面结构清单 + 交互说明 |
+| `png` / `jpg` / `webp`（原型图/截图） | 配置视觉模型（`routes.vision`）后自动调用多模态识图提取页面布局、字段、按钮与校验提示；未配置时归档原图，配好后可点击「重新解析」一键重跑 | 结构化页面元素与交互描述 |
 
 > [!IMPORTANT]
 > **视觉模型确认点**：原型图（`png/jpg`）和文档内嵌截图需要模型具备多模态识图能力。请在苍穹平台确认哪个模型支持图像输入（例如 GLM 视觉系列 / Qwen-VL 等），在 `models.yaml` 中单独配为 `vision` 档位。
@@ -285,8 +285,13 @@ erDiagram
 
     VERSION ||--o{ REQUIREMENT : contains
     VERSION ||--o{ TEST_RUN : executes
+    VERSION ||--o{ EXPLORATION_SESSION : explores
     VERSION ||--o{ DEFECT : tracks
     VERSION ||--o{ TEST_REPORT : exports
+    PROJECT ||--o{ SURFACE_CONTRACT : links
+    PROJECT ||--o{ DEFECT_PATTERN : learns
+    PROJECT ||--o{ RELEASE_DECISION : records
+    PROJECT ||--o{ AGENT_TASK : dispatches
 
     REQUIREMENT ||--o{ REQUIREMENT_FILE : attaches
     REQUIREMENT ||--o{ TEST_CASE : derives
@@ -297,38 +302,38 @@ erDiagram
     TEST_CASE }o--o{ BUSINESS_RULE : references
 ```
 
-- **版本同步机制**：在版本目录下新增/删除版本后，需求文档、测试用例、回归测试用例、缺陷中心、质量驾驶舱、测试报告共用同一 `version_id` 主键，界面顶部统一提供**全局版本切换器**，切版本即联动全部模块。
+- **数据库表规模**：共 24 张核心表（定义于 `src/aqa/db/tables.py`），包含账号与项目成员权限、项目/多端/跨端联动/多账号/只读库、版本/需求/附件、业务规则/知识库、评审清单/用例/评审记录/脚本、执行批次/执行结果、AI 自主探索会话、缺陷/历史避坑模式/上线结论/版本报告与后台任务调度表（含 `execution_mode`、`container_ref`）。
+- **版本同步机制**：在版本目录下新增/删除版本后，需求文档、测试用例、核心回归测试、AI 自主探索、缺陷中心、质量驾驶舱、版本测试报告共用同一 `version_id` 主键，界面顶部统一提供**全局版本切换器**，切版本即联动全部模块。
 
 ---
 
-## 7. Web 控制台信息架构（Vue 3 + Element Plus + ECharts）
+## 7. Web 控制台信息架构（Vue 3 + Element Plus + ECharts，已全部实现）
 
-### 7.1 导航结构
+### 7.1 导航结构（共 11 个页面，采用通俗中文文案，隐藏内部代号）
 
-| 一级分组 | 页面模块 | 核心功能 |
+| 一级分组 | 页面名称 | 核心功能 |
 | :--- | :--- | :--- |
-| **全局总览** | **质量驾驶舱**（按版本） | 复用旧平台展示细节：版本切换器、发布门禁卡、KPI 网格、缺陷严重度分布与跨版本趋势、多维测试覆盖雷达图、高风险热点 Top 10、近期执行批次、侧边模型用量抽屉 |
-| **项目与规则** | **项目管理** | 项目创建/编辑、多端与多仓库配置、4 种认证策略配置、多账号管理（A/B/C…密文托管）、只读库配置、版本目录管理 |
-| | **业务规则与知识库** | 业务规则手动新增/编辑/启停/变更影响提醒；端间契约表；历史资产多格式导入 + 代码库扫描冷启动 |
-| **测试资产与执行** | **需求文档**（按版本） | 版本目录增删；需求多格式文件与原型图上传；AI 自动生成需求名称与概要 |
-| | **测试用例**（按版本） | 选需求 + 规则触发多维度用例生成；自定义评审清单配置；触发 AI 用例评审与一键修订；评审落库（可执行用例）与单/多需求执行、实时执行流 SSE、失败根因诊断 |
-| | **回归测试用例**（按版本） | 自动汇集本版本 P0/P1 自动化接口用例（及跨版本基线）；一键回归执行、数据准备/清理状态、失败根因诊断 |
-| **缺陷与质量** | **缺陷中心**（按版本） | 自动汇总执行与回归缺陷；按级别/类型/状态筛选；查看复现步骤、根因诊断与脱敏证据；确认 / 标记关闭 / 驳回误报；跳转绑定用例 |
-| | **质量进化中心**（按版本） | 复用原模块定位：缺陷模式库（错题沉淀）、发布门禁检查清单与历史决策、跨版本 AI 效能趋势（确认缺陷数 / 误报率 / 自愈率 / 用例评审通过率） |
-| | **测试报告**（按版本） | 报告模板管理；一键生成版本测试报告（需求覆盖、用例/回归通过率、缺陷分布、遗留风险、上线建议）；导出 Markdown / HTML / Word / PDF |
-| **系统配置** | **模型与技能配置** | 工作流模型路由（文本主力 / 便宜档 / 视觉 VL 档）、Token 用量统计；多维度用例生成 Skill 与评审模板管理 |
+| **质量概览** | **质量驾驶舱**（按版本） | 上线质量评估（建议放行 / 有风险需确认 / 暂不建议上线）、质量评分、核心 KPI、多版本缺陷与质量趋势、五维测试覆盖雷达图、高风险模块 Top 10、近期执行记录 |
+| **项目与规则** | **项目管理** | 基本信息与 4 种登录方式、系统入口与代码库、跨端联动关系、多角色测试账号（密文托管）、测试数据库（只读）与版本目录 |
+| | **业务规则与知识库** | 业务规则手动新增/编辑/启停（修改自动标红受影响用例为「需重新核对」）；批量导入多格式历史资料 + AI 扫描代码库提炼规则 |
+| **测试设计与执行** | **需求文档**（按版本） | 版本目录增删；多格式需求/原型/设计稿批量上传解析与自动生成需求概要；支持对附件点击「重新解析」 |
+| | **测试用例**（按版本） | 选需求 + 业务规则（或无附件直接读代码）AI 生成五维用例；自定义评审清单与 AI 辅助评审；人工确认生效（P0/P1 自动加入核心回归，也支持任意用例手动加入/移出）；脚本防篡改检查、批量执行与失败原因分析 |
+| | **核心回归测试**（按版本） | 自动汇总 P0/P1 核心用例；支持沿用上个版本回归用例、**按代码改动（Git Diff）智能圈选回归范围 + P0 必跑**、批量生成接口脚本与一键全量回归 |
+| | **AI 自主探索**（按版本） | 智能推荐探索重点；AI 扮演 5 种测试角色视角操作真实浏览器自主逛页面，保留每步截图与防误删保护，自动抓 500/JS 报错/越权并沉淀缺陷与用例草稿 |
+| **缺陷与复盘** | **缺陷中心**（按版本） | 自动汇总需求测试、回归测试与自主探索发现的 Bug；按级别/类型/状态筛选；查看复现步骤、原因分析与脱敏证据；确认/关闭/驳回误报；一键收入避坑库 |
+| | **历史避坑与复盘**（按版本） | 历史避坑库（支持一键**转为业务规则**或**加入评审清单**）；上线质量评估与历史结论记录；多版本质量变化趋势 |
+| | **版本测试报告**（按版本） | 报告模板管理；一键生成版本测试报告，支持导出 **Word（`.docx`）/ PDF 打印 / 网页（HTML）/ Markdown** |
+| **系统设置** | **AI 模型与系统设置** | 3 页签：① AI 模型与运行环境（模型连接状态、独立容器运行态、各环节模型分配、模型清单增删改与一键测连通、AI 用量统计）；② AI 测试规范（在线查看与编辑 5 套 Skills）；③ 团队账号与权限（管理员增改用户、角色与项目授权） |
 
 ---
 
-## 8. 里程碑与交付节奏
+## 8. 里程碑与当前落地进度
 
-保持 **M0 先验模型、M1 打通单项目全闭环、M2 平台化扩展** 的节奏，避免再次陷入“页面铺太宽、AI 内核太薄”的陷阱：
-
-| 阶段 | 周期 | 重点交付 | 退出标准 |
-| :--- | :--- | :--- | :--- |
-| **M0 PoC** | 1~2 周 | **已搭建完成基础骨架（`/Users/sunset/work/AI/aqa-v2`）**；按需补入 4 种认证策略和细化多维度用例 Skill；在测试环境服务器对比苍穹 4 模型 + 确认视觉模型 | 选出主力/便宜/视觉模型；验证 W1→W2→W3 闭环达标 |
-| **M1 MVP** | 约 8~10 周 | **核心数据模型（项目→版本→需求）** + **Vue 3 控制台核心页**（项目与多账号/4 认证策略编辑、业务规则手动编辑、版本需求多格式上传、W1 多维度生成、W1.5 自定义清单评审、可执行用例与 P0/P1 接口回归、数据准备/清理、缺陷中心、版本驾驶舱与基础报告）+ K8s 沙箱与 Provider Proxy | 在 1~2 个真实项目（含 1 个多端项目如工作号/FinOps）跑通完整版本迭代 |
-| **M2 平台化** | 约 8~10 周 | **W0 历史资产冷启动导入**（含原型图/旧用例/旧缺陷批量解析）、多端多仓深度协同、**质量进化中心**完整版、自定义测试报告模板（Word/PDF）、**W4 章程式探索**、Claude Code 交互插件（MCP 检出/回传） | 接入 ≥3 个多端/内部项目；误报率持续 < 20%；版本测试报告与门禁投入实际发版使用 |
+| 阶段 | 状态 | 核心交付与现状 |
+| :--- | :---: | :--- |
+| **M0 PoC 底座与评测框架** | **已完成代码，待服务器实测四模型** | Provider Proxy（42 项测试）、3 道确定性守卫、4 种认证策略、评测与盲评 CLI（`uv run aqa eval`）已就绪；待在测试环境服务器填入苍穹密钥跑通 4 模型对比 |
+| **M1 全栈平台 MVP** | **已完成并验收通过** | 24 表数据库模型、全套 FastAPI 路由、11 页 Vue 3 控制台（全站通俗文案）、多格式文档解析与重新解析、W0~W3 闭环、LIFO 数据清理、缺陷中心、质量驾驶舱、Word/PDF/HTML/MD 版本报告、账号与项目权限、34 项 Python 单测 + 11 页无头浏览器实测 0 报错 |
+| **M2 核心能力提前交付** | **大部分已完成** | **已落地**：AI 自主探索（W4）、历史避坑一键转规则/评审清单（W5）、按 Git Diff 圈选回归（W6）、每任务独立一次性容器调度（`local`/`docker`/`kubernetes` + 一键销毁）、AI 测试规范在线编辑、CI 提测 Webhook。<br/>**后续按需扩展**：① 本机 Claude Code CLI 独立 `aqa mcp-serve` 检出/回传插件；② 多副本集群 S3/MinIO 对象存储与 Redis 事件总线切换 |
 
 ---
 
@@ -368,13 +373,14 @@ erDiagram
 | **镜像加固** | `deploy/coding-runtime/Dockerfile` | 非 root `10000:10000`、`readOnlyRootFilesystem`、`capabilities.drop: [ALL]`、移除 `curl`/`wget`、锁定 CLI 版本 |
 | **双命名空间 + 最小 RBAC + 默认拒绝网络策略** | `deploy/k8s/prod/runtime-manager-rbac.yaml`、`lui-api-network-policy.yaml` | 控制面与沙箱分命名空间；沙箱默认拒绝全部出入站，仅放通 DNS、Proxy/MCP、对象存储及项目被测环境网段 |
 | **配额与默认限制** | `deploy/k8s/prod/runtime-storage-policy.yaml` | 沙箱命名空间配 `ResourceQuota` + `LimitRange`（带浏览器 Pod 建议 2 CPU / 2 GiB） |
-| **Docker / K8s 双驱动 + 流式事件协议** | `runtime/*-runtime.driver.ts`、`sse-protocol.ts` | 本地开发走 Docker 驱动，生产强制 K8s Job；复用流式事件模型驱动控制台实时执行流 |
+| **三模式独立容器驱动 + 实时事件转发** | `runtime/*-runtime.driver.ts`、`sse-protocol.ts` | 已实现 `src/aqa/sandbox_driver/`（`local` / `docker` / `kubernetes`），沙箱内执行 `aqa worker-exec --task-id <id>`，通过 stdout `@@AQA_EVENT@@` 转发控制台 SSE 实时进度，支持任务取消即刻销毁容器与临时 Secret |
 | **模型请求追踪** | Provider trace JSONL | Proxy 支持按日输出脱敏 JSONL，M0 排障与模型对比必开 |
 
 ---
 
-## 12. 下一步待对接项
+## 12. 下一步待对接与运维项
 
-1. **多维度用例生成规范**：请将你现有的详细维度规范（功能 / 用户体验交互 / 单元 / 安全 / 集成等）发给我，我将直接更新 `aqa-v2/skills/test-design/SKILL.md` 并配套 W1.5 默认评审检查清单。
-2. **视觉模型确认**：确认苍穹平台已开通的模型中哪个支持图片输入（用于原型图 `png/jpg` 解析），以便配入 `models.yaml`。
-3. **测试报告模板**：如果团队已有现成的版本测试报告 Word/Markdown 模板，也可提供一份作为内置默认模板。
+1. **接入真实模型密钥并测通**：在 `.env` 填入本机模型密钥或测试服务器的苍穹 `CANGQIONG_APP_ID`，进入控制台「AI 模型与系统设置」一键「测连通」，在测试服务器上执行四模型 PoC 对比（见 `docs/aqa-v2-poc-plan.md`）。
+2. **自定义团队测试用例规范**：直接在控制台「AI 模型与系统设置 → AI 测试规范」把团队详细的多维度用例设计规范粘贴保存即可生效（无需改代码）。
+3. **视觉模型确认**：确认苍穹平台已开通的模型中哪个支持图片输入，在模型路由中配给「原型图识别模型」后即可对已上传原型图点击「重新解析」。
+4. **自定义测试报告模板**：可在「版本测试报告 → 管理报告模板」直接调整为团队标准发版报告格式，支持一键导出 Word / PDF / 网页 / Markdown。
