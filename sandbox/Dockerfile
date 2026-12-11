@@ -28,12 +28,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DISABLE_BUG_COMMAND=1 \
     DO_NOT_TRACK=1
 
-# 1. 基础工具（git、ripgrep 供 Agent 检索只读代码库）
+# 1. 基础工具（git、ripgrep 供 Agent 检索只读代码库，libatomic1 供 Playwright 驱动使用，中文字体防浏览器截图乱码）
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash \
         ca-certificates \
+        fonts-wqy-zenhei \
         git \
+        libatomic1 \
         ripgrep \
     && rm -rf /var/lib/apt/lists/*
 

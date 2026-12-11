@@ -1,0 +1,13 @@
+.git
+.idea
+.venv
+.env
+.aqa
+.pytest_cache
+.ruff_cache
+workspace
+web/node_modules
+services/provider-proxy/node_modules
+**/__pycache__
+**/*.pyc
+config/models.yaml
