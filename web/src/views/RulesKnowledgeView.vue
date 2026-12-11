@@ -14,7 +14,7 @@ import {
   View,
   WarningFilled,
 } from '@element-plus/icons-vue'
-import { knowledgeApi, projectsApi, rulesApi } from '@/api'
+import { knowledgeApi, modelsApi, projectsApi, rulesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
 import type { AppSurface, BusinessRule, KnowledgeDoc } from '@/types/api'
 import {
@@ -301,10 +301,23 @@ async function removeDoc(row: KnowledgeDoc) {
 // ---- W0 冷启动扫描代码库并 AI 沉淀业务规则
 const coldStartDialog = ref(false)
 const triggeringW0 = ref(false)
+const availableModels = ref<string[]>([])
 const coldStartForm = reactive({
   scan_repos: true,
   use_selected_only: false,
+  model: '',
 })
+
+async function openColdStartDialog() {
+  coldStartForm.model = ''
+  coldStartDialog.value = true
+  try {
+    const cfg = await modelsApi.get()
+    availableModels.value = Object.keys(cfg.models || {})
+  } catch {
+    availableModels.value = []
+  }
+}
 
 async function submitColdStart() {
   if (!store.activeProjectId) return
@@ -314,6 +327,7 @@ async function submitColdStart() {
     const res = await knowledgeApi.coldStart(store.activeProjectId, {
       knowledge_doc_ids: docIds,
       scan_repos: coldStartForm.scan_repos,
+      model: coldStartForm.model || null,
     })
     coldStartDialog.value = false
     ElMessage.success('已开始扫描代码库与历史资料，正在自动提炼业务规则')
@@ -343,7 +357,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
         </p>
       </div>
       <div class="page-actions">
-        <el-button :icon="Cpu" type="primary" plain :disabled="!store.activeProjectId" @click="coldStartDialog = true">
+        <el-button :icon="Cpu" type="primary" plain :disabled="!store.activeProjectId" @click="openColdStartDialog">
           AI 扫描代码与资料提炼规则
         </el-button>
       </div>
@@ -571,6 +585,11 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
             <el-radio :value="false">使用全部知识库资料（{{ docs.length }} 份）</el-radio>
             <el-radio :value="true" :disabled="!selectedDocIds.length">仅使用已勾选资料（{{ selectedDocIds.length }} 份）</el-radio>
           </el-radio-group>
+        </el-form-item>
+        <el-form-item label="使用模型（选填）">
+          <el-select v-model="coldStartForm.model" clearable placeholder="沿用「提炼业务规则」环节默认模型" style="width: 100%">
+            <el-option v-for="m in availableModels" :key="m" :label="m" :value="m" />
+          </el-select>
         </el-form-item>
       </el-form>
       <template #footer>

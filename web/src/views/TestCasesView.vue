@@ -17,7 +17,7 @@ import {
   VideoPlay,
   WarningFilled,
 } from '@element-plus/icons-vue'
-import { projectsApi, requirementsApi, rulesApi, runsApi, testCasesApi } from '@/api'
+import { modelsApi, projectsApi, requirementsApi, rulesApi, runsApi, testCasesApi } from '@/api'
 import type { TestCasePayload } from '@/api'
 import { ApiError } from '@/api/client'
 import { useAppStore } from '@/stores/app'
@@ -159,19 +159,32 @@ watch([filterReq, filterDimension, filterPriority, filterStatus], () => {
 // ---- W1 AI 生成用例（支持关联需求、纯文字描述测试目的，或完全留空由 AI 基于已有资料自主生成）
 const genDialog = ref(false)
 const generating = ref(false)
+const availableModels = ref<string[]>([])
 const genForm = reactive({
   requirement_id: '',
   custom_prompt: '',
   dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
   target: 15,
+  model: '',
 })
+
+async function refreshAvailableModels() {
+  try {
+    const cfg = await modelsApi.get()
+    availableModels.value = Object.keys(cfg.models || {})
+  } catch {
+    availableModels.value = []
+  }
+}
 
 function openGenerateDialog() {
   genForm.requirement_id = filterReq.value || ''
   genForm.custom_prompt = ''
   genForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
   genForm.target = 15
+  genForm.model = ''
   genDialog.value = true
+  void refreshAvailableModels()
 }
 
 async function submitGenerate() {
@@ -190,6 +203,7 @@ async function submitGenerate() {
       custom_prompt: genForm.custom_prompt.trim(),
       dimensions: genForm.dimensions,
       target: genForm.target,
+      model: genForm.model || null,
     })
     genDialog.value = false
     ElMessage.success(
@@ -299,6 +313,7 @@ const reviewForm = reactive({
   requirement_id: '',
   checklist_id: '',
   auto_fix: true,
+  model: '',
 })
 
 const reviewHistoryDrawer = ref(false)
@@ -308,7 +323,9 @@ function openReviewDialog() {
   reviewForm.requirement_id = filterReq.value || ''
   reviewForm.checklist_id = checklists.value[0]?.id || ''
   reviewForm.auto_fix = true
+  reviewForm.model = ''
   reviewDialog.value = true
+  void refreshAvailableModels()
 }
 
 async function submitReview() {
@@ -323,6 +340,7 @@ async function submitReview() {
       case_ids: !reviewForm.requirement_id && selectedCases.value.length ? selectedCases.value.map((c) => c.id) : undefined,
       checklist_id: reviewForm.checklist_id || null,
       auto_fix: reviewForm.auto_fix,
+      model: reviewForm.model || null,
     })
     reviewDialog.value = false
     ElMessage.success('已开始 AI 辅助评审用例')
@@ -932,9 +950,16 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
             <el-checkbox v-for="d in DIMENSION_OPTIONS" :key="d.value" :value="d.value">{{ d.label }}</el-checkbox>
           </el-checkbox-group>
         </el-form-item>
-        <el-form-item label="目标生成条数">
-          <el-input-number v-model="genForm.target" :min="3" :max="60" />
-        </el-form-item>
+        <div class="two-col">
+          <el-form-item label="目标生成条数">
+            <el-input-number v-model="genForm.target" :min="3" :max="60" style="width: 100%" />
+          </el-form-item>
+          <el-form-item label="使用模型（选填）">
+            <el-select v-model="genForm.model" clearable placeholder="沿用「AI 生成测试用例」默认模型" style="width: 100%">
+              <el-option v-for="m in availableModels" :key="m" :label="m" :value="m" />
+            </el-select>
+          </el-form-item>
+        </div>
       </el-form>
       <template #footer>
         <el-button @click="genDialog = false">取消</el-button>
@@ -959,11 +984,18 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
             <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="使用的评审检查清单">
-          <el-select v-model="reviewForm.checklist_id" clearable placeholder="默认检查清单" style="width: 100%">
-            <el-option v-for="ck in checklists" :key="ck.id" :label="ck.name" :value="ck.id" />
-          </el-select>
-        </el-form-item>
+        <div class="two-col">
+          <el-form-item label="使用的评审检查清单">
+            <el-select v-model="reviewForm.checklist_id" clearable placeholder="默认检查清单" style="width: 100%">
+              <el-option v-for="ck in checklists" :key="ck.id" :label="ck.name" :value="ck.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="使用模型（选填）">
+            <el-select v-model="reviewForm.model" clearable placeholder="沿用「AI 辅助评审」默认模型" style="width: 100%">
+              <el-option v-for="m in availableModels" :key="m" :label="m" :value="m" />
+            </el-select>
+          </el-form-item>
+        </div>
         <el-form-item label="自动修改策略">
           <el-switch
             v-model="reviewForm.auto_fix"

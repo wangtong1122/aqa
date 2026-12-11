@@ -22,7 +22,7 @@ from claude_agent_sdk import tool
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aqa.agent.runner import AgentTask, run_agent
+from aqa.agent.runner import AgentResult, AgentTask, _extract_usage_counts, run_agent
 from aqa.agent.tools import common_tools
 from aqa.config import (
     Account,
@@ -102,14 +102,96 @@ def emit_task_event(
         if row:
             events = list(row.events or [])
             events.append(ev)
-            row.events = events[-200:]
+            row.events = events[-500:]
         return
     with session_scope() as s:
         row = s.get(AgentTaskRow, task_id)
         if row:
             events = list(row.events or [])
             events.append(ev)
-            row.events = events[-200:]
+            row.events = events[-500:]
+
+
+def _set_task_model(task_id: str, alias: str) -> None:
+    if not alias:
+        return
+    with session_scope() as db:
+        row = db.get(AgentTaskRow, task_id)
+        if row:
+            row.model = alias
+
+
+def _build_agent_telemetry(runs: list[tuple[str, AgentResult]], skills: list[str] | None = None) -> dict[str, Any]:
+    if not runs:
+        return {}
+    first = runs[0][1]
+    tool_calls: dict[str, int] = {}
+    total_turns = 0
+    duration_ms = 0
+    duration_api_ms = 0
+    in_tok = 0
+    out_tok = 0
+    cache_read = 0
+    cache_create = 0
+    guard_denials = 0
+    cost_sum = 0.0
+    has_cost = False
+    sub_agents: list[dict[str, Any]] = []
+    final_summary = ""
+
+    for lbl, res in runs:
+        u = _extract_usage_counts(res.usage)
+        total_turns += res.num_turns
+        duration_ms += res.duration_ms
+        duration_api_ms += res.duration_api_ms
+        in_tok += u["input_tokens"]
+        out_tok += u["output_tokens"]
+        cache_read += u["cache_read_input_tokens"]
+        cache_create += u["cache_creation_input_tokens"]
+        guard_denials += len(res.guard_denials)
+        if res.total_cost_usd is not None:
+            cost_sum += float(res.total_cost_usd)
+            has_cost = True
+        for k, v in (res.tool_calls or {}).items():
+            tool_calls[k] = tool_calls.get(k, 0) + int(v or 0)
+        if res.result_text:
+            final_summary = res.result_text[:3000]
+        sub_agents.append(
+            {
+                "label": lbl,
+                "status": res.status,
+                "num_turns": res.num_turns,
+                "duration_ms": res.duration_ms,
+                "input_tokens": u["input_tokens"],
+                "output_tokens": u["output_tokens"],
+                "total_tokens": u["total_tokens"],
+                "tool_calls": dict(res.tool_calls or {}),
+                "summary": (res.result_text or "")[:800],
+            }
+        )
+
+    total_tokens = in_tok + out_tok + cache_read + cache_create
+    return {
+        "model_alias": first.model,
+        "upstream_model": first.upstream_model,
+        "provider": first.provider,
+        "protocol": first.protocol,
+        "total_turns": total_turns,
+        "duration_ms": duration_ms,
+        "duration_api_ms": duration_api_ms,
+        "total_cost_usd": round(cost_sum, 6) if has_cost else None,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cache_read_tokens": cache_read,
+        "cache_creation_tokens": cache_create,
+        "total_tokens": total_tokens,
+        "tool_calls": tool_calls,
+        "total_tool_calls": sum(tool_calls.values()),
+        "guard_denials_count": guard_denials,
+        "skills": list(skills or []),
+        "final_summary": final_summary,
+        "sub_agents": sub_agents,
+    }
 
 
 # ---------------------------------------------------------------- DB <-> Runtime 配置桥接
@@ -377,9 +459,11 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
                 emit_task_event(task_id, "rule_created", f"沉淀规则 {code}: {args['title']}")
                 return _text({"code": code})
 
-            alias = load_models().model_for("w1_design", model)
+            alias = load_models().model_for("w0_import", model)
+            _set_task_model(task_id, alias)
             task = AgentTask(
                 workflow="w0_import", project=cfg, model=alias, task_id=task_id,
+                label="业务规则提炼智能体",
                 prompt=(
                     "请分析以下已导入的历史资料与代码库扫描摘要，按需抽查最核心的源码文件（控制在 10~15 次文件读取内），"
                     "提炼 8~15 条最关键的业务规则（覆盖权限控制、计算口径、状态流转、跨端协同、参数校验与安全限制）。\n"
@@ -391,6 +475,7 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
                 mcp_tools=[save_rules_batch_tool, create_rule_tool],
                 skills=[],
                 max_turns=settings.max_turns_w0,
+                on_event=lambda k, m, d: emit_task_event(task_id, k, m, d),
             )
             emit_task_event(task_id, "agent_running", f"调用模型 {alias} 提炼业务规则…")
             res = await run_agent(task, settings)
@@ -405,7 +490,13 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
             _finish_task(
                 task_id,
                 final_status,
-                {"scanned_docs": scanned_docs, "rules_created": rules_created, "agent_status": res.status, **({"note": note} if note else {})},
+                {
+                    "scanned_docs": scanned_docs,
+                    "rules_created": rules_created,
+                    "agent_status": res.status,
+                    "agent_telemetry": _build_agent_telemetry([("业务规则提炼", res)], []),
+                    **({"note": note} if note else {}),
+                },
                 error=err_text,
             )
         else:
@@ -462,6 +553,7 @@ async def run_w1_requirement_design(
         created_ids: list[str] = []
         rule_code_to_id = {r.code: r.id for r in rules}
         alias = load_models().model_for("w1_design", model)
+        _set_task_model(task_id, alias)
         custom_prompt_clean = (custom_prompt or "").strip()
         default_module = req_title[:40] if req_title else (custom_prompt_clean.splitlines()[0][:24] if custom_prompt_clean else "核心业务")
 
@@ -582,9 +674,11 @@ async def run_w1_requirement_design(
         dummy_ctx = type("_C", (), {"project": cfg})()
         task = AgentTask(
             workflow="w1_design", project=cfg, model=alias, task_id=task_id, prompt=prompt,
+            label="多维度测试设计智能体",
             system_append="你是资深多维度测试设计专家。先阅读 test-design 技能并严格按要求保存高质量测试用例。",
             builtin_tools=["Read", "Grep", "Glob"], mcp_tools=[*common_tools(dummy_ctx), save_test_cases_tool],  # type: ignore[arg-type]
             skills=["test-design"], max_turns=settings.max_turns_w1,
+            on_event=lambda k, m, d: emit_task_event(task_id, k, m, d),
         )
         emit_task_event(task_id, "agent_running", f"模型 {alias} 正在分析文档与规则…")
         res = await run_agent(task, settings)
@@ -595,9 +689,17 @@ async def run_w1_requirement_design(
             if res.status == "max_turns"
             else "; ".join(res.errors)
         )
-        _finish_task(task_id, final_status,
-                     {"created_case_ids": created_ids, "count": len(created_ids), "turns": res.num_turns},
-                     error=err_text)
+        _finish_task(
+            task_id,
+            final_status,
+            {
+                "created_case_ids": created_ids,
+                "count": len(created_ids),
+                "turns": res.num_turns,
+                "agent_telemetry": _build_agent_telemetry([("多维度测试设计", res)], ["test-design"]),
+            },
+            error=err_text,
+        )
     except Exception as exc:  # noqa: BLE001
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
 
@@ -686,7 +788,8 @@ async def run_w15_case_review(
             _finish_task(task_id, "completed", {"note": "当前范围内暂无可评审的测试用例"})
             return
 
-        alias = load_models().model_for("w1_design", model)
+        alias = load_models().model_for("w15_review", model)
+        _set_task_model(task_id, alias)
         review_saved: dict[str, Any] = {}
 
         @tool(
@@ -766,14 +869,25 @@ async def run_w15_case_review(
         settings = RuntimeSettings()
         task = AgentTask(
             workflow="w15_review", project=cfg, model=alias, task_id=task_id, prompt=prompt,
+            label="用例评审智能体",
             system_append="你是资深测试评审专家，请严格按照自定义检查清单与业务规则中心评审用例。",
             builtin_tools=["Read", "Grep"], mcp_tools=[submit_review_tool], skills=["case-review"], max_turns=25,
+            on_event=lambda k, m, d: emit_task_event(task_id, k, m, d),
         )
+        emit_task_event(task_id, "agent_running", f"模型 {alias} 正在对照检查清单评审用例…")
         res = await run_agent(task, settings)
         partial_ok = res.status == "max_turns" and bool(review_saved)
         final_status = "completed" if (res.status == "completed" or partial_ok) else "failed"
-        _finish_task(task_id, final_status,
-                     {**review_saved, "turns": res.num_turns}, error="" if partial_ok else "; ".join(res.errors))
+        _finish_task(
+            task_id,
+            final_status,
+            {
+                **review_saved,
+                "turns": res.num_turns,
+                "agent_telemetry": _build_agent_telemetry([("用例评审", res)], ["case-review"]),
+            },
+            error="" if partial_ok else "; ".join(res.errors),
+        )
     except Exception as exc:  # noqa: BLE001
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
 
@@ -790,13 +904,21 @@ async def run_w2_script_generation(
             cfg, _ = db_to_project_config(db, project_id)
             cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(case_ids))).all()
         alias = load_models().model_for("w2_script", model)
+        _set_task_model(task_id, alias)
         settings = RuntimeSettings()
         results_summary: list[dict[str, Any]] = []
+        sub_runs: list[tuple[str, AgentResult]] = []
 
-        for tc in cases:
+        for idx, tc in enumerate(cases, 1):
             tp = _case_to_test_point(tc)
             fname = f"test_{tc.code.lower().replace('-', '_')}.py"
             saved_ver: list[int] = []
+            emit_task_event(
+                task_id,
+                "sub_agent_start",
+                f"[{idx}/{len(cases)}] 开始为用例 {tc.code}（{tc.title}）编写自动化脚本",
+                {"index": idx, "total": len(cases), "case_code": tc.code, "case_title": tc.title},
+            )
 
             @tool(
                 "save_verified_script",
@@ -807,6 +929,12 @@ async def run_w2_script_generation(
                 src = args["source_code"]
                 analysis = analyze_script(src, _tp)
                 if not analysis.ok:
+                    emit_task_event(
+                        task_id,
+                        "guard_feedback",
+                        f"{_tc.code} 脚本未通过 AST 断言守卫，智能体将自动修正：{'；'.join(analysis.errors[:3])}",
+                        {"case_code": _tc.code, "errors": analysis.errors},
+                    )
                     return _text({"accepted": False, "errors": analysis.errors}, is_error=True)
                 with session_scope() as db2:
                     prev = db2.scalars(
@@ -842,14 +970,24 @@ async def run_w2_script_generation(
             dummy_ctx = type("_C", (), {"project": cfg})()
             sub_task = AgentTask(
                 workflow="w2_script", project=cfg, model=alias, task_id=f"{task_id}-{tc.code}", prompt=prompt,
+                label=f"[{idx}/{len(cases)}] {tc.code}",
                 system_append="你是资深测试开发工程师，请遵循 pytest-script 技能编写可重放、含数据清理的脚本。",
                 builtin_tools=["Read", "Grep", "Glob"], mcp_tools=[*common_tools(dummy_ctx), save_script_tool],  # type: ignore[arg-type]
                 skills=["pytest-script"], max_turns=settings.max_turns_w2,
+                on_event=lambda k, m, d: emit_task_event(task_id, k, m, d),
             )
             res = await run_agent(sub_task, settings)
+            sub_runs.append((f"{tc.code} {tc.title}", res))
             results_summary.append({"test_case_code": tc.code, "status": res.status, "script_version": saved_ver[-1] if saved_ver else None})
 
-        _finish_task(task_id, "completed", {"scripts": results_summary})
+        _finish_task(
+            task_id,
+            "completed",
+            {
+                "scripts": results_summary,
+                "agent_telemetry": _build_agent_telemetry(sub_runs, ["pytest-script"]),
+            },
+        )
     except Exception as exc:  # noqa: BLE001
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
 
@@ -930,6 +1068,7 @@ async def run_w3_execute_run(
 
         # 失败根因诊断与缺陷自动沉淀
         created_defects: list[str] = []
+        diag_runs: list[tuple[str, AgentResult]] = []
         settings = RuntimeSettings()
         for res_row, tc, sc in failed_results:
             category = "product_defect"
@@ -939,7 +1078,14 @@ async def run_w3_execute_run(
             healed_ver: int | None = None
 
             if auto_diagnose and settings.task_token_secret:
-                diag = await _ai_diagnose_failure(task_id, project_id, tc, sc, res_row, model)
+                emit_task_event(
+                    task_id,
+                    "triage_started",
+                    f"开始 AI 根因诊断：{tc.code}（{tc.title}）",
+                    {"case_code": tc.code, "case_title": tc.title},
+                )
+                diag, diag_res = await _ai_diagnose_failure(task_id, project_id, tc, sc, res_row, model)
+                diag_runs.append((f"根因诊断 {tc.code}", diag_res))
                 category = diag.get("category") or category
                 defect_type = diag.get("defect_type") or defect_type
                 severity = diag.get("severity") or severity
@@ -976,7 +1122,10 @@ async def run_w3_execute_run(
             if created_defect_msg:
                 emit_task_event(task_id, "defect_created", created_defect_msg)
 
-        _finish_task(task_id, "completed", {"run_id": run_id, "failed": len(failed_results), "defects": created_defects})
+        finish_payload: dict[str, Any] = {"run_id": run_id, "failed": len(failed_results), "defects": created_defects}
+        if diag_runs:
+            finish_payload["agent_telemetry"] = _build_agent_telemetry(diag_runs, ["triage", "pytest-script"])
+        _finish_task(task_id, "completed", finish_payload)
     except Exception as exc:  # noqa: BLE001
         with session_scope() as db:
             run_row = db.get(TestRunRow, run_id)
@@ -988,10 +1137,11 @@ async def run_w3_execute_run(
 
 async def _ai_diagnose_failure(
     task_id: str, project_id: str, tc: TestCaseRow, sc: TestScriptRow, res_row: TestResultRow, model: str | None
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], AgentResult]:
     with session_scope() as db:
         cfg, _ = db_to_project_config(db, project_id)
     alias = load_models().model_for("w3_triage", model)
+    _set_task_model(task_id, alias)
     tp = _case_to_test_point(tc)
     old_refs = [AssertionRef.model_validate(a) for a in (sc.assertions or [])]
     diagnosis: dict[str, Any] = {}
@@ -1016,9 +1166,21 @@ async def _ai_diagnose_failure(
         if args["category"] == "script_issue" and args.get("healed_source_code"):
             new_analysis = analyze_script(args["healed_source_code"], tp)
             if not new_analysis.ok:
+                emit_task_event(
+                    task_id,
+                    "guard_feedback",
+                    f"{tc.code} 自愈脚本未通过 AST 断言守卫：{'；'.join(new_analysis.errors[:3])}",
+                    {"case_code": tc.code, "errors": new_analysis.errors},
+                )
                 return _text({"accepted": False, "errors": new_analysis.errors}, is_error=True)
             problems = compare_for_heal(old_refs, new_analysis.assertions)
             if problems:
+                emit_task_event(
+                    task_id,
+                    "guard_feedback",
+                    f"{tc.code} 自愈脚本试图削弱或修改断言，已被防篡改守卫拦截",
+                    {"case_code": tc.code, "problems": problems},
+                )
                 return _text({"accepted": False, "reason": "自愈不允许修改断言，请改判 expectation_outdated", "problems": problems}, is_error=True)
             with session_scope() as db2:
                 ver = sc.version + 1
@@ -1033,6 +1195,13 @@ async def _ai_diagnose_failure(
                 )
                 healed_ver = ver
         diagnosis.update({**args, "healed_script_version": healed_ver})
+        heal_note = f"（已生成自愈脚本 v{healed_ver}）" if healed_ver else ""
+        emit_task_event(
+            task_id,
+            "triage_submitted",
+            f"{tc.code} 根因判定为 {args['category']}{heal_note}：{str(args.get('root_cause') or '')[:140]}",
+            {"case_code": tc.code, "category": args["category"], "healed_script_version": healed_ver, "root_cause": args.get("root_cause", "")},
+        )
         return _text({"recorded": True, "healed_script_version": healed_ver})
 
     prompt = f"""请诊断失败用例 {tc.code}（{tc.title}）：
@@ -1046,11 +1215,13 @@ async def _ai_diagnose_failure(
 """
     task = AgentTask(
         workflow="w3_triage", project=cfg, model=alias, task_id=f"{task_id}-diag-{tc.code}", prompt=prompt,
+        label=f"根因诊断 {tc.code}",
         system_append="你是测试失败根因诊断专家，遵循 triage 技能。",
         builtin_tools=["Read", "Grep"], mcp_tools=[submit_diag], skills=["triage", "pytest-script"], max_turns=20,
+        on_event=lambda k, m, d: emit_task_event(task_id, k, m, d),
     )
-    await run_agent(task, RuntimeSettings())
-    return diagnosis
+    res = await run_agent(task, RuntimeSettings())
+    return diagnosis, res
 
 
 def _finish_task(task_id: str, status: str, result: dict[str, Any], error: str = "") -> None:
@@ -1150,7 +1321,8 @@ async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -
 
         defect_ids: list[str] = []
         case_ids: list[str] = []
-        alias = load_models().model_for("w1_design", model)
+        alias = load_models().model_for("w4_exploration", model)
+        _set_task_model(task_id, alias)
 
         async def _call_browser(fn: Any, label: str) -> dict[str, Any]:
             assert browser_session is not None
@@ -1339,6 +1511,7 @@ async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -
         dummy_ctx = type("_C", (), {"project": cfg})()
         task = AgentTask(
             workflow="w4_exploration", project=cfg, model=alias, task_id=task_id, prompt=prompt,
+            label=f"自主探索智能体 ({persona})",
             system_append="你是资深探索式测试专家，请先阅读 exploration 技能，围绕章程自主操作真实浏览器发现隐藏缺陷。",
             builtin_tools=["Read", "Grep"],
             mcp_tools=[
@@ -1348,6 +1521,7 @@ async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -
             ],
             skills=["exploration"],
             max_turns=max(25, max_steps * 2),
+            on_event=lambda k, m, d: emit_task_event(task_id, k, m, d),
         )
         emit_task_event(task_id, "agent_running", f"模型 {alias} 开始自主逛页面…")
         res = await run_agent(task, settings)
@@ -1367,8 +1541,14 @@ async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -
         _finish_task(
             task_id,
             final_status,
-            {"session_id": session_id, "steps": len(browser_session.steps), "pages": len(browser_session.visited_urls),
-             "defects": len(defect_ids), "proposed_cases": len(case_ids)},
+            {
+                "session_id": session_id,
+                "steps": len(browser_session.steps),
+                "pages": len(browser_session.visited_urls),
+                "defects": len(defect_ids),
+                "proposed_cases": len(case_ids),
+                "agent_telemetry": _build_agent_telemetry([("自主探索", res)], ["exploration"]),
+            },
             error=err_text,
         )
     except Exception as exc:  # noqa: BLE001

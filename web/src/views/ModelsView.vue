@@ -31,12 +31,26 @@ const saving = ref(false)
 const config = ref<ModelsConfigResp | null>(null)
 const runtimeStatus = ref<RuntimeStatusResp | null>(null)
 
-const routeKeys = ['default', 'w1_design', 'w2_script', 'w3_triage', 'vision'] as const
+const routeKeys = [
+  'default',
+  'w0_import',
+  'w1_design',
+  'w15_review',
+  'w2_script',
+  'w3_triage',
+  'w4_exploration',
+  'ai_login',
+  'vision',
+] as const
 const routesForm = reactive<Record<string, string>>({
   default: '',
+  w0_import: '',
   w1_design: '',
+  w15_review: '',
   w2_script: '',
   w3_triage: '',
+  w4_exploration: '',
+  ai_login: '',
   vision: '',
 })
 

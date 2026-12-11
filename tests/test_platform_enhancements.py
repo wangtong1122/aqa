@@ -537,6 +537,26 @@ def test_generate_and_review_without_requirement(tmp_path: Path, monkeypatch: py
             assert rev.requirement_id is None
 
 
+def test_per_feature_model_routes_and_fallbacks() -> None:
+    """验证全部 9 个 AI 功能环节均可独立配置模型，未配置时按平滑兜底链回退。"""
+    from aqa.config import ModelsConfig
+
+    cfg = ModelsConfig(
+        models={"m_def": {}, "m_design": {}, "m_triage": {}, "m_exp": {}, "m_login": {}},
+        routes={"default": "m_def", "w1_design": "m_design", "w3_triage": "m_triage", "w4_exploration": "m_exp"},
+    )
+    # 独立配置生效
+    assert cfg.model_for("w4_exploration") == "m_exp"
+    # 单次任务覆盖优先
+    assert cfg.model_for("w4_exploration", "m_login") == "m_login"
+    # 未单独配置时平滑回退到关联上级再回退 default
+    assert cfg.model_for("w0_import") == "m_design"
+    assert cfg.model_for("w15_review") == "m_design"
+    assert cfg.model_for("ai_login") == "m_triage"
+    assert cfg.model_for("w2_script") == "m_def"
+
+
+
 
 
 

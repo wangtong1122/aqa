@@ -174,6 +174,14 @@ def save_project(cfg: ProjectConfig) -> None:
 # ---------------------------------------------------------------- 模型路由
 
 
+_ROUTE_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "w0_import": ("w1_design",),
+    "w15_review": ("w1_design",),
+    "w4_exploration": ("w1_design",),
+    "ai_login": ("w3_triage",),
+}
+
+
 class ModelsConfig(BaseModel):
     proxy: dict[str, Any] = Field(default_factory=dict)
     providers: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -181,7 +189,14 @@ class ModelsConfig(BaseModel):
     routes: dict[str, str] = Field(default_factory=dict)
 
     def model_for(self, workflow: str, override: str | None = None) -> str:
-        alias = override or self.routes.get(workflow) or self.routes.get("default")
+        alias = override or self.routes.get(workflow)
+        if not alias:
+            for fb in _ROUTE_FALLBACKS.get(workflow, ()):
+                if self.routes.get(fb):
+                    alias = self.routes[fb]
+                    break
+        if not alias:
+            alias = self.routes.get("default")
         if not alias and self.models:
             alias = next(iter(self.models))
         if not alias:

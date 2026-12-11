@@ -11,7 +11,7 @@ import {
   VideoPlay,
   WarningFilled,
 } from '@element-plus/icons-vue'
-import { explorationsApi, projectsApi, requirementsApi } from '@/api'
+import { explorationsApi, modelsApi, projectsApi, requirementsApi } from '@/api'
 import { getStoredToken } from '@/api/client'
 import { useAppStore } from '@/stores/app'
 import type {
@@ -43,6 +43,7 @@ const launchOpen = ref(false)
 const launching = ref(false)
 const suggesting = ref(false)
 const suggestions = ref<ExplorationCharterSuggestion[]>([])
+const availableModels = ref<string[]>([])
 
 const form = reactive({
   title: '',
@@ -54,6 +55,7 @@ const form = reactive({
   start_path: '/',
   max_steps: 20,
   allow_destructive: false,
+  model: '',
 })
 
 const uiSurfaces = computed(() => {
@@ -152,7 +154,9 @@ async function openLaunchDialog() {
   form.start_path = '/'
   form.max_steps = 20
   form.allow_destructive = false
+  form.model = ''
   launchOpen.value = true
+  modelsApi.get().then((cfg) => { availableModels.value = Object.keys(cfg.models || {}) }).catch(() => { availableModels.value = [] })
   await loadCharterSuggestions()
 }
 
@@ -199,6 +203,7 @@ async function submitLaunch() {
       start_path: form.start_path.trim() || '/',
       max_steps: form.max_steps,
       allow_destructive: form.allow_destructive,
+      model: form.model || null,
     })
     launchOpen.value = false
     ElMessage.success('已发起 AI 自主探索，正在实时追踪浏览器操作')
@@ -497,6 +502,12 @@ watch(
 
         <el-form-item label="本次探索重点（告诉 AI 重点逛哪里、查什么问题）" required>
           <el-input v-model="form.charter" type="textarea" :rows="4" placeholder="描述探索目标、关注页面、越权点或异常场景…" />
+        </el-form-item>
+
+        <el-form-item label="使用模型（选填）">
+          <el-select v-model="form.model" clearable placeholder="沿用「AI 自主探索」环节默认模型" style="width: 100%">
+            <el-option v-for="m in availableModels" :key="m" :label="m" :value="m" />
+          </el-select>
         </el-form-item>
 
         <el-form-item>

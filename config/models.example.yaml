@@ -81,9 +81,14 @@ models:
     upstream_model: your-model-name
     enable_thinking: false
 
-# 工作流 -> 模型别名。PoC 对比时用命令行 --model 覆盖。
+# 各功能环节 -> 模型别名（未单独配置的环节自动沿用 default；PoC 对比可用 --model 覆盖）
 routes:
   default: glm-5.1
+  w0_import: glm-5.1
   w1_design: glm-5.1
+  w15_review: glm-5.1
   w2_script: glm-5.1
   w3_triage: glm-5.1
+  w4_exploration: glm-5.1
+  ai_login: glm-5.1
+  # vision: your-vlm-model

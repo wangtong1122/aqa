@@ -143,11 +143,15 @@ export const GATE_DECISION_MAP: Record<string, { label: string; pill: string; bo
 }
 
 export const ROUTE_KEY_LABELS: Record<string, { label: string; desc: string }> = {
-  default: { label: '默认模型', desc: '下面未单独指定的环节，默认都使用这个模型' },
-  w1_design: { label: '测试用例设计与评审', desc: '读需求文档、分析业务规则、生成和评审测试用例（建议选综合能力最强的模型）' },
-  w2_script: { label: '自动化脚本编写', desc: '编写和自动修复接口/页面自动化测试脚本（建议选写代码能力强的模型）' },
-  w3_triage: { label: '失败原因分析', desc: '测试失败后自动判断是产品 Bug、脚本问题还是环境波动' },
-  vision: { label: '原型图识别模型', desc: '上传 png/jpg 原型图或截图时，用来自动看懂页面布局与按钮' },
+  default: { label: '全局默认模型', desc: '下面未单独指定的环节，统一默认使用这个模型' },
+  w0_import: { label: '提炼业务规则（代码/历史资料）', desc: '扫描本地代码库、整理历史资料并提炼项目业务规则' },
+  w1_design: { label: 'AI 生成测试用例', desc: '根据需求文档、文字描述、业务规则与代码库设计五维测试用例' },
+  w15_review: { label: 'AI 辅助评审用例', desc: '按自定义检查清单与业务规则对用例挑刺、查漏补缺并自动修订' },
+  w2_script: { label: '自动化脚本编写', desc: '将已生效测试用例编写成可执行 / 接口回归 pytest 脚本' },
+  w3_triage: { label: '失败原因分析与自愈', desc: '测试失败后自动区分产品 Bug、脚本问题、环境波动或预期过期' },
+  w4_exploration: { label: 'AI 自主探索（逛页面）', desc: '操作真实浏览器自主点击巡检、发现 500/JS 报错与越权漏洞' },
+  ai_login: { label: 'AI 自动看页面登录', desc: '识别登录页控件结构并规划自动登录步骤（仅看结构，不碰密码）' },
+  vision: { label: '原型图与截图识别（多模态）', desc: '上传 png/jpg 原型图或设计稿时，用来自动看懂页面布局与按钮' },
 }
 
 export function formatTime(iso: string | null | undefined): string {

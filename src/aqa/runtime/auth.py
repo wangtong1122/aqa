@@ -134,7 +134,7 @@ def _plan_login_with_llm(
         from aqa.config import load_models
         from aqa.secrets import sign_task_token
 
-        alias = load_models().model_for("w3_triage")
+        alias = load_models().model_for("ai_login")
         tok = sign_task_token(secret, task_id="ai-login", project=project_id, workflow="ai_login", model=alias)
         prompt = (
             "你是自动化测试登录助手。请根据下面登录页的可交互控件清单、可用的凭证字段名（仅字段名，不含真实值）和登录说明，"
