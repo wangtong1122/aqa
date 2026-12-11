@@ -31,6 +31,18 @@ def database_url() -> str:
     return f"sqlite:///{db_file}"
 
 
+def _sqlite_cross_container_mode() -> bool:
+    """Docker 容器通过共享卷（VirtioFS/bind mount）访问宿主机 SQLite 时禁用 WAL。
+
+    WAL 依赖同一内核的 `-shm` 共享内存；macOS 宿主机与 Linux 容器分属不同内核，
+    启用 WAL 会导致容器读不到宿主机刚提交的记录甚至截断 WAL。
+    """
+    return (
+        os.environ.get("AQA_SANDBOX", "").strip() == "1"
+        or os.environ.get("AQA_EXECUTION_MODE", "").strip().lower() == "docker"
+    )
+
+
 def get_engine(url: str | None = None) -> Engine:
     global _engine, _session_factory
     target = url or database_url()
@@ -42,8 +54,12 @@ def get_engine(url: str | None = None) -> Engine:
             def _configure_sqlite(dbapi_conn, _conn_record):  # type: ignore[no-untyped-def]
                 cur = dbapi_conn.cursor()
                 cur.execute("PRAGMA foreign_keys=ON")
-                cur.execute("PRAGMA journal_mode=WAL")
-                cur.execute("PRAGMA synchronous=NORMAL")
+                if _sqlite_cross_container_mode():
+                    cur.execute("PRAGMA journal_mode=DELETE")
+                    cur.execute("PRAGMA synchronous=FULL")
+                else:
+                    cur.execute("PRAGMA journal_mode=WAL")
+                    cur.execute("PRAGMA synchronous=NORMAL")
                 cur.execute("PRAGMA busy_timeout=30000")
                 cur.close()
         _session_factory = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False, class_=Session)

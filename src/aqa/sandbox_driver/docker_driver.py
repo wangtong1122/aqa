@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,22 @@ def _rewrite_loopback(url: str) -> str:
 def _docker_memory(limit: str) -> str:
     # 将 K8s 风格的 2Gi 转为 Docker 的 2g
     return limit.lower().replace("gi", "g").replace("mi", "m")
+
+
+def _flush_sqlite_for_container(db_url: str) -> None:
+    """若仍使用 SQLite 作为共享库，拉起容器前强制刷盘并退出 WAL，避免 macOS↔Linux 跨内核丢事务。"""
+    if not db_url.startswith("sqlite:///"):
+        return
+    db_file = Path(db_url.removeprefix("sqlite:///")).resolve()
+    if not db_file.exists():
+        return
+    with contextlib.suppress(sqlite3.Error):
+        conn = sqlite3.connect(str(db_file), timeout=10)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            conn.close()
 
 
 class DockerSandboxDriver(SandboxDriver):
@@ -86,6 +103,9 @@ class DockerSandboxDriver(SandboxDriver):
             "-v", f"{root / 'skills'}:/opt/aqa/skills:ro",
         ]
 
+        if (root / "src" / "aqa").is_dir():
+            cmd += ["-v", f"{root / 'src'}:/opt/aqa/src:ro"]
+
         seen_repos: set[str] = set()
         for rp in spec.repo_paths:
             key = str(rp)
@@ -105,6 +125,8 @@ class DockerSandboxDriver(SandboxDriver):
             "AQA_WORKER_STDOUT_EVENTS": "1",
             "TZ": os.environ.get("TZ", "Asia/Shanghai"),
         }
+        if (root / "src" / "aqa").is_dir():
+            env_vars["PYTHONPATH"] = "/opt/aqa/src"
         for k, v in spec.secret_env.items():
             if v:
                 env_vars[k] = _rewrite_loopback(v) if k.endswith("_DSN") else v
@@ -117,6 +139,7 @@ class DockerSandboxDriver(SandboxDriver):
     async def run_task(self, spec: TaskLaunchSpec) -> str:
         from aqa.workflows_db import emit_task_event, event_bus
 
+        _flush_sqlite_for_container(database_url())
         cname, cmd = self.build_command(spec)
         self._active[spec.task_id] = cname
         emit_task_event(spec.task_id, "sandbox_started", f"已分配独立 Docker 沙箱容器 {cname}（镜像 {self.cfg.image}）",

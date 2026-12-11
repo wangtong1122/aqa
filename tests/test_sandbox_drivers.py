@@ -275,3 +275,34 @@ def test_runtime_status_and_task_cancel_api(tmp_path: Path, monkeypatch: pytest.
         proj_cfg, _ = db_to_project_config(db, "finops")
         assert all("127.0.0.1" not in u and "localhost" not in u for u in proj_cfg.environment.base_urls.values())
         assert "host.docker.internal" in proj_cfg.environment.allowed_hosts
+
+
+def test_sqlite_disables_wal_in_docker_sandbox_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy import text
+
+    db_file = tmp_path / "cross_kernel.db"
+    db_url = f"sqlite:///{db_file}"
+
+    # 1. 本地模式默认启用 WAL 提升并发
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "local")
+    monkeypatch.delenv("AQA_SANDBOX", raising=False)
+    reset_engine()
+    eng = init_db(db_url)
+    with eng.connect() as conn:
+        assert str(conn.execute(text("PRAGMA journal_mode")).scalar()).lower() == "wal"
+
+    # 2. Docker 跨容器模式禁用 WAL（改用 DELETE + FULL），避免宿主机↔容器 -shm 共享内存不一致
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
+    reset_engine()
+    eng = init_db(db_url)
+    with eng.connect() as conn:
+        assert str(conn.execute(text("PRAGMA journal_mode")).scalar()).lower() == "delete"
+
+    # 3. 容器内部 AQA_SANDBOX=1 同样禁用 WAL
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "local")
+    monkeypatch.setenv("AQA_SANDBOX", "1")
+    reset_engine()
+    eng = init_db(db_url)
+    with eng.connect() as conn:
+        assert str(conn.execute(text("PRAGMA journal_mode")).scalar()).lower() == "delete"
+    reset_engine()
