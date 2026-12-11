@@ -230,9 +230,20 @@ def test_ai_auto_token_only_shortcut(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_ai_auto_llm_planner_never_sends_plaintext_secrets(
-    mock_login_sites: tuple[str, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+    mock_login_sites: tuple[str, dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """开启大模型规划登录时：只发控件结构与凭证字段名，绝不向大模型发送明文手机号或验证码。"""
+    from aqa.config import load_models
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "models.yaml").write_text(
+        "providers:\n  p:\n    type: openai\nmodels:\n  test-m:\n    provider: p\n    protocol: openai_chat\n"
+        "    upstream_url: http://127.0.0.1:9/v1/chat/completions\n    upstream_model: m\nroutes:\n  default: test-m\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
+    load_models.cache_clear()
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
     base_url, state = mock_login_sites

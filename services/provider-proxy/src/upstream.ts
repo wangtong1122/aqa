@@ -1,6 +1,7 @@
 import type { IncomingHttpHeaders, ServerResponse } from "node:http";
 import { buildCangqiongOpenAIHeaders } from "./cangqiong-auth.js";
 import type { Env, ModelConfig, ProviderConfig } from "./config.js";
+import { decryptSecretValue, SecretDecryptError } from "./secret.js";
 
 export class ProviderAuthError extends Error {
   override name = "ProviderAuthError";
@@ -81,21 +82,62 @@ export function buildForwardHeaders(
   // 避免上游返回压缩内容后，fetch 自动解压与透传响应头不一致。
   headers.set("accept-encoding", "identity");
 
-  const requireEnv = (name: string, purpose: string) => {
-    const value = env[name]?.trim();
-    if (!value) {
+  const resolveDirectSecret = (raw: string | undefined): string | undefined => {
+    if (!raw?.trim()) return undefined;
+    try {
+      const val = decryptSecretValue(raw, env).trim();
+      return val || undefined;
+    } catch (error) {
+      if (error instanceof SecretDecryptError) {
+        throw new ProviderAuthError(error.message);
+      }
+      throw error;
+    }
+  };
+
+  const resolveCredential = (
+    inlineModelVal: string | undefined,
+    modelEnvName: string | undefined,
+    inlineProviderVal: string | undefined,
+    providerEnvName: string | undefined,
+    purpose: string,
+    required: boolean
+  ): string | undefined => {
+    const fromModelInline = resolveDirectSecret(inlineModelVal);
+    if (fromModelInline) return fromModelInline;
+    if (modelEnvName) {
+      const v = env[modelEnvName]?.trim();
+      if (v) return v;
+      throw new ProviderAuthError(`模型 "${model.upstream_model}" 缺少环境变量 ${modelEnvName}（${purpose}）`);
+    }
+    const fromProviderInline = resolveDirectSecret(inlineProviderVal);
+    if (fromProviderInline) return fromProviderInline;
+    if (providerEnvName) {
+      const v = env[providerEnvName]?.trim();
+      if (v) return v;
+      throw new ProviderAuthError(`provider "${options.providerName}" 缺少环境变量 ${providerEnvName}（${purpose}）`);
+    }
+    if (required) {
       throw new ProviderAuthError(
-        `provider "${options.providerName}" 缺少环境变量 ${name}（${purpose}）`
+        `provider "${options.providerName}" 与模型 "${model.upstream_model}" 均未配置 ${purpose}`
       );
     }
-    return value;
+    return undefined;
   };
 
   switch (provider.type) {
     case "cangqiong": {
+      const appId = resolveCredential(
+        model.api_key,
+        model.api_key_env,
+        provider.app_id,
+        provider.app_id_env,
+        "苍穹 app_id",
+        true
+      )!;
       const { headers: gatewayHeaders } = buildCangqiongOpenAIHeaders(
         {
-          appId: requireEnv(provider.app_id_env, "苍穹 app_id"),
+          appId,
           authorizationPrefix: provider.authorization_prefix,
           dataReturnHeaders: provider.data_return_headers,
         },
@@ -107,13 +149,29 @@ export function buildForwardHeaders(
       break;
     }
     case "openai": {
-      if (provider.api_key_env) {
-        headers.set("authorization", `Bearer ${requireEnv(provider.api_key_env, "API key")}`);
+      const apiKey = resolveCredential(
+        model.api_key,
+        model.api_key_env,
+        provider.api_key,
+        provider.api_key_env,
+        "API key",
+        false
+      );
+      if (apiKey) {
+        headers.set("authorization", `Bearer ${apiKey}`);
       }
       break;
     }
     case "anthropic": {
-      headers.set("x-api-key", requireEnv(provider.api_key_env, "API key"));
+      const apiKey = resolveCredential(
+        model.api_key,
+        model.api_key_env,
+        provider.api_key,
+        provider.api_key_env,
+        "API key",
+        true
+      )!;
+      headers.set("x-api-key", apiKey);
       if (!headers.has("anthropic-version")) {
         headers.set("anthropic-version", provider.anthropic_version);
       }

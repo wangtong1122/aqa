@@ -17,6 +17,16 @@ const envNameSchema = z
   .string()
   .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "必须是合法的环境变量名");
 
+const optionalEnvNameSchema = z.preprocess(
+  (v) => (typeof v === "string" && !v.trim() ? undefined : v),
+  envNameSchema.optional()
+);
+
+const optionalSecretSchema = z.preprocess(
+  (v) => (typeof v === "string" && !v.trim() ? undefined : v),
+  z.string().min(1).optional()
+);
+
 const headerNameSchema = z
   .string()
   .regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/, "必须是合法的 HTTP 头名称");
@@ -39,7 +49,9 @@ const proxySchema = z.object({
 
 const cangqiongProviderSchema = z.object({
   type: z.literal("cangqiong"),
-  app_id_env: envNameSchema,
+  app_id_env: optionalEnvNameSchema,
+  /** 可选：直接配置（推荐经 Web 控制台加密成 enc:v1:...），优先级高于 app_id_env。 */
+  app_id: optionalSecretSchema,
   authorization_prefix: z.enum(["none", "bearer"]).default("none"),
   /** 数据回流头原始业务值；发送前由 Proxy 做 UTF-8 Base64 编码。 */
   data_return_headers: z
@@ -49,13 +61,17 @@ const cangqiongProviderSchema = z.object({
 
 const openaiProviderSchema = z.object({
   type: z.literal("openai"),
-  /** 可选：本机无鉴权的 OpenAI 兼容服务可省略；配置了则对应环境变量必须存在。 */
-  api_key_env: envNameSchema.optional(),
+  /** 可选：环境变量名；本机无鉴权服务或已配置 api_key 时可省略。 */
+  api_key_env: optionalEnvNameSchema,
+  /** 可选：平台级 API Key（支持 enc:v1:... 密文或本地明文），优先级高于 api_key_env。 */
+  api_key: optionalSecretSchema,
 });
 
 const anthropicProviderSchema = z.object({
   type: z.literal("anthropic"),
-  api_key_env: envNameSchema,
+  api_key_env: optionalEnvNameSchema,
+  /** 可选：平台级 API Key（支持 enc:v1:... 密文或本地明文），优先级高于 api_key_env。 */
+  api_key: optionalSecretSchema,
   anthropic_version: z.string().min(1).default("2023-06-01"),
 });
 
@@ -81,6 +97,10 @@ const modelSchema = z.object({
   upstream_model: z.string().min(1),
   /** true：注入 chat_template_kwargs.enable_thinking=true；false：移除 chat_template_kwargs。 */
   enable_thinking: z.boolean().default(false),
+  /** 可选：模型独立 API Key（支持 enc:v1:... 密文或明文；苍穹平台模型可作为独立 app_id），优先于 provider 密钥。 */
+  api_key: optionalSecretSchema,
+  /** 可选：模型独立密钥对应的环境变量名。 */
+  api_key_env: optionalEnvNameSchema,
 });
 
 export const modelsConfigSchema = z
@@ -220,16 +240,22 @@ export function buildLoadedConfig(raw: unknown, env: Env = process.env, source =
     );
   }
 
-  // provider 密钥按请求实时读取（支持轮换），这里只对缺失项给出启动告警。
+  // provider 密钥按请求实时读取（支持轮换）；已配置直填密钥或全部模型都自带独立密钥时不告警。
   for (const [name, provider] of Object.entries(config.providers)) {
+    const hasInlineProviderSecret =
+      (provider.type === "cangqiong" && Boolean(provider.app_id)) ||
+      ((provider.type === "openai" || provider.type === "anthropic") && Boolean(provider.api_key));
+    if (hasInlineProviderSecret) continue;
     const missing = providerSecretEnvNames(provider).filter((key) => !env[key]?.trim());
     if (!missing.length) continue;
-    const aliases = Object.entries(config.models)
-      .filter(([, model]) => model.provider === name)
+    const affectedAliases = Object.entries(config.models)
+      .filter(([, model]) => model.provider === name && !model.api_key && !(model.api_key_env && env[model.api_key_env]?.trim()))
       .map(([alias]) => alias);
+    const totalRefs = Object.values(config.models).filter((m) => m.provider === name).length;
+    if (totalRefs > 0 && affectedAliases.length === 0) continue;
     warnings.push(
       `provider "${name}" 缺少环境变量 ${missing.join(", ")}` +
-        (aliases.length ? `；以下模型请求将失败：${aliases.join(", ")}` : "（当前无模型引用）")
+        (affectedAliases.length ? `；以下模型请求将失败：${affectedAliases.join(", ")}` : "（当前无模型引用）")
     );
   }
 
@@ -263,11 +289,11 @@ export function buildLoadedConfig(raw: unknown, env: Env = process.env, source =
 export function providerSecretEnvNames(provider: ProviderConfig): string[] {
   switch (provider.type) {
     case "cangqiong":
-      return [provider.app_id_env];
+      return provider.app_id_env ? [provider.app_id_env] : [];
     case "openai":
       return provider.api_key_env ? [provider.api_key_env] : [];
     case "anthropic":
-      return [provider.api_key_env];
+      return provider.api_key_env ? [provider.api_key_env] : [];
   }
 }
 

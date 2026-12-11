@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aqa.api.deps import assert_project_access, get_current_user, require_qa
+from aqa.api.deps import assert_project_access, get_current_user, maybe_encrypt, require_qa
 from aqa.config import RuntimeSettings, aqa_home, config_dir, load_models
 from aqa.db.session import get_session
 from aqa.db.tables import (
@@ -37,7 +37,7 @@ from aqa.db.tables import (
 )
 from aqa.reports import collect_version_stats, render_report_docx, render_version_report
 from aqa.sandbox_driver import cancel_dispatched_task, dispatch_task, get_sandbox_driver
-from aqa.secrets import sign_task_token
+from aqa.secrets import decrypt_value, sign_task_token
 from aqa.workflows_db import event_bus
 
 router = APIRouter(tags=["Cockpit, Evolution, Reports & Models"])
@@ -390,6 +390,58 @@ def export_report(
 class ModelsRoutePatch(BaseModel):
     routes: dict[str, str]
     models: dict[str, dict[str, Any]] | None = None
+    provider_keys: dict[str, str] | None = None
+    clear_provider_keys: list[str] | None = None
+
+
+def _mask_secret(raw_val: str | None) -> str:
+    if not raw_val or not str(raw_val).strip():
+        return ""
+    s = str(raw_val).strip()
+    try:
+        plain = decrypt_value(s)
+    except Exception:  # noqa: BLE001
+        return "已加密保存"
+    if len(plain) <= 6:
+        return "****"
+    if len(plain) <= 10:
+        return f"{plain[:2]}****{plain[-2:]}"
+    return f"{plain[:4]}****{plain[-4:]}"
+
+
+def _sanitize_provider(p: dict[str, Any]) -> dict[str, Any]:
+    ptype = str(p.get("type") or "openai")
+    inline_key = p.get("app_id") if ptype == "cangqiong" else p.get("api_key")
+    env_name = str((p.get("app_id_env") if ptype == "cangqiong" else p.get("api_key_env")) or "")
+    has_env = bool(env_name and os.environ.get(env_name, "").strip())
+    return {
+        "type": ptype,
+        "key_env": env_name,
+        "has_inline_key": bool(inline_key and str(inline_key).strip()),
+        "has_env_key": has_env,
+        "has_key": bool((inline_key and str(inline_key).strip()) or has_env),
+        "key_masked": _mask_secret(inline_key) if inline_key else "",
+    }
+
+
+def _sanitize_model(m: dict[str, Any], providers_info: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    prov = str(m.get("provider") or "")
+    inline_key = m.get("api_key")
+    env_name = str(m.get("api_key_env") or "")
+    has_env = bool(env_name and os.environ.get(env_name, "").strip())
+    prov_info = providers_info.get(prov) or {}
+    return {
+        "provider": prov,
+        "protocol": str(m.get("protocol") or "openai_chat"),
+        "upstream_url": str(m.get("upstream_url") or ""),
+        "upstream_model": str(m.get("upstream_model") or ""),
+        "enable_thinking": bool(m.get("enable_thinking", False)),
+        "api_key_env": env_name,
+        "has_api_key": bool(inline_key and str(inline_key).strip()),
+        "has_env_key": has_env,
+        "api_key_masked": _mask_secret(inline_key) if inline_key else "",
+        "provider_has_key": bool(prov_info.get("has_key")),
+    }
 
 
 def _aggregate_usage(project_id: str | None = None) -> dict[str, Any]:
@@ -427,10 +479,12 @@ def get_models_config(_: UserRow = Depends(get_current_user)) -> dict[str, Any]:
         proxy_ok = httpx.get(f"{settings.proxy_url.rstrip('/')}/health", timeout=2.0).status_code == 200
     except Exception:  # noqa: BLE001
         proxy_ok = False
+    providers_info = {k: _sanitize_provider(v) for k, v in cfg.providers.items()}
+    models_info = {k: _sanitize_model(v, providers_info) for k, v in cfg.models.items()}
     return {
         "proxy_url": settings.proxy_url, "proxy_healthy": proxy_ok,
-        "providers": {k: {"type": v.get("type")} for k, v in cfg.providers.items()},
-        "models": cfg.models, "routes": cfg.routes, "usage": _aggregate_usage(),
+        "providers": providers_info,
+        "models": models_info, "routes": cfg.routes, "usage": _aggregate_usage(),
     }
 
 
@@ -442,12 +496,75 @@ def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_qa
         raw = yaml.safe_load(example.read_text(encoding="utf-8"))
     else:
         raw = yaml.safe_load(target.read_text(encoding="utf-8"))
-    if body.models:
-        raw["models"] = body.models
-    raw["routes"] = body.routes
+
+    providers: dict[str, dict[str, Any]] = raw.setdefault("providers", {})
+    existing_models: dict[str, dict[str, Any]] = raw.get("models") or {}
+
+    # 1. 更新平台级共享密钥（加密为 enc:v1:... 落盘）
+    if body.clear_provider_keys:
+        for pname in body.clear_provider_keys:
+            p = providers.get(pname)
+            if p:
+                p.pop("app_id" if p.get("type") == "cangqiong" else "api_key", None)
+    if body.provider_keys:
+        for pname, secret_val in body.provider_keys.items():
+            if not secret_val or not secret_val.strip():
+                continue
+            p = providers.get(pname)
+            if not p:
+                continue
+            field_name = "app_id" if p.get("type") == "cangqiong" else "api_key"
+            p[field_name] = maybe_encrypt(secret_val.strip())
+
+    # 2. 更新模型清单（保留未重填的已有加密 api_key，永不把前端只读脱敏字段写回 YAML）
+    if body.models is not None:
+        cleaned_models: dict[str, dict[str, Any]] = {}
+        for alias, m in body.models.items():
+            prev = existing_models.get(alias) or {}
+            prov_name = str(m.get("provider") or prev.get("provider") or "local-openai").strip()
+            protocol = str(m.get("protocol") or prev.get("protocol") or "openai_chat").strip()
+            if prov_name not in providers:
+                providers[prov_name] = {
+                    "type": "anthropic" if protocol == "anthropic_messages" else "openai",
+                }
+            # 确保 protocol 与 provider 类型一致，避免 Proxy 校验失败
+            ptype = providers[prov_name].get("type")
+            protocol = "anthropic_messages" if ptype == "anthropic" else "openai_chat"
+
+            entry: dict[str, Any] = {
+                "provider": prov_name,
+                "protocol": protocol,
+                "upstream_url": str(m.get("upstream_url") or "").strip(),
+                "upstream_model": str(m.get("upstream_model") or "").strip(),
+                "enable_thinking": bool(m.get("enable_thinking", False)),
+            }
+            api_key_env = str(m.get("api_key_env") or "").strip()
+            if api_key_env:
+                entry["api_key_env"] = api_key_env
+
+            new_key = str(m.get("api_key") or "").strip()
+            clear_key = bool(m.get("clear_api_key"))
+            if new_key:
+                entry["api_key"] = maybe_encrypt(new_key)
+            elif not clear_key and prev.get("api_key"):
+                entry["api_key"] = prev["api_key"]
+
+            cleaned_models[alias] = entry
+        raw["models"] = cleaned_models
+
+    # 仅保留指向有效模型的路由；若无 default 但已配模型，自动把首个模型设为默认兜底
+    models_dict = raw.get("models") or {}
+    valid_aliases = set(models_dict.keys())
+    routes = {k: v for k, v in body.routes.items() if v in valid_aliases}
+    if "default" not in routes and models_dict:
+        routes["default"] = next(iter(models_dict.keys()))
+    raw["routes"] = routes
+
     target.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
     load_models.cache_clear()
-    return {"ok": True, "routes": raw["routes"], "models": raw.get("models") or {}}
+    providers_info = {k: _sanitize_provider(v) for k, v in providers.items()}
+    models_info = {k: _sanitize_model(v, providers_info) for k, v in (raw.get("models") or {}).items()}
+    return {"ok": True, "routes": raw["routes"], "models": models_info, "providers": providers_info}
 
 
 class ModelPingReq(BaseModel):

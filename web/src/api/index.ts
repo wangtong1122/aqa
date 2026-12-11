@@ -591,8 +591,12 @@ export const reportsApi = {
 
 export const modelsApi = {
   get: () => request<ModelsConfigResp>('/models'),
-  update: (payload: { routes: Record<string, string>; models?: Record<string, Record<string, unknown>> }) =>
-    request<{ ok: boolean; routes: Record<string, string> }>('/models', { method: 'PUT', body: payload }),
+  update: (payload: {
+    routes: Record<string, string>
+    models?: Record<string, Record<string, unknown>>
+    provider_keys?: Record<string, string>
+    clear_provider_keys?: string[]
+  }) => request<{ ok: boolean; routes: Record<string, string> }>('/models', { method: 'PUT', body: payload }),
   testConnection: (modelAlias: string) =>
     request<ModelPingResp>('/models/test', { method: 'POST', body: { model_alias: modelAlias } }),
 }

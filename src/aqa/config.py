@@ -178,6 +178,8 @@ class ModelsConfig(BaseModel):
 
     def model_for(self, workflow: str, override: str | None = None) -> str:
         alias = override or self.routes.get(workflow) or self.routes.get("default")
+        if not alias and self.models:
+            alias = next(iter(self.models))
         if not alias:
             raise ValueError(f"工作流 {workflow} 没有配置模型路由，且未指定 --model")
         if alias not in self.models:

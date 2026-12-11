@@ -294,3 +294,135 @@ def test_multi_repos_and_structured_multi_databases(tmp_path: Path, monkeypatch:
         assert len(detail2["repos"]) == 1 and len(detail2["databases"]) == 1
 
 
+def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证模型级与平台级 API Key 加密写入 models.yaml、接口仅返回脱敏值、编辑留空不丢密钥与清除生效。"""
+    import yaml
+
+    from aqa.secrets import generate_master_key
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "models.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "cangqiong": {"type": "cangqiong", "app_id_env": "CANGQIONG_APP_ID"},
+                    "local-openai": {"type": "openai", "api_key_env": "LOCAL_OPENAI_API_KEY"},
+                    "local-anthropic": {"type": "anthropic", "api_key_env": "LOCAL_ANTHROPIC_API_KEY"},
+                },
+                "models": {
+                    "m-base": {
+                        "provider": "local-openai",
+                        "protocol": "openai_chat",
+                        "upstream_url": "https://api.example.com/v1/chat/completions",
+                        "upstream_model": "gpt-4o-mini",
+                    }
+                },
+                "routes": {"default": "m-base"},
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'models_key.db'}")
+    monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
+    reset_engine()
+
+    from aqa.api.app import create_app
+
+    with TestClient(create_app()) as client:
+        tok = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"}).json()["access_token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        # 1. 保存模型独立 API Key + 平台共享密钥
+        upd = client.put(
+            "/api/v1/models",
+            headers=headers,
+            json={
+                "routes": {"default": "my-deepseek"},
+                "provider_keys": {"cangqiong": "cq-app-live-8899"},
+                "models": {
+                    "m-base": {
+                        "provider": "local-openai",
+                        "protocol": "openai_chat",
+                        "upstream_url": "https://api.example.com/v1/chat/completions",
+                        "upstream_model": "gpt-4o-mini",
+                    },
+                    "my-deepseek": {
+                        "provider": "local-openai",
+                        "protocol": "openai_chat",
+                        "upstream_url": "https://api.deepseek.com/v1/chat/completions",
+                        "upstream_model": "deepseek-chat",
+                        "api_key": "sk-test-deepseek-9876",
+                    },
+                },
+            },
+        )
+        assert upd.status_code == 200, upd.text
+
+        # 校验磁盘 YAML 存的是 enc:v1: 密文，绝无明文
+        disk_text = (cfg_dir / "models.yaml").read_text(encoding="utf-8")
+        assert "sk-test-deepseek-9876" not in disk_text
+        assert "cq-app-live-8899" not in disk_text
+        disk_raw = yaml.safe_load(disk_text)
+        assert disk_raw["models"]["my-deepseek"]["api_key"].startswith("enc:v1:")
+        assert disk_raw["providers"]["cangqiong"]["app_id"].startswith("enc:v1:")
+
+        # 校验 GET 接口脱敏返回，无明文也无原始密文
+        got = client.get("/api/v1/models", headers=headers).json()
+        ds = got["models"]["my-deepseek"]
+        assert ds["has_api_key"] is True
+        assert ds["api_key_masked"] == "sk-t****9876"
+        assert "api_key" not in ds
+        assert got["providers"]["cangqiong"]["has_inline_key"] is True
+        assert got["providers"]["cangqiong"]["key_masked"] == "cq-a****8899"
+
+        # 2. 编辑模型时不重填 api_key，验证原密文保留
+        upd2 = client.put(
+            "/api/v1/models",
+            headers=headers,
+            json={
+                "routes": {"default": "my-deepseek"},
+                "models": {
+                    "my-deepseek": {
+                        "provider": "local-openai",
+                        "protocol": "openai_chat",
+                        "upstream_url": "https://api.deepseek.com/v1/chat/completions",
+                        "upstream_model": "deepseek-reasoner",
+                        "enable_thinking": True,
+                    }
+                },
+            },
+        )
+        assert upd2.status_code == 200
+        assert upd2.json()["models"]["my-deepseek"]["has_api_key"] is True
+        assert upd2.json()["models"]["my-deepseek"]["api_key_masked"] == "sk-t****9876"
+
+        # 3. 显式清除模型独立密钥与平台密钥
+        upd3 = client.put(
+            "/api/v1/models",
+            headers=headers,
+            json={
+                "routes": {"default": "my-deepseek"},
+                "clear_provider_keys": ["cangqiong"],
+                "models": {
+                    "my-deepseek": {
+                        "provider": "local-openai",
+                        "protocol": "openai_chat",
+                        "upstream_url": "https://api.deepseek.com/v1/chat/completions",
+                        "upstream_model": "deepseek-reasoner",
+                        "clear_api_key": True,
+                    }
+                },
+            },
+        )
+        assert upd3.status_code == 200
+        assert upd3.json()["models"]["my-deepseek"]["has_api_key"] is False
+        assert upd3.json()["providers"]["cangqiong"]["has_inline_key"] is False
+
+
+

@@ -575,19 +575,33 @@ export interface TestReportItem {
   created_at: string
 }
 
+export interface ProviderSummary {
+  type: string
+  key_env?: string
+  has_inline_key?: boolean
+  has_env_key?: boolean
+  has_key?: boolean
+  key_masked?: string
+}
+
 export interface ModelDef {
   provider: string
   protocol: string
   upstream_url: string
   upstream_model: string
   enable_thinking?: boolean
+  api_key_env?: string
+  has_api_key?: boolean
+  has_env_key?: boolean
+  api_key_masked?: string
+  provider_has_key?: boolean
   [k: string]: unknown
 }
 
 export interface ModelsConfigResp {
   proxy_url: string
   proxy_healthy: boolean
-  providers: Record<string, { type: string }>
+  providers: Record<string, ProviderSummary>
   models: Record<string, ModelDef>
   routes: Record<string, string>
   usage: UsageAggregate

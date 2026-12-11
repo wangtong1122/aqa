@@ -10,6 +10,7 @@ import {
   Delete,
   Edit,
   InfoFilled,
+  Key,
   Plus,
   Refresh,
   User,
@@ -48,12 +49,22 @@ const testResultMap = ref<Record<string, { ok: boolean; latency_ms: number; prev
 
 const modelForm = reactive({
   alias: '',
-  provider: 'cangqiong',
+  provider: 'local-openai',
   protocol: 'openai_chat',
   upstream_model: '',
   upstream_url: '',
+  api_key: '',
+  api_key_env: '',
+  clear_api_key: false,
+  existing_key_masked: '',
   enable_thinking: false,
 })
+
+// ---- 平台共享密钥弹窗
+const providerKeyDialog = ref(false)
+const savingProviderKeys = ref(false)
+const providerKeyInputs = reactive<Record<string, string>>({})
+const providerKeyClears = reactive<Record<string, boolean>>({})
 
 // ---- AI 测试规范（Skills）
 const skills = ref<SkillItem[]>([])
@@ -160,7 +171,24 @@ const modelRows = computed(() => {
     upstream_model: def.upstream_model || '-',
     upstream_url: def.upstream_url || '-',
     enable_thinking: Boolean(def.enable_thinking),
+    has_api_key: Boolean(def.has_api_key),
+    api_key_masked: def.api_key_masked || '',
+    api_key_env: def.api_key_env || '',
+    provider_has_key: Boolean(def.provider_has_key),
     raw: def,
+  }))
+})
+
+const providerList = computed(() => {
+  const providers = config.value?.providers || {}
+  return Object.entries(providers).map(([name, info]) => ({
+    name,
+    type: info.type,
+    key_env: info.key_env || '',
+    has_inline_key: Boolean(info.has_inline_key),
+    has_env_key: Boolean(info.has_env_key),
+    has_key: Boolean(info.has_key),
+    key_masked: info.key_masked || '',
   }))
 })
 
@@ -231,13 +259,35 @@ async function saveRoutes() {
   }
 }
 
+function onModelProviderChange(prov: string) {
+  const p = config.value?.providers?.[prov]
+  if (!p) return
+  modelForm.protocol = p.type === 'anthropic' ? 'anthropic_messages' : 'openai_chat'
+}
+
+function onModelProtocolChange(proto: string) {
+  const providers = config.value?.providers || {}
+  const curType = providers[modelForm.provider]?.type
+  if (proto === 'anthropic_messages' && curType && curType !== 'anthropic') {
+    const match = Object.entries(providers).find(([, v]) => v.type === 'anthropic')?.[0]
+    modelForm.provider = match || 'local-anthropic'
+  } else if (proto === 'openai_chat' && curType === 'anthropic') {
+    const match = Object.entries(providers).find(([, v]) => v.type === 'openai')?.[0]
+    modelForm.provider = match || 'local-openai'
+  }
+}
+
 function openModelDialog(row?: { alias: string; raw: ModelDef }) {
   editingModelAlias.value = row?.alias || ''
   modelForm.alias = row?.alias || ''
-  modelForm.provider = row?.raw.provider || providerNames.value[0] || 'local-openai'
-  modelForm.protocol = row?.raw.protocol || 'openai_chat'
+  modelForm.provider = row?.raw.provider || (providerNames.value.includes('local-openai') ? 'local-openai' : providerNames.value[0] || 'local-openai')
+  modelForm.protocol = row?.raw.protocol || (config.value?.providers?.[modelForm.provider]?.type === 'anthropic' ? 'anthropic_messages' : 'openai_chat')
   modelForm.upstream_model = row?.raw.upstream_model || ''
   modelForm.upstream_url = row?.raw.upstream_url || ''
+  modelForm.api_key = ''
+  modelForm.api_key_env = row?.raw.api_key_env || ''
+  modelForm.clear_api_key = false
+  modelForm.existing_key_masked = row?.raw.api_key_masked || ''
   modelForm.enable_thinking = Boolean(row?.raw.enable_thinking)
   modelDialog.value = true
 }
@@ -250,17 +300,29 @@ async function submitModel() {
   }
   savingModel.value = true
   try {
-    const nextModels: Record<string, Record<string, unknown>> = { ...(config.value?.models || {}) }
+    const nextModels: Record<string, Record<string, unknown>> = {}
+    for (const [k, v] of Object.entries(config.value?.models || {})) {
+      nextModels[k] = {
+        provider: v.provider,
+        protocol: v.protocol,
+        upstream_url: v.upstream_url,
+        upstream_model: v.upstream_model,
+        enable_thinking: Boolean(v.enable_thinking),
+        api_key_env: v.api_key_env || '',
+      }
+    }
     if (editingModelAlias.value && editingModelAlias.value !== alias) {
       delete nextModels[editingModelAlias.value]
     }
     nextModels[alias] = {
-      ...(nextModels[alias] || {}),
-      provider: modelForm.provider,
+      provider: modelForm.provider.trim() || 'local-openai',
       protocol: modelForm.protocol,
       upstream_model: modelForm.upstream_model.trim(),
       upstream_url: modelForm.upstream_url.trim(),
       enable_thinking: modelForm.enable_thinking,
+      api_key_env: modelForm.api_key_env.trim(),
+      ...(modelForm.api_key.trim() ? { api_key: modelForm.api_key.trim() } : {}),
+      ...(modelForm.clear_api_key ? { clear_api_key: true } : {}),
     }
     const payloadRoutes: Record<string, string> = {}
     for (const [k, v] of Object.entries(routesForm)) {
@@ -268,12 +330,51 @@ async function submitModel() {
     }
     await modelsApi.update({ routes: payloadRoutes, models: nextModels })
     modelDialog.value = false
-    ElMessage.success(`模型「${alias}」已保存`)
+    ElMessage.success(`模型「${alias}」已保存并热生效`)
     await loadModels()
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '保存模型失败')
   } finally {
     savingModel.value = false
+  }
+}
+
+function openProviderKeyDialog() {
+  for (const k of Object.keys(providerKeyInputs)) delete providerKeyInputs[k]
+  for (const k of Object.keys(providerKeyClears)) delete providerKeyClears[k]
+  for (const p of providerList.value) {
+    providerKeyInputs[p.name] = ''
+    providerKeyClears[p.name] = false
+  }
+  providerKeyDialog.value = true
+}
+
+async function submitProviderKeys() {
+  savingProviderKeys.value = true
+  try {
+    const keysToSet: Record<string, string> = {}
+    const keysToClear: string[] = []
+    for (const p of providerList.value) {
+      const val = (providerKeyInputs[p.name] || '').trim()
+      if (val) keysToSet[p.name] = val
+      else if (providerKeyClears[p.name]) keysToClear.push(p.name)
+    }
+    const payloadRoutes: Record<string, string> = {}
+    for (const [k, v] of Object.entries(routesForm)) {
+      if (v) payloadRoutes[k] = v
+    }
+    await modelsApi.update({
+      routes: payloadRoutes,
+      provider_keys: keysToSet,
+      clear_provider_keys: keysToClear,
+    })
+    providerKeyDialog.value = false
+    ElMessage.success('平台共享密钥已加密保存并热生效')
+    await loadModels()
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '保存平台密钥失败')
+  } finally {
+    savingProviderKeys.value = false
   }
 }
 
@@ -543,22 +644,40 @@ function protocolText(proto: string): string {
             <section class="sub-panel" style="margin-bottom: 16px">
               <div class="sub-panel-header">
                 <h2 class="panel-title">可用模型清单（{{ modelRows.length }}）</h2>
-                <el-button type="primary" plain size="small" :icon="Plus" @click="openModelDialog()">
-                  新增模型配置
-                </el-button>
+                <div style="display: flex; gap: 8px">
+                  <el-button plain size="small" :icon="Key" @click="openProviderKeyDialog">
+                    配置平台密钥
+                  </el-button>
+                  <el-button type="primary" plain size="small" :icon="Plus" @click="openModelDialog()">
+                    新增模型配置
+                  </el-button>
+                </div>
               </div>
               <el-table :data="modelRows" stripe border>
-                <el-table-column prop="alias" label="模型名称" width="160">
+                <el-table-column prop="alias" label="模型名称" width="150">
                   <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.alias }}</span></template>
                 </el-table-column>
                 <el-table-column prop="provider" label="所属平台" width="120" />
-                <el-table-column label="接口类型" width="140">
+                <el-table-column label="接口类型" width="135">
                   <template #default="{ row }">{{ protocolText(row.protocol) }}</template>
                 </el-table-column>
-                <el-table-column prop="upstream_model" label="实际模型标识" min-width="170">
+                <el-table-column prop="upstream_model" label="实际模型标识" min-width="150" show-overflow-tooltip>
                   <template #default="{ row }"><span class="mono">{{ row.upstream_model }}</span></template>
                 </el-table-column>
-                <el-table-column label="深度推理" width="96" align="center">
+                <el-table-column label="API 密钥" min-width="160">
+                  <template #default="{ row }">
+                    <template v-if="row.has_api_key">
+                      <span class="status-pill pill-success">独立密钥</span>
+                      <span v-if="row.api_key_masked" class="mono" style="margin-left: 6px; font-size: 12px; color: var(--text-muted)">
+                        {{ row.api_key_masked }}
+                      </span>
+                    </template>
+                    <span v-else-if="row.api_key_env" class="status-pill pill-primary">变量 {{ row.api_key_env }}</span>
+                    <span v-else-if="row.provider_has_key" class="status-pill pill-primary">沿用平台密钥</span>
+                    <span v-else style="font-size: 12px; color: var(--text-muted)">未配置 / 免密</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="深度推理" width="90" align="center">
                   <template #default="{ row }">
                     <span class="status-pill" :class="row.enable_thinking ? 'pill-primary' : 'pill-muted'">
                       {{ row.enable_thinking ? '开启' : '关闭' }}
@@ -732,21 +851,21 @@ function protocolText(proto: string): string {
     </div>
 
     <!-- 新增/编辑模型弹窗 -->
-    <el-dialog v-model="modelDialog" :title="editingModelAlias ? '编辑模型配置' : '新增模型配置'" width="540px" destroy-on-close>
+    <el-dialog v-model="modelDialog" :title="editingModelAlias ? '编辑模型配置' : '新增模型配置'" width="580px" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
           <el-form-item label="模型名称（自定义别名）" required>
-            <el-input v-model="modelForm.alias" :disabled="Boolean(editingModelAlias)" placeholder="例如 my-qwen3 或 glm-5.2" />
+            <el-input v-model="modelForm.alias" :disabled="Boolean(editingModelAlias)" placeholder="例如 deepseek-v3 或 qwen-max" />
           </el-form-item>
           <el-form-item label="所属模型平台" required>
-            <el-select v-model="modelForm.provider" filterable allow-create style="width: 100%">
+            <el-select v-model="modelForm.provider" filterable allow-create style="width: 100%" @change="onModelProviderChange">
               <el-option v-for="p in providerNames" :key="p" :label="p" :value="p" />
             </el-select>
           </el-form-item>
         </div>
         <div class="two-col">
           <el-form-item label="接口类型">
-            <el-select v-model="modelForm.protocol" style="width: 100%">
+            <el-select v-model="modelForm.protocol" style="width: 100%" @change="onModelProtocolChange">
               <el-option label="OpenAI 通用接口 (openai_chat)" value="openai_chat" />
               <el-option label="Anthropic 原生接口 (anthropic_messages)" value="anthropic_messages" />
             </el-select>
@@ -758,13 +877,81 @@ function protocolText(proto: string): string {
         <el-form-item label="模型接口地址" required>
           <el-input v-model="modelForm.upstream_url" placeholder="例如 https://api.openai.com/v1/chat/completions" />
         </el-form-item>
-        <el-form-item label="开启深度推理模式（思考链）">
-          <el-switch v-model="modelForm.enable_thinking" />
+        <el-form-item
+          :label="
+            modelForm.provider === 'cangqiong'
+              ? modelForm.existing_key_masked
+                ? `苍穹 App ID / 独立密钥（已存 ${modelForm.existing_key_masked}，留空保留原密钥）`
+                : '苍穹 App ID / 独立密钥（可选，留空沿用平台共享密钥）'
+              : modelForm.existing_key_masked
+                ? `API Key（已存 ${modelForm.existing_key_masked}，留空保留原密钥）`
+                : 'API Key（加密保存，每个模型可填独立密钥；留空则沿用平台密钥）'
+          "
+        >
+          <el-input
+            v-model="modelForm.api_key"
+            type="password"
+            show-password
+            :placeholder="modelForm.existing_key_masked ? '输入新密钥以覆盖，留空保持不变' : '例如 sk-xxxxxxxxxxxxxxxx'"
+          />
+          <div v-if="modelForm.existing_key_masked" style="margin-top: 6px">
+            <el-checkbox v-model="modelForm.clear_api_key">清除该模型的独立密钥（改回沿用平台密钥）</el-checkbox>
+          </div>
         </el-form-item>
+        <div class="two-col">
+          <el-form-item label="环境变量名（可选，不直填密钥时使用）">
+            <el-input v-model="modelForm.api_key_env" placeholder="例如 DEEPSEEK_API_KEY" />
+          </el-form-item>
+          <el-form-item label="开启深度推理模式（思考链）">
+            <el-switch v-model="modelForm.enable_thinking" />
+          </el-form-item>
+        </div>
+        <div class="form-tip">
+          密钥将使用 AES-256-GCM 加密保存，保存后模型连接服务自动热加载，无需重启即可直接点击「测连通」验证。
+        </div>
       </el-form>
       <template #footer>
         <el-button @click="modelDialog = false">取消</el-button>
         <el-button type="primary" :loading="savingModel" @click="submitModel">保存模型</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 平台共享密钥配置弹窗 -->
+    <el-dialog v-model="providerKeyDialog" title="配置模型平台共享密钥" width="560px" destroy-on-close>
+      <div class="callout-box callout-info" style="margin-bottom: 14px">
+        <el-icon style="margin-top: 2px; flex-shrink: 0"><InfoFilled /></el-icon>
+        <div>
+          同一平台下的多个模型（例如苍穹平台的 4 个评测模型）可在这里统一填写一份共享密钥；若某个模型单独填写了 API Key，则优先使用模型自己的密钥。
+        </div>
+      </div>
+      <el-form label-position="top">
+        <div v-for="p in providerList" :key="p.name" class="provider-key-card">
+          <div class="provider-key-head">
+            <div>
+              <span class="mono" style="font-weight: 600">{{ p.name }}</span>
+              <span style="margin-left: 8px; font-size: 12px; color: var(--text-muted)">
+                {{ p.type === 'cangqiong' ? '苍穹平台（App ID）' : p.type === 'anthropic' ? 'Anthropic 协议' : 'OpenAI 通用协议' }}
+              </span>
+            </div>
+            <span v-if="p.has_inline_key" class="status-pill pill-success">已存 {{ p.key_masked }}</span>
+            <span v-else-if="p.has_env_key" class="status-pill pill-primary">已由环境变量 {{ p.key_env }} 提供</span>
+            <span v-else class="status-pill pill-muted">未配置</span>
+          </div>
+          <el-input
+            v-model="providerKeyInputs[p.name]"
+            type="password"
+            show-password
+            :placeholder="p.has_inline_key ? '输入新密钥覆盖，留空保持不变' : p.type === 'cangqiong' ? '输入苍穹 App ID' : '输入平台共享 API Key（如 sk-...）'"
+            style="margin-top: 8px"
+          />
+          <div v-if="p.has_inline_key" style="margin-top: 4px">
+            <el-checkbox v-model="providerKeyClears[p.name]">清除已保存的平台密钥</el-checkbox>
+          </div>
+        </div>
+      </el-form>
+      <template #footer>
+        <el-button @click="providerKeyDialog = false">取消</el-button>
+        <el-button type="primary" :loading="savingProviderKeys" @click="submitProviderKeys">保存平台密钥</el-button>
       </template>
     </el-dialog>
 
@@ -981,5 +1168,29 @@ function protocolText(proto: string): string {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0 12px;
+}
+
+.form-tip {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.5;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+
+.provider-key-card {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: #fafbfd;
+  margin-bottom: 10px;
+}
+
+.provider-key-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 </style>
