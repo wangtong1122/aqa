@@ -20,3 +20,4 @@ config/models.yaml
 workspace/
 .DS_Store
 .idea/
+.agents
