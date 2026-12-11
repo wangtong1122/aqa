@@ -1,0 +1,248 @@
+import type { TaskEventItem } from '@/types/api'
+
+const TOKEN_STORAGE_KEY = 'aqa_access_token'
+
+export function getStoredToken(): string {
+  return localStorage.getItem(TOKEN_STORAGE_KEY) || ''
+}
+
+export function setStoredToken(token: string): void {
+  if (token) {
+    localStorage.setItem(TOKEN_STORAGE_KEY, token)
+  } else {
+    localStorage.removeItem(TOKEN_STORAGE_KEY)
+  }
+}
+
+export class ApiError extends Error {
+  status: number
+  detail: unknown
+  guardErrors: string[]
+
+  constructor(status: number, message: string, detail?: unknown) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.detail = detail
+    if (detail && typeof detail === 'object' && 'errors' in detail && Array.isArray((detail as { errors: unknown }).errors)) {
+      this.guardErrors = (detail as { errors: unknown[] }).errors.map(String)
+    } else {
+      this.guardErrors = []
+    }
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null
+
+export function registerUnauthorizedHandler(fn: () => void): void {
+  unauthorizedHandler = fn
+}
+
+function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) }
+  const token = getStoredToken()
+  if (token) {
+    headers.Authorization = `Bearer ${token}`
+  }
+  return headers
+}
+
+async function parseErrorResponse(resp: Response): Promise<ApiError> {
+  let detail: unknown = null
+  let message = `请求失败（HTTP ${resp.status}）`
+  try {
+    const text = await resp.text()
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as { detail?: unknown; message?: string }
+        detail = parsed.detail ?? parsed
+        if (typeof parsed.detail === 'string') {
+          message = parsed.detail
+        } else if (parsed.detail && typeof parsed.detail === 'object') {
+          const obj = parsed.detail as { message?: string; errors?: string[] }
+          if (obj.message) {
+            message = obj.message
+          } else if (Array.isArray(parsed.detail)) {
+            message = parsed.detail
+              .map((item: { msg?: string; loc?: string[] }) =>
+                item?.loc ? `${item.loc.slice(-1)[0]}: ${item.msg}` : item?.msg || JSON.stringify(item)
+              )
+              .join('；')
+          }
+        } else if (parsed.message) {
+          message = parsed.message
+        }
+      } catch {
+        message = text.slice(0, 300)
+      }
+    }
+  } catch {
+    // 忽略解析异常
+  }
+  if (resp.status === 401 && unauthorizedHandler) {
+    unauthorizedHandler()
+  }
+  return new ApiError(resp.status, message, detail)
+}
+
+export async function request<T>(
+  path: string,
+  options: {
+    method?: string
+    body?: unknown
+    query?: Record<string, string | number | boolean | null | undefined>
+    headers?: Record<string, string>
+  } = {}
+): Promise<T> {
+  let url = path.startsWith('/api') ? path : `/api/v1${path}`
+  if (options.query) {
+    const params = new URLSearchParams()
+    for (const [k, v] of Object.entries(options.query)) {
+      if (v !== undefined && v !== null && v !== '') {
+        params.append(k, String(v))
+      }
+    }
+    const qs = params.toString()
+    if (qs) {
+      url += (url.includes('?') ? '&' : '?') + qs
+    }
+  }
+
+  const headers = buildAuthHeaders(options.headers)
+  let body: BodyInit | undefined
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json'
+    body = JSON.stringify(options.body)
+  }
+
+  const resp = await fetch(url, {
+    method: options.method || 'GET',
+    headers,
+    body,
+    credentials: 'include',
+  })
+
+  if (!resp.ok) {
+    throw await parseErrorResponse(resp)
+  }
+
+  if (resp.status === 204) {
+    return undefined as T
+  }
+  const ct = resp.headers.get('content-type') || ''
+  if (ct.includes('application/json')) {
+    return (await resp.json()) as T
+  }
+  return (await resp.text()) as unknown as T
+}
+
+export async function uploadForm<T>(path: string, formData: FormData): Promise<T> {
+  const url = path.startsWith('/api') ? path : `/api/v1${path}`
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: buildAuthHeaders(),
+    body: formData,
+    credentials: 'include',
+  })
+  if (!resp.ok) {
+    throw await parseErrorResponse(resp)
+  }
+  return (await resp.json()) as T
+}
+
+export async function downloadFile(path: string, fallbackFilename: string): Promise<void> {
+  const url = path.startsWith('/api') ? path : `/api/v1${path}`
+  const resp = await fetch(url, {
+    method: 'GET',
+    headers: buildAuthHeaders(),
+    credentials: 'include',
+  })
+  if (!resp.ok) {
+    throw await parseErrorResponse(resp)
+  }
+  const blob = await resp.blob()
+  const disposition = resp.headers.get('content-disposition') || ''
+  let filename = fallbackFilename
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i)
+  const plainMatch = disposition.match(/filename="?([^"]+)"?/i)
+  if (utf8Match?.[1]) {
+    filename = decodeURIComponent(utf8Match[1])
+  } else if (plainMatch?.[1]) {
+    filename = plainMatch[1]
+  }
+  const objUrl = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = objUrl
+  anchor.download = filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  setTimeout(() => URL.revokeObjectURL(objUrl), 2000)
+}
+
+/**
+ * 基于 fetch 流式读取 SSE（同时携带 Authorization Bearer 与 Cookie），
+ * 兼容后端 /api/v1/events/tasks/{task_id} 的 text/event-stream 输出。
+ */
+export function subscribeTaskStream(
+  taskId: string,
+  callbacks: {
+    onEvent: (ev: TaskEventItem) => void
+    onDone?: (status?: string) => void
+    onError?: (err: Error) => void
+  }
+): () => void {
+  const controller = new AbortController()
+  const url = `/api/v1/events/tasks/${encodeURIComponent(taskId)}`
+
+  void (async () => {
+    try {
+      const resp = await fetch(url, {
+        method: 'GET',
+        headers: buildAuthHeaders({ Accept: 'text/event-stream' }),
+        credentials: 'include',
+        signal: controller.signal,
+      })
+      if (!resp.ok || !resp.body) {
+        throw await parseErrorResponse(resp)
+      }
+      const reader = resp.body.getReader()
+      const decoder = new TextDecoder('utf-8')
+      let buffer = ''
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const chunks = buffer.split('\n\n')
+        buffer = chunks.pop() || ''
+        for (const chunk of chunks) {
+          const lines = chunk.split('\n')
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue
+            const payload = line.slice(5).trim()
+            if (!payload) continue
+            try {
+              const ev = JSON.parse(payload) as TaskEventItem
+              callbacks.onEvent(ev)
+              if (ev.type === 'done') {
+                callbacks.onDone?.(ev.status)
+                return
+              }
+            } catch {
+              // 忽略无法解析的保活行
+            }
+          }
+        }
+      }
+      callbacks.onDone?.()
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return
+      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)))
+    }
+  })()
+
+  return () => {
+    controller.abort()
+  }
+}

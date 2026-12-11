@@ -1,0 +1,74 @@
+name: aqa-v2
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${AQA_PG_USER:-aqa}
+      POSTGRES_PASSWORD: ${AQA_PG_PASSWORD:-aqa_local_2026}
+      POSTGRES_DB: ${AQA_PG_DB:-aqa_platform}
+      TZ: Asia/Shanghai
+    ports:
+      - "${AQA_PG_PORT:-5439}:5432"
+    volumes:
+      - aqa-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AQA_PG_USER:-aqa} -d ${AQA_PG_DB:-aqa_platform}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  provider-proxy:
+    build:
+      context: ./services/provider-proxy
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${AQA_PROXY_PORT:-8790}:8790"
+    env_file:
+      - .env
+    environment:
+      AQA_HOME: /data
+      AQA_MODELS_CONFIG: /etc/aqa/models.yaml
+      NODE_ENV: production
+    volumes:
+      - ./config:/etc/aqa:ro
+      - ./.aqa:/data/.aqa:rw
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8790/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  platform-api:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      provider-proxy:
+        condition: service_healthy
+    ports:
+      - "${AQA_API_PORT:-4810}:4810"
+    env_file:
+      - .env
+    environment:
+      AQA_DATABASE_URL: postgresql+psycopg://${AQA_PG_USER:-aqa}:${AQA_PG_PASSWORD:-aqa_local_2026}@postgres:5432/${AQA_PG_DB:-aqa_platform}
+      AQA_PROXY_URL: http://provider-proxy:8790
+      AQA_SEED_DEMO: ${AQA_SEED_DEMO:-1}
+    volumes:
+      - ./workspace:/data/workspace:rw
+      - ./.aqa:/opt/aqa/.aqa:ro
+
+volumes:
+  aqa-pg-data:

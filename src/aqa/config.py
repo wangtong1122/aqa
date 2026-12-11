@@ -1,0 +1,209 @@
+"""配置加载：项目配置（被测系统）与模型路由配置。
+
+- 路径约定：AQA_HOME（默认仓库根目录）下的 config/ 与 workspace/。
+- 密钥只从环境变量读取（*_env 字段），配置文件里不出现明文。
+"""
+
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field, model_validator
+
+
+def aqa_home() -> Path:
+    env = os.environ.get("AQA_HOME")
+    if env:
+        return Path(env).expanduser().resolve()
+    # src/aqa/config.py -> 仓库根目录
+    return Path(__file__).resolve().parents[2]
+
+
+def config_dir() -> Path:
+    return Path(os.environ.get("AQA_CONFIG_DIR", aqa_home() / "config")).resolve()
+
+
+def workspace_root() -> Path:
+    return Path(os.environ.get("AQA_WORKSPACE", aqa_home() / "workspace")).resolve()
+
+
+# ---------------------------------------------------------------- 项目配置
+
+
+class RepoConfig(BaseModel):
+    name: str
+    path: Path = Field(description="被测代码库的本地路径（PoC 用本地 clone；M1 改为平台只读 clone）")
+    docs_dir: str = "docs"
+    git_url: str | None = None
+
+
+class DatabaseConfig(BaseModel):
+    dsn_env: str = Field(description="只读账号 DSN 所在环境变量，如 mysql://ro:pw@host:3306/db")
+    description: str = ""
+    max_rows: int = 200
+
+
+class Account(BaseModel):
+    alias: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_\-]{1,40}$")
+    role: str
+    description: str = ""
+    surface: str = Field(default="", description="默认适用端标识，如 admin_web / emp_h5")
+    auth_override: dict[str, Any] | None = Field(
+        default=None, description="可选账号级认证策略覆盖（如部分账号用 static_token）"
+    )
+    attributes: dict[str, Any] = Field(default_factory=dict, description="对 Agent 可见的非敏感属性")
+    credentials: dict[str, str] = Field(
+        default_factory=dict, description="敏感字段，值为 enc:v1:... 密文；对 Agent 永不可见"
+    )
+
+    def public_view(self) -> dict[str, Any]:
+        return {
+            "alias": self.alias,
+            "role": self.role,
+            "surface": self.surface,
+            "description": self.description,
+            "attributes": self.attributes,
+        }
+
+
+class UiLoginStep(BaseModel):
+    action: str = Field(pattern=r"^(goto|fill|click|check|press|wait_for|wait_url)$")
+    target: str = Field(default="", description="URL / 选择器 / 文本")
+    value: str = Field(default="", description="可用 {cred.xxx} / {attr.xxx} / {base.xxx} 占位")
+
+
+class AuthConfig(BaseModel):
+    strategy: str = Field(
+        default="json_login",
+        description="内置认证策略：phone_test_mode / phone_sms / static_token / custom_plugin / json_login",
+    )
+    plugin: str | None = Field(
+        default=None, description="项目鉴权插件 Python 文件（相对项目配置目录），实现 api_login / ui_login"
+    )
+    options: dict[str, Any] = Field(default_factory=dict)
+    ui_login_steps: list[UiLoginStep] = Field(default_factory=list)
+
+
+class EnvironmentConfig(BaseModel):
+    base_urls: dict[str, str]
+    allowed_hosts: list[str] = Field(default_factory=list, description="脚本允许访问的主机（出口白名单）")
+    data_prefix: str = "[AQA-TEST]"
+    default_headers: dict[str, str] = Field(default_factory=dict)
+    timeout_s: float = 20.0
+
+    @model_validator(mode="after")
+    def _fill_hosts(self) -> EnvironmentConfig:
+        from urllib.parse import urlparse
+
+        rewrite = os.environ.get("AQA_REWRITE_LOCALHOST", "").strip()
+        if rewrite:
+            self.base_urls = {
+                k: v.replace("://127.0.0.1", f"://{rewrite}").replace("://localhost", f"://{rewrite}")
+                for k, v in self.base_urls.items()
+            }
+            if rewrite not in self.allowed_hosts and self.allowed_hosts:
+                self.allowed_hosts = [*self.allowed_hosts, rewrite]
+        if not self.allowed_hosts:
+            self.allowed_hosts = sorted({urlparse(u).hostname or "" for u in self.base_urls.values()} - {""})
+        return self
+
+
+class ProjectConfig(BaseModel):
+    id: str = Field(pattern=r"^[a-z][a-z0-9\-]{1,40}$")
+    code: str = Field(pattern=r"^[A-Z][A-Z0-9]{1,12}$", description="测试点编号前缀，如 FINOPS")
+    name: str
+    description: str = ""
+    repos: list[RepoConfig]
+    environment: EnvironmentConfig
+    databases: dict[str, DatabaseConfig] = Field(default_factory=dict)
+    auth: AuthConfig = Field(default_factory=AuthConfig)
+    accounts: list[Account] = Field(default_factory=list)
+    knowledge_files: list[str] = Field(default_factory=list, description="项目知识库 Markdown（相对项目配置目录）")
+
+    # 运行期注入
+    config_path: Path | None = None
+
+    @property
+    def config_base(self) -> Path:
+        return self.config_path.parent if self.config_path else config_dir() / "projects"
+
+    def account(self, alias: str) -> Account:
+        for a in self.accounts:
+            if a.alias == alias:
+                return a
+        raise KeyError(f"项目 {self.id} 没有登记账号 {alias!r}，可用: {[a.alias for a in self.accounts]}")
+
+    def resolve(self, rel: str) -> Path:
+        p = Path(rel)
+        return p if p.is_absolute() else (self.config_base / p).resolve()
+
+
+def project_config_path(project_id: str) -> Path:
+    base = config_dir() / "projects"
+    for candidate in (base / f"{project_id}.yaml", base / project_id / "project.yaml"):
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"找不到项目配置: {base}/{project_id}.yaml 或 {base}/{project_id}/project.yaml")
+
+
+def load_project(project_id: str) -> ProjectConfig:
+    path = project_config_path(project_id)
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cfg = ProjectConfig.model_validate(data)
+    cfg.config_path = path
+    for repo in cfg.repos:
+        if not repo.path.is_absolute():
+            repo.path = (path.parent / repo.path).resolve()
+    return cfg
+
+
+def save_project(cfg: ProjectConfig) -> None:
+    assert cfg.config_path is not None
+    data = cfg.model_dump(mode="json", exclude={"config_path"}, exclude_defaults=False)
+    cfg.config_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+
+# ---------------------------------------------------------------- 模型路由
+
+
+class ModelsConfig(BaseModel):
+    proxy: dict[str, Any] = Field(default_factory=dict)
+    providers: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    models: dict[str, dict[str, Any]]
+    routes: dict[str, str] = Field(default_factory=dict)
+
+    def model_for(self, workflow: str, override: str | None = None) -> str:
+        alias = override or self.routes.get(workflow) or self.routes.get("default")
+        if not alias:
+            raise ValueError(f"工作流 {workflow} 没有配置模型路由，且未指定 --model")
+        if alias not in self.models:
+            raise ValueError(f"模型别名 {alias!r} 未在 models 中定义，可用: {sorted(self.models)}")
+        return alias
+
+
+@lru_cache(maxsize=1)
+def load_models() -> ModelsConfig:
+    path = Path(os.environ.get("AQA_MODELS_CONFIG", config_dir() / "models.yaml"))
+    if not path.exists():
+        example = config_dir() / "models.example.yaml"
+        if not example.exists():
+            raise FileNotFoundError(f"找不到模型配置 {path}")
+        path = example
+    return ModelsConfig.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+
+
+class RuntimeSettings(BaseModel):
+    """Agent 运行器设置，全部来自环境变量。"""
+
+    proxy_url: str = Field(default_factory=lambda: os.environ.get("AQA_PROXY_URL", "http://127.0.0.1:8790"))
+    task_token_secret: str = Field(default_factory=lambda: os.environ.get("AQA_TASK_TOKEN_SECRET", ""))
+    claude_cli_path: str | None = Field(default_factory=lambda: os.environ.get("AQA_CLAUDE_CLI_PATH") or None)
+    max_turns_w1: int = Field(default_factory=lambda: int(os.environ.get("AQA_MAX_TURNS_W1", "80")))
+    max_turns_w2: int = Field(default_factory=lambda: int(os.environ.get("AQA_MAX_TURNS_W2", "60")))
+    max_turns_w3: int = Field(default_factory=lambda: int(os.environ.get("AQA_MAX_TURNS_W3", "40")))
+    w2_max_rounds: int = Field(default_factory=lambda: int(os.environ.get("AQA_W2_MAX_ROUNDS", "3")))
+    repro_times: int = Field(default_factory=lambda: int(os.environ.get("AQA_REPRO_TIMES", "2")))

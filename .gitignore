@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Node (services/provider-proxy & web)
+node_modules/
+services/provider-proxy/dist/
+web/dist/
+
+# 运行期产物与本地密钥配置
+.env
+config/models.yaml
+.aqa/
+workspace/
+.DS_Store

@@ -1,0 +1,130 @@
+"""运行期上下文：当前项目配置、证据目录、按测试记录的预期结果。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from aqa.config import ProjectConfig, load_project
+
+SENSITIVE_KEYS = re.compile(r"(authorization|cookie|set-cookie|password|passwd|secret|token|api[-_]?key|x-api-key|code)$", re.IGNORECASE)
+
+
+def redact(value: Any, depth: int = 0) -> Any:
+    if depth > 8:
+        return "…"
+    if isinstance(value, dict):
+        return {k: ("[REDACTED]" if SENSITIVE_KEYS.search(str(k)) else redact(v, depth + 1)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v, depth + 1) for v in value[:200]]
+    if isinstance(value, str) and len(value) > 4000:
+        return value[:4000] + f"…(+{len(value) - 4000} chars)"
+    return value
+
+
+@dataclass
+class TestRecord:
+    __test__ = False
+    nodeid: str
+    test_point_id: str | None = None
+    expectation_results: list[dict[str, Any]] = field(default_factory=list)
+    cleanup_results: list[dict[str, Any]] = field(default_factory=list)
+    evidence: list[str] = field(default_factory=list)
+    _cleanups: list[tuple[str, Any]] = field(default_factory=list, repr=False)
+
+
+class RunContext:
+    _instance: RunContext | None = None
+    _lock = threading.Lock()
+
+    def __init__(self, project: ProjectConfig, run_dir: Path):
+        self.project = project
+        self.run_dir = run_dir
+        self.evidence_dir = run_dir / "evidence"
+        self.evidence_dir.mkdir(parents=True, exist_ok=True)
+        self.current: TestRecord | None = None
+        self.records: dict[str, TestRecord] = {}
+        self.run_tag = uuid.uuid4().hex[:6]
+
+    @classmethod
+    def get(cls) -> RunContext:
+        with cls._lock:
+            if cls._instance is None:
+                project_id = os.environ.get("AQA_PROJECT")
+                run_dir = os.environ.get("AQA_RUN_DIR")
+                if not project_id or not run_dir:
+                    raise RuntimeError("测试运行时缺少 AQA_PROJECT / AQA_RUN_DIR，请通过平台工具运行测试")
+                cls._instance = RunContext(load_project(project_id), Path(run_dir))
+            return cls._instance
+
+    @classmethod
+    def reset(cls) -> None:
+        cls._instance = None
+
+    # ------------------------------------------------------------ 测试生命周期
+    def begin_test(self, nodeid: str, test_point_id: str | None) -> TestRecord:
+        rec = TestRecord(nodeid=nodeid, test_point_id=test_point_id)
+        self.records[nodeid] = rec
+        self.current = rec
+        return rec
+
+    def end_test(self) -> None:
+        self.current = None
+
+    def register_cleanup(self, fn: Any, label: str = "") -> None:
+        """登记数据清理回调；用例结束时（无论成功失败）按后进先出顺序执行。"""
+        if self.current is not None:
+            self.current._cleanups.append((label or getattr(fn, "__name__", "cleanup"), fn))
+
+    def run_cleanups(self) -> list[dict[str, Any]]:
+        if self.current is None:
+            return []
+        results: list[dict[str, Any]] = []
+        while self.current._cleanups:
+            label, fn = self.current._cleanups.pop()
+            try:
+                fn()
+                results.append({"label": label, "ok": True})
+            except Exception as exc:  # noqa: BLE001
+                results.append({"label": label, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        self.current.cleanup_results.extend(results)
+        if results:
+            self.append_jsonl("cleanup", {"items": results})
+        return results
+
+    def record_expectation(self, result: dict[str, Any]) -> None:
+        if self.current is not None:
+            self.current.expectation_results.append(result)
+
+    def evidence_path(self, kind: str, suffix: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.current.nodeid if self.current else "session")[-120:]
+        d = self.evidence_dir / safe
+        d.mkdir(parents=True, exist_ok=True)
+        idx = len(list(d.glob(f"{kind}-*"))) + 1
+        return d / f"{kind}-{idx:03d}{suffix}"
+
+    def add_evidence(self, path: Path) -> None:
+        if self.current is not None:
+            self.current.evidence.append(str(path.relative_to(self.run_dir)))
+
+    def append_jsonl(self, kind: str, entry: dict[str, Any]) -> None:
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.current.nodeid if self.current else "session")[-120:]
+        d = self.evidence_dir / safe
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{kind}.jsonl"
+        is_new = not path.exists()
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(redact(entry), ensure_ascii=False, default=str) + "\n")
+        if is_new:
+            self.add_evidence(path)
+
+    def unique(self, label: str = "") -> str:
+        """生成带统一前缀的测试数据名，便于巡检和清理。"""
+        prefix = self.project.environment.data_prefix
+        return f"{prefix}{label}-{self.run_tag}-{uuid.uuid4().hex[:4]}"

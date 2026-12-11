@@ -1,0 +1,28 @@
+{
+  "name": "@aqa/provider-proxy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AQA 模型 Provider Proxy：Anthropic Messages ⇄ OpenAI Chat Completions 协议转换、任务 token 鉴权与用量记录",
+  "type": "module",
+  "main": "dist/server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/server.js",
+    "dev": "tsx watch src/server.ts",
+    "test": "node --import tsx --test test/*.test.ts",
+    "sign-token": "tsx src/cli/sign-token.ts"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
+  }
+}

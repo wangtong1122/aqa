@@ -1,0 +1,96 @@
+"""数据库连接与会话管理（PostgreSQL 为主，本地单测与免装库开发自动回退 SQLite）。"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
+
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
+from aqa.config import workspace_root
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+_engine: Engine | None = None
+_session_factory: sessionmaker[Session] | None = None
+
+
+def database_url() -> str:
+    env = os.environ.get("AQA_DATABASE_URL", "").strip()
+    if env:
+        return env
+    db_file = workspace_root() / "aqa_platform.db"
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    return f"sqlite:///{db_file}"
+
+
+def get_engine(url: str | None = None) -> Engine:
+    global _engine, _session_factory
+    target = url or database_url()
+    if _engine is None or str(_engine.url) != target:
+        connect_args = {"check_same_thread": False} if target.startswith("sqlite") else {}
+        _engine = create_engine(target, future=True, pool_pre_ping=True, connect_args=connect_args)
+        if target.startswith("sqlite"):
+            @event.listens_for(_engine, "connect")
+            def _enable_fk(dbapi_conn, _conn_record):  # type: ignore[no-untyped-def]
+                cur = dbapi_conn.cursor()
+                cur.execute("PRAGMA foreign_keys=ON")
+                cur.close()
+        _session_factory = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False, class_=Session)
+    return _engine
+
+
+def reset_engine() -> None:
+    global _engine, _session_factory
+    if _engine is not None:
+        _engine.dispose()
+    _engine = None
+    _session_factory = None
+
+
+def init_db(url: str | None = None) -> Engine:
+    import aqa.db.tables  # noqa: F401
+
+    eng = get_engine(url)
+    Base.metadata.create_all(eng)
+    return eng
+
+
+def get_session() -> Generator[Session, None, None]:
+    if _session_factory is None:
+        init_db()
+    assert _session_factory is not None
+    db = _session_factory()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@contextmanager
+def session_scope() -> Generator[Session, None, None]:
+    if _session_factory is None:
+        init_db()
+    assert _session_factory is not None
+    db = _session_factory()
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def storage_root() -> Path:
+    root = Path(os.environ.get("AQA_STORAGE_DIR", workspace_root() / "storage")).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root

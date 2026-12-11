@@ -1,0 +1,99 @@
+# ProjectPilot FinOps（示例接入项目配置）
+#
+# - 凭证字段（credentials）可用 `aqa secret encrypt-project finops` 原地加密为 enc:v1:...
+# - 只读库 DSN 与 AES 密钥通过环境变量注入（见根目录 .env.example），不写进配置文件。
+
+id: finops
+code: FINOPS
+name: ProjectPilot 经营分析平台 (FinOps)
+description: >-
+  内部经营分析与成本核算平台：PC Web（Vue 3 + Element Plus）、H5 移动端（Vue 3 + Vant 4）、
+  Spring Cloud 后端微服务（finops-backend）以及 Data-Agent AI 后端。
+
+repos:
+  - name: data-agent
+    path: /Users/sunset/work/agents/data-agent
+    docs_dir: docs
+  - name: finops-backend
+    path: /Users/sunset/work/agents/data-agent/finops-backend
+    docs_dir: docs
+
+environment:
+  base_urls:
+    web: http://127.0.0.1:5174
+    h5: http://127.0.0.1:5175
+    api: http://127.0.0.1:9000
+    ai_api: http://127.0.0.1:3002
+  default_headers:
+    x-web-platform: pc-emp
+  data_prefix: "[AQA-TEST]"
+  timeout_s: 20.0
+
+databases:
+  finops_core:
+    dsn_env: FINOPS_CORE_RO_DSN
+    description: FinOps 核心业务库（只读）：项目、商机、合同、收入、成本、人员、单价、人工投入、推进卡点、安全视图 v_ai_*
+    max_rows: 200
+  finops_system:
+    dsn_env: FINOPS_SYSTEM_RO_DSN
+    description: FinOps 系统权限库（只读）：用户、角色、权限、部门树、菜单、审计日志
+    max_rows: 200
+  data_agent:
+    dsn_env: DATA_AGENT_RO_DSN
+    description: Data-Agent AI 平台库（只读）：会话、定时汇报、用量统计
+    max_rows: 200
+
+auth:
+  plugin: auth.py
+  options:
+    login_path: /company-api/anonymous/pc/login
+    company_info_path: /company-api/anonymous/pc/getCompanyInfo
+    aes_key_env: FINOPS_AES_KEY
+    web_login_path: /#/login-sms
+    h5_login_path: /#/login
+
+accounts:
+  - alias: exec_chen
+    role: EXEC_LEADER
+    description: 陈公司领导（全公司经营视角，可看原始日单价，只读非管理接口）
+    attributes: { company_id: 100, dept_id: 100, scope: ALL_COMPANY, can_view_raw_rate: true }
+    credentials: { phone: "13800138010", sms_code: "123456" }
+
+  - alias: leader_zhang
+    role: EXEC_LEADER
+    description: 张部门领导（能力应用中心 dept_id=2010，可看原始日单价，无系统管理与业务写权限）
+    attributes: { company_id: 100, dept_id: 2010, dept_name: 能力应用中心, scope: DEPT, can_view_raw_rate: true }
+    credentials: { phone: "13800138001", sms_code: "123456" }
+
+  - alias: pm_lin
+    role: PROJ_MGR
+    description: 林项目经理（能力应用中心 dept_id=2010，有本部门项目/收入/成本/投入写权限，不可看原始日单价）
+    attributes: { company_id: 100, dept_id: 2010, dept_name: 能力应用中心, scope: DEPT, can_view_raw_rate: false }
+    credentials: { phone: "13800138002", sms_code: "123456" }
+
+  - alias: dept_zhao
+    role: EXEC_LEADER
+    description: 赵部门领导（用户运营中心 dept_id=2020，跨部门隔离对照账号，可看原始日单价）
+    attributes: { company_id: 100, dept_id: 2020, dept_name: 用户运营中心, scope: DEPT, can_view_raw_rate: true }
+    credentials: { phone: "13800138009", sms_code: "123456" }
+
+  - alias: dept_zhou
+    role: PROJ_MGR
+    description: 周项目经理（用户运营中心 dept_id=2020，跨部门隔离对照账号，不可看原始日单价）
+    attributes: { company_id: 100, dept_id: 2020, dept_name: 用户运营中心, scope: DEPT, can_view_raw_rate: false }
+    credentials: { phone: "13800138008", sms_code: "123456" }
+
+  - alias: staff_li
+    role: STAFF
+    description: 李普通员工（能力应用中心平台室 dept_id=2011，仅看/填本人参与的 2 个项目，无经营总览权限）
+    attributes: { company_id: 100, dept_id: 2011, dept_name: 平台室, scope: OWN_PROJECTS, can_view_raw_rate: false, own_projects: [105, 137] }
+    credentials: { phone: "13800138004", sms_code: "123456" }
+
+  - alias: sys_admin
+    role: SYS_ADMIN
+    description: 系统管理员（用户/角色/部门/审计管理权限，无经营范围）
+    attributes: { company_id: 100, dept_id: 100, scope: ADMIN, can_view_raw_rate: false }
+    credentials: { phone: "13800138003", sms_code: "123456" }
+
+knowledge_files:
+  - knowledge.md

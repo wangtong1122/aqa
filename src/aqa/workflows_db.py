@@ -1,0 +1,1203 @@
+"""数据库驱动的平台工作流引擎（W0 / W1 / W1.5 / W2 / W3）与实时 SSE 事件总线。
+
+所有后台 AI 任务均走 Claude Agent SDK -> Provider Proxy；
+确定性执行、只读库守卫、断言防削弱守卫和数据清理均由平台控制面执行。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import tempfile
+from collections import defaultdict
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+from claude_agent_sdk import tool
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from aqa.agent.runner import AgentTask, run_agent
+from aqa.agent.tools import common_tools
+from aqa.config import (
+    Account,
+    AuthConfig,
+    DatabaseConfig,
+    EnvironmentConfig,
+    ProjectConfig,
+    RepoConfig,
+    RuntimeSettings,
+    load_models,
+)
+from aqa.db.session import session_scope
+from aqa.db.tables import (
+    AgentTaskRow,
+    AppSurfaceRow,
+    BusinessRuleRow,
+    DefectPatternRow,
+    DefectRow,
+    ExplorationSessionRow,
+    KnowledgeDocRow,
+    ProjectAccountRow,
+    ProjectDatabaseRow,
+    ProjectRow,
+    RequirementFileRow,
+    RequirementRow,
+    ReviewChecklistRow,
+    SurfaceContractRow,
+    TestCaseRow,
+    TestResultRow,
+    TestReviewRow,
+    TestRunRow,
+    TestScriptRow,
+)
+from aqa.execution import run_pytest
+from aqa.guard.assertions import analyze_script, compare_for_heal
+from aqa.ingest.parser import scan_local_repo_summary
+from aqa.models import AssertionRef, Expectation, TestPoint
+from aqa.secrets import decrypt_value
+
+# ---------------------------------------------------------------- 实时事件总线（SSE）
+
+
+class EventBus:
+    def __init__(self) -> None:
+        self._queues: dict[str, list[asyncio.Queue[dict[str, Any]]]] = defaultdict(list)
+
+    def publish(self, channel: str, event: dict[str, Any]) -> None:
+        payload = {"ts": datetime.now(UTC).isoformat(), **event}
+        for q in list(self._queues.get(channel, [])):
+            try:
+                q.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
+
+    def subscribe(self, channel: str) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
+        self._queues[channel].append(q)
+        return q
+
+    def unsubscribe(self, channel: str, q: asyncio.Queue[dict[str, Any]]) -> None:
+        if channel in self._queues and q in self._queues[channel]:
+            self._queues[channel].remove(q)
+
+
+event_bus = EventBus()
+
+
+def emit_task_event(task_id: str, kind: str, message: str, data: dict[str, Any] | None = None) -> None:
+    ev = {"type": kind, "message": message, "data": data or {}, "ts": datetime.now(UTC).isoformat()}
+    event_bus.publish(f"task:{task_id}", ev)
+    with session_scope() as db:
+        row = db.get(AgentTaskRow, task_id)
+        if row:
+            events = list(row.events or [])
+            events.append(ev)
+            row.events = events[-200:]
+
+
+# ---------------------------------------------------------------- DB <-> Runtime 配置桥接
+
+
+def expectation_hash(expectations: list[dict[str, Any]]) -> str:
+    raw = json.dumps(sorted(expectations, key=lambda e: e.get("id", "")), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def db_to_project_config(db: Session, project_id: str) -> tuple[ProjectConfig, dict[str, str]]:
+    """把数据库中的项目/多端/多账号/只读库转换为运行期 ProjectConfig，并返回需注入执行子进程的 DSN 环境变量。"""
+    proj = db.get(ProjectRow, project_id)
+    if not proj:
+        raise KeyError(f"项目不存在: {project_id}")
+
+    surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
+    accounts = db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all()
+    dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id)).all()
+
+    base_urls = {s.code: s.base_url for s in surfaces if s.base_url}
+    if not base_urls:
+        base_urls = {"api": "http://127.0.0.1:9000"}
+
+    repos_seen: set[str] = set()
+    repos: list[RepoConfig] = []
+    for s in surfaces:
+        if s.repo_path and s.repo_path not in repos_seen:
+            repos_seen.add(s.repo_path)
+            repos.append(RepoConfig(name=s.repo_name or s.code, path=Path(s.repo_path), docs_dir=s.docs_dir or "docs", git_url=s.repo_git_url or None))
+
+    extra_env: dict[str, str] = {}
+    db_cfgs: dict[str, DatabaseConfig] = {}
+    for d in dbs:
+        env_key = d.dsn_env or f"AQA_DB_{re.sub(r'[^A-Za-z0-9]', '_', d.name).upper()}_DSN"
+        if d.dsn_encrypted:
+            extra_env[env_key] = decrypt_value(d.dsn_encrypted)
+        db_cfgs[d.name] = DatabaseConfig(dsn_env=env_key, description=d.description, max_rows=d.max_rows)
+
+    auth_raw = proj.default_auth or {}
+    auth_cfg = AuthConfig(
+        strategy=auth_raw.get("strategy", "json_login"),
+        plugin=auth_raw.get("plugin"),
+        options=auth_raw.get("options") or {},
+    )
+    acc_models = [
+        Account(
+            alias=a.alias,
+            role=a.role,
+            surface=a.surface_code,
+            description=a.description,
+            auth_override=a.auth_override,
+            attributes=a.attributes or {},
+            credentials=a.credentials_encrypted or {},
+        )
+        for a in accounts
+    ]
+    cfg = ProjectConfig(
+        id=proj.id,
+        code=proj.code,
+        name=proj.name,
+        description=proj.description,
+        repos=repos,
+        environment=EnvironmentConfig(
+            base_urls=base_urls,
+            allowed_hosts=list(proj.allowed_hosts or []),
+            data_prefix=proj.data_prefix or "[AQA-TEST]",
+            default_headers=proj.default_headers or {},
+            timeout_s=proj.timeout_s or 20.0,
+        ),
+        databases=db_cfgs,
+        auth=auth_cfg,
+        accounts=acc_models,
+    )
+    return cfg, extra_env
+
+
+def _case_to_test_point(tc: TestCaseRow) -> TestPoint:
+    return TestPoint(
+        id=tc.code,
+        project=tc.project_id,
+        version=tc.version,
+        title=tc.title,
+        feature=tc.module,
+        priority=tc.priority,  # type: ignore[arg-type]
+        kinds=tc.kinds or ["api"],  # type: ignore[arg-type]
+        actor=tc.actor or "default",
+        preconditions=tc.preconditions or [],
+        steps=tc.steps or ["执行用例"],
+        expectations=[Expectation.model_validate(e) for e in (tc.expectations or [{"id": "E1", "check": "api", "text": "满足预期"}])],
+        locked_hash=tc.locked_hash,
+    )
+
+
+def _next_code(db: Session, model_cls: Any, project_id: str, prefix: str) -> str:
+    rows = db.scalars(select(model_cls.code).where(model_cls.project_id == project_id)).all()
+    nums = [0]
+    for code in rows:
+        m = re.search(r"(\d+)$", str(code or ""))
+        if m:
+            nums.append(int(m.group(1)))
+    return f"{prefix}-{max(nums) + 1:04d}"
+
+
+def _run_pytest_with_db_project(db: Session, project_id: str, files: list[Path], kind: str) -> Any:
+    """将数据库项目配置物化到临时目录后运行隔离 pytest，复用全部运行期插件与守卫。"""
+    cfg, extra_env = db_to_project_config(db, project_id)
+    with tempfile.TemporaryDirectory(prefix="aqa-proj-") as tmp:
+        tmp_cfg_dir = Path(tmp) / "config"
+        pdir = tmp_cfg_dir / "projects" / project_id
+        pdir.mkdir(parents=True, exist_ok=True)
+        # 若项目配置了插件（相对仓库根路径），转为绝对路径避免临时目录找不到
+        if cfg.auth.plugin and not Path(cfg.auth.plugin).is_absolute():
+            from aqa.config import aqa_home
+
+            candidate = aqa_home() / cfg.auth.plugin
+            if candidate.exists():
+                cfg.auth.plugin = str(candidate)
+        (pdir / "project.yaml").write_text(
+            yaml.safe_dump(cfg.model_dump(mode="json", exclude={"config_path"}), allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        old_cfg_dir = os.environ.get("AQA_CONFIG_DIR")
+        old_extra: dict[str, str | None] = {k: os.environ.get(k) for k in extra_env}
+        os.environ["AQA_CONFIG_DIR"] = str(tmp_cfg_dir)
+        os.environ.update(extra_env)
+        try:
+            return run_pytest(project_id, files, kind=kind)
+        finally:
+            if old_cfg_dir is None:
+                os.environ.pop("AQA_CONFIG_DIR", None)
+            else:
+                os.environ["AQA_CONFIG_DIR"] = old_cfg_dir
+            for k, old in old_extra.items():
+                if old is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old
+
+
+def _text(payload: Any, is_error: bool = False) -> dict[str, Any]:
+    txt = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+    out: dict[str, Any] = {"content": [{"type": "text", "text": txt}]}
+    if is_error:
+        out["is_error"] = True
+    return out
+
+
+# ---------------------------------------------------------------- W0 冷启动导入与扫描
+
+
+async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: list[str], scan_repos: bool, model: str | None) -> None:
+    emit_task_event(task_id, "started", "开始 W0 历史资产整理与业务规则沉淀")
+    try:
+        with session_scope() as db:
+            proj = db.get(ProjectRow, project_id)
+            if not proj:
+                raise KeyError(f"项目不存在: {project_id}")
+            surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
+            scanned_docs: list[str] = []
+            if scan_repos:
+                seen: set[str] = set()
+                for s in surfaces:
+                    if s.repo_path and s.repo_path not in seen:
+                        seen.add(s.repo_path)
+                        summary_md = scan_local_repo_summary(Path(s.repo_path))
+                        kd = KnowledgeDocRow(
+                            project_id=project_id, title=f"代码库扫描：{s.repo_name or s.code}",
+                            category="code_scan", content_md=summary_md, source_file=s.repo_path, updated_by="aqa-w0",
+                        )
+                        db.add(kd)
+                        db.flush()
+                        scanned_docs.append(kd.id)
+                        emit_task_event(task_id, "progress", f"已扫描代码库 {s.repo_name or s.code}")
+
+            docs = db.scalars(
+                select(KnowledgeDocRow).where(
+                    KnowledgeDocRow.project_id == project_id,
+                    KnowledgeDocRow.id.in_(knowledge_doc_ids + scanned_docs) if (knowledge_doc_ids or scanned_docs) else True,
+                )
+            ).all()
+            cfg, _ = db_to_project_config(db, project_id)
+            doc_context = "\n\n---\n\n".join(f"### {d.title} ({d.category})\n{d.content_md[:6000]}" for d in docs[:12])
+
+        # 如已配好 Proxy 与密钥，调用 Agent 深度提炼规则与端间契约
+        settings = RuntimeSettings()
+        rules_created: list[str] = []
+        if settings.task_token_secret:
+            @tool(
+                "create_business_rule",
+                "沉淀一条项目业务规则到业务规则中心。",
+                {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "module": {"type": "string"},
+                        "surface_code": {"type": "string"},
+                        "category": {"type": "string", "enum": ["business", "permission", "calc", "state", "validation", "integration", "security"]},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["title", "category", "content"],
+                },
+            )
+            async def create_rule_tool(args: dict[str, Any]) -> dict[str, Any]:
+                with session_scope() as db2:
+                    code = _next_code(db2, BusinessRuleRow, project_id, "BR")
+                    row = BusinessRuleRow(
+                        project_id=project_id, code=code, title=args["title"], module=args.get("module", ""),
+                        surface_code=args.get("surface_code", ""), category=args["category"],
+                        content=args["content"], source="import", updated_by="aqa-w0",
+                    )
+                    db2.add(row)
+                    db2.flush()
+                    rules_created.append(code)
+                emit_task_event(task_id, "rule_created", f"沉淀规则 {code}: {args['title']}")
+                return _text({"code": code})
+
+            alias = load_models().model_for("w1_design", model)
+            task = AgentTask(
+                workflow="w0_import", project=cfg, model=alias, task_id=task_id,
+                prompt=f"请分析以下已导入的历史资产与代码库扫描结果，提炼 5~15 条最关键的业务规则（权限、计算口径、状态流转、跨端协同、参数校验），逐条调用 mcp__aqa__create_business_rule 保存。\n\n{doc_context}",
+                system_append="你是资深业务架构与测试专家，负责从历史文档和代码库中建立精准、无冗余的项目业务规则。",
+                builtin_tools=["Read", "Grep", "Glob"], mcp_tools=[create_rule_tool], skills=[], max_turns=30,
+            )
+            emit_task_event(task_id, "agent_running", f"调用模型 {alias} 提炼业务规则…")
+            res = await run_agent(task, settings)
+            _finish_task(task_id, "completed" if res.status == "completed" else "failed",
+                         {"scanned_docs": scanned_docs, "rules_created": rules_created, "agent_status": res.status},
+                         error="; ".join(res.errors))
+        else:
+            _finish_task(task_id, "completed", {"scanned_docs": scanned_docs, "rules_created": [], "note": "已完成文件解析与代码扫描；配置模型密钥后可自动 AI 提炼规则"})
+    except Exception as exc:  # noqa: BLE001
+        _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
+
+
+# ---------------------------------------------------------------- W1 多维度测试用例生成
+
+
+async def run_w1_requirement_design(
+    task_id: str, project_id: str, version_id: str, requirement_id: str,
+    dimensions: list[str], target: int, model: str | None,
+) -> None:
+    emit_task_event(task_id, "started", "开始 W1 多维度测试用例生成")
+    try:
+        with session_scope() as db:
+            proj = db.get(ProjectRow, project_id)
+            req = db.get(RequirementRow, requirement_id)
+            if not proj or not req:
+                raise KeyError("项目或需求不存在")
+            files = db.scalars(select(RequirementFileRow).where(RequirementFileRow.requirement_id == requirement_id)).all()
+            rules = db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")).all()
+            contracts = db.scalars(select(SurfaceContractRow).where(SurfaceContractRow.project_id == project_id)).all()
+            patterns = db.scalars(select(DefectPatternRow).where(DefectPatternRow.project_id == project_id)).all()
+            cfg, _ = db_to_project_config(db, project_id)
+            project_code = proj.code
+
+            req_docs = "\n\n---\n\n".join(f"### 文件：{f.filename}（{f.file_role}）\n{f.parsed_md[:8000]}" for f in files if f.parsed_md)
+            rules_txt = "\n".join(f"- [{r.code}] ({r.category}/{r.module}) {r.title}：{r.content}" for r in rules[:40])
+            contracts_txt = "\n".join(
+                f"- {c.name}：{c.source_surface} -> {c.target_surface}（接口 {c.shared_apis}，库表 {c.shared_tables}）：{c.description}"
+                for c in contracts
+            )
+            patterns_txt = "\n".join(f"- [{p.defect_type}/{p.severity}] {p.title}：预防={p.prevention_rule}" for p in patterns[:15])
+            req_title, req_summary, req_ac, repo_doc_paths = req.title, req.summary, req.acceptance_criteria_md, list(req.repo_doc_paths or [])
+
+        created_ids: list[str] = []
+        rule_code_to_id = {r.code: r.id for r in rules}
+        alias = load_models().model_for("w1_design", model)
+
+        @tool(
+            "save_test_cases",
+            "批量保存生成的测试用例（每批最多 10 条），自动关联当前版本与需求，状态为待评审。",
+            {
+                "type": "object",
+                "properties": {
+                    "test_cases": {
+                        "type": "array",
+                        "maxItems": 10,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "module": {"type": "string"},
+                                "dimension": {"type": "string", "enum": ["functional", "ux", "unit", "security", "integration"]},
+                                "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+                                "kinds": {"type": "array", "items": {"type": "string"}},
+                                "surfaces": {"type": "array", "items": {"type": "string"}},
+                                "actor": {"type": "string"},
+                                "preconditions": {"type": "array", "items": {"type": "string"}},
+                                "setup_steps": {"type": "array", "items": {"type": "string"}},
+                                "steps": {"type": "array", "items": {"type": "string"}},
+                                "teardown_steps": {"type": "array", "items": {"type": "string"}},
+                                "expectations": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "id": {"type": "string"},
+                                            "check": {"type": "string"},
+                                            "text": {"type": "string"},
+                                            "key_values": {"type": "array", "items": {"type": "string"}},
+                                        },
+                                        "required": ["id", "check", "text"],
+                                    },
+                                },
+                                "rule_codes": {"type": "array", "items": {"type": "string"}},
+                                "rationale": {"type": "string"},
+                            },
+                            "required": ["title", "dimension", "priority", "actor", "steps", "expectations"],
+                        },
+                    }
+                },
+                "required": ["test_cases"],
+            },
+        )
+        async def save_test_cases_tool(args: dict[str, Any]) -> dict[str, Any]:
+            saved: list[dict[str, str]] = []
+            with session_scope() as db2:
+                for raw in args.get("test_cases") or []:
+                    code = _next_code(db2, TestCaseRow, project_id, f"TP-{project_code}")
+                    r_ids = [rule_code_to_id[c] for c in (raw.get("rule_codes") or []) if c in rule_code_to_id]
+                    kinds = raw.get("kinds") or (["ui"] if raw.get("dimension") == "ux" else ["api"])
+                    row = TestCaseRow(
+                        code=code, project_id=project_id, version_id=version_id, requirement_id=requirement_id,
+                        title=raw["title"], module=raw.get("module") or req_title[:40],
+                        dimension=raw["dimension"], priority=raw["priority"], kinds=kinds,
+                        surfaces=raw.get("surfaces") or [], actor=raw["actor"], actors=[raw["actor"]],
+                        preconditions=raw.get("preconditions") or [], setup_steps=raw.get("setup_steps") or [],
+                        steps=raw["steps"], teardown_steps=raw.get("teardown_steps") or [],
+                        expectations=raw["expectations"], rule_ids=r_ids, rationale=raw.get("rationale", ""),
+                        status="in_review", regression_kind=("ui" if kinds == ["ui"] else "api"),
+                        created_by={"task_id": task_id, "workflow": "w1_design", "model": alias},
+                    )
+                    db2.add(row)
+                    db2.flush()
+                    created_ids.append(row.id)
+                    saved.append({"id": row.id, "code": code, "title": row.title})
+            emit_task_event(task_id, "cases_saved", f"已保存 {len(saved)} 条测试用例", {"items": saved})
+            return _text({"saved": saved})
+
+        prompt = f"""# W1 多维度测试用例生成
+项目：{cfg.name}（{project_id}）
+需求：{req_title}
+需求摘要：{req_summary}
+验收要点：
+{req_ac}
+关联仓库文档：{repo_doc_paths or '无'}
+
+## 已上传需求/原型/设计文档解析内容
+{req_docs or '（无上传文件，请查阅关联仓库文档与代码）'}
+
+## 业务规则中心（必须对齐）
+{rules_txt or '（暂无）'}
+
+## 多端交互契约
+{contracts_txt or '（无）'}
+
+## 历史缺陷模式（防复发必测）
+{patterns_txt or '（无）'}
+
+## 要求
+- 覆盖维度：{', '.join(dimensions)}，目标约 {target} 条高质量用例；
+- 写操作用例必须写清 setup_steps（测试数据准备）与 teardown_steps（数据清理）；
+- 合理设定 P0/P1/P2/P3（P0/P1 评审后会自动纳入版本自动化接口回归池）；
+- 逐批调用 mcp__aqa__save_test_cases 保存。
+"""
+        settings = RuntimeSettings()
+        dummy_ctx = type("_C", (), {"project": cfg})()
+        task = AgentTask(
+            workflow="w1_design", project=cfg, model=alias, task_id=task_id, prompt=prompt,
+            system_append="你是资深多维度测试设计专家。先阅读 test-design 技能并严格按要求保存高质量测试用例。",
+            builtin_tools=["Read", "Grep", "Glob"], mcp_tools=[*common_tools(dummy_ctx), save_test_cases_tool],  # type: ignore[arg-type]
+            skills=["test-design"], max_turns=settings.max_turns_w1,
+        )
+        emit_task_event(task_id, "agent_running", f"模型 {alias} 正在分析文档与规则…")
+        res = await run_agent(task, settings)
+        _finish_task(task_id, "completed" if res.status == "completed" else "failed",
+                     {"created_case_ids": created_ids, "count": len(created_ids), "turns": res.num_turns},
+                     error="; ".join(res.errors))
+    except Exception as exc:  # noqa: BLE001
+        _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
+
+
+# ---------------------------------------------------------------- W1.5 自定义规则用例评审
+
+
+async def run_w15_case_review(
+    task_id: str, project_id: str, version_id: str, requirement_id: str,
+    checklist_id: str | None, auto_fix: bool, model: str | None,
+) -> None:
+    emit_task_event(task_id, "started", "开始 W1.5 AI 用例评审")
+    try:
+        with session_scope() as db:
+            req = db.get(RequirementRow, requirement_id)
+            if not req:
+                raise KeyError("需求不存在")
+            cl = db.get(ReviewChecklistRow, checklist_id) if checklist_id else db.scalar(
+                select(ReviewChecklistRow).where(
+                    (ReviewChecklistRow.project_id == project_id) | (ReviewChecklistRow.project_id.is_(None))
+                ).order_by(ReviewChecklistRow.project_id.desc(), ReviewChecklistRow.is_default.desc())
+            )
+            cases = db.scalars(
+                select(TestCaseRow).where(TestCaseRow.requirement_id == requirement_id, TestCaseRow.status != "deprecated")
+            ).all()
+            rules = db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")).all()
+            files = db.scalars(select(RequirementFileRow).where(RequirementFileRow.requirement_id == requirement_id)).all()
+            cfg, _ = db_to_project_config(db, project_id)
+
+            cl_items = [i for i in (cl.items if cl else []) if i.get("enabled", True)]
+            cl_prompt = cl.prompt_instructions if cl else ""
+            cl_id_resolved = cl.id if cl else None
+            cases_payload = [
+                {
+                    "id": c.id, "code": c.code, "title": c.title, "dimension": c.dimension, "priority": c.priority,
+                    "actor": c.actor, "setup_steps": c.setup_steps, "steps": c.steps, "teardown_steps": c.teardown_steps,
+                    "expectations": c.expectations,
+                }
+                for c in cases
+            ]
+            rules_txt = "\n".join(f"- [{r.code}] {r.title}：{r.content}" for r in rules[:40])
+            docs_txt = "\n\n".join(f"### {f.filename}\n{f.parsed_md[:4000]}" for f in files if f.parsed_md)
+
+        alias = load_models().model_for("w1_design", model)
+        review_saved: dict[str, Any] = {}
+
+        @tool(
+            "submit_review",
+            "提交用例评审结果；若开启 auto_fix，同时可在 revised 中给出修订后的用例字段直接更新草稿。",
+            {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string"},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "test_case_id": {"type": "string"},
+                                "verdict": {"type": "string", "enum": ["pass", "needs_revision", "reject"]},
+                                "issues": {"type": "array", "items": {"type": "string"}},
+                                "suggestion": {"type": "string"},
+                                "revised": {"type": "object"},
+                            },
+                            "required": ["test_case_id", "verdict", "issues"],
+                        },
+                    },
+                    "missing_scenarios": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["summary", "items"],
+            },
+        )
+        async def submit_review_tool(args: dict[str, Any]) -> dict[str, Any]:
+            with session_scope() as db2:
+                rev = TestReviewRow(
+                    project_id=project_id, version_id=version_id, requirement_id=requirement_id,
+                    checklist_id=cl_id_resolved, model=alias, summary=args["summary"],
+                    items=args["items"], missing_scenarios=args.get("missing_scenarios") or [], created_by="aqa-w15",
+                )
+                db2.add(rev)
+                db2.flush()
+                updated = 0
+                for item in args["items"]:
+                    tc = db2.get(TestCaseRow, item["test_case_id"])
+                    if not tc:
+                        continue
+                    tc.review_feedback = {
+                        "review_id": rev.id, "verdict": item["verdict"],
+                        "issues": item.get("issues") or [], "suggestion": item.get("suggestion", ""),
+                    }
+                    if auto_fix and item.get("revised") and tc.status != "approved":
+                        for k in ("title", "priority", "setup_steps", "steps", "teardown_steps", "expectations"):
+                            if k in item["revised"] and item["revised"][k]:
+                                setattr(tc, k, item["revised"][k])
+                        updated += 1
+                review_saved.update({"review_id": rev.id, "auto_fixed": updated, "missing": len(rev.missing_scenarios)})
+            emit_task_event(task_id, "review_submitted", "评审报告已保存", review_saved)
+            return _text(review_saved)
+
+        checklist_md = "\n".join(f"- [{i['id']}][{i.get('severity', 'blocking')}] {i['title']}：{i['rule']}" for i in cl_items)
+        prompt = f"""# W1.5 用例评审
+需求：{req.title}
+评审规则与检查清单：
+{checklist_md}
+
+附加评审指令：{cl_prompt}
+
+## 业务规则中心
+{rules_txt or '（无）'}
+
+## 需求文档摘录
+{docs_txt or req.summary}
+
+## 待评审测试用例（共 {len(cases_payload)} 条）
+```json
+{json.dumps(cases_payload, ensure_ascii=False, indent=2)}
+```
+
+请逐条评审并调用 mcp__aqa__submit_review 提交结果。{"已开启自动修订：对 needs_revision 的用例请在 revised 字段中给出修订后的 title/priority/setup_steps/steps/teardown_steps/expectations。" if auto_fix else ""}
+"""
+        settings = RuntimeSettings()
+        task = AgentTask(
+            workflow="w15_review", project=cfg, model=alias, task_id=task_id, prompt=prompt,
+            system_append="你是资深测试评审专家，请严格按照自定义检查清单与业务规则中心评审用例。",
+            builtin_tools=["Read", "Grep"], mcp_tools=[submit_review_tool], skills=["case-review"], max_turns=25,
+        )
+        res = await run_agent(task, settings)
+        _finish_task(task_id, "completed" if res.status == "completed" else "failed",
+                     {**review_saved, "turns": res.num_turns}, error="; ".join(res.errors))
+    except Exception as exc:  # noqa: BLE001
+        _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
+
+
+# ---------------------------------------------------------------- W2 脚本生成（可执行 / 回归接口自动化）
+
+
+async def run_w2_script_generation(
+    task_id: str, project_id: str, case_ids: list[str], script_kind: str, model: str | None
+) -> None:
+    emit_task_event(task_id, "started", f"开始 W2 生成脚本（{len(case_ids)} 条，类型={script_kind}）")
+    try:
+        with session_scope() as db:
+            cfg, _ = db_to_project_config(db, project_id)
+            cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(case_ids))).all()
+        alias = load_models().model_for("w2_script", model)
+        settings = RuntimeSettings()
+        results_summary: list[dict[str, Any]] = []
+
+        for tc in cases:
+            tp = _case_to_test_point(tc)
+            fname = f"test_{tc.code.lower().replace('-', '_')}.py"
+            saved_ver: list[int] = []
+
+            @tool(
+                "save_verified_script",
+                "提交脚本代码：平台做断言守卫 AST 检查并落库为新脚本版本。",
+                {"type": "object", "properties": {"source_code": {"type": "string"}, "change_reason": {"type": "string"}}, "required": ["source_code"]},
+            )
+            async def save_script_tool(args: dict[str, Any], _tc: TestCaseRow = tc, _tp: TestPoint = tp, _fn: str = fname, _out: list[int] = saved_ver) -> dict[str, Any]:
+                src = args["source_code"]
+                analysis = analyze_script(src, _tp)
+                if not analysis.ok:
+                    return _text({"accepted": False, "errors": analysis.errors}, is_error=True)
+                with session_scope() as db2:
+                    prev = db2.scalars(
+                        select(TestScriptRow.version).where(TestScriptRow.test_case_id == _tc.id).order_by(TestScriptRow.version.desc())
+                    ).first()
+                    ver = (prev or 0) + 1
+                    row = TestScriptRow(
+                        test_case_id=_tc.id, test_case_version=_tc.version, kind=script_kind, version=ver,
+                        filename=_fn, source_code=src, assertions=[a.model_dump() for a in analysis.assertions],
+                        change_reason=args.get("change_reason", "W2 生成"), created_by={"task_id": task_id, "model": alias},
+                    )
+                    db2.add(row)
+                    _out.append(ver)
+                emit_task_event(task_id, "script_saved", f"{_tc.code} 脚本 v{ver} 已通过断言守卫并落库")
+                return _text({"accepted": True, "version": ver})
+
+            mode_hint = (
+                "本脚本将纳入版本回归自动化接口池：请全部采用 pytest + httpx（api('别名') + db.query），不得启动浏览器，务必用 aqa.register_cleanup 清理测试数据。"
+                if script_kind == "regression_api"
+                else "请按用例维度生成完整可执行的 pytest 脚本，写操作务必用 aqa.unique() 并通过 aqa.register_cleanup() 登记清理回调。"
+            )
+            prompt = f"""为已锁定测试用例 {tc.code} 生成 pytest 脚本（文件名 {fname}）：
+{mode_hint}
+
+用例详情：
+```json
+{json.dumps({"code": tc.code, "title": tc.title, "dimension": tc.dimension, "actor": tc.actor, "surfaces": tc.surfaces,
+             "setup_steps": tc.setup_steps, "steps": tc.steps, "teardown_steps": tc.teardown_steps, "expectations": tc.expectations},
+            ensure_ascii=False, indent=2)}
+```
+确认接口/页面细节后调用 mcp__aqa__save_verified_script 提交（每条预期必须有 check()/check_ui() 断言且包含 key_values）。
+"""
+            dummy_ctx = type("_C", (), {"project": cfg})()
+            sub_task = AgentTask(
+                workflow="w2_script", project=cfg, model=alias, task_id=f"{task_id}-{tc.code}", prompt=prompt,
+                system_append="你是资深测试开发工程师，请遵循 pytest-script 技能编写可重放、含数据清理的脚本。",
+                builtin_tools=["Read", "Grep", "Glob"], mcp_tools=[*common_tools(dummy_ctx), save_script_tool],  # type: ignore[arg-type]
+                skills=["pytest-script"], max_turns=settings.max_turns_w2,
+            )
+            res = await run_agent(sub_task, settings)
+            results_summary.append({"test_case_code": tc.code, "status": res.status, "script_version": saved_ver[-1] if saved_ver else None})
+
+        _finish_task(task_id, "completed", {"scripts": results_summary})
+    except Exception as exc:  # noqa: BLE001
+        _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
+
+
+# ---------------------------------------------------------------- W3 执行 + 根因诊断 + 自动入缺陷中心
+
+
+async def run_w3_execute_run(
+    task_id: str, project_id: str, version_id: str, run_id: str, case_ids: list[str],
+    run_kind: str, auto_diagnose: bool, model: str | None,
+) -> None:
+    emit_task_event(task_id, "started", f"开始执行 {len(case_ids)} 条用例（run={run_id}）")
+    try:
+        with session_scope() as db:
+            proj = db.get(ProjectRow, project_id)
+            if not proj:
+                raise KeyError("项目不存在")
+            auto_confirm = proj.auto_confirm_repro_defect
+            cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(case_ids))).all()
+            case_by_code = {c.code: c for c in cases}
+            script_map: dict[str, TestScriptRow] = {}
+            for c in cases:
+                sc = db.scalars(
+                    select(TestScriptRow).where(TestScriptRow.test_case_id == c.id).order_by(TestScriptRow.version.desc())
+                ).first()
+                if sc:
+                    script_map[c.id] = sc
+
+            if not script_map:
+                run_row = db.get(TestRunRow, run_id)
+                if run_row:
+                    run_row.status = "failed"
+                    run_row.summary = {"total": 0, "error": 1, "note": "所选测试用例尚未生成可执行脚本"}
+                    run_row.finished_at = datetime.now(UTC)
+                _finish_task(task_id, "failed", {}, error="所选测试用例尚未生成可执行脚本，请先点击“生成脚本”")
+                return
+
+            with tempfile.TemporaryDirectory(prefix="aqa-run-") as tmp:
+                files: list[Path] = []
+                for sc in script_map.values():
+                    f = Path(tmp) / sc.filename
+                    f.write_text(sc.source_code, encoding="utf-8")
+                    files.append(f)
+                emit_task_event(task_id, "executing", f"正在沙箱执行 {len(files)} 个脚本文件…")
+                exec_rec = await asyncio.to_thread(_run_pytest_with_db_project, db, project_id, files, run_kind)
+
+            # 写入每条用例的执行详情
+            failed_results: list[tuple[TestResultRow, TestCaseRow, TestScriptRow]] = []
+            for o in exec_rec.outcomes:
+                tc = case_by_code.get(o.test_point_id or "")
+                sc = script_map.get(tc.id) if tc else None
+                res_row = TestResultRow(
+                    run_id=run_id, test_case_id=tc.id if tc else None, test_case_code=o.test_point_id or "",
+                    script_version=sc.version if sc else 1, outcome=o.outcome, duration_s=o.duration_s,
+                    expectation_results=o.expectation_results, cleanup_results=o.cleanup_results,
+                    evidence=o.evidence, error_message=o.message,
+                )
+                db.add(res_row)
+                db.flush()
+                emit_task_event(task_id, "case_result", f"{res_row.test_case_code} -> {res_row.outcome} ({res_row.duration_s}s)")
+                if o.outcome != "passed" and tc and sc:
+                    failed_results.append((res_row, tc, sc))
+
+            run_row = db.get(TestRunRow, run_id)
+            if run_row:
+                run_row.status = "completed"
+                run_row.summary = {"total": len(exec_rec.outcomes), **exec_rec.summary}
+                run_row.finished_at = datetime.now(UTC)
+
+        # 失败根因诊断与缺陷自动沉淀
+        created_defects: list[str] = []
+        settings = RuntimeSettings()
+        for res_row, tc, sc in failed_results:
+            category = "product_defect"
+            defect_type = "其他"
+            severity = "critical" if tc.priority == "P0" else ("major" if tc.priority == "P1" else "minor")
+            root_cause = f"断言未通过：{res_row.error_message[:600]}"
+            healed_ver: int | None = None
+
+            if auto_diagnose and settings.task_token_secret:
+                diag = await _ai_diagnose_failure(task_id, project_id, tc, sc, res_row, model)
+                category = diag.get("category") or category
+                defect_type = diag.get("defect_type") or defect_type
+                severity = diag.get("severity") or severity
+                root_cause = diag.get("root_cause") or root_cause
+                healed_ver = diag.get("healed_script_version")
+
+            with session_scope() as db2:
+                r_db = db2.get(TestResultRow, res_row.id)
+                if r_db:
+                    r_db.diagnosis_category = category
+                    r_db.diagnosis_reasoning = root_cause
+                    r_db.healed_script_version = healed_ver
+                if category == "expectation_outdated":
+                    tc_db = db2.get(TestCaseRow, tc.id)
+                    if tc_db:
+                        tc_db.status = "rule_changed"
+                elif category == "product_defect":
+                    dcode = _next_code(db2, DefectRow, project_id, "DEF")
+                    defect = DefectRow(
+                        code=dcode, project_id=project_id, version_id=version_id, requirement_id=tc.requirement_id,
+                        test_case_id=tc.id, source_run_id=run_id, title=f"[{tc.code}] {tc.title}",
+                        severity=severity, defect_type=defect_type,
+                        status="open" if auto_confirm else "pending_confirm",
+                        steps=tc.steps, expected="; ".join(e.get("text", "") for e in (tc.expectations or [])),
+                        actual=res_row.error_message[:1200], root_cause=root_cause, evidence=res_row.evidence,
+                        repro_count=1, repro_total=1, source_kind="regression" if run_kind == "regression" else "executable",
+                        created_by={"task_id": task_id, "workflow": "w3_run", "model": model or ""},
+                    )
+                    db2.add(defect)
+                    db2.flush()
+                    created_defects.append(defect.code)
+                    emit_task_event(task_id, "defect_created", f"已自动记录缺陷 {dcode}（{defect_type}）")
+
+        _finish_task(task_id, "completed", {"run_id": run_id, "failed": len(failed_results), "defects": created_defects})
+    except Exception as exc:  # noqa: BLE001
+        with session_scope() as db:
+            run_row = db.get(TestRunRow, run_id)
+            if run_row:
+                run_row.status = "failed"
+                run_row.finished_at = datetime.now(UTC)
+        _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
+
+
+async def _ai_diagnose_failure(
+    task_id: str, project_id: str, tc: TestCaseRow, sc: TestScriptRow, res_row: TestResultRow, model: str | None
+) -> dict[str, Any]:
+    with session_scope() as db:
+        cfg, _ = db_to_project_config(db, project_id)
+    alias = load_models().model_for("w3_triage", model)
+    tp = _case_to_test_point(tc)
+    old_refs = [AssertionRef.model_validate(a) for a in (sc.assertions or [])]
+    diagnosis: dict[str, Any] = {}
+
+    @tool(
+        "submit_diagnosis",
+        "提交失败根因诊断；若为 script_issue 可提供 healed_source_code（断言不得修改）。",
+        {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "enum": ["product_defect", "script_issue", "env_issue", "expectation_outdated"]},
+                "defect_type": {"type": "string"},
+                "severity": {"type": "string", "enum": ["critical", "major", "minor", "trivial"]},
+                "root_cause": {"type": "string"},
+                "healed_source_code": {"type": "string"},
+            },
+            "required": ["category", "root_cause"],
+        },
+    )
+    async def submit_diag(args: dict[str, Any]) -> dict[str, Any]:
+        healed_ver = None
+        if args["category"] == "script_issue" and args.get("healed_source_code"):
+            new_analysis = analyze_script(args["healed_source_code"], tp)
+            if not new_analysis.ok:
+                return _text({"accepted": False, "errors": new_analysis.errors}, is_error=True)
+            problems = compare_for_heal(old_refs, new_analysis.assertions)
+            if problems:
+                return _text({"accepted": False, "reason": "自愈不允许修改断言，请改判 expectation_outdated", "problems": problems}, is_error=True)
+            with session_scope() as db2:
+                ver = sc.version + 1
+                db2.add(
+                    TestScriptRow(
+                        test_case_id=tc.id, test_case_version=tc.version, kind=sc.kind, version=ver,
+                        filename=sc.filename, source_code=args["healed_source_code"],
+                        assertions=[a.model_dump() for a in new_analysis.assertions],
+                        change_reason=f"W3 自动自愈：{args['root_cause'][:120]}",
+                        created_by={"task_id": task_id, "model": alias},
+                    )
+                )
+                healed_ver = ver
+        diagnosis.update({**args, "healed_script_version": healed_ver})
+        return _text({"recorded": True, "healed_script_version": healed_ver})
+
+    prompt = f"""请诊断失败用例 {tc.code}（{tc.title}）：
+- 失败输出：{res_row.error_message[:3000]}
+- 预期结果：{json.dumps(res_row.expectation_results, ensure_ascii=False)}
+- 当前脚本：
+```python
+{sc.source_code}
+```
+请判断根因并调用 mcp__aqa__submit_diagnosis。
+"""
+    task = AgentTask(
+        workflow="w3_triage", project=cfg, model=alias, task_id=f"{task_id}-diag-{tc.code}", prompt=prompt,
+        system_append="你是测试失败根因诊断专家，遵循 triage 技能。",
+        builtin_tools=["Read", "Grep"], mcp_tools=[submit_diag], skills=["triage", "pytest-script"], max_turns=20,
+    )
+    await run_agent(task, RuntimeSettings())
+    return diagnosis
+
+
+def _finish_task(task_id: str, status: str, result: dict[str, Any], error: str = "") -> None:
+    with session_scope() as db:
+        row = db.get(AgentTaskRow, task_id)
+        if row:
+            row.status = status
+            row.result = result
+            row.error = error
+            row.finished_at = datetime.now(UTC)
+    event_bus.publish(f"task:{task_id}", {"type": "done", "status": status, "result": result, "error": error})
+
+
+# ---------------------------------------------------------------- W4 章程式 AI 自主探索逛页面
+
+PERSONA_PROMPTS = {
+    "security_auditor": "角色人设【权限与越权审计员】：优先试探菜单外的直访路由、低权限按钮、跨部门/跨租户筛选、敏感字段脱敏，并善用 browser_switch_actor 切换高低权限账号对比同一页面。",
+    "boundary_breaker": "角色人设【边界与异常破坏者】：专挑表单留空、超长字符串、负数/零/极大数、特殊字符、快速重复提交、未保存关闭弹窗等异常场景试探，所有写入带 [AQA-TEST] 前缀。",
+    "flow_walker": "角色人设【核心业务流程巡检员】：按真实用户习惯走通主流程、列表分页筛选排序、详情跳转、状态流转与返回，核查页面数据与只读库是否一致。",
+    "ux_inspector": "角色人设【交互体验与控制台巡检员】：系统逛完可见菜单与子标签，重点捕获 JS 控制台报错、HTTP 4xx/5xx 接口异常、空态/错位/死链/卡死加载态。",
+    "cross_surface": "角色人设【多端协同巡检员】：按端间契约在发起端执行操作后，用 browser_switch_actor 切换到接收端（如企管端 → 员工端 / PC → H5）验证数据与状态是否实时同步。",
+}
+
+
+async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -> None:
+    """运行 W4 章程式自主探索：单线程 Playwright 浏览器 + Claude Agent SDK + 截图时间线 + 自动沉淀缺陷与用例。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aqa.db.session import storage_root
+    from aqa.exploration import BrowserExplorerSession
+
+    emit_task_event(task_id, "started", "正在初始化浏览器与自主探索上下文…")
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aqa-explorer")
+    loop = asyncio.get_running_loop()
+    browser_session: BrowserExplorerSession | None = None
+
+    try:
+        with session_scope() as db:
+            es = db.get(ExplorationSessionRow, session_id)
+            if not es:
+                raise KeyError(f"探索会话不存在: {session_id}")
+            proj = db.get(ProjectRow, es.project_id)
+            if not proj:
+                raise KeyError("项目不存在")
+            cfg, extra_env = db_to_project_config(db, es.project_id)
+            rules = db.scalars(
+                select(BusinessRuleRow).where(BusinessRuleRow.project_id == es.project_id, BusinessRuleRow.status == "active")
+            ).all()
+            contracts = db.scalars(select(SurfaceContractRow).where(SurfaceContractRow.project_id == es.project_id)).all()
+            req = db.get(RequirementRow, es.requirement_id) if es.requirement_id else None
+
+            project_id, project_code, version_id = es.project_id, proj.code, es.version_id
+            req_id = es.requirement_id
+            surface_code, actor, start_path = es.surface_code, es.actor or None, es.start_path or "/"
+            max_steps, allow_destructive = es.max_steps, es.allow_destructive
+            charter, persona, title = es.charter, es.persona, es.title
+            auto_confirm = proj.auto_confirm_repro_defect
+
+            rules_txt = "\n".join(f"- [{r.code}] ({r.category}) {r.title}：{r.content}" for r in rules[:25])
+            contracts_txt = "\n".join(
+                f"- {c.name}: {c.source_surface} -> {c.target_surface}（接口 {c.shared_apis}）" for c in contracts
+            )
+            req_txt = f"关联需求：{req.title}\n{req.summary}\n{req.acceptance_criteria_md}" if req else ""
+
+        shot_dir = storage_root() / project_id / version_id / "explorations" / session_id
+        browser_session = BrowserExplorerSession(
+            cfg, surface_code, shot_dir, max_steps=max_steps, allow_destructive=allow_destructive
+        )
+
+        # 1. 启动浏览器并登录起始页面
+        emit_task_event(task_id, "browser_start", f"正在打开 {surface_code} 并以账号 {actor or '匿名'} 登录…")
+        old_extra: dict[str, str | None] = {k: os.environ.get(k) for k in extra_env}
+        os.environ.update(extra_env)
+        try:
+            init_snap = await loop.run_in_executor(pool, lambda: browser_session.start(actor=actor, start_path=start_path))
+        finally:
+            for k, old in old_extra.items():
+                if old is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old
+
+        def _sync_progress() -> None:
+            assert browser_session is not None
+            with session_scope() as db2:
+                row = db2.get(ExplorationSessionRow, session_id)
+                if row:
+                    row.steps_executed = len(browser_session.steps)
+                    row.pages_visited = list(browser_session.visited_urls)
+                    row.step_logs = [s.to_dict() for s in browser_session.steps]
+
+        _sync_progress()
+        emit_task_event(task_id, "step", f"第 1 步已进入：{init_snap['url']}（发现 {len(init_snap['interactive_elements'])} 个可交互控件）")
+
+        defect_ids: list[str] = []
+        case_ids: list[str] = []
+        alias = load_models().model_for("w1_design", model)
+
+        async def _call_browser(fn: Any, label: str) -> dict[str, Any]:
+            assert browser_session is not None
+            try:
+                snap = await loop.run_in_executor(pool, fn)
+                _sync_progress()
+                errs = len(snap.get("console_errors") or []) + len(snap.get("failed_requests") or [])
+                emit_task_event(
+                    task_id, "step",
+                    f"第 {snap['step']}/{max_steps} 步 {label} -> {snap['url']}" + (f" [捕获 {errs} 个异常]" if errs else ""),
+                    {"step": snap["step"], "url": snap["url"], "screenshot": snap.get("screenshot")},
+                )
+                return _text(snap)
+            except Exception as exc:  # noqa: BLE001
+                _sync_progress()
+                emit_task_event(task_id, "guard_or_err", f"{label} 失败/被拦截：{exc}")
+                return _text(f"{label} 未执行：{exc}", is_error=True)
+
+        @tool("browser_snapshot", "获取当前页面快照（URL、标题、带编号 [0]..[N] 的可交互控件清单、控制台报错和失败请求）。", {})
+        async def t_snapshot(_args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            return await _call_browser(lambda: browser_session.snapshot(action="snapshot"), "快照")
+
+        @tool("browser_goto", "在白名单域名内跳转到指定相对路径或 URL（如 /#/person-rate）。",
+              {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]})
+        async def t_goto(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            return await _call_browser(lambda: browser_session.goto(args["path"]), f"跳转 {args['path']}")
+
+        @tool("browser_click", "点击页面元素：传 snapshot 里的编号（如 '12' 或 '[12]'）、可见文本或 CSS 选择器。高危删除按钮会被安全护栏拦截。",
+              {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]})
+        async def t_click(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            return await _call_browser(lambda: browser_session.click(args["target"]), f"点击 {args['target']}")
+
+        @tool("browser_fill", "在输入框填写文本（target 为编号/placeholder/CSS 选择器；测试数据请带 [AQA-TEST] 前缀）。",
+              {"type": "object", "properties": {"target": {"type": "string"}, "value": {"type": "string"}}, "required": ["target", "value"]})
+        async def t_fill(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            return await _call_browser(lambda: browser_session.fill(args["target"], args["value"]), f"填写 {args['target']}")
+
+        @tool("browser_press", "向当前焦点发送按键（如 Enter / Escape / Tab）。",
+              {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]})
+        async def t_press(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            return await _call_browser(lambda: browser_session.press(args["key"]), f"按键 {args['key']}")
+
+        @tool("browser_scroll", "滚动当前页面（direction: down 或 up）。",
+              {"type": "object", "properties": {"direction": {"type": "string", "enum": ["down", "up"]}}})
+        async def t_scroll(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            return await _call_browser(lambda: browser_session.scroll(args.get("direction", "down")), "滚动")
+
+        @tool("browser_back", "浏览器后退到上一页。", {})
+        async def t_back(_args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            return await _call_browser(lambda: browser_session.back(), "后退")
+
+        @tool(
+            "browser_switch_actor",
+            "切换测试账号或切换被测端（例如企管端 -> 员工端、低权限 -> 高权限对比验证）。",
+            {"type": "object", "properties": {"alias": {"type": "string"}, "surface_code": {"type": "string"}, "path": {"type": "string"}}, "required": ["alias"]},
+        )
+        async def t_switch(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            return await _call_browser(
+                lambda: browser_session.switch_actor(args["alias"], args.get("surface_code"), args.get("path", "/")),
+                f"切换账号 {args['alias']}",
+            )
+
+        @tool(
+            "report_finding",
+            "上报自主探索中确认发现的真实缺陷，自动写入当前版本的缺陷中心并关联最新截图证据。",
+            {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["critical", "major", "minor", "trivial"]},
+                    "defect_type": {"type": "string"},
+                    "steps": {"type": "array", "items": {"type": "string"}},
+                    "expected": {"type": "string"},
+                    "actual": {"type": "string"},
+                    "root_cause": {"type": "string"},
+                },
+                "required": ["title", "severity", "defect_type", "expected", "actual"],
+            },
+        )
+        async def t_report_finding(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            latest_shot = browser_session.steps[-1].screenshot if browser_session.steps else ""
+            ev = [f"exploration:{session_id}/{latest_shot}"] if latest_shot else []
+            with session_scope() as db2:
+                dcode = _next_code(db2, DefectRow, project_id, "DEF")
+                d = DefectRow(
+                    code=dcode, project_id=project_id, version_id=version_id, requirement_id=req_id,
+                    title=args["title"], severity=args["severity"], defect_type=args["defect_type"],
+                    status="open" if auto_confirm else "pending_confirm",
+                    steps=args.get("steps") or [f"探索步骤 {len(browser_session.steps)}"],
+                    expected=args["expected"], actual=args["actual"], root_cause=args.get("root_cause", ""),
+                    evidence=ev, repro_count=1, repro_total=1, source_kind="exploration",
+                    created_by={"task_id": task_id, "workflow": "w4_exploration", "model": alias, "session_id": session_id},
+                )
+                db2.add(d)
+                db2.flush()
+                defect_ids.append(d.id)
+                row = db2.get(ExplorationSessionRow, session_id)
+                if row:
+                    row.defect_ids = list(defect_ids)
+            emit_task_event(task_id, "finding", f"发现缺陷 {dcode} [{args['severity']}]: {args['title']}")
+            return _text({"defect_code": dcode, "status": "recorded"})
+
+        @tool(
+            "propose_test_case",
+            "把本次探索走出的高价值业务路径沉淀为待审核测试用例草稿（QA 审核后自动锁入回归）。",
+            {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "module": {"type": "string"},
+                    "dimension": {"type": "string", "enum": ["functional", "ux", "unit", "security", "integration"]},
+                    "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+                    "steps": {"type": "array", "items": {"type": "string"}},
+                    "expectations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"}, "check": {"type": "string"},
+                                "text": {"type": "string"}, "key_values": {"type": "array", "items": {"type": "string"}},
+                            },
+                            "required": ["id", "check", "text"],
+                        },
+                    },
+                    "rationale": {"type": "string"},
+                },
+                "required": ["title", "dimension", "priority", "steps", "expectations"],
+            },
+        )
+        async def t_propose_case(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            with session_scope() as db2:
+                code = _next_code(db2, TestCaseRow, project_id, f"TP-{project_code}")
+                tc = TestCaseRow(
+                    code=code, project_id=project_id, version_id=version_id, requirement_id=req_id,
+                    title=args["title"], module=args.get("module") or "自主探索沉淀",
+                    dimension=args["dimension"], priority=args["priority"], kinds=["ui", "api"],
+                    surfaces=[browser_session.surface_code], actor=browser_session._current_actor or (actor or ""),
+                    actors=[browser_session._current_actor or (actor or "")],
+                    setup_steps=[f"以账号 {browser_session._current_actor or '匿名'} 登录 {browser_session.surface_code}"],
+                    steps=args["steps"], teardown_steps=["清理 [AQA-TEST] 临时数据"],
+                    expectations=args["expectations"], rationale=args.get("rationale", "W4 AI 自主探索沉淀"),
+                    status="in_review", regression_kind=("ui" if args["dimension"] == "ux" else "api"),
+                    created_by={"task_id": task_id, "workflow": "w4_exploration", "model": alias, "session_id": session_id},
+                )
+                db2.add(tc)
+                db2.flush()
+                case_ids.append(tc.id)
+                row = db2.get(ExplorationSessionRow, session_id)
+                if row:
+                    row.test_case_ids = list(case_ids)
+            emit_task_event(task_id, "case_proposed", f"沉淀测试用例草稿 {code}: {args['title']}")
+            return _text({"case_code": code})
+
+        persona_hint = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["security_auditor"])
+        prompt = f"""# W4 章程式 AI 自主探索任务
+标题：{title}
+探索章程：{charter}
+{persona_hint}
+最大步数预算：{max_steps} 步（当前已在第 1 步）
+{req_txt}
+
+## 项目业务规则（重点核查是否被违背）
+{rules_txt or '（暂无）'}
+
+## 多端交互契约
+{contracts_txt or '（无）'}
+
+## 初始页面快照（第 1 步）
+```json
+{json.dumps(init_snap, ensure_ascii=False, indent=2)}
+```
+
+请开始自主探索：使用 browser_* 工具逐步操作页面，发现真实问题立刻 report_finding，走出的高价值路径用 propose_test_case 沉淀。结束前给出简明中文探索总结。
+"""
+        settings = RuntimeSettings()
+        dummy_ctx = type("_C", (), {"project": cfg})()
+        task = AgentTask(
+            workflow="w4_exploration", project=cfg, model=alias, task_id=task_id, prompt=prompt,
+            system_append="你是资深探索式测试专家，请先阅读 exploration 技能，围绕章程自主操作真实浏览器发现隐藏缺陷。",
+            builtin_tools=["Read", "Grep"],
+            mcp_tools=[
+                *common_tools(dummy_ctx),  # type: ignore[arg-type]
+                t_snapshot, t_goto, t_click, t_fill, t_press, t_scroll, t_back, t_switch,
+                t_report_finding, t_propose_case,
+            ],
+            skills=["exploration"],
+            max_turns=max(25, max_steps * 2),
+        )
+        emit_task_event(task_id, "agent_running", f"模型 {alias} 开始自主逛页面…")
+        res = await run_agent(task, settings)
+
+        _sync_progress()
+        with session_scope() as db2:
+            row = db2.get(ExplorationSessionRow, session_id)
+            if row:
+                row.status = "completed" if res.status == "completed" else "failed"
+                row.model = alias
+                row.summary = res.result_text[:4000] or f"共执行 {len(browser_session.steps)} 步，访问 {len(browser_session.visited_urls)} 个页面。"
+                row.error = "; ".join(res.errors)
+                row.finished_at = datetime.now(UTC)
+        _finish_task(
+            task_id,
+            "completed" if res.status == "completed" else "failed",
+            {"session_id": session_id, "steps": len(browser_session.steps), "pages": len(browser_session.visited_urls),
+             "defects": len(defect_ids), "proposed_cases": len(case_ids)},
+            error="; ".join(res.errors),
+        )
+    except Exception as exc:  # noqa: BLE001
+        with session_scope() as db2:
+            row = db2.get(ExplorationSessionRow, session_id)
+            if row:
+                row.status = "failed"
+                row.error = f"{type(exc).__name__}: {exc}"
+                row.finished_at = datetime.now(UTC)
+        _finish_task(task_id, "failed", {"session_id": session_id}, error=f"{type(exc).__name__}: {exc}")
+    finally:
+        if browser_session is not None:
+            from contextlib import suppress
+
+            with suppress(Exception):
+                await loop.run_in_executor(pool, browser_session.close)
+        pool.shutdown(wait=False)

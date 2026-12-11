@@ -1,0 +1,685 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import {
+  Check,
+  Close,
+  Collection,
+  Link,
+  Plus,
+  Refresh,
+  Search,
+  View,
+} from '@element-plus/icons-vue'
+import { defectsApi, requirementsApi, testCasesApi } from '@/api'
+import { useAppStore } from '@/stores/app'
+import type { DefectItem, DefectSeverity, DefectStatus, RequirementItem, TestCaseItem } from '@/types/api'
+import {
+  DEFECT_SOURCE_LABELS,
+  DEFECT_STATUS_MAP,
+  SEVERITY_MAP,
+  formatTime,
+} from '@/utils/labels'
+
+const router = useRouter()
+const store = useAppStore()
+
+const loading = ref(false)
+const defects = ref<DefectItem[]>([])
+const defectTypes = ref<string[]>([
+  '参数校验未生效',
+  '接口直抛500',
+  '越权放行',
+  '数据不一致',
+  '状态流转异常',
+  '页面布局调整',
+  '操作交互优化',
+  '性能超时',
+  '其他',
+])
+const requirements = ref<RequirementItem[]>([])
+const cases = ref<TestCaseItem[]>([])
+
+// 筛选条件
+const filterSeverity = ref('')
+const filterType = ref('')
+const filterStatus = ref('')
+const filterKeyword = ref('')
+
+const filteredDefects = computed(() => {
+  const kw = filterKeyword.value.trim().toLowerCase()
+  if (!kw) return defects.value
+  return defects.value.filter(
+    (d) =>
+      d.code.toLowerCase().includes(kw) ||
+      d.title.toLowerCase().includes(kw) ||
+      d.test_case_code.toLowerCase().includes(kw) ||
+      d.root_cause.toLowerCase().includes(kw)
+  )
+})
+
+const statusCounts = computed(() => {
+  const counts = { pending_confirm: 0, open: 0, closed: 0, rejected_fp: 0 }
+  for (const d of defects.value) {
+    if (d.status in counts) counts[d.status as keyof typeof counts] += 1
+  }
+  return counts
+})
+
+async function loadDefects() {
+  if (!store.activeProjectId || !store.activeVersionId) {
+    defects.value = []
+    return
+  }
+  loading.value = true
+  try {
+    const res = await defectsApi.list(store.activeProjectId, store.activeVersionId, {
+      severity: filterSeverity.value || undefined,
+      defect_type: filterType.value || undefined,
+      status: filterStatus.value || undefined,
+    })
+    defects.value = res.items || []
+    if (res.defect_types?.length) {
+      defectTypes.value = res.defect_types
+    }
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '加载缺陷列表失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadMeta() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  try {
+    const [reqs, tcs] = await Promise.all([
+      requirementsApi.list(store.activeProjectId, store.activeVersionId),
+      testCasesApi.list(store.activeProjectId, store.activeVersionId),
+    ])
+    requirements.value = reqs
+    cases.value = tcs
+  } catch {
+    // 忽略
+  }
+}
+
+watch(
+  () => [store.activeProjectId, store.activeVersionId, store.lastCompletedSeq],
+  () => {
+    void loadDefects()
+    void loadMeta()
+  },
+  { immediate: true }
+)
+
+watch([filterSeverity, filterType, filterStatus], () => {
+  void loadDefects()
+})
+
+// ---- 快捷状态流转与沉淀到进化模式库
+const patchingId = ref('')
+
+async function transitionDefect(
+  row: DefectItem,
+  status: DefectStatus,
+  recordPattern = false,
+  reviewNote = ''
+) {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  patchingId.value = row.id
+  try {
+    const updated = await defectsApi.patch(store.activeProjectId, store.activeVersionId, row.id, {
+      status,
+      review_note: reviewNote,
+      record_pattern: recordPattern,
+    })
+    if (activeDefect.value?.id === row.id) {
+      activeDefect.value = updated
+    }
+    await loadDefects()
+    if (recordPattern) {
+      ElMessage.success(`缺陷 ${row.code} 已沉淀至质量进化模式库`)
+    } else {
+      ElMessage.success(`缺陷 ${row.code} 已更新为「${DEFECT_STATUS_MAP[status]?.label || status}」`)
+    }
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '更新缺陷状态失败')
+  } finally {
+    patchingId.value = ''
+  }
+}
+
+// ---- 详情抽屉
+const detailDrawer = ref(false)
+const activeDefect = ref<DefectItem | null>(null)
+const drawerReviewNote = ref('')
+const drawerRecordPattern = ref(false)
+
+function openDetail(row: DefectItem) {
+  activeDefect.value = row
+  drawerReviewNote.value = row.review_note || ''
+  drawerRecordPattern.value = false
+  detailDrawer.value = true
+}
+
+function goCase(caseId: string | null) {
+  if (!caseId) return
+  void router.push({ path: '/test-cases', query: { case: caseId } })
+}
+
+// ---- 手动录入缺陷弹窗
+const createDialog = ref(false)
+const creating = ref(false)
+const createForm = reactive({
+  title: '',
+  severity: 'major' as DefectSeverity,
+  defect_type: '参数校验未生效',
+  requirement_id: '' as string | null,
+  test_case_id: '' as string | null,
+  steps_text: '',
+  expected: '',
+  actual: '',
+  root_cause: '',
+})
+
+function openCreateDialog() {
+  createForm.title = ''
+  createForm.severity = 'major'
+  createForm.defect_type = defectTypes.value[0] || '其他'
+  createForm.requirement_id = null
+  createForm.test_case_id = null
+  createForm.steps_text = ''
+  createForm.expected = ''
+  createForm.actual = ''
+  createForm.root_cause = ''
+  createDialog.value = true
+}
+
+async function submitCreate() {
+  if (!store.activeProjectId || !store.activeVersionId || !createForm.title.trim()) {
+    ElMessage.warning('请填写缺陷标题')
+    return
+  }
+  creating.value = true
+  try {
+    await defectsApi.create(store.activeProjectId, store.activeVersionId, {
+      title: createForm.title.trim(),
+      severity: createForm.severity,
+      defect_type: createForm.defect_type,
+      requirement_id: createForm.requirement_id || null,
+      test_case_id: createForm.test_case_id || null,
+      steps: createForm.steps_text
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      expected: createForm.expected.trim(),
+      actual: createForm.actual.trim(),
+      root_cause: createForm.root_cause.trim(),
+    })
+    createDialog.value = false
+    await loadDefects()
+    ElMessage.success('缺陷已录入当前版本缺陷中心')
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '录入缺陷失败')
+  } finally {
+    creating.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="page-wrap">
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">缺陷中心（按版本）</h1>
+        <p class="page-desc">
+          自动汇总可执行用例与回归用例失败经 W3 诊断后的产品缺陷，支持分级分型筛选、状态闭环、误报驳回与模式沉淀。
+        </p>
+      </div>
+      <div class="page-actions">
+        <el-button :icon="Refresh" @click="loadDefects">刷新</el-button>
+        <el-button type="primary" :icon="Plus" :disabled="!store.activeVersionId" @click="openCreateDialog">
+          手动录入缺陷
+        </el-button>
+      </div>
+    </div>
+
+    <!-- 状态统计快捷胶囊 -->
+    <div class="status-bar">
+      <button type="button" class="stat-chip" :class="{ active: filterStatus === '' }" @click="filterStatus = ''">
+        <span>全部缺陷</span>
+        <strong class="num">{{ defects.length }}</strong>
+      </button>
+      <button
+        type="button"
+        class="stat-chip"
+        :class="{ active: filterStatus === 'pending_confirm' }"
+        @click="filterStatus = 'pending_confirm'"
+      >
+        <span class="status-dot" style="background: var(--warning)" />
+        <span>待确认</span>
+        <strong class="num">{{ statusCounts.pending_confirm }}</strong>
+      </button>
+      <button type="button" class="stat-chip" :class="{ active: filterStatus === 'open' }" @click="filterStatus = 'open'">
+        <span class="status-dot" style="background: var(--danger)" />
+        <span>未修复</span>
+        <strong class="num">{{ statusCounts.open }}</strong>
+      </button>
+      <button type="button" class="stat-chip" :class="{ active: filterStatus === 'closed' }" @click="filterStatus = 'closed'">
+        <span class="status-dot" style="background: var(--success)" />
+        <span>已关闭</span>
+        <strong class="num">{{ statusCounts.closed }}</strong>
+      </button>
+      <button
+        type="button"
+        class="stat-chip"
+        :class="{ active: filterStatus === 'rejected_fp' }"
+        @click="filterStatus = 'rejected_fp'"
+      >
+        <span class="status-dot" style="background: var(--text-muted)" />
+        <span>误报驳回</span>
+        <strong class="num">{{ statusCounts.rejected_fp }}</strong>
+      </button>
+    </div>
+
+    <!-- 筛选条 -->
+    <div class="filter-bar">
+      <div class="filter-group">
+        <el-select v-model="filterSeverity" clearable placeholder="缺陷级别" style="width: 120px">
+          <el-option label="致命" value="critical" />
+          <el-option label="严重" value="major" />
+          <el-option label="一般" value="minor" />
+          <el-option label="提示" value="trivial" />
+        </el-select>
+        <el-select v-model="filterType" clearable placeholder="缺陷类型" style="width: 168px">
+          <el-option v-for="t in defectTypes" :key="t" :label="t" :value="t" />
+        </el-select>
+        <el-select v-model="filterStatus" clearable placeholder="缺陷状态" style="width: 130px">
+          <el-option label="待确认" value="pending_confirm" />
+          <el-option label="未修复" value="open" />
+          <el-option label="关闭" value="closed" />
+          <el-option label="误报驳回" value="rejected_fp" />
+        </el-select>
+        <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号/标题/用例/根因" style="width: 240px" />
+      </div>
+    </div>
+
+    <!-- 缺陷列表 -->
+    <div class="panel">
+      <el-table v-loading="loading" :data="filteredDefects" stripe @row-click="openDetail">
+        <el-table-column prop="code" label="编号" width="110">
+          <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
+        </el-table-column>
+        <el-table-column label="级别" width="84" align="center">
+          <template #default="{ row }">
+            <span class="status-pill" :class="SEVERITY_MAP[row.severity]?.pill || 'pill-muted'">
+              {{ SEVERITY_MAP[row.severity]?.label || row.severity }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="缺陷类型" width="136">
+          <template #default="{ row }">
+            <el-tag size="small" effect="plain" type="info">{{ row.defect_type }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="102" align="center">
+          <template #default="{ row }">
+            <span class="status-pill" :class="DEFECT_STATUS_MAP[row.status]?.pill || 'pill-muted'">
+              <span class="status-dot" />
+              {{ DEFECT_STATUS_MAP[row.status]?.label || row.status }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="title" label="缺陷标题" min-width="240" show-overflow-tooltip />
+        <el-table-column label="绑定用例" width="144">
+          <template #default="{ row }">
+            <el-button
+              v-if="row.test_case_code"
+              text
+              type="primary"
+              size="small"
+              :icon="Link"
+              class="mono"
+              @click.stop="goCase(row.test_case_id)"
+            >
+              {{ row.test_case_code }}
+            </el-button>
+            <span v-else style="color: var(--text-muted)">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="来源 / 复现" width="136">
+          <template #default="{ row }">
+            <div>{{ DEFECT_SOURCE_LABELS[row.source_kind] || row.source_kind }}</div>
+            <div class="num" style="font-size: 12px; color: var(--text-muted)">
+              复现 {{ row.repro_count }}/{{ row.repro_total || row.repro_count || 1 }}
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="快捷操作" width="290" align="right">
+          <template #default="{ row }">
+            <el-button
+              v-if="row.status === 'pending_confirm'"
+              text
+              type="danger"
+              size="small"
+              :loading="patchingId === row.id"
+              @click.stop="transitionDefect(row, 'open')"
+            >
+              确认→未修复
+            </el-button>
+            <el-button
+              v-if="row.status !== 'closed'"
+              text
+              type="success"
+              size="small"
+              :loading="patchingId === row.id"
+              @click.stop="transitionDefect(row, 'closed')"
+            >
+              标记关闭
+            </el-button>
+            <el-button
+              v-if="row.status === 'pending_confirm' || row.status === 'open'"
+              text
+              type="info"
+              size="small"
+              :loading="patchingId === row.id"
+              @click.stop="transitionDefect(row, 'rejected_fp')"
+            >
+              驳回误报
+            </el-button>
+            <el-button
+              v-if="row.status === 'open' || row.status === 'closed'"
+              text
+              type="primary"
+              size="small"
+              :icon="Collection"
+              :loading="patchingId === row.id"
+              @click.stop="transitionDefect(row, row.status, true)"
+            >
+              沉淀模式
+            </el-button>
+            <el-button text type="primary" size="small" :icon="View" @click.stop="openDetail(row)">详情</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- 缺陷详情与处理抽屉 -->
+    <el-drawer v-model="detailDrawer" :title="activeDefect ? `${activeDefect.code} · 缺陷详情与根因诊断` : '缺陷详情'" size="720px" destroy-on-close>
+      <div v-if="activeDefect" class="defect-drawer-body">
+        <div class="defect-head">
+          <div class="defect-title">{{ activeDefect.title }}</div>
+          <div class="defect-tags">
+            <span class="status-pill" :class="SEVERITY_MAP[activeDefect.severity]?.pill || 'pill-muted'">
+              {{ SEVERITY_MAP[activeDefect.severity]?.label || activeDefect.severity }}
+            </span>
+            <el-tag size="small" type="info" effect="plain">{{ activeDefect.defect_type }}</el-tag>
+            <span class="status-pill" :class="DEFECT_STATUS_MAP[activeDefect.status]?.pill || 'pill-muted'">
+              {{ DEFECT_STATUS_MAP[activeDefect.status]?.label || activeDefect.status }}
+            </span>
+            <el-button
+              v-if="activeDefect.test_case_code"
+              size="small"
+              text
+              type="primary"
+              :icon="Link"
+              @click="goCase(activeDefect.test_case_id)"
+            >
+              绑定用例 {{ activeDefect.test_case_code }}
+            </el-button>
+          </div>
+          <div class="defect-meta num">
+            来源：{{ DEFECT_SOURCE_LABELS[activeDefect.source_kind] || activeDefect.source_kind }} · 复现次数：{{
+              activeDefect.repro_count
+            }}/{{ activeDefect.repro_total || 1 }} · 创建于 {{ formatTime(activeDefect.created_at) }}
+          </div>
+        </div>
+
+        <div class="compare-grid">
+          <div class="compare-card">
+            <div class="section-cap">预期结果 (Expected)</div>
+            <div class="section-text">{{ activeDefect.expected || '未填写' }}</div>
+          </div>
+          <div class="compare-card compare-actual">
+            <div class="section-cap">实际结果 (Actual)</div>
+            <div class="section-text">{{ activeDefect.actual || '未填写' }}</div>
+          </div>
+        </div>
+
+        <div class="sub-box">
+          <div class="section-cap">复现步骤</div>
+          <ol v-if="activeDefect.steps?.length" class="steps-ol">
+            <li v-for="(s, i) in activeDefect.steps" :key="i">{{ s }}</li>
+          </ol>
+          <div v-else class="muted-note">暂无复现步骤</div>
+        </div>
+
+        <div class="sub-box">
+          <div class="section-cap">AI 根因诊断 (Root Cause)</div>
+          <div class="section-text">{{ activeDefect.root_cause || '暂无根因分析' }}</div>
+        </div>
+
+        <div v-if="activeDefect.evidence?.length" class="sub-box">
+          <div class="section-cap">脱敏执行证据 ({{ activeDefect.evidence.length }})</div>
+          <pre class="evidence-pre">{{ JSON.stringify(activeDefect.evidence, null, 2) }}</pre>
+        </div>
+
+        <div class="sub-box">
+          <div class="section-cap">QA 审核流转与模式沉淀</div>
+          <el-input v-model="drawerReviewNote" type="textarea" :rows="2" placeholder="可选：填写确认说明、修复验证备注或误报原因" style="margin-top: 8px" />
+          <div style="margin-top: 10px">
+            <el-checkbox v-model="drawerRecordPattern">同步沉淀至「质量进化中心 — 缺陷模式库（历史错题本）」</el-checkbox>
+          </div>
+          <div class="drawer-actions">
+            <el-button
+              type="danger"
+              :icon="Check"
+              :loading="patchingId === activeDefect.id"
+              @click="transitionDefect(activeDefect, 'open', drawerRecordPattern, drawerReviewNote)"
+            >
+              确认→未修复
+            </el-button>
+            <el-button
+              type="success"
+              :icon="Check"
+              :loading="patchingId === activeDefect.id"
+              @click="transitionDefect(activeDefect, 'closed', drawerRecordPattern, drawerReviewNote)"
+            >
+              标记已关闭
+            </el-button>
+            <el-button
+              type="info"
+              plain
+              :icon="Close"
+              :loading="patchingId === activeDefect.id"
+              @click="transitionDefect(activeDefect, 'rejected_fp', false, drawerReviewNote)"
+            >
+              驳回误报
+            </el-button>
+          </div>
+        </div>
+      </div>
+    </el-drawer>
+
+    <!-- 手动录入缺陷弹窗 -->
+    <el-dialog v-model="createDialog" title="手动录入缺陷" width="600px" destroy-on-close>
+      <el-form label-position="top">
+        <el-form-item label="缺陷标题" required>
+          <el-input v-model="createForm.title" placeholder="简明描述缺陷现象与影响接口/页面" />
+        </el-form-item>
+        <div class="two-col">
+          <el-form-item label="缺陷级别">
+            <el-select v-model="createForm.severity" style="width: 100%">
+              <el-option label="致命 (critical)" value="critical" />
+              <el-option label="严重 (major)" value="major" />
+              <el-option label="一般 (minor)" value="minor" />
+              <el-option label="提示 (trivial)" value="trivial" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="缺陷类型">
+            <el-select v-model="createForm.defect_type" filterable allow-create style="width: 100%">
+              <el-option v-for="t in defectTypes" :key="t" :label="t" :value="t" />
+            </el-select>
+          </el-form-item>
+        </div>
+        <div class="two-col">
+          <el-form-item label="关联需求（可选）">
+            <el-select v-model="createForm.requirement_id" clearable style="width: 100%">
+              <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="绑定测试用例（可选）">
+            <el-select v-model="createForm.test_case_id" clearable filterable style="width: 100%">
+              <el-option v-for="c in cases" :key="c.id" :label="`${c.code} ${c.title}`" :value="c.id" />
+            </el-select>
+          </el-form-item>
+        </div>
+        <el-form-item label="复现步骤（每行一步）">
+          <el-input v-model="createForm.steps_text" type="textarea" :rows="3" />
+        </el-form-item>
+        <div class="two-col">
+          <el-form-item label="预期结果">
+            <el-input v-model="createForm.expected" type="textarea" :rows="2" />
+          </el-form-item>
+          <el-form-item label="实际结果">
+            <el-input v-model="createForm.actual" type="textarea" :rows="2" />
+          </el-form-item>
+        </div>
+        <el-form-item label="根因分析">
+          <el-input v-model="createForm.root_cause" type="textarea" :rows="2" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="createDialog = false">取消</el-button>
+        <el-button type="primary" :loading="creating" @click="submitCreate">录入缺陷</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.status-bar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.stat-chip.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.defect-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.defect-head {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.defect-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.defect-tags {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.defect-meta {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.compare-card,
+.sub-box {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.compare-actual {
+  background: #fffafa;
+  border-color: var(--danger-border);
+}
+
+.section-cap {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.section-text {
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--text);
+  white-space: pre-wrap;
+}
+
+.steps-ol {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+.evidence-pre {
+  margin: 6px 0 0;
+  padding: 10px;
+  background: #f8fafc;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-family: 'SFMono-Regular', ui-monospace, Menlo, monospace;
+  font-size: 12px;
+  overflow-x: auto;
+}
+
+.drawer-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 12px;
+}
+
+.muted-note {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+</style>

@@ -1,0 +1,101 @@
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import * as echarts from 'echarts'
+import type { ECharts, EChartsOption } from 'echarts'
+
+const props = withDefaults(
+  defineProps<{
+    option: EChartsOption | null
+    height?: string
+    emptyText?: string
+  }>(),
+  {
+    height: '280px',
+    emptyText: '暂无可视化数据',
+  }
+)
+
+const containerRef = ref<HTMLDivElement | null>(null)
+let chart: ECharts | null = null
+let observer: ResizeObserver | null = null
+
+function renderChart() {
+  if (!containerRef.value) return
+  if (!props.option) {
+    chart?.clear()
+    return
+  }
+  if (!chart) {
+    chart = echarts.init(containerRef.value)
+  }
+  const merged: EChartsOption = {
+    aria: {
+      enabled: true,
+      decal: { show: true },
+    },
+    textStyle: {
+      fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
+      fontSize: 12,
+      color: '#344054',
+    },
+    ...props.option,
+  }
+  chart.setOption(merged, { notMerge: true })
+}
+
+onMounted(() => {
+  renderChart()
+  if (containerRef.value && typeof ResizeObserver !== 'undefined') {
+    observer = new ResizeObserver(() => {
+      chart?.resize()
+    })
+    observer.observe(containerRef.value)
+  }
+})
+
+watch(
+  () => props.option,
+  () => {
+    renderChart()
+  },
+  { deep: true }
+)
+
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  observer = null
+  chart?.dispose()
+  chart = null
+})
+</script>
+
+<template>
+  <div class="echart-wrap" :style="{ height }">
+    <div v-show="Boolean(option)" ref="containerRef" class="echart-canvas" />
+    <div v-if="!option" class="echart-empty">{{ emptyText }}</div>
+  </div>
+</template>
+
+<style scoped>
+.echart-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.echart-canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.echart-empty {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-size: 13px;
+  background: var(--bg-hover);
+  border-radius: var(--radius-md);
+}
+</style>

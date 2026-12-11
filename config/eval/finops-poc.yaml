@@ -1,0 +1,48 @@
+# AQA v2 PoC 评测任务集（FinOps，对应 PoC 方案 §2.1）
+#
+# 批量执行：aqa eval run-w1 finops-poc -m glm-5.1 -m glm-5.2 -m minimax-m2.7 -m deepseek-v4-flash --repeats 2
+
+project: finops
+name: FinOps M0 PoC 评测套件
+
+tasks:
+  - id: T1
+    title: 权限与跨部门隔离
+    scope: |
+      分析以下文档与对应后端权限代码：
+      1. data-agent/docs/系统评审文档/17-多租户与跨部门项目协同权限设计.md
+      2. finops-backend/docs/rbac-and-department-scope.md
+      3. 对应的后端权限策略与 Controller（finops-backend 中 person-rate、project-info、admin、release 等模块）
+    focus: |
+      重点覆盖：
+      - 角色权限矩阵（EXEC_LEADER / PROJ_MGR / STAFF / SYS_ADMIN 及未登录匿名请求）
+      - 越权写与越权管理接口（领导角色不得调用管理/删除写接口，普通员工不得访问经营总览）
+      - 跨部门数据隔离（dept_id=2010 与 dept_id=2020/2021 不得串数据）
+      - 原始日单价（can_view_raw_rate）接口门禁与响应字段脱敏，结合只读库 finops_system / finops_core 核对
+    target: 15
+
+  - id: T2
+    title: 月度填报与对账
+    scope: |
+      分析以下文档与对应前后端代码：
+      1. data-agent/docs/系统评审文档/15-系统使用与全流程演示手册.md 中“月度填报”（收入、项目其他成本、人员投入）与经营核算对账相关章节
+      2. 对应的 PC Web 填报页面（data-agent/apps/web）与后端收入/成本/投入接口（finops-backend）
+    focus: |
+      重点覆盖：
+      - PC Web 页面填报流程与表单校验（必填、数值边界、归属部门/项目限制、未保存提示）
+      - 页面展示数值 ↔ 接口返回 ↔ 只读库 finops_core（t_fin_rd_labor_detail 等表）三方数据对账与汇总勾稽
+      - 写操作使用 [AQA-TEST] 前缀并在用例末尾清理；普通员工仅本人投入限制
+    target: 15
+
+  - id: T3
+    title: H5 项目推进流程
+    scope: |
+      分析以下文档与对应 H5 前端/后端代码：
+      1. data-agent/docs/系统评审文档/18-项目说明与使用手册.md 中 H5 移动端项目推进、多级卡点与协同流转相关章节
+      2. data-agent/apps/h5 中项目推进/卡点相关视图与路由，以及后端状态流转接口
+    focus: |
+      重点覆盖：
+      - 文档偏操作说明，请自主提炼隐含的验收标准，并把文档未写清或与代码不一致处上报为需求疑问
+      - H5 页面入口、不同角色（pm_lin / staff_li / leader_zhang）可见性与交互状态
+      - 状态流转合法路径、非法跳步拦截、卡点解除与回退逻辑
+    target: 12

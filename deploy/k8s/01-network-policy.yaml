@@ -1,0 +1,75 @@
+# 沙箱命名空间默认全部拒绝，只放通 DNS、控制面（Provider Proxy / API）与白名单被测环境网段
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aqa-sandbox-default-deny
+  namespace: aqa-sandbox
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aqa-sandbox-allow-dns
+  namespace: aqa-sandbox
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aqa-sandbox-allow-control-plane
+  namespace: aqa-sandbox
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aqa-control
+      ports:
+        - protocol: TCP
+          port: 8790
+        - protocol: TCP
+          port: 4810
+---
+# 按需修改为被测测试环境网段（例如公司内网测试集群 CIDR）
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aqa-sandbox-allow-sut-template
+  namespace: aqa-sandbox
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 3306
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 9000

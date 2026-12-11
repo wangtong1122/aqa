@@ -1,0 +1,31 @@
+# 沙箱命名空间资源配额与单容器默认限制（上线前按集群容量调整 hard 数值）
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: aqa-sandbox-quota
+  namespace: aqa-sandbox
+spec:
+  hard:
+    pods: "40"
+    requests.cpu: "20"
+    limits.cpu: "80"
+    requests.memory: 40Gi
+    limits.memory: 160Gi
+    limits.ephemeral-storage: 160Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: aqa-sandbox-limit-range
+  namespace: aqa-sandbox
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: "2"
+        memory: 2Gi
+        ephemeral-storage: 2Gi
+      defaultRequest:
+        cpu: 250m
+        memory: 512Mi
+        ephemeral-storage: 256Mi

@@ -1,0 +1,213 @@
+"""核心领域模型：测试点（事实来源）、脚本清单、运行结果、分诊与缺陷候选。
+
+PoC 阶段以文件形式持久化（见 store.py），字段与 M1 的数据库表一一对应。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from enum import Enum
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC).replace(microsecond=0)
+
+
+class TestPointStatus(str, Enum):
+    __test__ = False
+    DRAFT = "draft"
+    IN_REVIEW = "in_review"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    DEPRECATED = "deprecated"
+
+
+class TestPointSource(str, Enum):
+    __test__ = False
+    PRD = "prd"
+    DEFECT = "defect"
+    EXPLORATION = "exploration"
+    MANUAL = "manual"
+
+
+CheckKind = Literal["api", "ui", "db", "permission"]
+Priority = Literal["P0", "P1", "P2", "P3"]
+
+
+class Expectation(BaseModel):
+    """一条预期。审核通过后锁定，Agent 无权修改。"""
+
+    id: str = Field(pattern=r"^E\d+$", description="预期编号，如 E1")
+    check: CheckKind
+    text: str = Field(min_length=2, description="自然语言描述的预期结果")
+    key_values: list[str] = Field(
+        default_factory=list,
+        description="断言中必须出现的关键值（如 403、2020）。守护层据此校验脚本断言没有被放宽。",
+    )
+
+
+class Trace(BaseModel):
+    docs: list[str] = Field(default_factory=list, description="文档出处，如 docs/xx.md#3.2")
+    code: list[str] = Field(default_factory=list, description="相关代码位置")
+    defect: str | None = None
+
+
+class TestPoint(BaseModel):
+    __test__ = False
+    id: str = Field(pattern=r"^TP-[A-Z0-9]+-\d{4,}$")
+    project: str
+    version: int = 1
+    status: TestPointStatus = TestPointStatus.DRAFT
+    source: TestPointSource = TestPointSource.PRD
+    title: str
+    feature: str = Field(default="", description="所属功能/模块")
+    priority: Priority = "P1"
+    kinds: list[CheckKind] = Field(default_factory=list)
+    actor: str = Field(description="执行该测试点的账号别名，必须是项目里已登记的账号")
+    preconditions: list[str] = Field(default_factory=list)
+    steps: list[str] = Field(min_length=1)
+    expectations: list[Expectation] = Field(min_length=1)
+    trace: Trace = Field(default_factory=Trace)
+    rationale: str = Field(default="", description="为什么要测这个点（风险、文档依据）")
+    created_by: dict[str, str] = Field(default_factory=dict, description="task_id / model / workflow")
+    created_at: datetime = Field(default_factory=utcnow)
+    reviewed_by: str | None = None
+    reviewed_at: datetime | None = None
+    review_note: str | None = None
+    locked_hash: str | None = Field(default=None, description="审核通过时对预期计算的 SHA-256")
+
+    @field_validator("expectations")
+    @classmethod
+    def _unique_expectation_ids(cls, v: list[Expectation]) -> list[Expectation]:
+        ids = [e.id for e in v]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"预期编号重复: {ids}")
+        return v
+
+    def expectation_hash(self) -> str:
+        payload = [e.model_dump(mode="json") for e in sorted(self.expectations, key=lambda e: e.id)]
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @property
+    def is_locked(self) -> bool:
+        return self.status == TestPointStatus.APPROVED and self.locked_hash is not None
+
+
+class RequirementQuestion(BaseModel):
+    """W1 产出的“需求疑问”：文档没写清、需 QA 或产品确认的点。"""
+
+    id: str
+    project: str
+    question: str
+    context: str = ""
+    docs: list[str] = Field(default_factory=list)
+    related_test_points: list[str] = Field(default_factory=list)
+    created_by: dict[str, str] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utcnow)
+    answer: str | None = None
+
+
+class AssertionRef(BaseModel):
+    expectation_id: str
+    function: str
+    line: int
+    op: str
+    expected: str
+
+
+class ScriptManifest(BaseModel):
+    test_point_id: str
+    test_point_version: int
+    version: int
+    file: str
+    assertions: list[AssertionRef]
+    created_by: dict[str, str] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utcnow)
+    parent_version: int | None = None
+    change_reason: str | None = None
+
+
+class TriageCategory(str, Enum):
+    PRODUCT_DEFECT = "product_defect"
+    SCRIPT_ISSUE = "script_issue"
+    ENV_ISSUE = "env_issue"
+    EXPECTATION_OUTDATED = "expectation_outdated"
+
+
+class TestOutcome(BaseModel):
+    __test__ = False
+    nodeid: str
+    test_point_id: str | None = None
+    outcome: Literal["passed", "failed", "error", "skipped"]
+    duration_s: float = 0.0
+    message: str = ""
+    expectation_results: list[dict] = Field(default_factory=list)
+    cleanup_results: list[dict] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+
+
+class RunRecord(BaseModel):
+    id: str
+    project: str
+    kind: Literal["script_trial", "regression", "repro"]
+    started_at: datetime = Field(default_factory=utcnow)
+    finished_at: datetime | None = None
+    files: list[str] = Field(default_factory=list)
+    outcomes: list[TestOutcome] = Field(default_factory=list)
+    exit_code: int | None = None
+    task_id: str | None = None
+
+    @property
+    def summary(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for o in self.outcomes:
+            out[o.outcome] = out.get(o.outcome, 0) + 1
+        return out
+
+
+class TriageRecord(BaseModel):
+    id: str
+    project: str
+    run_id: str
+    test_point_id: str
+    category: TriageCategory
+    reasoning: str
+    healed: bool = False
+    healed_script_version: int | None = None
+    defect_id: str | None = None
+    created_by: dict[str, str] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class DefectStatus(str, Enum):
+    PENDING_REPRO = "pending_repro"
+    PENDING_REVIEW = "pending_review"
+    CONFIRMED = "confirmed"
+    REJECTED = "rejected"
+    NOT_REPRODUCED = "not_reproduced"
+
+
+class DefectCandidate(BaseModel):
+    id: str
+    project: str
+    title: str
+    test_point_id: str
+    severity: Literal["critical", "major", "minor", "trivial"] = "major"
+    steps: list[str]
+    expected: str
+    actual: str
+    evidence: list[str] = Field(default_factory=list)
+    source_run_id: str
+    repro_run_ids: list[str] = Field(default_factory=list)
+    repro_passed: int = 0
+    status: DefectStatus = DefectStatus.PENDING_REPRO
+    created_by: dict[str, str] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utcnow)
+    reviewed_by: str | None = None
+    review_note: str | None = None

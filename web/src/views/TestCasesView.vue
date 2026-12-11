@@ -1,0 +1,1480 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  Check,
+  Cpu,
+  Delete,
+  DocumentChecked,
+  Edit,
+  Finished,
+  List,
+  MagicStick,
+  Plus,
+  Refresh,
+  Search,
+  VideoPlay,
+  WarningFilled,
+} from '@element-plus/icons-vue'
+import { projectsApi, requirementsApi, rulesApi, runsApi, testCasesApi } from '@/api'
+import type { TestCasePayload } from '@/api'
+import { ApiError } from '@/api/client'
+import { useAppStore } from '@/stores/app'
+import type {
+  AppSurface,
+  BusinessRule,
+  CaseDimension,
+  CaseExpectation,
+  CasePriority,
+  ChecklistItemDef,
+  ProjectAccount,
+  RequirementItem,
+  ReviewChecklist,
+  TestCaseItem,
+  TestReviewRecord,
+  TestRunDetail,
+  TestRunSummary,
+} from '@/types/api'
+import {
+  CASE_STATUS_MAP,
+  DIAGNOSIS_LABELS,
+  DIMENSION_LABELS,
+  DIMENSION_OPTIONS,
+  PRIORITY_OPTIONS,
+  formatTime,
+} from '@/utils/labels'
+import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
+
+const route = useRoute()
+const store = useAppStore()
+
+const loading = ref(false)
+const cases = ref<TestCaseItem[]>([])
+const requirements = ref<RequirementItem[]>([])
+const checklists = ref<ReviewChecklist[]>([])
+const reviews = ref<TestReviewRecord[]>([])
+const rules = ref<BusinessRule[]>([])
+const surfaces = ref<AppSurface[]>([])
+const accounts = ref<ProjectAccount[]>([])
+const recentRuns = ref<TestRunSummary[]>([])
+
+// 筛选条件
+const filterReq = ref('')
+const filterDimension = ref('')
+const filterPriority = ref('')
+const filterStatus = ref('')
+const filterKeyword = ref('')
+const selectedCases = ref<TestCaseItem[]>([])
+
+const filteredCases = computed(() => {
+  const kw = filterKeyword.value.trim().toLowerCase()
+  if (!kw) return cases.value
+  return cases.value.filter(
+    (c) =>
+      c.code.toLowerCase().includes(kw) ||
+      c.title.toLowerCase().includes(kw) ||
+      c.module.toLowerCase().includes(kw)
+  )
+})
+
+const reqTitleMap = computed(() => {
+  const m: Record<string, string> = {}
+  for (const r of requirements.value) {
+    m[r.id] = `${r.code} ${r.title}`
+  }
+  return m
+})
+
+async function loadMeta() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  try {
+    const [reqs, cks, rls, proj, runs] = await Promise.all([
+      requirementsApi.list(store.activeProjectId, store.activeVersionId),
+      testCasesApi.listChecklists(store.activeProjectId),
+      rulesApi.list(store.activeProjectId),
+      projectsApi.get(store.activeProjectId),
+      runsApi.list(store.activeProjectId, store.activeVersionId, 'requirement'),
+    ])
+    requirements.value = reqs
+    checklists.value = cks
+    rules.value = rls
+    surfaces.value = proj.surfaces || []
+    accounts.value = proj.accounts || []
+    recentRuns.value = runs
+  } catch {
+    // 忽略局部元数据错误
+  }
+}
+
+async function loadCases() {
+  if (!store.activeProjectId || !store.activeVersionId) {
+    cases.value = []
+    return
+  }
+  loading.value = true
+  try {
+    cases.value = await testCasesApi.list(store.activeProjectId, store.activeVersionId, {
+      requirement_id: filterReq.value || undefined,
+      dimension: filterDimension.value || undefined,
+      priority: filterPriority.value || undefined,
+      status: filterStatus.value || undefined,
+    })
+    // 若 URL 指定了 ?case=<id>，自动打开抽屉
+    if (typeof route.query.case === 'string' && route.query.case) {
+      const target = cases.value.find((c) => c.id === route.query.case || c.code === route.query.case)
+      if (target && (!drawerCase.value || drawerCase.value.id !== target.id)) {
+        void openCaseDrawer(target)
+      }
+    }
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '加载测试用例失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+watch(
+  () => route.query,
+  (q) => {
+    if (typeof q.req === 'string') filterReq.value = q.req
+    if (typeof q.status === 'string') filterStatus.value = q.status
+  },
+  { immediate: true }
+)
+
+watch(
+  () => [store.activeProjectId, store.activeVersionId, store.lastCompletedSeq],
+  () => {
+    void loadMeta()
+    void loadCases()
+  },
+  { immediate: true }
+)
+
+watch([filterReq, filterDimension, filterPriority, filterStatus], () => {
+  void loadCases()
+})
+
+// ---- W1 AI 生成用例
+const genDialog = ref(false)
+const generating = ref(false)
+const genForm = reactive({
+  requirement_id: '',
+  dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
+  target: 15,
+})
+
+function openGenerateDialog() {
+  genForm.requirement_id = filterReq.value || requirements.value[0]?.id || ''
+  genForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
+  genForm.target = 15
+  genDialog.value = true
+}
+
+async function submitGenerate() {
+  if (!store.activeProjectId || !store.activeVersionId || !genForm.requirement_id) {
+    ElMessage.warning('请选择要生成用例的需求')
+    return
+  }
+  if (!genForm.dimensions.length) {
+    ElMessage.warning('请至少选择一个测试维度')
+    return
+  }
+  generating.value = true
+  try {
+    const res = await testCasesApi.generate(store.activeProjectId, store.activeVersionId, {
+      requirement_id: genForm.requirement_id,
+      dimensions: genForm.dimensions,
+      target: genForm.target,
+    })
+    genDialog.value = false
+    ElMessage.success('已触发 W1 多维度用例生成任务')
+    await store.openTaskStream(res.task_id, () => {
+      void loadCases()
+    })
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '触发 W1 用例生成失败')
+  } finally {
+    generating.value = false
+  }
+}
+
+// ---- 自定义评审清单抽屉
+const checklistDrawer = ref(false)
+const savingChecklist = ref(false)
+const editingChecklistId = ref('')
+const checklistForm = reactive({
+  name: '',
+  description: '',
+  prompt_instructions: '',
+  is_default: false,
+  items: [] as ChecklistItemDef[],
+})
+
+function openChecklistDrawer() {
+  checklistDrawer.value = true
+  if (checklists.value.length) {
+    selectChecklistToEdit(checklists.value[0])
+  } else {
+    startNewChecklist()
+  }
+}
+
+function selectChecklistToEdit(ck: ReviewChecklist) {
+  editingChecklistId.value = ck.id
+  checklistForm.name = ck.name
+  checklistForm.description = ck.description || ''
+  checklistForm.prompt_instructions = ck.prompt_instructions || ''
+  checklistForm.is_default = Boolean(ck.is_default)
+  checklistForm.items = (ck.items || []).map((x) => ({ ...x }))
+}
+
+function startNewChecklist() {
+  editingChecklistId.value = ''
+  checklistForm.name = ''
+  checklistForm.description = ''
+  checklistForm.prompt_instructions = '请对照以下评审检查项与项目启用中的业务规则严格评审，输出阻断问题及可直接替换的修订建议。'
+  checklistForm.is_default = false
+  checklistForm.items = [
+    { id: 'CK-1', title: '预期结果客观可判定', rule: '必须明确状态码、数值、字段及 key_values', severity: 'blocking', enabled: true },
+  ]
+}
+
+function addChecklistItem() {
+  checklistForm.items.push({
+    id: `CK-${checklistForm.items.length + 1}`,
+    title: '',
+    rule: '',
+    severity: 'blocking',
+    enabled: true,
+  })
+}
+
+function removeChecklistItem(idx: number) {
+  checklistForm.items.splice(idx, 1)
+}
+
+async function saveChecklist() {
+  if (!store.activeProjectId || !checklistForm.name.trim()) {
+    ElMessage.warning('请填写评审清单名称')
+    return
+  }
+  savingChecklist.value = true
+  const payload = {
+    name: checklistForm.name.trim(),
+    description: checklistForm.description.trim(),
+    prompt_instructions: checklistForm.prompt_instructions.trim(),
+    is_default: checklistForm.is_default,
+    items: checklistForm.items.filter((i) => i.title.trim()),
+  }
+  try {
+    if (editingChecklistId.value) {
+      await testCasesApi.updateChecklist(store.activeProjectId, editingChecklistId.value, payload)
+    } else {
+      await testCasesApi.createChecklist(store.activeProjectId, payload)
+    }
+    checklists.value = await testCasesApi.listChecklists(store.activeProjectId)
+    ElMessage.success('评审清单已保存')
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '保存评审清单失败')
+  } finally {
+    savingChecklist.value = false
+  }
+}
+
+// ---- W1.5 AI 用例评审 & 历史评审报告
+const reviewDialog = ref(false)
+const triggeringReview = ref(false)
+const reviewForm = reactive({
+  requirement_id: '',
+  checklist_id: '',
+  auto_fix: true,
+})
+
+const reviewHistoryDrawer = ref(false)
+const loadingReviews = ref(false)
+
+function openReviewDialog() {
+  reviewForm.requirement_id = filterReq.value || requirements.value[0]?.id || ''
+  reviewForm.checklist_id = checklists.value[0]?.id || ''
+  reviewForm.auto_fix = true
+  reviewDialog.value = true
+}
+
+async function submitReview() {
+  if (!store.activeProjectId || !store.activeVersionId || !reviewForm.requirement_id) {
+    ElMessage.warning('请选择待评审需求')
+    return
+  }
+  triggeringReview.value = true
+  try {
+    const res = await testCasesApi.review(store.activeProjectId, store.activeVersionId, {
+      requirement_id: reviewForm.requirement_id,
+      checklist_id: reviewForm.checklist_id || null,
+      auto_fix: reviewForm.auto_fix,
+    })
+    reviewDialog.value = false
+    ElMessage.success('已触发 W1.5 AI 用例评审任务')
+    await store.openTaskStream(res.task_id, () => {
+      void loadCases()
+      void loadReviews()
+    })
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '触发评审失败')
+  } finally {
+    triggeringReview.value = false
+  }
+}
+
+async function loadReviews() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  loadingReviews.value = true
+  try {
+    reviews.value = await testCasesApi.listReviews(
+      store.activeProjectId,
+      store.activeVersionId,
+      filterReq.value || undefined
+    )
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '加载评审记录失败')
+  } finally {
+    loadingReviews.value = false
+  }
+}
+
+function openReviewHistory() {
+  reviewHistoryDrawer.value = true
+  void loadReviews()
+}
+
+function verdictPill(v?: string): string {
+  if (v === 'pass') return 'pill-success'
+  if (v === 'reject') return 'pill-danger'
+  return 'pill-warning'
+}
+
+function verdictLabel(v?: string): string {
+  if (v === 'pass') return '通过'
+  if (v === 'reject') return '驳回'
+  if (v === 'needs_revision') return '需修订'
+  return v || '待定'
+}
+
+// ---- 评审通过并落库（锁定预期，P0/P1 自动入回归池）
+const approving = ref(false)
+
+async function handleApproveSelected() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  if (!selectedCases.value.length) {
+    ElMessage.warning('请先勾选至少一条待评审测试用例')
+    return
+  }
+  approving.value = true
+  try {
+    const res = await testCasesApi.approve(store.activeProjectId, store.activeVersionId, {
+      case_ids: selectedCases.value.map((c) => c.id),
+    })
+    const regMsg = res.added_to_regression.length
+      ? `，其中 ${res.added_to_regression.length} 条 P0/P1 用例已自动纳入本版本回归池`
+      : ''
+    ElMessage.success(`已锁定 ${res.approved.length} 条用例预期（SHA-256 防篡改）${regMsg}`)
+    await loadCases()
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '审批落库失败')
+  } finally {
+    approving.value = false
+  }
+}
+
+// ---- W2 生成可执行脚本
+const generatingScripts = ref(false)
+
+async function handleGenerateScripts() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  const ids = selectedCases.value.map((c) => c.id)
+  if (!ids.length) {
+    ElMessage.warning('请先勾选需要生成自动化脚本的用例')
+    return
+  }
+  generatingScripts.value = true
+  try {
+    const res = await testCasesApi.generateScripts(store.activeProjectId, store.activeVersionId, {
+      case_ids: ids,
+      kind: 'executable',
+    })
+    ElMessage.success(`已启动 W2 脚本生成任务（${ids.length} 条用例）`)
+    await store.openTaskStream(res.task_id, () => {
+      void loadCases()
+    })
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '启动脚本生成失败')
+  } finally {
+    generatingScripts.value = false
+  }
+}
+
+// ---- W3 执行所选用例或单/多需求批量执行
+const runDialog = ref(false)
+const triggeringRun = ref(false)
+const runMode = ref<'selected' | 'requirements'>('selected')
+const runReqIds = ref<string[]>([])
+const runAutoDiagnose = ref(true)
+const runDrawerOpen = ref(false)
+const activeRunId = ref('')
+
+function openRunDialog() {
+  runMode.value = selectedCases.value.length ? 'selected' : 'requirements'
+  runReqIds.value = filterReq.value ? [filterReq.value] : requirements.value.slice(0, 1).map((r) => r.id)
+  runAutoDiagnose.value = true
+  runDialog.value = true
+}
+
+async function submitRun() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  const payload: {
+    kind: 'requirement'
+    requirement_ids?: string[]
+    case_ids?: string[]
+    auto_diagnose: boolean
+  } = {
+    kind: 'requirement',
+    auto_diagnose: runAutoDiagnose.value,
+  }
+  if (runMode.value === 'selected') {
+    if (!selectedCases.value.length) {
+      ElMessage.warning('当前未勾选任何用例，请勾选或切换为按需求批量执行')
+      return
+    }
+    payload.case_ids = selectedCases.value.map((c) => c.id)
+  } else {
+    payload.requirement_ids = runReqIds.value
+  }
+  triggeringRun.value = true
+  try {
+    const res = await runsApi.trigger(store.activeProjectId, store.activeVersionId, payload)
+    runDialog.value = false
+    ElMessage.success(`已启动 W3 执行批次（共 ${res.case_count} 条用例）`)
+    await store.openTaskStream(res.task_id, () => {
+      void loadMeta()
+      void loadCases()
+    })
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '启动执行失败')
+  } finally {
+    triggeringRun.value = false
+  }
+}
+
+// ---- 手动新建用例 & 用例详情/脚本/执行记录抽屉
+const caseDrawerOpen = ref(false)
+const caseDrawerTab = ref('edit')
+const isNewCase = ref(false)
+const drawerCase = ref<TestCaseItem | null>(null)
+const savingCase = ref(false)
+
+const caseForm = reactive({
+  requirement_id: '' as string | null,
+  title: '',
+  module: '',
+  dimension: 'functional' as CaseDimension,
+  priority: 'P1' as CasePriority,
+  kinds: ['api'] as string[],
+  surfaces: [] as string[],
+  actor: '',
+  preconditions_text: '',
+  setup_steps_text: '',
+  steps_text: '',
+  teardown_steps_text: '',
+  expectations: [] as Array<{ id: string; check: string; text: string; key_values_text: string }>,
+  rule_ids: [] as string[],
+  rationale: '',
+  regression_kind: 'api' as 'api' | 'ui',
+})
+
+// 脚本编辑与断言守卫错误
+const scriptForm = reactive({
+  filename: '',
+  kind: 'executable' as 'executable' | 'regression_api',
+  source_code: '',
+  change_reason: '手动修订脚本',
+})
+const savingScript = ref(false)
+const guardErrors = ref<string[]>([])
+
+// 当前用例近期执行记录
+const caseRunHistory = ref<Array<{ run_id: string; started_at: string; result: TestRunDetail['results'][number] }>>([])
+const loadingCaseRuns = ref(false)
+
+function openNewCaseDrawer() {
+  isNewCase.value = true
+  drawerCase.value = null
+  caseDrawerTab.value = 'edit'
+  caseForm.requirement_id = filterReq.value || requirements.value[0]?.id || null
+  caseForm.title = ''
+  caseForm.module = ''
+  caseForm.dimension = 'functional'
+  caseForm.priority = 'P1'
+  caseForm.kinds = ['api']
+  caseForm.surfaces = surfaces.value.length ? [surfaces.value[0].code] : []
+  caseForm.actor = accounts.value[0]?.alias || ''
+  caseForm.preconditions_text = ''
+  caseForm.setup_steps_text = ''
+  caseForm.steps_text = ''
+  caseForm.teardown_steps_text = ''
+  caseForm.expectations = [{ id: 'E1', check: 'api', text: '', key_values_text: '' }]
+  caseForm.rule_ids = []
+  caseForm.rationale = ''
+  caseForm.regression_kind = 'api'
+  guardErrors.value = []
+  caseDrawerOpen.value = true
+}
+
+async function openCaseDrawer(row: TestCaseItem) {
+  isNewCase.value = false
+  drawerCase.value = row
+  caseDrawerTab.value = 'edit'
+  caseForm.requirement_id = row.requirement_id
+  caseForm.title = row.title
+  caseForm.module = row.module
+  caseForm.dimension = row.dimension
+  caseForm.priority = row.priority
+  caseForm.kinds = [...(row.kinds || ['api'])]
+  caseForm.surfaces = [...(row.surfaces || [])]
+  caseForm.actor = row.actor || ''
+  caseForm.preconditions_text = (row.preconditions || []).join('\n')
+  caseForm.setup_steps_text = (row.setup_steps || []).join('\n')
+  caseForm.steps_text = (row.steps || []).join('\n')
+  caseForm.teardown_steps_text = (row.teardown_steps || []).join('\n')
+  caseForm.expectations = (row.expectations || []).map((e) => ({
+    id: e.id || 'E1',
+    check: e.check || 'api',
+    text: e.text || '',
+    key_values_text: (e.key_values || []).join(', '),
+  }))
+  if (!caseForm.expectations.length) {
+    caseForm.expectations = [{ id: 'E1', check: 'api', text: '', key_values_text: '' }]
+  }
+  caseForm.rule_ids = [...(row.rule_ids || [])]
+  caseForm.rationale = row.rationale || ''
+  caseForm.regression_kind = row.regression_kind || 'api'
+
+  scriptForm.filename = row.latest_script?.filename || `test_${row.code.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.py`
+  scriptForm.kind = row.latest_script?.kind || (row.in_regression ? 'regression_api' : 'executable')
+  scriptForm.source_code = row.latest_script?.source_code || ''
+  scriptForm.change_reason = '手动编辑脚本'
+  guardErrors.value = []
+
+  caseDrawerOpen.value = true
+  await loadCaseRunHistory(row.id)
+}
+
+async function loadCaseRunHistory(caseId: string) {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  loadingCaseRuns.value = true
+  caseRunHistory.value = []
+  try {
+    const allRuns = await runsApi.list(store.activeProjectId, store.activeVersionId)
+    const slice = allRuns.slice(0, 6)
+    const details = await Promise.all(
+      slice.map((r) => runsApi.detail(store.activeProjectId, store.activeVersionId, r.id).catch(() => null))
+    )
+    const matched: Array<{ run_id: string; started_at: string; result: TestRunDetail['results'][number] }> = []
+    for (const d of details) {
+      if (!d) continue
+      for (const res of d.results || []) {
+        if (res.test_case_id === caseId) {
+          matched.push({ run_id: d.id, started_at: d.started_at, result: res })
+        }
+      }
+    }
+    caseRunHistory.value = matched
+  } finally {
+    loadingCaseRuns.value = false
+  }
+}
+
+function addExpectation() {
+  caseForm.expectations.push({
+    id: `E${caseForm.expectations.length + 1}`,
+    check: 'api',
+    text: '',
+    key_values_text: '',
+  })
+}
+
+function removeExpectation(idx: number) {
+  if (caseForm.expectations.length <= 1) return
+  caseForm.expectations.splice(idx, 1)
+}
+
+function lines(text: string): string[] {
+  return text
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+async function saveCase() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  const steps = lines(caseForm.steps_text)
+  if (!caseForm.title.trim() || !steps.length) {
+    ElMessage.warning('请填写用例标题和至少一条操作步骤')
+    return
+  }
+  const expectations: CaseExpectation[] = caseForm.expectations
+    .filter((e) => e.text.trim())
+    .map((e, i) => ({
+      id: e.id.trim() || `E${i + 1}`,
+      check: e.check || 'api',
+      text: e.text.trim(),
+      key_values: e.key_values_text
+        .split(/[,，]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    }))
+  if (!expectations.length) {
+    ElMessage.warning('请至少填写一条可判定的预期结果')
+    return
+  }
+
+  const payload: TestCasePayload = {
+    requirement_id: caseForm.requirement_id || null,
+    title: caseForm.title.trim(),
+    module: caseForm.module.trim(),
+    dimension: caseForm.dimension,
+    priority: caseForm.priority,
+    kinds: caseForm.kinds.length ? caseForm.kinds : ['api'],
+    surfaces: caseForm.surfaces,
+    actor: caseForm.actor,
+    actors: caseForm.actor ? [caseForm.actor] : [],
+    preconditions: lines(caseForm.preconditions_text),
+    setup_steps: lines(caseForm.setup_steps_text),
+    steps,
+    teardown_steps: lines(caseForm.teardown_steps_text),
+    expectations,
+    rule_ids: caseForm.rule_ids,
+    rationale: caseForm.rationale.trim(),
+    regression_kind: caseForm.regression_kind,
+  }
+
+  savingCase.value = true
+  try {
+    if (isNewCase.value) {
+      const created = await testCasesApi.create(store.activeProjectId, store.activeVersionId, payload)
+      drawerCase.value = created
+      isNewCase.value = false
+      ElMessage.success(`已创建测试用例 ${created.code}`)
+    } else if (drawerCase.value) {
+      const updated = await testCasesApi.update(store.activeProjectId, store.activeVersionId, drawerCase.value.id, payload)
+      drawerCase.value = updated
+      ElMessage.success(`用例 ${updated.code} 已保存（当前版本 v${updated.version}）`)
+    }
+    await loadCases()
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '保存用例失败')
+  } finally {
+    savingCase.value = false
+  }
+}
+
+async function saveScript() {
+  if (!drawerCase.value || !store.activeProjectId || !store.activeVersionId) return
+  if (!scriptForm.source_code.trim()) {
+    ElMessage.warning('请输入 Python pytest 脚本代码')
+    return
+  }
+  savingScript.value = true
+  guardErrors.value = []
+  try {
+    const res = await testCasesApi.saveScript(store.activeProjectId, store.activeVersionId, drawerCase.value.id, {
+      filename: scriptForm.filename.trim() || 'test_case.py',
+      source_code: scriptForm.source_code,
+      kind: scriptForm.kind,
+      change_reason: scriptForm.change_reason.trim() || '手动编辑',
+    })
+    ElMessage.success(`脚本通过 AST 断言守卫，已保存为 v${res.version}`)
+    await loadCases()
+    const fresh = cases.value.find((c) => c.id === drawerCase.value?.id)
+    if (fresh) drawerCase.value = fresh
+  } catch (err) {
+    if (err instanceof ApiError && err.guardErrors.length) {
+      guardErrors.value = err.guardErrors
+      ElMessage.error('断言守卫拦截：脚本未满足所有锁定预期或削弱了断言')
+    } else {
+      ElMessage.error(err instanceof Error ? err.message : '保存脚本失败')
+    }
+  } finally {
+    savingScript.value = false
+  }
+}
+
+async function deleteCase(row: TestCaseItem) {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  try {
+    await ElMessageBox.confirm(`确认删除测试用例「${row.code} ${row.title}」？`, '删除确认', { type: 'warning' })
+    await testCasesApi.remove(store.activeProjectId, store.activeVersionId, row.id)
+    await loadCases()
+    ElMessage.success('已删除测试用例')
+  } catch (err) {
+    if (err !== 'cancel') ElMessage.error(err instanceof Error ? err.message : '删除失败')
+  }
+}
+
+function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
+  if (p === 'P0') return 'danger'
+  if (p === 'P1') return 'warning'
+  if (p === 'P2') return 'primary'
+  return 'info'
+}
+</script>
+
+<template>
+  <div class="page-wrap">
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">测试用例工作台（按版本）</h1>
+        <p class="page-desc">
+          覆盖 W1 多维度用例生成、W1.5 自定义清单评审、人工落库锁定预期（P0/P1 自动入回归）、W2 断言守卫脚本与 W3 执行诊断。
+        </p>
+      </div>
+      <div class="page-actions">
+        <el-button :icon="List" :disabled="!store.activeProjectId" @click="openChecklistDrawer">自定义评审清单</el-button>
+        <el-button :icon="DocumentChecked" :disabled="!store.activeVersionId" @click="openReviewHistory">评审历史报告</el-button>
+        <el-button :icon="Plus" :disabled="!store.activeVersionId" @click="openNewCaseDrawer">新建用例</el-button>
+        <el-button type="primary" :icon="MagicStick" :disabled="!store.activeVersionId" @click="openGenerateDialog">
+          AI 生成用例（W1）
+        </el-button>
+      </div>
+    </div>
+
+    <!-- 筛选与批量操作栏 -->
+    <div class="filter-bar">
+      <div class="filter-group">
+        <el-select v-model="filterReq" clearable placeholder="按需求筛选" style="width: 210px">
+          <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
+        </el-select>
+        <el-select v-model="filterDimension" clearable placeholder="测试维度" style="width: 128px">
+          <el-option v-for="d in DIMENSION_OPTIONS" :key="d.value" :label="d.label" :value="d.value" />
+        </el-select>
+        <el-select v-model="filterPriority" clearable placeholder="优先级" style="width: 100px">
+          <el-option v-for="p in PRIORITY_OPTIONS" :key="p" :label="p" :value="p" />
+        </el-select>
+        <el-select v-model="filterStatus" clearable placeholder="用例状态" style="width: 146px">
+          <el-option label="待评审 (in_review)" value="in_review" />
+          <el-option label="已锁定 (approved)" value="approved" />
+          <el-option label="规则变更待复审" value="rule_changed" />
+          <el-option label="草稿 (draft)" value="draft" />
+        </el-select>
+        <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号/标题/模块" style="width: 180px" />
+      </div>
+
+      <div class="filter-group">
+        <el-button :icon="Refresh" size="small" @click="loadCases">刷新</el-button>
+        <el-button size="small" :icon="Cpu" :disabled="!store.activeVersionId" @click="openReviewDialog">
+          AI 用例评审（W1.5）
+        </el-button>
+        <el-button
+          size="small"
+          type="success"
+          :icon="Finished"
+          :loading="approving"
+          :disabled="!selectedCases.length"
+          @click="handleApproveSelected"
+        >
+          评审通过并落库（{{ selectedCases.length }}）
+        </el-button>
+        <el-button
+          size="small"
+          type="primary"
+          plain
+          :loading="generatingScripts"
+          :disabled="!selectedCases.length"
+          @click="handleGenerateScripts"
+        >
+          生成脚本（W2）
+        </el-button>
+        <el-button size="small" type="primary" :icon="VideoPlay" :disabled="!store.activeVersionId" @click="openRunDialog">
+          执行用例（W3）
+        </el-button>
+      </div>
+    </div>
+
+    <!-- 近期需求执行快捷条 -->
+    <div v-if="recentRuns.length" class="recent-runs-bar">
+      <span class="recent-label">近期执行批次：</span>
+      <button
+        v-for="run in recentRuns.slice(0, 5)"
+        :key="run.id"
+        type="button"
+        class="run-pill-btn"
+        @click="activeRunId = run.id; runDrawerOpen = true"
+      >
+        <span class="mono">{{ formatTime(run.started_at).slice(5) }}</span>
+        <span class="num" style="color: var(--success)">通过 {{ run.summary?.passed ?? 0 }}</span>
+        <span class="num" style="color: var(--danger)">失败 {{ run.summary?.failed ?? 0 }}</span>
+      </button>
+    </div>
+
+    <!-- 测试用例主表 -->
+    <div class="panel">
+      <el-table
+        v-loading="loading"
+        :data="filteredCases"
+        stripe
+        row-key="id"
+        @selection-change="(rows: TestCaseItem[]) => (selectedCases = rows)"
+        @row-click="(row: TestCaseItem) => openCaseDrawer(row)"
+      >
+        <el-table-column type="selection" width="44" />
+        <el-table-column prop="code" label="用例编号" width="144">
+          <template #default="{ row }">
+            <span class="mono" style="font-weight: 600; color: var(--primary)">{{ row.code }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="优先级" width="76" align="center">
+          <template #default="{ row }">
+            <el-tag :type="priorityTagType(row.priority)" size="small" effect="plain">{{ row.priority }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="维度" width="104">
+          <template #default="{ row }">
+            <span>{{ DIMENSION_LABELS[row.dimension] || row.dimension }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="用例标题与所属模块" min-width="280">
+          <template #default="{ row }">
+            <div class="case-title">{{ row.title }}</div>
+            <div class="case-sub">
+              <span v-if="row.module">{{ row.module }}</span>
+              <span v-if="row.requirement_id && reqTitleMap[row.requirement_id]"> · {{ reqTitleMap[row.requirement_id] }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="136" align="center">
+          <template #default="{ row }">
+            <span class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
+              <span class="status-dot" />
+              {{ CASE_STATUS_MAP[row.status]?.label || row.status }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="回归 / 脚本" width="154">
+          <template #default="{ row }">
+            <div style="display: flex; gap: 6px; flex-wrap: wrap">
+              <span v-if="row.in_regression" class="status-pill pill-primary">
+                {{ row.regression_kind === 'api' ? '接口回归' : 'UI 回归' }}
+              </span>
+              <span v-if="row.latest_script" class="status-pill pill-success mono">
+                脚本 v{{ row.latest_script.version }}
+              </span>
+              <span v-else class="status-pill pill-muted">无脚本</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="134" align="right">
+          <template #default="{ row }">
+            <el-button text type="primary" size="small" :icon="Edit" @click.stop="openCaseDrawer(row)">详情</el-button>
+            <el-button text type="danger" size="small" :icon="Delete" @click.stop="deleteCase(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- W1 AI 生成用例弹窗 -->
+    <el-dialog v-model="genDialog" title="AI 多维度测试用例生成（W1）" width="540px" destroy-on-close>
+      <el-form label-position="top">
+        <el-form-item label="目标需求" required>
+          <el-select v-model="genForm.requirement_id" style="width: 100%" placeholder="选择当前版本下的需求">
+            <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="覆盖维度">
+          <el-checkbox-group v-model="genForm.dimensions">
+            <el-checkbox v-for="d in DIMENSION_OPTIONS" :key="d.value" :value="d.value">{{ d.label }}</el-checkbox>
+          </el-checkbox-group>
+        </el-form-item>
+        <el-form-item label="目标生成条数">
+          <el-input-number v-model="genForm.target" :min="3" :max="60" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="genDialog = false">取消</el-button>
+        <el-button type="primary" :icon="MagicStick" :loading="generating" @click="submitGenerate">启动 W1 生成</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- W1.5 AI 用例评审弹窗 -->
+    <el-dialog v-model="reviewDialog" title="AI 用例评审（W1.5）" width="540px" destroy-on-close>
+      <el-form label-position="top">
+        <el-form-item label="待评审需求" required>
+          <el-select v-model="reviewForm.requirement_id" style="width: 100%">
+            <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="评审检查清单">
+          <el-select v-model="reviewForm.checklist_id" clearable placeholder="默认检查清单" style="width: 100%">
+            <el-option v-for="ck in checklists" :key="ck.id" :label="ck.name" :value="ck.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="自动修订策略">
+          <el-switch
+            v-model="reviewForm.auto_fix"
+            active-text="发现阻断问题时自动修订草稿用例"
+            inactive-text="仅输出评审意见与遗漏场景"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="reviewDialog = false">取消</el-button>
+        <el-button type="primary" :icon="Cpu" :loading="triggeringReview" @click="submitReview">启动 W1.5 评审</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- W3 执行测试用例弹窗（支持已选用例或单/多需求批量） -->
+    <el-dialog v-model="runDialog" title="执行可执行测试用例（W3）" width="540px" destroy-on-close>
+      <el-form label-position="top">
+        <el-form-item label="执行范围">
+          <el-radio-group v-model="runMode">
+            <el-radio value="selected">执行当前已勾选的用例（{{ selectedCases.length }} 条）</el-radio>
+            <el-radio value="requirements">按需求批量执行已锁定用例（支持多选）</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="runMode === 'requirements'" label="选择需求（留空则执行本版本全部已锁定用例）">
+          <el-select v-model="runReqIds" multiple clearable style="width: 100%" placeholder="可多选需求">
+            <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="失败分诊与根因分析">
+          <el-switch v-model="runAutoDiagnose" active-text="失败时自动触发 W3 根因诊断与缺陷入库" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="runDialog = false">取消</el-button>
+        <el-button type="primary" :icon="VideoPlay" :loading="triggeringRun" @click="submitRun">立即执行</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 自定义评审清单抽屉 -->
+    <el-drawer v-model="checklistDrawer" title="自定义评审规则与检查清单" size="780px" destroy-on-close>
+      <div class="checklist-layout">
+        <div class="checklist-head">
+          <div class="filter-group">
+            <button
+              v-for="ck in checklists"
+              :key="ck.id"
+              type="button"
+              class="ck-chip"
+              :class="{ active: ck.id === editingChecklistId }"
+              @click="selectChecklistToEdit(ck)"
+            >
+              {{ ck.name }}
+            </button>
+          </div>
+          <el-button size="small" :icon="Plus" @click="startNewChecklist">新建清单</el-button>
+        </div>
+
+        <el-form label-position="top">
+          <div class="two-col">
+            <el-form-item label="清单名称" required>
+              <el-input v-model="checklistForm.name" placeholder="例如 核心支付与越权严格评审清单" />
+            </el-form-item>
+            <el-form-item label="设为项目默认">
+              <el-switch v-model="checklistForm.is_default" />
+            </el-form-item>
+          </div>
+          <el-form-item label="清单说明">
+            <el-input v-model="checklistForm.description" />
+          </el-form-item>
+          <el-form-item label="附加评审 Prompt 指令">
+            <el-input v-model="checklistForm.prompt_instructions" type="textarea" :rows="3" />
+          </el-form-item>
+
+          <div class="section-row">
+            <span class="section-label">检查条目（{{ checklistForm.items.length }}）</span>
+            <el-button size="small" :icon="Plus" @click="addChecklistItem">添加检查项</el-button>
+          </div>
+
+          <div class="ck-items-list">
+            <div v-for="(item, idx) in checklistForm.items" :key="idx" class="ck-item-card">
+              <div class="ck-item-top">
+                <el-input v-model="item.id" size="small" style="width: 84px" placeholder="CK-1" />
+                <el-input v-model="item.title" size="small" style="flex: 1" placeholder="检查项标题" />
+                <el-select v-model="item.severity" size="small" style="width: 108px">
+                  <el-option label="阻断项" value="blocking" />
+                  <el-option label="建议项" value="advisory" />
+                </el-select>
+                <el-switch v-model="item.enabled" size="small" />
+                <el-button text type="danger" size="small" :icon="Delete" @click="removeChecklistItem(idx)" />
+              </div>
+              <el-input v-model="item.rule" size="small" placeholder="具体检查要求与判定标准" style="margin-top: 6px" />
+            </div>
+          </div>
+
+          <div style="display: flex; justify-content: flex-end; margin-top: 14px">
+            <el-button type="primary" :icon="Check" :loading="savingChecklist" @click="saveChecklist">保存评审清单</el-button>
+          </div>
+        </el-form>
+      </div>
+    </el-drawer>
+
+    <!-- AI 评审历史报告抽屉 -->
+    <el-drawer v-model="reviewHistoryDrawer" title="W1.5 AI 用例评审历史报告" size="760px" destroy-on-close>
+      <div v-loading="loadingReviews" class="review-history-body">
+        <div v-for="rev in reviews" :key="rev.id" class="review-card">
+          <div class="review-card-head">
+            <div>
+              <div style="font-weight: 600; color: var(--text-strong)">
+                {{ reqTitleMap[rev.requirement_id] || '需求评审记录' }}
+              </div>
+              <div class="mono" style="color: var(--text-muted)">
+                {{ formatTime(rev.created_at) }} <template v-if="rev.model">· 模型 {{ rev.model }}</template>
+              </div>
+            </div>
+          </div>
+          <p v-if="rev.summary" class="review-summary">{{ rev.summary }}</p>
+
+          <el-table v-if="rev.items?.length" :data="rev.items" size="small" border stripe>
+            <el-table-column label="用例编号" width="140">
+              <template #default="{ row }">
+                <span class="mono" style="font-weight: 600">{{ row.case_code || row.test_case_code || '-' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="评审结论" width="96" align="center">
+              <template #default="{ row }">
+                <span class="status-pill" :class="verdictPill(row.verdict)">{{ verdictLabel(row.verdict) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="发现问题" min-width="180">
+              <template #default="{ row }">
+                <ul v-if="row.issues?.length" class="mini-bullet-list">
+                  <li v-for="(iss, i) in row.issues" :key="i">{{ iss }}</li>
+                </ul>
+                <span v-else style="color: var(--text-muted)">无</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="修订建议" min-width="180">
+              <template #default="{ row }">
+                <ul v-if="Array.isArray(row.suggestions) && row.suggestions.length" class="mini-bullet-list">
+                  <li v-for="(sg, i) in row.suggestions" :key="i">{{ sg }}</li>
+                </ul>
+                <span v-else>{{ Array.isArray(row.suggestions) ? '-' : row.suggestions || '-' }}</span>
+              </template>
+            </el-table-column>
+          </el-table>
+
+          <div v-if="rev.missing_scenarios?.length" class="missing-box">
+            <div class="missing-title">AI 识别的遗漏测试场景（Missing Scenarios）</div>
+            <ul class="missing-list">
+              <li v-for="(ms, idx) in rev.missing_scenarios" :key="idx">
+                {{ typeof ms === 'string' ? ms : `${ms.title || ''} ${ms.description || ''}` }}
+              </li>
+            </ul>
+          </div>
+        </div>
+        <el-empty v-if="!loadingReviews && !reviews.length" description="当前版本暂无 AI 评审记录，可点击工具栏「AI 用例评审（W1.5）」发起" />
+      </div>
+    </el-drawer>
+
+    <!-- 用例详情、预期编辑、脚本断言守卫与近期执行抽屉 -->
+    <el-drawer
+      v-model="caseDrawerOpen"
+      :title="isNewCase ? '新建测试用例' : `${drawerCase?.code || ''} · 用例详情与脚本`"
+      size="840px"
+      destroy-on-close
+    >
+      <div v-if="!isNewCase && drawerCase?.status === 'approved'" class="callout-box callout-info" style="margin-bottom: 12px">
+        当前用例预期已锁定（SHA-256: <span class="mono">{{ drawerCase.locked_hash?.slice(0, 14) }}…</span>）。保存修改后版本号将自动递增并回退至「待评审」，需重新审批锁定。
+      </div>
+
+      <el-tabs v-model="caseDrawerTab">
+        <!-- Tab 1: 用例与步骤/预期编辑 -->
+        <el-tab-pane label="用例信息与步骤预期" name="edit">
+          <el-form label-position="top">
+            <el-form-item label="用例标题" required>
+              <el-input v-model="caseForm.title" />
+            </el-form-item>
+            <div class="three-col">
+              <el-form-item label="关联需求">
+                <el-select v-model="caseForm.requirement_id" clearable style="width: 100%">
+                  <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="测试维度">
+                <el-select v-model="caseForm.dimension" style="width: 100%">
+                  <el-option v-for="d in DIMENSION_OPTIONS" :key="d.value" :label="d.label" :value="d.value" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="优先级">
+                <el-select v-model="caseForm.priority" style="width: 100%">
+                  <el-option v-for="p in PRIORITY_OPTIONS" :key="p" :label="p" :value="p" />
+                </el-select>
+              </el-form-item>
+            </div>
+
+            <div class="three-col">
+              <el-form-item label="业务模块">
+                <el-input v-model="caseForm.module" placeholder="例如 人员单价" />
+              </el-form-item>
+              <el-form-item label="主测试账号">
+                <el-select v-model="caseForm.actor" clearable filterable allow-create style="width: 100%">
+                  <el-option v-for="a in accounts" :key="a.alias" :label="`${a.alias} (${a.role})`" :value="a.alias" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="回归脚本类型">
+                <el-select v-model="caseForm.regression_kind" style="width: 100%">
+                  <el-option label="接口自动化 (api)" value="api" />
+                  <el-option label="UI 自动化 (ui)" value="ui" />
+                </el-select>
+              </el-form-item>
+            </div>
+
+            <div class="two-col">
+              <el-form-item label="关联业务规则">
+                <el-select v-model="caseForm.rule_ids" multiple clearable style="width: 100%">
+                  <el-option v-for="r in rules" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="涉及端 (surfaces)">
+                <el-select v-model="caseForm.surfaces" multiple clearable style="width: 100%">
+                  <el-option v-for="s in surfaces" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
+                </el-select>
+              </el-form-item>
+            </div>
+
+            <div class="two-col">
+              <el-form-item label="前置条件（每行一条）">
+                <el-input v-model="caseForm.preconditions_text" type="textarea" :rows="2" />
+              </el-form-item>
+              <el-form-item label="测试数据准备 setup_steps（每行一条）">
+                <el-input v-model="caseForm.setup_steps_text" type="textarea" :rows="2" placeholder="通过业务接口造数，命名带项目前缀" />
+              </el-form-item>
+            </div>
+
+            <div class="two-col">
+              <el-form-item label="操作步骤 steps（每行一条）" required>
+                <el-input v-model="caseForm.steps_text" type="textarea" :rows="4" />
+              </el-form-item>
+              <el-form-item label="测试数据清理 teardown_steps（每行一条）">
+                <el-input v-model="caseForm.teardown_steps_text" type="textarea" :rows="4" placeholder="finally 逆序调用业务删除接口清理" />
+              </el-form-item>
+            </div>
+
+            <div class="section-row">
+              <span class="section-label">可判定预期结果（含 key_values 断言关键值）</span>
+              <el-button size="small" :icon="Plus" @click="addExpectation">添加预期</el-button>
+            </div>
+            <div class="exp-list">
+              <div v-for="(exp, idx) in caseForm.expectations" :key="idx" class="exp-card">
+                <div class="exp-row">
+                  <el-input v-model="exp.id" size="small" style="width: 68px" placeholder="E1" />
+                  <el-select v-model="exp.check" size="small" style="width: 110px">
+                    <el-option label="API 响应" value="api" />
+                    <el-option label="权限校验" value="permission" />
+                    <el-option label="页面 UI" value="ui" />
+                    <el-option label="只读库对账" value="db" />
+                  </el-select>
+                  <el-input v-model="exp.text" size="small" style="flex: 1" placeholder="客观可判定的预期结果描述" />
+                  <el-input v-model="exp.key_values_text" size="small" style="width: 170px" placeholder="关键值(逗号隔开, 如 403)" />
+                  <el-button text type="danger" size="small" :icon="Delete" :disabled="caseForm.expectations.length <= 1" @click="removeExpectation(idx)" />
+                </div>
+              </div>
+            </div>
+
+            <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px">
+              <el-button @click="caseDrawerOpen = false">关闭</el-button>
+              <el-button type="primary" :icon="Check" :loading="savingCase" @click="saveCase">保存测试用例</el-button>
+            </div>
+          </el-form>
+        </el-tab-pane>
+
+        <!-- Tab 2: Pytest 脚本与断言守卫 -->
+        <el-tab-pane label="自动化脚本与断言守卫" name="script" :disabled="isNewCase">
+          <div v-if="guardErrors.length" class="callout-box callout-danger" style="margin-bottom: 12px">
+            <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
+            <div>
+              <div style="font-weight: 600">AST 断言守卫未通过（已拦截保存，防止削弱预期断言）：</div>
+              <ul style="margin: 6px 0 0; padding-left: 18px">
+                <li v-for="(ge, i) in guardErrors" :key="i" class="mono">{{ ge }}</li>
+              </ul>
+            </div>
+          </div>
+
+          <el-form label-position="top">
+            <div class="three-col">
+              <el-form-item label="脚本文件名">
+                <el-input v-model="scriptForm.filename" />
+              </el-form-item>
+              <el-form-item label="脚本类型">
+                <el-select v-model="scriptForm.kind" style="width: 100%">
+                  <el-option label="可执行脚本 (executable)" value="executable" />
+                  <el-option label="接口回归脚本 (regression_api)" value="regression_api" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="变更原因">
+                <el-input v-model="scriptForm.change_reason" />
+              </el-form-item>
+            </div>
+
+            <div v-if="drawerCase?.latest_script?.assertions?.length" style="margin-bottom: 10px">
+              <div class="section-label" style="margin-bottom: 6px">已提取的受保护断言（v{{ drawerCase.latest_script.version }}）</div>
+              <div style="display: flex; flex-wrap: wrap; gap: 6px">
+                <el-tag
+                  v-for="(a, idx) in drawerCase.latest_script.assertions"
+                  :key="idx"
+                  size="small"
+                  type="success"
+                  effect="plain"
+                  class="mono"
+                >
+                  {{ a.expectation_id }}: {{ a.op }} {{ a.expected }}
+                </el-tag>
+              </div>
+            </div>
+
+            <el-form-item label="Pytest 脚本源码（保存时自动走 AST 断言防削弱守卫）">
+              <el-input v-model="scriptForm.source_code" type="textarea" :rows="16" class="code-editor-textarea" />
+            </el-form-item>
+            <div style="display: flex; justify-content: flex-end">
+              <el-button type="primary" :icon="Check" :loading="savingScript" @click="saveScript">
+                校验断言守卫并保存脚本
+              </el-button>
+            </div>
+          </el-form>
+        </el-tab-pane>
+
+        <!-- Tab 3: 近期执行结果 -->
+        <el-tab-pane label="近期执行与诊断" name="runs" :disabled="isNewCase">
+          <div v-loading="loadingCaseRuns">
+            <div v-for="entry in caseRunHistory" :key="entry.result.id" class="case-run-card">
+              <div class="case-run-top">
+                <span class="status-pill" :class="entry.result.outcome === 'passed' ? 'pill-success' : 'pill-danger'">
+                  {{ entry.result.outcome === 'passed' ? '通过' : '失败' }}
+                </span>
+                <span class="num" style="color: var(--text-muted)">
+                  {{ formatTime(entry.started_at) }} · 耗时 {{ Number(entry.result.duration_s || 0).toFixed(2) }}s
+                </span>
+                <el-button
+                  text
+                  type="primary"
+                  size="small"
+                  style="margin-left: auto"
+                  @click="activeRunId = entry.run_id; runDrawerOpen = true"
+                >
+                  查看完整批次
+                </el-button>
+              </div>
+              <div v-if="entry.result.error_message" class="mono" style="color: var(--danger); margin-top: 6px">
+                {{ entry.result.error_message }}
+              </div>
+              <div v-if="entry.result.diagnosis_category" style="margin-top: 8px">
+                <span class="status-pill" :class="DIAGNOSIS_LABELS[entry.result.diagnosis_category]?.pill || 'pill-primary'">
+                  {{ DIAGNOSIS_LABELS[entry.result.diagnosis_category]?.label || entry.result.diagnosis_category }}
+                </span>
+                <span style="margin-left: 8px; font-size: 12px">{{ entry.result.diagnosis_reasoning }}</span>
+              </div>
+            </div>
+            <el-empty v-if="!loadingCaseRuns && !caseRunHistory.length" description="该用例暂无近期执行结果" :image-size="60" />
+          </div>
+        </el-tab-pane>
+      </el-tabs>
+    </el-drawer>
+
+    <!-- 完整执行批次详情抽屉 -->
+    <RunDetailDrawer
+      v-model="runDrawerOpen"
+      :project-id="store.activeProjectId"
+      :version-id="store.activeVersionId"
+      :run-id="activeRunId"
+    />
+  </div>
+</template>
+
+<style scoped>
+.recent-runs-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.recent-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.run-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.run-pill-btn:hover {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+}
+
+.case-title {
+  font-weight: 500;
+  color: var(--text-strong);
+}
+
+.case-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 12px;
+}
+
+.three-col {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0 12px;
+}
+
+.section-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.section-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.exp-list,
+.ck-items-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.exp-card,
+.ck-item-card {
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: #fafbfd;
+}
+
+.exp-row,
+.ck-item-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.checklist-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.checklist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ck-chip {
+  padding: 6px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ck-chip.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.review-history-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.review-card {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.review-card-head {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.review-summary {
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.mini-bullet-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.missing-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  background: var(--warning-soft);
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-sm);
+}
+
+.missing-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--warning);
+}
+
+.missing-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--text-strong);
+}
+
+.case-run-card {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  margin-bottom: 10px;
+  background: #fafbfd;
+}
+
+.case-run-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+</style>

@@ -1,0 +1,838 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  Compass,
+  Delete,
+  MagicStick,
+  Picture,
+  Refresh,
+  VideoPlay,
+  WarningFilled,
+} from '@element-plus/icons-vue'
+import { explorationsApi, projectsApi, requirementsApi } from '@/api'
+import { getStoredToken } from '@/api/client'
+import { useAppStore } from '@/stores/app'
+import type {
+  ExplorationCharterSuggestion,
+  ExplorationPersona,
+  ExplorationSessionItem,
+  ProjectDetail,
+  RequirementItem,
+} from '@/types/api'
+import { DIMENSION_LABELS, SEVERITY_MAP, formatTime } from '@/utils/labels'
+
+const router = useRouter()
+const store = useAppStore()
+
+const loading = ref(false)
+const sessions = ref<ExplorationSessionItem[]>([])
+const personas = ref<ExplorationPersona[]>([])
+const projectDetail = ref<ProjectDetail | null>(null)
+const requirements = ref<RequirementItem[]>([])
+
+const activeSession = ref<ExplorationSessionItem | null>(null)
+const detailLoading = ref(false)
+const screenshotBlobs = ref<Record<string, string>>({})
+const previewUrl = ref('')
+const previewVisible = ref(false)
+
+// ---- 发起探索弹窗 & 智能章程推荐
+const launchOpen = ref(false)
+const launching = ref(false)
+const suggesting = ref(false)
+const suggestions = ref<ExplorationCharterSuggestion[]>([])
+
+const form = reactive({
+  title: '',
+  charter: '',
+  persona: 'security_auditor',
+  surface_code: 'web',
+  actor: '',
+  requirement_id: '' as string,
+  start_path: '/',
+  max_steps: 20,
+  allow_destructive: false,
+})
+
+const uiSurfaces = computed(() => {
+  const list = projectDetail.value?.surfaces || []
+  const ui = list.filter((s) => s.kind !== 'api')
+  return ui.length ? ui : list
+})
+
+const accounts = computed(() => projectDetail.value?.accounts || [])
+
+const personaLabel = (id: string) => personas.value.find((p) => p.id === id)?.label || id
+
+const statusPill = (status: string) => {
+  if (status === 'completed') return { text: '已完成', cls: 'pill-success' }
+  if (status === 'failed') return { text: '异常结束', cls: 'pill-danger' }
+  return { text: '探索中', cls: 'pill-primary' }
+}
+
+function revokeBlobs() {
+  for (const url of Object.values(screenshotBlobs.value)) {
+    URL.revokeObjectURL(url)
+  }
+  screenshotBlobs.value = {}
+}
+
+onBeforeUnmount(revokeBlobs)
+
+async function loadAll() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  loading.value = true
+  try {
+    const [expResp, detail, reqs] = await Promise.all([
+      explorationsApi.list(store.activeProjectId, store.activeVersionId),
+      projectsApi.get(store.activeProjectId),
+      requirementsApi.list(store.activeProjectId, store.activeVersionId),
+    ])
+    sessions.value = expResp.items
+    personas.value = expResp.personas
+    projectDetail.value = detail
+    requirements.value = reqs
+
+    if (sessions.value.length) {
+      const keep = activeSession.value && sessions.value.find((s) => s.id === activeSession.value?.id)
+      await selectSession((keep || sessions.value[0]).id)
+    } else {
+      activeSession.value = null
+      revokeBlobs()
+    }
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '加载探索记录失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+async function selectSession(sessionId: string) {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  detailLoading.value = true
+  try {
+    const detail = await explorationsApi.detail(store.activeProjectId, store.activeVersionId, sessionId)
+    activeSession.value = detail
+    revokeBlobs()
+    const token = getStoredToken()
+    const shots = (detail.step_logs || []).map((s) => s.screenshot).filter(Boolean) as string[]
+    await Promise.all(
+      shots.map(async (fn) => {
+        try {
+          const url = explorationsApi.screenshotUrl(store.activeProjectId, store.activeVersionId, sessionId, fn)
+          const res = await fetch(url, {
+            credentials: 'include',
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+          })
+          if (res.ok) {
+            screenshotBlobs.value[fn] = URL.createObjectURL(await res.blob())
+          }
+        } catch {
+          // 忽略单张截图加载异常
+        }
+      })
+    )
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '加载探索详情失败')
+  } finally {
+    detailLoading.value = false
+  }
+}
+
+async function openLaunchDialog() {
+  if (!store.activeProjectId || !store.activeVersionId) {
+    ElMessage.warning('请先选择项目与版本')
+    return
+  }
+  form.surface_code = uiSurfaces.value[0]?.code || 'web'
+  form.actor = accounts.value[0]?.alias || ''
+  form.requirement_id = ''
+  form.start_path = '/'
+  form.max_steps = 20
+  form.allow_destructive = false
+  launchOpen.value = true
+  await loadCharterSuggestions()
+}
+
+async function loadCharterSuggestions() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  suggesting.value = true
+  try {
+    suggestions.value = await explorationsApi.suggestCharters(store.activeProjectId, store.activeVersionId)
+    if (!form.title && suggestions.value.length) {
+      applySuggestion(suggestions.value[0])
+    }
+  } catch {
+    suggestions.value = []
+  } finally {
+    suggesting.value = false
+  }
+}
+
+function applySuggestion(s: ExplorationCharterSuggestion) {
+  form.title = s.title
+  form.charter = s.charter
+  form.persona = s.persona
+  form.surface_code = s.surface_code || form.surface_code
+  form.actor = s.actor || form.actor
+  form.requirement_id = s.requirement_id || ''
+  form.start_path = s.start_path || '/'
+  form.max_steps = s.max_steps || 20
+}
+
+async function submitLaunch() {
+  if (!form.title.trim() || !form.charter.trim()) {
+    ElMessage.warning('请填写探索标题与章程目标')
+    return
+  }
+  launching.value = true
+  try {
+    const resp = await explorationsApi.start(store.activeProjectId, store.activeVersionId, {
+      title: form.title.trim(),
+      charter: form.charter.trim(),
+      persona: form.persona,
+      surface_code: form.surface_code,
+      actor: form.actor,
+      requirement_id: form.requirement_id || null,
+      start_path: form.start_path.trim() || '/',
+      max_steps: form.max_steps,
+      allow_destructive: form.allow_destructive,
+    })
+    launchOpen.value = false
+    ElMessage.success('已发起 AI 自主探索，正在实时追踪浏览器操作')
+    store.openTaskStream(resp.task_id, () => {
+      loadAll()
+    })
+    await loadAll()
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '发起探索失败')
+  } finally {
+    launching.value = false
+  }
+}
+
+async function removeSession(s: ExplorationSessionItem) {
+  try {
+    await ElMessageBox.confirm(`确认删除探索记录「${s.title}」吗？`, '删除确认', { type: 'warning' })
+    await explorationsApi.remove(store.activeProjectId, store.activeVersionId, s.id)
+    ElMessage.success('已删除')
+    await loadAll()
+  } catch {
+    // 取消
+  }
+}
+
+function openPreview(fn: string) {
+  const url = screenshotBlobs.value[fn]
+  if (!url) return
+  previewUrl.value = url
+  previewVisible.value = true
+}
+
+watch(
+  () => [store.activeProjectId, store.activeVersionId, store.lastCompletedSeq],
+  () => {
+    loadAll()
+  },
+  { immediate: true }
+)
+</script>
+
+<template>
+  <div class="page-wrap">
+    <header class="page-header">
+      <div>
+        <h1 class="page-title">AI 自主探索（W4）</h1>
+        <p class="page-subtitle">
+          由 AI 扮演不同测试人设操作真实浏览器自主逛页面，自动捕获 JS 报错、HTTP 500 与越权风险，保留步进截图并将发现自动沉淀进缺陷中心与用例库。
+        </p>
+      </div>
+      <div class="header-actions">
+        <el-button :icon="Refresh" @click="loadAll">刷新</el-button>
+        <el-button type="primary" :icon="VideoPlay" @click="openLaunchDialog">发起自主探索</el-button>
+      </div>
+    </header>
+
+    <div v-loading="loading" class="explore-grid">
+      <!-- 左侧：历史探索会话列表 -->
+      <section class="surface-card list-panel">
+        <div class="card-head">
+          <h2 class="card-title">
+            <el-icon><Compass /></el-icon>
+            探索会话（{{ sessions.length }}）
+          </h2>
+        </div>
+
+        <el-empty v-if="!sessions.length" description="当前版本暂无自主探索记录，点击右上角发起一次章程式探索" :image-size="64" />
+
+        <div v-else class="session-list">
+          <div
+            v-for="s in sessions"
+            :key="s.id"
+            class="session-item"
+            :class="{ active: activeSession?.id === s.id }"
+            @click="selectSession(s.id)"
+          >
+            <div class="session-top">
+              <span class="session-title">{{ s.title }}</span>
+              <span class="pill" :class="statusPill(s.status).cls">{{ statusPill(s.status).text }}</span>
+            </div>
+            <div class="session-meta">
+              <span>{{ personaLabel(s.persona) }}</span>
+              <span>·</span>
+              <span>{{ s.surface_code }} / {{ s.actor || '匿名' }}</span>
+            </div>
+            <div class="session-stats tabular-nums">
+              <span>步数 {{ s.steps_executed }}/{{ s.max_steps }}</span>
+              <span>页面 {{ s.pages_visited_count }}</span>
+              <span :class="{ 'text-danger': s.findings_count > 0 }">缺陷 {{ s.findings_count }}</span>
+              <span>用例 {{ s.cases_proposed_count }}</span>
+              <el-button
+                class="del-btn"
+                link
+                type="danger"
+                :icon="Delete"
+                @click.stop="removeSession(s)"
+              />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右侧：探索详情与步进截图回放 -->
+      <section v-loading="detailLoading" class="surface-card detail-panel">
+        <el-empty v-if="!activeSession" description="选择左侧一次探索会话查看步进回放与发现" :image-size="72" />
+
+        <template v-else>
+          <div class="detail-header">
+            <div>
+              <div class="detail-title-row">
+                <h2 class="detail-title">{{ activeSession.title }}</h2>
+                <span class="pill" :class="statusPill(activeSession.status).cls">{{ statusPill(activeSession.status).text }}</span>
+                <span class="pill pill-muted">{{ personaLabel(activeSession.persona) }}</span>
+              </div>
+              <p class="charter-text">{{ activeSession.charter }}</p>
+            </div>
+            <div class="detail-actions">
+              <el-button
+                v-if="activeSession.task_id"
+                size="small"
+                @click="store.openTaskStream(activeSession.task_id)"
+              >
+                查看实时事件流
+              </el-button>
+            </div>
+          </div>
+
+          <div class="kpi-strip tabular-nums">
+            <div class="kpi-mini">
+              <span class="kpi-label">执行步数</span>
+              <strong class="kpi-val">{{ activeSession.steps_executed }} / {{ activeSession.max_steps }}</strong>
+            </div>
+            <div class="kpi-mini">
+              <span class="kpi-label">访问页面</span>
+              <strong class="kpi-val">{{ activeSession.pages_visited_count }}</strong>
+            </div>
+            <div class="kpi-mini">
+              <span class="kpi-label">发现缺陷</span>
+              <strong class="kpi-val" :class="{ 'text-danger': activeSession.findings_count > 0 }">
+                {{ activeSession.findings_count }}
+              </strong>
+            </div>
+            <div class="kpi-mini">
+              <span class="kpi-label">沉淀用例</span>
+              <strong class="kpi-val">{{ activeSession.cases_proposed_count }}</strong>
+            </div>
+            <div class="kpi-mini">
+              <span class="kpi-label">安全护栏</span>
+              <strong class="kpi-val">{{ activeSession.allow_destructive ? '已放开写删' : '拦截高危删除' }}</strong>
+            </div>
+          </div>
+
+          <div v-if="activeSession.error" class="callout callout-danger" style="margin-bottom: 14px">
+            <strong>执行异常：</strong>{{ activeSession.error }}
+          </div>
+          <div v-if="activeSession.summary" class="callout callout-info" style="margin-bottom: 16px">
+            <strong>AI 探索总结：</strong>{{ activeSession.summary }}
+          </div>
+
+          <!-- 发现缺陷与沉淀用例 -->
+          <div v-if="(activeSession.defects?.length || 0) + (activeSession.proposed_cases?.length || 0) > 0" class="outcome-grid">
+            <div v-if="activeSession.defects?.length" class="sub-box">
+              <div class="sub-head">
+                <span>发现的缺陷（{{ activeSession.defects.length }}）</span>
+                <el-button link type="primary" @click="router.push('/defects')">前往缺陷中心</el-button>
+              </div>
+              <div v-for="d in activeSession.defects" :key="d.id" class="sub-row">
+                <span class="pill" :class="SEVERITY_MAP[d.severity]?.pill || 'pill-muted'">
+                  {{ SEVERITY_MAP[d.severity]?.label || d.severity }}
+                </span>
+                <span class="mono">{{ d.code }}</span>
+                <span class="sub-text">{{ d.title }}</span>
+                <span class="pill pill-muted">{{ d.defect_type }}</span>
+              </div>
+            </div>
+
+            <div v-if="activeSession.proposed_cases?.length" class="sub-box">
+              <div class="sub-head">
+                <span>沉淀的用例草稿（{{ activeSession.proposed_cases.length }}）</span>
+                <el-button link type="primary" @click="router.push('/test-cases')">前往审核锁定</el-button>
+              </div>
+              <div v-for="c in activeSession.proposed_cases" :key="c.id" class="sub-row">
+                <span class="pill pill-primary">{{ c.priority }}</span>
+                <span class="mono">{{ c.code }}</span>
+                <span class="sub-text">{{ c.title }}</span>
+                <span class="pill pill-muted">{{ DIMENSION_LABELS[c.dimension] || c.dimension }}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 探索步进时间线 -->
+          <div class="timeline-head">
+            <h3>步进操作与截图回放（{{ activeSession.step_logs?.length || 0 }} 步）</h3>
+            <span class="muted">{{ formatTime(activeSession.started_at) }}</span>
+          </div>
+
+          <div class="steps-wrap">
+            <div v-for="st in activeSession.step_logs || []" :key="st.step" class="step-card">
+              <div class="step-main">
+                <div class="step-top">
+                  <span class="step-badge tabular-nums">#{{ st.step }}</span>
+                  <span class="pill pill-primary">{{ st.action }}</span>
+                  <code class="step-target">{{ st.target }}</code>
+                  <span v-if="st.revisited" class="pill pill-muted">已访问状态</span>
+                  <span v-if="st.console_errors?.length" class="pill pill-danger">
+                    JS 报错 {{ st.console_errors.length }}
+                  </span>
+                  <span v-if="st.failed_requests?.length" class="pill pill-warning">
+                    异常接口 {{ st.failed_requests.length }}
+                  </span>
+                </div>
+                <div class="step-url">{{ st.title || '无标题' }} · {{ st.url }}</div>
+                <p v-if="st.note" class="step-note">{{ st.note }}</p>
+                <div v-if="st.console_errors?.length" class="err-box">
+                  <div v-for="(ce, i) in st.console_errors.slice(0, 3)" :key="i" class="err-line">
+                    <el-icon><WarningFilled /></el-icon> {{ ce }}
+                  </div>
+                </div>
+                <div v-if="st.failed_requests?.length" class="err-box">
+                  <div v-for="(fr, i) in st.failed_requests.slice(0, 3)" :key="i" class="err-line">
+                    HTTP {{ fr.status }} {{ fr.method }} {{ fr.url }}
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="st.screenshot && screenshotBlobs[st.screenshot]" class="step-thumb" @click="openPreview(st.screenshot)">
+                <img :src="screenshotBlobs[st.screenshot]" :alt="`step-${st.step}`" />
+                <span class="thumb-hint"><el-icon><Picture /></el-icon> 放大</span>
+              </div>
+            </div>
+          </div>
+        </template>
+      </section>
+    </div>
+
+    <!-- 发起自主探索弹窗 -->
+    <el-dialog v-model="launchOpen" title="发起章程式 AI 自主探索（W4）" width="760px" destroy-on-close>
+      <div class="suggest-box" v-loading="suggesting">
+        <div class="suggest-head">
+          <span><el-icon><MagicStick /></el-icon> 根据本版本需求、业务规则与多端契约智能推荐章程（点击一键套用）：</span>
+          <el-button link type="primary" @click="loadCharterSuggestions">换一批</el-button>
+        </div>
+        <div class="suggest-list">
+          <button
+            v-for="(s, idx) in suggestions"
+            :key="idx"
+            type="button"
+            class="suggest-chip"
+            @click="applySuggestion(s)"
+          >
+            <span class="chip-src">{{ s.source }}</span>
+            <span class="chip-title">{{ s.title }}</span>
+          </button>
+        </div>
+      </div>
+
+      <el-form label-position="top" style="margin-top: 14px">
+        <el-form-item label="探索标题" required>
+          <el-input v-model="form.title" placeholder="例如：项目经理角色单价与跨部门越权自主探索" />
+        </el-form-item>
+
+        <div class="form-row-3">
+          <el-form-item label="探索人设">
+            <el-select v-model="form.persona" style="width: 100%">
+              <el-option v-for="p in personas" :key="p.id" :label="p.label" :value="p.id">
+                <div>{{ p.label }}</div>
+                <div style="font-size: 12px; color: var(--text-muted)">{{ p.desc }}</div>
+              </el-option>
+            </el-select>
+          </el-form-item>
+          <el-form-item label="目标端（Surface）">
+            <el-select v-model="form.surface_code" style="width: 100%">
+              <el-option v-for="s in uiSurfaces" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="初始登录账号">
+            <el-select v-model="form.actor" clearable placeholder="匿名访问" style="width: 100%">
+              <el-option v-for="a in accounts" :key="a.alias" :label="`${a.alias} (${a.role})`" :value="a.alias" />
+            </el-select>
+          </el-form-item>
+        </div>
+
+        <div class="form-row-3">
+          <el-form-item label="起始路径">
+            <el-input v-model="form.start_path" placeholder="/ 或 /#/overview" />
+          </el-form-item>
+          <el-form-item label="关联版本需求（可选）">
+            <el-select v-model="form.requirement_id" clearable placeholder="不限定需求" style="width: 100%">
+              <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="最大探索步数（3~60）">
+            <el-input-number v-model="form.max_steps" :min="3" :max="60" style="width: 100%" />
+          </el-form-item>
+        </div>
+
+        <el-form-item label="探索章程（告诉 AI 重点逛哪里、验证什么风险）" required>
+          <el-input v-model="form.charter" type="textarea" :rows="4" placeholder="描述探索目标、关注页面、越权点或异常场景…" />
+        </el-form-item>
+
+        <el-form-item>
+          <el-checkbox v-model="form.allow_destructive">
+            允许点击“删除/清空”类破坏性按钮（默认关闭，建议保持关闭以保护测试环境）
+          </el-checkbox>
+        </el-form-item>
+      </el-form>
+
+      <template #footer>
+        <el-button @click="launchOpen = false">取消</el-button>
+        <el-button type="primary" :loading="launching" :icon="VideoPlay" @click="submitLaunch">
+          开始自主探索
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 截图放大预览 -->
+    <el-dialog v-model="previewVisible" title="探索步骤截图" width="85%">
+      <img v-if="previewUrl" :src="previewUrl" style="width: 100%; border: 1px solid var(--border); border-radius: 6px" />
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.explore-grid {
+  display: grid;
+  grid-template-columns: 330px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.list-panel,
+.detail-panel {
+  padding: 16px;
+}
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.session-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  cursor: pointer;
+  background: #fff;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+.session-item:hover {
+  border-color: var(--primary);
+}
+.session-item.active {
+  border-color: var(--primary);
+  background: #f5f8ff;
+}
+.session-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.session-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  line-height: 1.4;
+}
+.session-meta {
+  display: flex;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 6px;
+}
+.session-stats {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text);
+  margin-top: 8px;
+}
+.del-btn {
+  margin-left: auto;
+}
+.detail-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.detail-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.detail-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+}
+.charter-text {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.kpi-mini {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.kpi-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.kpi-val {
+  font-size: 15px;
+  color: var(--text-strong);
+}
+.text-danger {
+  color: var(--danger);
+}
+.outcome-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.sub-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  background: #fcfdff;
+}
+.sub-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.sub-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border-soft);
+  font-size: 12px;
+}
+.sub-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.timeline-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 12px 0 10px;
+}
+.timeline-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.steps-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.step-card {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  background: #fff;
+}
+.step-main {
+  flex: 1;
+  min-width: 0;
+}
+.step-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.step-badge {
+  font-weight: 700;
+  color: var(--primary);
+  font-size: 13px;
+}
+.step-target {
+  background: var(--bg-subtle);
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+.step-url {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+.step-note {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: var(--text);
+}
+.err-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #fef3f2;
+  color: var(--danger);
+  font-size: 12px;
+}
+.err-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.step-thumb {
+  width: 170px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  cursor: pointer;
+  position: relative;
+}
+.step-thumb img {
+  width: 100%;
+  height: 105px;
+  object-fit: cover;
+  display: block;
+}
+.thumb-hint {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  background: rgba(16, 24, 40, 0.75);
+  color: #fff;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.suggest-box {
+  background: #f5f8ff;
+  border: 1px solid #d1e0ff;
+  border-radius: 8px;
+  padding: 12px;
+}
+.suggest-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 500;
+  margin-bottom: 8px;
+}
+.suggest-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.suggest-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid #c2d4ff;
+  background: #fff;
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--text-strong);
+}
+.suggest-chip:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.chip-src {
+  background: #edf3ff;
+  color: var(--primary);
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 500;
+}
+.form-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 1100px) {
+  .explore-grid {
+    grid-template-columns: 1fr;
+  }
+  .kpi-strip,
+  .form-row-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>

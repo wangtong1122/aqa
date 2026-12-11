@@ -1,0 +1,476 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
+import {
+  Check,
+  Document,
+  Download,
+  Edit,
+  Plus,
+  Refresh,
+} from '@element-plus/icons-vue'
+import { reportsApi } from '@/api'
+import { useAppStore } from '@/stores/app'
+import type { ReportTemplate, TestReportItem } from '@/types/api'
+import { GATE_DECISION_MAP, formatTime } from '@/utils/labels'
+import MarkdownViewer from '@/components/MarkdownViewer.vue'
+
+const store = useAppStore()
+
+const loading = ref(false)
+const generating = ref(false)
+const exporting = ref(false)
+const templates = ref<ReportTemplate[]>([])
+const reports = ref<TestReportItem[]>([])
+const selectedReportId = ref('')
+
+// 生成报告表单
+const genTemplateId = ref('')
+const genTitle = ref('')
+
+const activeReport = computed(
+  () => reports.value.find((r) => r.id === selectedReportId.value) || reports.value[0] || null
+)
+
+async function loadData() {
+  if (!store.activeProjectId) {
+    templates.value = []
+    reports.value = []
+    return
+  }
+  loading.value = true
+  try {
+    const tpls = await reportsApi.listTemplates(store.activeProjectId)
+    templates.value = tpls
+    if (!genTemplateId.value && tpls.length) {
+      genTemplateId.value = tpls[0].id
+    }
+    if (store.activeVersionId) {
+      const list = await reportsApi.list(store.activeProjectId, store.activeVersionId)
+      reports.value = list
+      if (list.length && !list.some((x) => x.id === selectedReportId.value)) {
+        selectedReportId.value = list[0].id
+      }
+    } else {
+      reports.value = []
+    }
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '加载版本测试报告失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+watch(
+  () => [store.activeProjectId, store.activeVersionId],
+  () => {
+    void loadData()
+  },
+  { immediate: true }
+)
+
+async function handleGenerateReport() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  generating.value = true
+  try {
+    const rep = await reportsApi.generate(store.activeProjectId, store.activeVersionId, {
+      template_id: genTemplateId.value || null,
+      title: genTitle.value.trim(),
+    })
+    genTitle.value = ''
+    await loadData()
+    selectedReportId.value = rep.id
+    ElMessage.success('版本测试报告已生成')
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '生成测试报告失败')
+  } finally {
+    generating.value = false
+  }
+}
+
+async function handleExport(format: 'html' | 'md') {
+  if (!activeReport.value || !store.activeProjectId || !store.activeVersionId) return
+  exporting.value = true
+  try {
+    const safeTitle = (activeReport.value.title || 'version-report').replace(/[\\/:*?"<>|]+/g, '_')
+    await reportsApi.exportReport(
+      store.activeProjectId,
+      store.activeVersionId,
+      activeReport.value.id,
+      format,
+      `${safeTitle}.${format}`
+    )
+    ElMessage.success(`已导出 ${format.toUpperCase()} 格式报告`)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '导出报告失败')
+  } finally {
+    exporting.value = false
+  }
+}
+
+// ---- 报告模板管理抽屉
+const tplDrawerOpen = ref(false)
+const savingTpl = ref(false)
+const editingTplId = ref('')
+const tplForm = reactive({
+  name: '',
+  description: '',
+  template_md: '',
+  is_default: false,
+})
+
+function openTplDrawer() {
+  tplDrawerOpen.value = true
+  if (templates.value.length) {
+    pickTemplate(templates.value[0])
+  } else {
+    startNewTemplate()
+  }
+}
+
+function pickTemplate(tpl: ReportTemplate) {
+  editingTplId.value = tpl.id
+  tplForm.name = tpl.name
+  tplForm.description = tpl.description || ''
+  tplForm.template_md = tpl.template_md || ''
+  tplForm.is_default = Boolean(tpl.is_default)
+}
+
+function startNewTemplate() {
+  editingTplId.value = ''
+  tplForm.name = ''
+  tplForm.description = ''
+  tplForm.template_md =
+    templates.value[0]?.template_md ||
+    `# {{ project.name }} · {{ version.name }} 版本测试报告\n\n> 生成时间：{{ generated_at }} | 结论：**{{ gate.decision }}**（评分 {{ gate.quality_score }}）\n\n## 1. 测试概览\n\n- 纳入需求：{{ stats.requirements }}\n- 已锁定用例：{{ stats.cases_approved }} / {{ stats.cases_total }}\n- 回归通过率：{{ stats.reg_pass_rate }}\n- 未修复缺陷：{{ stats.defects_open }}\n`
+  tplForm.is_default = false
+}
+
+async function saveTemplate() {
+  if (!store.activeProjectId || !tplForm.name.trim() || tplForm.template_md.trim().length < 10) {
+    ElMessage.warning('请填写模板名称与至少 10 个字符的 Jinja2 Markdown 模板内容')
+    return
+  }
+  savingTpl.value = true
+  try {
+    const payload = {
+      name: tplForm.name.trim(),
+      description: tplForm.description.trim(),
+      template_md: tplForm.template_md,
+      is_default: tplForm.is_default,
+    }
+    if (editingTplId.value) {
+      await reportsApi.updateTemplate(store.activeProjectId, editingTplId.value, payload)
+    } else {
+      await reportsApi.createTemplate(store.activeProjectId, payload)
+    }
+    templates.value = await reportsApi.listTemplates(store.activeProjectId)
+    ElMessage.success('测试报告模板已保存')
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '保存报告模板失败')
+  } finally {
+    savingTpl.value = false
+  }
+}
+</script>
+
+<template>
+  <div v-loading="loading" class="page-wrap">
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">版本测试报告与模板</h1>
+        <p class="page-desc">
+          按版本一键汇总发布门禁、需求覆盖、P0/P1 回归通过率及缺陷分布，支持自定义报告模板与 HTML / Markdown 导出。
+        </p>
+      </div>
+      <div class="page-actions">
+        <el-button :icon="Refresh" @click="loadData">刷新</el-button>
+        <el-button :icon="Edit" :disabled="!store.activeProjectId" @click="openTplDrawer">管理报告模板</el-button>
+      </div>
+    </div>
+
+    <!-- 生成报告工具栏 -->
+    <div class="filter-bar">
+      <div class="filter-group" style="flex: 1">
+        <el-select v-model="genTemplateId" placeholder="选择报告模板" style="width: 260px">
+          <el-option v-for="t in templates" :key="t.id" :label="t.name" :value="t.id" />
+        </el-select>
+        <el-input v-model="genTitle" placeholder="自定义报告标题（可选，留空自动按项目与版本命名）" style="max-width: 340px" clearable />
+        <el-button
+          type="primary"
+          :icon="Document"
+          :loading="generating"
+          :disabled="!store.activeVersionId"
+          @click="handleGenerateReport"
+        >
+          生成版本测试报告
+        </el-button>
+      </div>
+    </div>
+
+    <!-- 左右分栏：历史报告清单 + 在线渲染预览 -->
+    <div class="reports-layout">
+      <aside class="panel report-list-pane">
+        <div class="panel-header">
+          <h2 class="panel-title">本版本已生成报告（{{ reports.length }}）</h2>
+        </div>
+        <div class="report-items">
+          <button
+            v-for="rep in reports"
+            :key="rep.id"
+            type="button"
+            class="report-item"
+            :class="{ active: activeReport?.id === rep.id }"
+            @click="selectedReportId = rep.id"
+          >
+            <div class="report-item-title">{{ rep.title }}</div>
+            <div class="report-item-meta">
+              <span
+                v-if="rep.stats?.gate?.decision"
+                class="status-pill"
+                :class="GATE_DECISION_MAP[rep.stats.gate.decision]?.pill || 'pill-muted'"
+              >
+                {{ rep.stats.gate.decision }} · {{ rep.stats.gate.quality_score }}
+              </span>
+              <span class="num">{{ formatTime(rep.created_at) }}</span>
+            </div>
+            <div class="report-item-by">生成人：{{ rep.created_by }}</div>
+          </button>
+          <el-empty v-if="!reports.length" description="暂无报告，请点击上方按钮生成" :image-size="60" />
+        </div>
+      </aside>
+
+      <section class="panel report-preview-pane">
+        <template v-if="activeReport">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">{{ activeReport.title }}</h2>
+              <div class="num" style="font-size: 12px; color: var(--text-muted); margin-top: 2px">
+                生成人：{{ activeReport.created_by }} · 时间：{{ formatTime(activeReport.created_at) }}
+              </div>
+            </div>
+            <div class="filter-group">
+              <el-button size="small" :icon="Download" :loading="exporting" @click="handleExport('md')">
+                导出 Markdown
+              </el-button>
+              <el-button size="small" type="primary" :icon="Download" :loading="exporting" @click="handleExport('html')">
+                导出独立 HTML
+              </el-button>
+            </div>
+          </div>
+
+          <!-- 关键指标摘要条 -->
+          <div v-if="activeReport.stats?.stats" class="report-kpi-strip">
+            <div class="r-kpi">
+              <span class="r-kpi-label">门禁结论</span>
+              <span
+                class="status-pill"
+                :class="GATE_DECISION_MAP[activeReport.stats.gate?.decision || 'ALLOW']?.pill || 'pill-primary'"
+              >
+                {{ activeReport.stats.gate?.decision || '-' }}（{{ activeReport.stats.gate?.quality_score ?? '-' }} 分）
+              </span>
+            </div>
+            <div class="r-kpi">
+              <span class="r-kpi-label">锁定用例</span>
+              <strong class="num">{{ activeReport.stats.stats.cases_approved }} / {{ activeReport.stats.stats.cases_total }}</strong>
+            </div>
+            <div class="r-kpi">
+              <span class="r-kpi-label">回归通过率</span>
+              <strong class="num">{{ activeReport.stats.stats.reg_pass_rate }}</strong>
+            </div>
+            <div class="r-kpi">
+              <span class="r-kpi-label">未修复缺陷</span>
+              <strong class="num" style="color: var(--danger)">{{ activeReport.stats.stats.defects_open }}</strong>
+            </div>
+          </div>
+
+          <div class="panel-body report-render-box">
+            <MarkdownViewer :content="activeReport.content_md" />
+          </div>
+        </template>
+        <div v-else class="panel-body">
+          <el-empty description="生成或选择一份版本测试报告以在线预览并导出" />
+        </div>
+      </section>
+    </div>
+
+    <!-- 报告模板编辑抽屉 -->
+    <el-drawer v-model="tplDrawerOpen" title="测试报告模板管理（Jinja2 + Markdown）" size="780px" destroy-on-close>
+      <div class="tpl-drawer-body">
+        <div class="tpl-head">
+          <div class="filter-group">
+            <button
+              v-for="t in templates"
+              :key="t.id"
+              type="button"
+              class="tpl-chip"
+              :class="{ active: t.id === editingTplId }"
+              @click="pickTemplate(t)"
+            >
+              {{ t.name }}
+            </button>
+          </div>
+          <el-button size="small" :icon="Plus" @click="startNewTemplate">新建项目模板</el-button>
+        </div>
+
+        <div class="callout-box callout-info">
+          可用模板变量：<span class="mono">project.name</span>、<span class="mono">version.name</span>、<span class="mono">generated_at</span>、
+          <span class="mono">gate (decision / quality_score / summary / checklist)</span>、
+          <span class="mono">stats (requirements / cases_approved / reg_pass_rate / defects_open / sev / by_type)</span>、
+          <span class="mono">requirements[]</span>、<span class="mono">defects[]</span>。
+        </div>
+
+        <el-form label-position="top">
+          <div class="two-col">
+            <el-form-item label="模板名称" required>
+              <el-input v-model="tplForm.name" placeholder="例如 项目标准发版测试报告模板" />
+            </el-form-item>
+            <el-form-item label="设为项目默认模板">
+              <el-switch v-model="tplForm.is_default" />
+            </el-form-item>
+          </div>
+          <el-form-item label="模板说明">
+            <el-input v-model="tplForm.description" />
+          </el-form-item>
+          <el-form-item label="Markdown 模板正文" required>
+            <el-input v-model="tplForm.template_md" type="textarea" :rows="18" class="code-editor-textarea" />
+          </el-form-item>
+          <div style="display: flex; justify-content: flex-end">
+            <el-button type="primary" :icon="Check" :loading="savingTpl" @click="saveTemplate">保存模板</el-button>
+          </div>
+        </el-form>
+      </div>
+    </el-drawer>
+  </div>
+</template>
+
+<style scoped>
+.reports-layout {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 1040px) {
+  .reports-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.report-items {
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc(100vh - 260px);
+  overflow-y: auto;
+}
+
+.report-item {
+  width: 100%;
+  text-align: left;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  cursor: pointer;
+}
+
+.report-item:hover {
+  border-color: var(--primary-border);
+  background: var(--bg-hover);
+}
+
+.report-item.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.report-item-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  line-height: 1.4;
+}
+
+.report-item-meta {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.report-item-by {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.report-kpi-strip {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  background: #fafbfd;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.r-kpi {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.r-kpi-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.report-render-box {
+  max-height: calc(100vh - 300px);
+  overflow-y: auto;
+}
+
+.tpl-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tpl-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tpl-chip {
+  padding: 6px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tpl-chip.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 12px;
+}
+</style>

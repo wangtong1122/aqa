@@ -1,0 +1,165 @@
+# 控制面核心服务：Provider Proxy (:8790) + Platform API & Web (:4810)
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: aqa-data-pvc
+  namespace: aqa-control
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aqa-provider-proxy
+  namespace: aqa-control
+  labels:
+    app: aqa-provider-proxy
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: aqa-provider-proxy
+  template:
+    metadata:
+      labels:
+        app: aqa-provider-proxy
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        fsGroup: 10000
+      containers:
+        - name: provider-proxy
+          image: aqa-v2-provider-proxy:latest
+          ports:
+            - containerPort: 8790
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: AQA_HOME
+              value: /data
+            - name: AQA_MODELS_CONFIG
+              value: /etc/aqa/models.yaml
+          envFrom:
+            - secretRef:
+                name: aqa-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: models-cfg
+              mountPath: /etc/aqa
+              readOnly: true
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8790
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: models-cfg
+          configMap:
+            name: aqa-models-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: aqa-data-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aqa-provider-proxy
+  namespace: aqa-control
+spec:
+  selector:
+    app: aqa-provider-proxy
+  ports:
+    - port: 8790
+      targetPort: 8790
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aqa-api
+  namespace: aqa-control
+  labels:
+    app: aqa-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: aqa-api
+  template:
+    metadata:
+      labels:
+        app: aqa-api
+    spec:
+      serviceAccountName: aqa-orchestrator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        fsGroup: 10000
+      containers:
+        - name: api
+          image: aqa-v2-api:latest
+          ports:
+            - containerPort: 4810
+          env:
+            - name: AQA_PROXY_URL
+              value: http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790
+            - name: AQA_SEED_DEMO
+              value: "0"
+          envFrom:
+            - secretRef:
+                name: aqa-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 4810
+            initialDelaySeconds: 8
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: aqa-data-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aqa-api
+  namespace: aqa-control
+spec:
+  selector:
+    app: aqa-api
+  ports:
+    - port: 4810
+      targetPort: 4810

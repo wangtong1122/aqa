@@ -1,0 +1,409 @@
+"""测试用例管理（按版本）、自定义评审清单、W1 生成、W1.5 评审、评审落库（P0/P1 自动进回归池）、W2 脚本与回归池管理。"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from aqa.api.deps import assert_project_access, get_current_user, require_qa
+from aqa.db.session import get_session
+from aqa.db.tables import (
+    AgentTaskRow,
+    RequirementRow,
+    ReviewChecklistRow,
+    TestCaseRow,
+    TestReviewRow,
+    TestScriptRow,
+    UserRow,
+    VersionRow,
+)
+from aqa.guard.assertions import analyze_script
+from aqa.workflows_db import (
+    _case_to_test_point,
+    _next_code,
+    expectation_hash,
+    run_w1_requirement_design,
+    run_w2_script_generation,
+    run_w15_case_review,
+)
+
+router = APIRouter(prefix="/projects/{project_id}", tags=["Test Cases & Review"])
+
+
+class TestCaseIn(BaseModel):
+    requirement_id: str | None = None
+    title: str = Field(min_length=2, max_length=300)
+    module: str = ""
+    dimension: str = Field(default="functional", pattern="^(functional|ux|unit|security|integration)$")
+    priority: str = Field(default="P1", pattern="^(P0|P1|P2|P3)$")
+    kinds: list[str] = Field(default_factory=lambda: ["api"])
+    surfaces: list[str] = Field(default_factory=list)
+    actor: str = ""
+    actors: list[str] = Field(default_factory=list)
+    preconditions: list[str] = Field(default_factory=list)
+    setup_steps: list[str] = Field(default_factory=list)
+    steps: list[str] = Field(min_length=1)
+    teardown_steps: list[str] = Field(default_factory=list)
+    expectations: list[dict[str, Any]] = Field(min_length=1)
+    rule_ids: list[str] = Field(default_factory=list)
+    rationale: str = ""
+    regression_kind: str = Field(default="api", pattern="^(api|ui)$")
+
+
+class GenerateReq(BaseModel):
+    requirement_id: str
+    dimensions: list[str] = Field(default_factory=lambda: ["functional", "ux", "unit", "security", "integration"])
+    target: int = 15
+    model: str | None = None
+
+
+class ReviewTriggerReq(BaseModel):
+    requirement_id: str
+    checklist_id: str | None = None
+    auto_fix: bool = False
+    model: str | None = None
+
+
+class ApproveBatchReq(BaseModel):
+    case_ids: list[str] = Field(min_length=1)
+    note: str = ""
+
+
+class ScriptGenReq(BaseModel):
+    case_ids: list[str] = Field(min_length=1)
+    kind: str = Field(default="executable", pattern="^(executable|regression_api)$")
+    model: str | None = None
+
+
+class ScriptManualIn(BaseModel):
+    filename: str
+    source_code: str
+    kind: str = Field(default="executable", pattern="^(executable|regression_api)$")
+    change_reason: str = "手动编辑"
+
+
+class ChecklistIn(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    description: str = ""
+    prompt_instructions: str = ""
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    is_default: bool = False
+
+
+class InheritRegressionReq(BaseModel):
+    from_version_id: str
+
+
+def _case_view(db: Session, c: TestCaseRow) -> dict[str, Any]:
+    latest_script = db.scalars(
+        select(TestScriptRow).where(TestScriptRow.test_case_id == c.id).order_by(TestScriptRow.version.desc())
+    ).first()
+    return {
+        "id": c.id, "code": c.code, "project_id": c.project_id, "version_id": c.version_id,
+        "requirement_id": c.requirement_id, "title": c.title, "module": c.module, "dimension": c.dimension,
+        "priority": c.priority, "kinds": c.kinds or [], "surfaces": c.surfaces or [], "actor": c.actor,
+        "actors": c.actors or [], "preconditions": c.preconditions or [], "setup_steps": c.setup_steps or [],
+        "steps": c.steps or [], "teardown_steps": c.teardown_steps or [], "expectations": c.expectations or [],
+        "rule_ids": c.rule_ids or [], "rationale": c.rationale, "status": c.status,
+        "in_regression": c.in_regression, "regression_kind": c.regression_kind, "version": c.version,
+        "locked_hash": c.locked_hash, "review_feedback": c.review_feedback,
+        "reviewed_by": c.reviewed_by, "reviewed_at": c.reviewed_at.isoformat() if c.reviewed_at else None,
+        "latest_script": {
+            "id": latest_script.id, "version": latest_script.version, "kind": latest_script.kind,
+            "filename": latest_script.filename, "source_code": latest_script.source_code,
+            "assertions": latest_script.assertions or [], "change_reason": latest_script.change_reason,
+        } if latest_script else None,
+        "created_at": c.created_at.isoformat(),
+    }
+
+
+# ---- 自定义评审规则与检查清单
+@router.get("/checklists")
+def list_checklists(project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> list[dict]:
+    assert_project_access(db, user, project_id)
+    rows = db.scalars(
+        select(ReviewChecklistRow)
+        .where((ReviewChecklistRow.project_id == project_id) | (ReviewChecklistRow.project_id.is_(None)))
+        .order_by(ReviewChecklistRow.project_id.desc(), ReviewChecklistRow.is_default.desc())
+    ).all()
+    return [
+        {"id": r.id, "project_id": r.project_id, "name": r.name, "description": r.description,
+         "prompt_instructions": r.prompt_instructions, "items": r.items or [], "is_default": r.is_default}
+        for r in rows
+    ]
+
+
+@router.post("/checklists")
+def create_checklist(project_id: str, body: ChecklistIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
+    assert_project_access(db, user, project_id)
+    row = ReviewChecklistRow(project_id=project_id, **body.model_dump())
+    db.add(row)
+    db.commit()
+    return {"id": row.id, "name": row.name, "items": row.items}
+
+
+@router.put("/checklists/{checklist_id}")
+def update_checklist(project_id: str, checklist_id: str, body: ChecklistIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
+    assert_project_access(db, user, project_id)
+    row = db.get(ReviewChecklistRow, checklist_id)
+    if not row or (row.project_id is not None and row.project_id != project_id):
+        raise HTTPException(status_code=404, detail="评审清单不存在")
+    for k, v in body.model_dump().items():
+        setattr(row, k, v)
+    db.commit()
+    return {"id": row.id, "name": row.name, "items": row.items}
+
+
+# ---- 版本维度测试用例 CRUD
+@router.get("/versions/{version_id}/test-cases")
+def list_test_cases(
+    project_id: str, version_id: str, requirement_id: str | None = None,
+    status: str | None = None, priority: str | None = None, dimension: str | None = None,
+    in_regression: bool | None = None,
+    user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+) -> list[dict]:
+    assert_project_access(db, user, project_id)
+    stmt = select(TestCaseRow).where(TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id)
+    if requirement_id:
+        stmt = stmt.where(TestCaseRow.requirement_id == requirement_id)
+    if status:
+        stmt = stmt.where(TestCaseRow.status == status)
+    if priority:
+        stmt = stmt.where(TestCaseRow.priority == priority)
+    if dimension:
+        stmt = stmt.where(TestCaseRow.dimension == dimension)
+    if in_regression is not None:
+        stmt = stmt.where(TestCaseRow.in_regression.is_(in_regression))
+    rows = db.scalars(stmt.order_by(TestCaseRow.code)).all()
+    return [_case_view(db, c) for c in rows]
+
+
+@router.post("/versions/{version_id}/test-cases")
+def create_test_case(
+    project_id: str, version_id: str, body: TestCaseIn,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    proj = assert_project_access(db, user, project_id)
+    code = _next_code(db, TestCaseRow, project_id, f"TP-{proj.code}")
+    row = TestCaseRow(
+        code=code, project_id=project_id, version_id=version_id, status="in_review",
+        created_by={"workflow": "manual", "user": user.username}, **body.model_dump(),
+    )
+    db.add(row)
+    db.commit()
+    return _case_view(db, row)
+
+
+@router.put("/versions/{version_id}/test-cases/{case_id}")
+def update_test_case(
+    project_id: str, version_id: str, case_id: str, body: TestCaseIn,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    assert_project_access(db, user, project_id)
+    row = db.get(TestCaseRow, case_id)
+    if not row or row.project_id != project_id or row.version_id != version_id:
+        raise HTTPException(status_code=404, detail="测试用例不存在")
+    was_approved = row.status == "approved"
+    for k, v in body.model_dump().items():
+        setattr(row, k, v)
+    if was_approved:
+        # 人工修改已锁定用例会升级版本号并回退待审重新锁定
+        row.version += 1
+        row.status = "in_review"
+        row.locked_hash = None
+    db.commit()
+    return _case_view(db, row)
+
+
+@router.delete("/versions/{version_id}/test-cases/{case_id}")
+def delete_test_case(project_id: str, version_id: str, case_id: str, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
+    assert_project_access(db, user, project_id)
+    row = db.get(TestCaseRow, case_id)
+    if row and row.project_id == project_id and row.version_id == version_id:
+        db.delete(row)
+        db.commit()
+    return {"deleted": case_id}
+
+
+# ---- W1 触发生成 & W1.5 触发评审 & 人工关卡 ① 落库锁定（P0/P1 自动入回归）
+@router.post("/versions/{version_id}/test-cases/generate")
+def trigger_generate(
+    project_id: str, version_id: str, body: GenerateReq, bg: BackgroundTasks,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    assert_project_access(db, user, project_id)
+    req = db.get(RequirementRow, body.requirement_id)
+    if not req or req.version_id != version_id:
+        raise HTTPException(status_code=404, detail="需求不存在")
+    task = AgentTaskRow(
+        project_id=project_id, version_id=version_id, workflow="w1_design", status="running",
+        model=body.model or "", payload=body.model_dump(), created_by=user.username,
+    )
+    db.add(task)
+    db.commit()
+    bg.add_task(
+        asyncio.run,
+        run_w1_requirement_design(task.id, project_id, version_id, body.requirement_id, body.dimensions, body.target, body.model),
+    )
+    return {"task_id": task.id, "status": "running"}
+
+
+@router.post("/versions/{version_id}/test-cases/review")
+def trigger_review(
+    project_id: str, version_id: str, body: ReviewTriggerReq, bg: BackgroundTasks,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    assert_project_access(db, user, project_id)
+    req = db.get(RequirementRow, body.requirement_id)
+    if not req or req.version_id != version_id:
+        raise HTTPException(status_code=404, detail="需求不存在")
+    task = AgentTaskRow(
+        project_id=project_id, version_id=version_id, workflow="w15_review", status="running",
+        model=body.model or "", payload=body.model_dump(), created_by=user.username,
+    )
+    db.add(task)
+    db.commit()
+    bg.add_task(
+        asyncio.run,
+        run_w15_case_review(task.id, project_id, version_id, body.requirement_id, body.checklist_id, body.auto_fix, body.model),
+    )
+    return {"task_id": task.id, "status": "running"}
+
+
+@router.get("/versions/{version_id}/reviews")
+def list_reviews(
+    project_id: str, version_id: str, requirement_id: str | None = None,
+    user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+) -> list[dict]:
+    assert_project_access(db, user, project_id)
+    stmt = select(TestReviewRow).where(TestReviewRow.project_id == project_id, TestReviewRow.version_id == version_id)
+    if requirement_id:
+        stmt = stmt.where(TestReviewRow.requirement_id == requirement_id)
+    rows = db.scalars(stmt.order_by(TestReviewRow.created_at.desc())).all()
+    return [
+        {"id": r.id, "requirement_id": r.requirement_id, "checklist_id": r.checklist_id, "model": r.model,
+         "summary": r.summary, "items": r.items or [], "missing_scenarios": r.missing_scenarios or [],
+         "created_at": r.created_at.isoformat()}
+        for r in rows
+    ]
+
+
+@router.post("/versions/{version_id}/test-cases/approve")
+def approve_and_lock_cases(
+    project_id: str, version_id: str, body: ApproveBatchReq,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    """评审通过并落库为可执行用例：计算 SHA-256 锁定预期，优先级 P0/P1 自动纳入版本回归测试用例列表。"""
+    assert_project_access(db, user, project_id)
+    now = datetime.now(UTC)
+    approved_codes: list[str] = []
+    regression_added: list[str] = []
+    for cid in body.case_ids:
+        tc = db.get(TestCaseRow, cid)
+        if not tc or tc.project_id != project_id or tc.version_id != version_id:
+            continue
+        tc.status = "approved"
+        tc.locked_hash = expectation_hash(tc.expectations or [])
+        tc.reviewed_by = user.username
+        tc.reviewed_at = now
+        if tc.priority in ("P0", "P1"):
+            tc.in_regression = True
+            regression_added.append(tc.code)
+        approved_codes.append(tc.code)
+    db.commit()
+    return {"approved": approved_codes, "added_to_regression": regression_added}
+
+
+@router.post("/versions/{version_id}/regression/inherit")
+def inherit_regression_cases(
+    project_id: str, version_id: str, body: InheritRegressionReq,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    """将上一版本的 P0/P1 回归用例及最新接口自动化脚本继承到当前版本。"""
+    assert_project_access(db, user, project_id)
+    if not db.get(VersionRow, version_id) or not db.get(VersionRow, body.from_version_id):
+        raise HTTPException(status_code=404, detail="版本不存在")
+    existing_codes = set(
+        db.scalars(select(TestCaseRow.code).where(TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id)).all()
+    )
+    prev_cases = db.scalars(
+        select(TestCaseRow).where(
+            TestCaseRow.project_id == project_id, TestCaseRow.version_id == body.from_version_id, TestCaseRow.in_regression.is_(True)
+        )
+    ).all()
+    copied: list[str] = []
+    for old in prev_cases:
+        if old.code in existing_codes:
+            continue
+        new_tc = TestCaseRow(
+            code=old.code, project_id=project_id, version_id=version_id, requirement_id=None,
+            title=old.title, module=old.module, dimension=old.dimension, priority=old.priority,
+            kinds=old.kinds, surfaces=old.surfaces, actor=old.actor, actors=old.actors,
+            preconditions=old.preconditions, setup_steps=old.setup_steps, steps=old.steps,
+            teardown_steps=old.teardown_steps, expectations=old.expectations, rule_ids=old.rule_ids,
+            rationale=old.rationale, status="approved", in_regression=True, regression_kind=old.regression_kind,
+            version=old.version, locked_hash=old.locked_hash, reviewed_by=old.reviewed_by, reviewed_at=old.reviewed_at,
+            created_by={"inherited_from_version": body.from_version_id},
+        )
+        db.add(new_tc)
+        db.flush()
+        prev_script = db.scalars(
+            select(TestScriptRow).where(TestScriptRow.test_case_id == old.id).order_by(TestScriptRow.version.desc())
+        ).first()
+        if prev_script:
+            db.add(
+                TestScriptRow(
+                    test_case_id=new_tc.id, test_case_version=new_tc.version, kind=prev_script.kind, version=1,
+                    filename=prev_script.filename, source_code=prev_script.source_code, assertions=prev_script.assertions,
+                    change_reason=f"继承自版本 {body.from_version_id}", created_by={"user": user.username},
+                )
+            )
+        copied.append(old.code)
+    db.commit()
+    return {"inherited": copied, "count": len(copied)}
+
+
+# ---- W2 脚本生成与手动编辑（均走断言守卫）
+@router.post("/versions/{version_id}/scripts/generate")
+def trigger_script_gen(
+    project_id: str, version_id: str, body: ScriptGenReq, bg: BackgroundTasks,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    assert_project_access(db, user, project_id)
+    task = AgentTaskRow(
+        project_id=project_id, version_id=version_id, workflow="w2_script", status="running",
+        model=body.model or "", payload=body.model_dump(), created_by=user.username,
+    )
+    db.add(task)
+    db.commit()
+    bg.add_task(asyncio.run, run_w2_script_generation(task.id, project_id, body.case_ids, body.kind, body.model))
+    return {"task_id": task.id, "status": "running"}
+
+
+@router.put("/versions/{version_id}/test-cases/{case_id}/script")
+def save_manual_script(
+    project_id: str, version_id: str, case_id: str, body: ScriptManualIn,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    assert_project_access(db, user, project_id)
+    tc = db.get(TestCaseRow, case_id)
+    if not tc or tc.project_id != project_id or tc.version_id != version_id:
+        raise HTTPException(status_code=404, detail="测试用例不存在")
+    analysis = analyze_script(body.source_code, _case_to_test_point(tc))
+    if not analysis.ok:
+        raise HTTPException(status_code=422, detail={"message": "断言守卫未通过", "errors": analysis.errors})
+    prev = db.scalars(select(TestScriptRow.version).where(TestScriptRow.test_case_id == tc.id).order_by(TestScriptRow.version.desc())).first()
+    row = TestScriptRow(
+        test_case_id=tc.id, test_case_version=tc.version, kind=body.kind, version=(prev or 0) + 1,
+        filename=body.filename, source_code=body.source_code, assertions=[a.model_dump() for a in analysis.assertions],
+        change_reason=body.change_reason, created_by={"user": user.username},
+    )
+    db.add(row)
+    db.commit()
+    return {"id": row.id, "version": row.version, "assertions": row.assertions}

@@ -1,0 +1,8 @@
+node_modules
+dist
+test
+*.log
+.aqa
+Dockerfile
+.dockerignore
+README.md

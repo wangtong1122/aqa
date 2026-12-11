@@ -1,0 +1,238 @@
+"""pytest 插件：为生成的脚本提供 aqa / api / page_as / db 夹具，并采集证据与结果。
+
+平台通过 `python -m pytest -p aqa.runtime.plugin ...` 加载本插件（见 aqa.execution）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+import pytest
+
+from aqa.runtime.auth import AuthManager
+from aqa.runtime.context import RunContext
+from aqa.runtime.db import ReadonlyDB
+
+_outcomes: dict[str, dict[str, Any]] = {}
+_open_pages: list[Any] = []
+
+
+def _ctx() -> RunContext:
+    return RunContext.get()
+
+
+# ---------------------------------------------------------------- 出口白名单
+
+
+def _host_allowed(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    allowed = _ctx().project.environment.allowed_hosts
+    return host in allowed or any(host.endswith("." + h) for h in allowed)
+
+
+# ---------------------------------------------------------------- 夹具
+
+
+@pytest.fixture(scope="session")
+def browser_type_launch_args(browser_type_launch_args: dict[str, Any]) -> dict[str, Any]:
+    """在加固容器（非 root + cap-drop ALL）中自动追加 Chromium 所需启动参数。"""
+    args = list(browser_type_launch_args.get("args") or [])
+    if os.path.exists("/.dockerenv") or os.environ.get("AQA_SANDBOX") == "1":
+        for flag in ("--no-sandbox", "--disable-dev-shm-usage"):
+            if flag not in args:
+                args.append(flag)
+    return {**browser_type_launch_args, "args": args}
+
+
+@pytest.fixture(scope="session")
+def aqa() -> RunContext:
+    return _ctx()
+
+
+@pytest.fixture(scope="session")
+def _auth() -> AuthManager:
+    return AuthManager(_ctx().project)
+
+
+@pytest.fixture
+def api(_auth: AuthManager) -> Callable[..., httpx.Client]:
+    """api("pm_lin") -> 已登录的 httpx.Client；api() -> 匿名客户端。base 取 environment.base_urls 的键。"""
+    clients: list[httpx.Client] = []
+    ctx = _ctx()
+
+    def _on_request(request: httpx.Request) -> None:
+        if not _host_allowed(str(request.url)):
+            raise PermissionError(f"出口白名单拒绝访问 {request.url.host}")
+        request.extensions["aqa_t0"] = time.monotonic()
+
+    def _on_response(response: httpx.Response) -> None:
+        response.read()
+        req = response.request
+        body_preview: Any
+        try:
+            body_preview = response.json()
+        except Exception:  # noqa: BLE001
+            body_preview = response.text[:4000]
+        req_body: Any = None
+        if req.content:
+            try:
+                req_body = json.loads(req.content)
+            except Exception:  # noqa: BLE001
+                req_body = req.content[:2000].decode("utf-8", "replace")
+        ctx.append_jsonl(
+            "http",
+            {
+                "method": req.method, "url": str(req.url), "request_headers": dict(req.headers),
+                "request_body": req_body, "status": response.status_code,
+                "response_headers": dict(response.headers), "response_body": body_preview,
+                "elapsed_ms": round((time.monotonic() - req.extensions.get("aqa_t0", time.monotonic())) * 1000),
+            },
+        )
+
+    def factory(alias: str | None = None, base: str = "api") -> httpx.Client:
+        env = ctx.project.environment
+        if base not in env.base_urls:
+            raise KeyError(f"environment.base_urls 中没有 {base!r}，可用: {sorted(env.base_urls)}")
+        headers = dict(env.default_headers)
+        cookies: dict[str, str] = {}
+        if alias:
+            session = _auth.api_session(alias)
+            headers.update(session.headers)
+            cookies.update(session.cookies)
+        client = httpx.Client(
+            base_url=env.base_urls[base], headers=headers, cookies=cookies, timeout=env.timeout_s,
+            event_hooks={"request": [_on_request], "response": [_on_response]},
+        )
+        clients.append(client)
+        return client
+
+    yield factory
+    for c in clients:
+        c.close()
+
+
+@pytest.fixture
+def page_as(request: pytest.FixtureRequest, _auth: AuthManager) -> Callable[..., Any]:
+    """page_as("pm_lin", base="web") -> 已登录的 Playwright Page；page_as(None) -> 未登录页面。"""
+    browser = request.getfixturevalue("browser")
+    ctx = _ctx()
+    contexts: list[Any] = []
+
+    def _route(route: Any) -> None:
+        url = route.request.url
+        if url.startswith(("data:", "blob:", "about:")) or _host_allowed(url):
+            route.continue_()
+        else:
+            route.abort()
+
+    def factory(alias: str | None = None, base: str = "web", path: str = "") -> Any:
+        env = ctx.project.environment
+        viewport = {"width": 390, "height": 844} if base == "h5" else {"width": 1440, "height": 900}
+        bctx = browser.new_context(base_url=env.base_urls.get(base), viewport=viewport,
+                                   is_mobile=(base == "h5"), locale="zh-CN", ignore_https_errors=True)
+        bctx.route("**/*", _route)
+        bctx.tracing.start(screenshots=True, snapshots=True, sources=False)
+        contexts.append(bctx)
+        page = bctx.new_page()
+        page.set_default_timeout(15000)
+        _open_pages.append(page)
+        if alias:
+            _auth.ui_login(page, alias, base=base)
+        if path:
+            page.goto(path)
+        return page
+
+    yield factory
+    for bctx in contexts:
+        try:
+            trace = ctx.evidence_path("trace", ".zip")
+            bctx.tracing.stop(path=str(trace))
+            ctx.add_evidence(trace)
+        except Exception as exc:  # noqa: BLE001
+            ctx.append_jsonl("plugin_errors", {"stage": "trace_stop", "error": str(exc)})
+        bctx.close()
+    _open_pages.clear()
+
+
+class _LoggedDB:
+    def __init__(self, inner: ReadonlyDB):
+        self.inner = inner
+
+    def query(self, name: str, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        rows = self.inner.query(name, sql, params)
+        _ctx().append_jsonl("db", {"database": name, "sql": sql, "params": params, "rows": len(rows), "sample": rows[:20]})
+        return rows
+
+    def scalar(self, name: str, sql: str, params: Any = None) -> Any:
+        rows = self.query(name, sql, params)
+        if not rows:
+            return None
+        return next(iter(rows[0].values()))
+
+
+@pytest.fixture(scope="session")
+def db() -> _LoggedDB:
+    return _LoggedDB(ReadonlyDB(_ctx().project))
+
+
+# ---------------------------------------------------------------- 钩子
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    tp_id = getattr(item.module, "TEST_POINT_ID", None) if hasattr(item, "module") else None
+    _ctx().begin_test(item.nodeid, tp_id)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):  # type: ignore[no-untyped-def]
+    outcome = yield
+    report = outcome.get_result()
+    entry = _outcomes.setdefault(item.nodeid, {"nodeid": item.nodeid, "outcome": "passed", "duration_s": 0.0, "message": ""})
+    entry["duration_s"] = round(entry["duration_s"] + report.duration, 3)
+    entry["test_point_id"] = getattr(getattr(item, "module", None), "TEST_POINT_ID", None)
+    if report.failed:
+        entry["outcome"] = "failed" if report.when == "call" else "error"
+        entry["message"] = (report.longreprtext or "")[-6000:]
+        ctx = _ctx()
+        for page in _open_pages:
+            try:
+                shot = ctx.evidence_path("screenshot", ".png")
+                page.screenshot(path=str(shot), full_page=True)
+                ctx.add_evidence(shot)
+                html = ctx.evidence_path("dom", ".html")
+                html.write_text(page.content()[:500_000], encoding="utf-8")
+                ctx.add_evidence(html)
+            except Exception as exc:  # noqa: BLE001
+                ctx.append_jsonl("plugin_errors", {"stage": "failure_capture", "error": str(exc)})
+    elif report.skipped and entry["outcome"] == "passed":
+        entry["outcome"] = "skipped"
+
+
+def pytest_runtest_teardown(item: pytest.Item) -> None:
+    _ctx().run_cleanups()
+
+
+def pytest_runtest_logfinish(nodeid: str, location: Any) -> None:
+    ctx = _ctx()
+    rec = ctx.records.get(nodeid)
+    if rec and nodeid in _outcomes:
+        _outcomes[nodeid]["expectation_results"] = rec.expectation_results
+        _outcomes[nodeid]["cleanup_results"] = rec.cleanup_results
+        _outcomes[nodeid]["evidence"] = rec.evidence
+    ctx.end_test()
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    try:
+        ctx = _ctx()
+    except RuntimeError:
+        return
+    out = Path(ctx.run_dir) / "outcomes.json"
+    out.write_text(json.dumps(list(_outcomes.values()), ensure_ascii=False, indent=2, default=str), encoding="utf-8")
