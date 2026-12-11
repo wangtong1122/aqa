@@ -1,25 +1,16 @@
-# AQA v2 系统原理解析与关键代码指南（大白话版）
+# AQA 系统原理与关键代码指南
 
-> 想查看完整架构设计或快速启动说明，可对照阅读：[AQA v2 详细设计](./aqa-v2-design.md) · [仓库首页 README](../README.md)
+> 想查看完整架构设计或快速启动说明，可对照阅读：[架构与功能设计](./architecture.md) · [仓库首页 README](../README.md)；下一步的上下文挂载升级见 [原生上下文挂载升级方案（待实施）](./native-context-plan.md)。本文描述的是**当前已实现**的行为。
 
 ---
 
-## 1. 一图看懂：AQA v2 到底是怎么干活的？（以及和 v1 的本质区别）
+## 1. 一图看懂：AQA v2 到底是怎么干活的？
 
 用大白话来说，**AQA v2 是一套真正“AI 原生”的智能测试平台**——它把测试流程以 **`项目 → 版本 → 需求`** 为主轴串起来，直接把强 AI（基于 `claude_agent_sdk` 驱动的 Claude Agent）放进**安全隔离的一次性沙箱容器**里，让 AI **亲自去读外部项目源码、看多格式需求文档与原型图、查只读数据库、开浏览器逛真实页面**。
 
 人类测试工程师不用从头手写用例和脚本，只需要把好最后两道关卡：
 1. **关卡 ①：确认用例生效**（确认之后测试预期立刻上锁，AI 绝不能偷改）；
 2. **关卡 ②：确认产品缺陷**（AI 跑完分诊、排除脚本自身问题和环境波动后，再交给人工确认进缺陷库）。
-
-### 和 v1 版本的本质区别（一眼看懂为什么重做 v2）
-
-| 对比维度 | v1（早期 TypeScript 版） | v2（当前 Python 原生 AI 版） |
-| :--- | :--- | :--- |
-| **怎么看外部代码和库** | 仅靠 AST/正则静态扫描画地图，**大模型没看过源码原文和真实数据库** | **AI 亲自用 `Read`/`Grep`/`Glob` 读多代码库源码，并调用只读 SQL MCP 工具直接查库核对** |
-| **智能体底座** | 自写 13 个静态角色壳子，主流程大多由中心代码直接调引擎 | 统一走 **`claude_agent_sdk`**，按任务动态拉起隔离 Agent 会话 |
-| **MCP 协议** | 无 MCP，靠代码提前把摘要塞进 Prompt | **内置进程内 SDK MCP Server（`mcp__aqa__*`）**，所有平台能力与安全查询全通过标准 MCP 工具暴露给 Agent |
-| **沙箱与密钥隔离** | 运行器层面约束 + K8s 模板 | **每任务独立一次性容器（Docker / K8s Job）** + **Provider Proxy 任务令牌隔离**，Agent 子进程永远拿不到真实大模型 Key 与数据库密码 |
 
 ```mermaid
 flowchart LR
@@ -37,7 +28,7 @@ flowchart LR
 
 ## 2. 核心 AI 智能体如何获取外部项目信息？（4 条真实情报通道）
 
-在 v2 里，外部项目信息不再只是“静态扫描完存几条摘要”，而是通过 **4 条通道** 让 AI 在安全可控的前提下看清真实业务：
+AQA v2 通过 **4 条通道** 让 AI 在安全可控的前提下看清真实业务：
 
 ### 通道 1：直接读外部源码（多代码库只读挂载）
 - **配置与汇聚**：项目支持同时维护多个仓库（前端仓 + 多个后端微服务仓 + 文档仓），由 [collect_project_repos](../src/aqa/db/utils.py) 统一汇总去重。
@@ -48,7 +39,7 @@ flowchart LR
 
 ### 通道 2：多格式文档与原型图解析
 - 外部项目往往不止有 `.md`，还有 Word、Excel、PDF 需求文档和界面原型图。
-- 解析管道 [parser.py](../src/aqa/ingest/parser.py) 的 `parse_file` 支持 `md / txt / doc / docx / xlsx / csv / pdf / html / png / jpg / jpeg / webp` 共 13 类格式（其中图片原型图可走识图模型解析），统一转成结构化 Markdown 存入数据库，供 W0 冷启动和 W1/W1.5 设计、评审使用。
+- 解析管道 [parser.py](../src/aqa/ingest/parser.py) 的 `parse_file` 支持 `md / markdown / txt / doc / docx / xlsx / csv / pdf / html / htm / png / jpg / jpeg / webp` 共 14 种扩展名（其中图片原型图可走识图模型解析），统一转成结构化 Markdown 存入数据库，供 W0 冷启动和 W1/W1.5 设计、评审使用。
 
 ### 通道 3：直查外部只读数据库（摸清真实数据结构与数据）
 - 写用例和做核对时，Agent 不能瞎编测试部门编号或金额，而是直接调用平台提供的 MCP 工具 `mcp__aqa__list_databases` 和 `mcp__aqa__query_readonly_db`（实现见 [tools.py](../src/aqa/agent/tools.py) 与 [runtime/db.py](../src/aqa/runtime/db.py)）。
@@ -93,7 +84,7 @@ flowchart LR
 flowchart TB
     subgraph Sandbox["容器层: local | docker (--rm --read-only) | k8s (batch/v1 Job)"]
         WorkDir["会话隔离工作目录\nCLAUDE.md + .claude/skills/<skill>/SKILL.md"]
-        Agent["智能体 (ClaudeSDKClient)\n内置工具: Read / Grep / Glob / Skill / Bash(受PreToolUse限制)\n禁用工具: WebFetch / WebSearch / Task 等"]
+        Agent["智能体 (ClaudeSDKClient)\n平台工作流内置工具: Read / Grep / Glob\nCLI 文件模式另开: Write / Edit / Bash(受PreToolUse限制)\n禁用工具: WebFetch / WebSearch / Task 等"]
         MCP["进程内 MCP Server (mcp__aqa__*)\n只读查库 / 浏览器控制 / 保存规则用例脚本分诊"]
         WorkDir -.->|"自动加载测试规范"| Agent
         Agent <-->|"工具调用 & PreToolUse 拦截"| MCP
@@ -107,8 +98,9 @@ flowchart TB
    - 位于 [skills/](../skills/) 目录下，共有 **5 套实打实生效的测试规范手册**：`test-design`（用例设计）、`case-review`（用例评审）、`pytest-script`（自动化脚本编写）、`triage`（失败分诊）、`exploration`（自主探索）。
    - 每次启动任务前，[runner.py](../src/aqa/agent/runner.py) 的 `_prepare_workdir` 会把当前工作流用到的技能目录复制到 `<session>/work/.claude/skills/`，同时在系统提示词（[prompts.py](../src/aqa/agent/prompts.py)）里明确要求 Agent 先读对应 `SKILL.md` 再开工（且团队可在控制台在线修改这些规范即时生效）。
 2. **智能体（Agent）**：
-   - 底层基于 `claude_agent_sdk`（`ClaudeSDKClient` + `ClaudeAgentOptions`）。它不是 13 个固定死的角色，而是**按当前工作流（甚至按单条测试用例）动态生成独立 `AgentTask`** 执行，全过程事件会落盘到 `transcript.jsonl` 并实时推送前端 SSE。
+   - 底层基于 `claude_agent_sdk`（`ClaudeSDKClient` + `ClaudeAgentOptions`），**按当前工作流（甚至按单条测试用例）动态生成独立 `AgentTask`** 执行，全过程事件会落盘到 `transcript.jsonl` 并实时推送前端 SSE。
    - 同时通过 `DISABLED_TOOLS` 禁用 `WebFetch`、`WebSearch`、`Task`、`NotebookEdit` 等危险或冗余内置工具，并用 `AGENT_ENV_ALLOWLIST` 清空父进程多余环境变量。
+   - 内置工具按任务白名单开放：Web 控制台的平台工作流（[workflows_db.py](../src/aqa/workflows_db.py)）只给 `Read` / `Grep` / `Glob`（部分工作流仅 `Read` / `Grep`），写入与执行全部走 `mcp__aqa__*` 工具；CLI 文件模式（[workflows.py](../src/aqa/workflows.py)）的 W2/W3 额外开放 `Write` / `Edit` / `Bash` / `TodoWrite`，由 `PreToolUse` 守卫兜底。
 3. **容器（Container）**：
    - 由统一派发器 [dispatcher.py](../src/aqa/sandbox_driver/dispatcher.py) 的 `dispatch_task` 控制，支持三种模式：
      - `local`：本地调试直接跑；

@@ -16,7 +16,8 @@ kubectl apply -f deploy/k8s/02-quota-limitrange.yaml
 
 # 2. 创建密钥与模型配置（不要把真实密钥提交 Git）
 cp deploy/k8s/03-secret.example.yaml /tmp/aqa-secret.yaml
-# 编辑 /tmp/aqa-secret.yaml 填入真实密钥（含 AQA_SECRET_KEY / AQA_TASK_TOKEN_SECRET / 模型密钥 / 可选 AQA_WEBHOOK_TOKEN）后：
+# 编辑 /tmp/aqa-secret.yaml 填入真实密钥（AQA_SECRET_KEY / AQA_TASK_TOKEN_SECRET / AQA_JWT_SECRET / AQA_DATABASE_URL / AQA_ADMIN_PASSWORD / 模型密钥 / 可选 AQA_WEBHOOK_TOKEN）后：
+# 注意：aqa-secrets 同时注入 Provider Proxy 与 aqa-api，两者必须共用同一个 AQA_SECRET_KEY，否则 Proxy 无法解密控制台写入的 enc:v1: 模型密钥
 kubectl apply -f /tmp/aqa-secret.yaml && rm -f /tmp/aqa-secret.yaml
 
 # 注意：aqa-models-config 需同时创建在 aqa-control（给 Provider Proxy 和 API）和 aqa-sandbox（给一次性沙箱 Job 只读挂载）
@@ -46,5 +47,8 @@ kubectl -n aqa-control rollout status deploy/aqa-provider-proxy deploy/aqa-api
 | `AQA_K8S_SANDBOX_NAMESPACE` | `aqa-sandbox` | 创建一次性 Job 与 Secret 的命名空间 |
 | `AQA_K8S_MODELS_CONFIGMAP` | `aqa-models-config` | 挂载到沙箱 `/opt/aqa/config` 的 ConfigMap 名称 |
 | `AQA_K8S_DATA_PVC` | 空 | 可选：挂载到 `/opt/aqa/storage` 的共享 PVC |
+| `AQA_K8S_PULL_POLICY` | `IfNotPresent` | 沙箱 Job 的镜像拉取策略 |
+| `AQA_K8S_JOB_TTL_S` | `120` | Job 结束后自动回收的 `ttlSecondsAfterFinished` |
+| `AQA_K8S_API_URL` / `AQA_K8S_TOKEN` / `AQA_K8S_CA_FILE` | 空 / 空 / ServiceAccount CA | 仅在集群外运行控制面时需要；集群内默认使用 `KUBERNETES_SERVICE_HOST` 与 ServiceAccount 凭证 |
 | `AQA_SANDBOX_CPU` / `AQA_SANDBOX_MEMORY` / `AQA_SANDBOX_TIMEOUT_S` | `2` / `2Gi` / `1800` | 单任务容器配额与超时秒数 |
-| `AQA_WEBHOOK_TOKEN` | 空 | 配置后启用 `POST /api/v1/webhooks/trigger` CI 提测触发 |
+| `AQA_WEBHOOK_TOKEN` | 空 | 配置后启用 `POST /api/v1/webhooks/trigger` CI 提测触发（调用方需带请求头 `X-AQA-Webhook-Token`；未配置时接口返回 503） |

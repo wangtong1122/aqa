@@ -48,18 +48,21 @@ provider-proxy ──(openai_chat：翻译为 /chat/completions；anthropic_mess
 - 路径：环境变量 `AQA_MODELS_CONFIG`；未设置时使用 `<repo>/config/models.yaml`；若不存在且 `NODE_ENV != production`，回退到 `models.example.yaml`。
 - 启动时用 zod 校验，任何错误都会打印明确的字段路径并 **拒绝启动**（未知 provider、协议与 provider 类型不匹配、URL 非法、routes 指向不存在的别名、任务 token 密钥缺失/过短等）。
 - 相对路径（`proxy.usage_log`、`proxy.trace.dir`）相对 `AQA_HOME`（未设置时为仓库根目录）解析。
-- 密钥只通过 `*_env` 指定的环境变量读取，**每次请求实时读取**（支持轮换）。provider 密钥缺失只在启动时告警，对应模型的请求返回 500。
+- 密钥有两种配法：① `*_env` 指定环境变量名，**每次请求实时读取**（支持轮换）；② 直接写 `api_key` / `app_id`（推荐由 Web 控制台加密写入 `enc:v1:<base64(nonce12 + ciphertext + tag16)>`，AES-256-GCM，AAD=`aqa-credential`；本地也可写明文）。解密使用环境变量 `AQA_SECRET_KEY`（必须与平台后端同一把，Base64 解码后 32 字节）。
+- 密钥解析优先级：模型 `api_key` → 模型 `api_key_env` → provider `api_key`（苍穹为 `app_id`）→ provider `api_key_env`（苍穹为 `app_id_env`）。provider 密钥缺失只在启动时告警，对应模型的请求返回 500。
+- **热重载**：每个已知路由的请求到达时检查配置文件 `mtime`，变化即重新加载并校验（校验失败则告警并继续使用上一份有效配置）；若启动时回退到了 `models.example.yaml` 且未设 `AQA_MODELS_CONFIG`，之后一旦生成 `config/models.yaml` 会自动切换过去。Web 控制台改模型配置后无需重启 Proxy。
 
 Provider 类型：
 
 | type | 上游协议 | 鉴权 |
 | --- | --- | --- |
-| `cangqiong` | `openai_chat` | 每次请求生成 csid：`Authorization = base64({"csid","appid"})`（`authorization_prefix: none \| bearer`），并附带 Base64 编码后的 `data_return_headers` |
-| `openai` | `openai_chat` | `Authorization: Bearer <api_key_env>`（`api_key_env` 可省略以对接无鉴权的本地服务） |
-| `anthropic` | `anthropic_messages` | `x-api-key: <api_key_env>`，`anthropic-version` 默认 `2023-06-01`（入站值优先，可用 `anthropic_version` 覆盖默认），转发入站 `anthropic-*` 头 |
+| `cangqiong` | `openai_chat` | 每次请求生成 csid：`Authorization = base64({"csid","appid"})`（`authorization_prefix: none \| bearer`），并附带 Base64 编码后的 `data_return_headers`；`appid` 来自 `app_id` / `app_id_env`（或模型级 `api_key`） |
+| `openai` | `openai_chat` | `Authorization: Bearer <密钥>`（`api_key` / `api_key_env` 均可省略以对接无鉴权的本地服务） |
+| `anthropic` | `anthropic_messages` | `x-api-key: <密钥>`，`anthropic-version` 默认 `2023-06-01`（入站值优先，可用 `anthropic_version` 覆盖默认），转发入站 `anthropic-*` 头 |
 
 模型字段：`provider`、`protocol`（`openai_chat | anthropic_messages`）、`upstream_url`（完整 URL；`openai_chat` 可直接以 `/chat/completions` 结尾，不会重复拼接）、`upstream_model`、
-`enable_thinking`（默认 `false`；`true` 时写入 `chat_template_kwargs.enable_thinking=true`，`false` 时从翻译后的请求体中移除 `chat_template_kwargs`）。
+`enable_thinking`（默认 `false`；`true` 时写入 `chat_template_kwargs.enable_thinking=true`，`false` 时从翻译后的请求体中移除 `chat_template_kwargs`）、
+可选 `api_key` / `api_key_env`（模型独立密钥，优先于 provider 密钥；苍穹模型可作为独立 `app_id`）。
 
 ## 环境变量
 
@@ -68,6 +71,7 @@ Provider 类型：
 | `AQA_MODELS_CONFIG` | `<repo>/config/models.yaml` | 配置文件路径 |
 | `AQA_HOME` | 仓库根目录 | 相对路径解析基准（容器内为 `/data`） |
 | `AQA_TASK_TOKEN_SECRET` | — | 任务 token HMAC 密钥（≥ 32 字符；变量名由 `proxy.task_token_secret_env` 决定） |
+| `AQA_SECRET_KEY` | — | 解密 `enc:v1:` 密文 API Key 的主密钥（Base64，32 字节；与平台后端共用）。配置中没有密文时可不设 |
 | `CANGQIONG_APP_ID` / `LOCAL_OPENAI_API_KEY` / … | — | 各 provider `*_env` 指定的密钥 |
 | `AQA_PROXY_HOST` / `AQA_PROXY_PORT` | `proxy.host` / `proxy.port` | 覆盖监听地址 |
 | `AQA_PROXY_UPSTREAM_TIMEOUT_MS` | `600000` | 单次上游请求总超时（含整个流式响应） |
@@ -155,7 +159,7 @@ docker build -t aqa/provider-proxy:dev services/provider-proxy
 docker run --rm -p 8790:8790 --read-only \
   -v $PWD/config/models.yaml:/etc/aqa/models.yaml:ro \
   -v $PWD/.aqa:/data/.aqa \
-  -e AQA_TASK_TOKEN_SECRET=... -e CANGQIONG_APP_ID=... \
+  -e AQA_TASK_TOKEN_SECRET=... -e AQA_SECRET_KEY=... -e CANGQIONG_APP_ID=... \
   aqa/provider-proxy:dev
 ```
 

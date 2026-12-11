@@ -1,6 +1,9 @@
-# AQA v2 六大工作流智能体全量原生上下文挂载与深度闭环升级方案
+# 工作流智能体原生上下文挂载与深度闭环升级方案
 
 > 本文整理自 `/grill-me` 访谈共识，旨在彻底解决当前 `aqa-v2` 智能体测试过程中的“信息饥饿”与“盲写失真”问题，在不计较 Token 消耗、以极致测试效果为核心目标的前提下，为现有 6 条工作流智能体构建全量项目上下文原生挂载底座与实跑验证闭环。
+
+> [!IMPORTANT]
+> **状态：待实施**（核对日期 2026-12-11）。本文中的 `src/aqa/context/`、`describe_db_schema` / `git_inspect` / `probe_api` / `search_project_assets` 工具、`verification_status` 字段、`context-status` / `context-refresh` 接口、`AQA_MAX_TURNS_W15` / `AQA_MAX_TURNS_W4` 等均**尚未落地**；§1「现状诊断」与当前代码一致。当前已实现的行为请以 [system-guide.md](system-guide.md) 为准。
 
 ---
 
@@ -8,7 +11,7 @@
 
 通过对 `aqa-v2` 当前代码库的梳理，明确了以下两类现状与短板：
 
-1. **角色范围对齐**：旧版 v1 仓库（`/Users/sunset/work/AI/aqa`）中的“13 个智能体角色”已废弃；当前 `aqa-v2` 运行 **6 条核心工作流智能体**（`w0_import` 规则提炼、`w1_design` 多维用例设计、`w15_review` 用例评审、`w2_script` 脚本生成、`w3_triage` 失败诊断与自愈、`w4_exploration` 自主探索含 5 种测试人设）以及 2 个单轮辅助能力（`ai_login` / `vision`）。本次改造聚焦这 **6 条工作流智能体**，不新增冗余角色，先把全量项目信息彻底挂满、做出极致效果。
+1. **角色范围对齐**：当前系统运行 **6 条核心工作流智能体**（`w0_import` 规则提炼、`w1_design` 多维用例设计、`w15_review` 用例评审、`w2_script` 脚本生成、`w3_triage` 失败诊断与自愈、`w4_exploration` 自主探索含 5 种测试人设）以及 2 个单轮辅助能力（`ai_login` / `vision`）。本次改造聚焦这 **6 条工作流智能体**，不新增冗余角色，先把全量项目信息彻底挂满、做出极致效果。
 2. **当前上下文挂载的真实短板**：
    - **资产重度截断**：`src/aqa/workflows_db.py` 与 `src/aqa/agent/runner.py` 中对需求文档（`[:8000]` / `[:4000]`）、知识库（`[:4500]` / `[:3000]` / `[:20000]`）、业务规则（`[:40]` / `[:25]`）、缺陷模式（`[:15]`）存在大量截断与数量上限。
    - **能力与工具不均**：所有工作流均未开放 `Bash`，无法直接执行只读 `git log / git diff / git blame`；`W0` / `W1.5` / `W3` 未挂载 `query_readonly_db`；`W2`（脚本生成）在数据库驱动工作流中仅有 `save_verified_script` 静态检查，未挂载 `run_tests` 实跑闭环。

@@ -13,6 +13,14 @@ description: 对失败的测试做分诊——产品缺陷 / 脚本问题（并�
 | `env_issue` 环境问题 | 连接拒绝/超时、5xx 网关错误、登录服务不可用、测试数据缺失或被他人改动 | `mcp__aqa__record_triage(category="env_issue")`，说明证据 |
 | `expectation_outdated` 预期疑似过期 | 系统行为与预期不符，但有迹象表明是**需求变了**（文档/代码近期改动、行为明显是有意设计、要通过测试就必须改断言） | `mcp__aqa__record_triage(category="expectation_outdated")`，引用文档或代码依据。由 QA 重新审核测试点 |
 
+## 工具对照（以本次任务实际挂载的工具为准）
+| 动作 | CLI 文件模式（`aqa run`） | Web 控制台平台工作流 |
+| --- | --- | --- |
+| 记录分诊结论 | `mcp__aqa__record_triage(category=..., defect=...)` | `mcp__aqa__submit_diagnosis(category, root_cause, defect_type, severity)`；`severity` 取 `critical`(致命) / `major`(严重) / `minor`(一般) / `trivial`(提示) |
+| 提交自愈脚本 | `mcp__aqa__run_tests` 验证后 `mcp__aqa__submit_heal` | 同一次 `submit_diagnosis` 中填写 `healed_source_code`（平台做断言防篡改比对；该模式不提供 `run_tests`） |
+
+平台工作流里，每个失败用例同样必须且只能提交一次 `submit_diagnosis`；失败输出、预期结果与当前脚本已写在任务提示词中。
+
 ## 工作步骤
 1. 读失败输出：哪条预期（E 编号）失败、actual 与 expected 是什么、报错发生在哪一行。
 2. 读证据：`http.jsonl`（请求与响应）、`screenshot-*.png`、`dom-*.html`、`db.jsonl`。截图可以直接 Read。

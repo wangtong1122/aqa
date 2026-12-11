@@ -12,6 +12,16 @@ description: 把已锁定的测试点转成可重放的 pytest 脚本（httpx �
 4. **只读库只读**：`db.query(...)` 只能 SELECT，平台会拦截写操作。
 5. **不能直接跑 pytest**：用 `mcp__aqa__run_tests` 执行，结果里有逐条预期的 PASS/FAIL、错误信息和证据路径（截图、DOM、HTTP 日志、Playwright trace）。
 
+## 工具对照（以本次任务实际挂载的工具为准）
+| 场景 | CLI 文件模式（`aqa script` / `aqa run`） | Web 控制台平台工作流 |
+| --- | --- | --- |
+| 读取锁定的测试点 | `mcp__aqa__get_test_point` | 预期已写在任务提示词里 |
+| 执行脚本 | `mcp__aqa__run_tests` | 无（由平台在脚本落库后统一执行） |
+| W2 提交脚本 | `mcp__aqa__submit_script(verdict=...)` | `mcp__aqa__save_verified_script(source_code, change_reason)`：未通过断言守卫会返回原因，修正后重新提交 |
+| W3 提交自愈脚本 | `mcp__aqa__submit_heal` | 放在 `mcp__aqa__submit_diagnosis` 的 `healed_source_code` 字段 |
+
+下文提到的工具如果在本次任务中不存在，按上表换成对应工具；铁律不变。
+
 ## 文件模板
 ```python
 """<测试点标题>"""
