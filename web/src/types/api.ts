@@ -316,7 +316,7 @@ export interface ReviewCaseVerdict {
 
 export interface TestReviewRecord {
   id: string
-  requirement_id: string
+  requirement_id: string | null
   checklist_id: string | null
   model: string
   summary: string

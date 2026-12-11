@@ -390,7 +390,13 @@ export const testCasesApi = {
   generate: (
     projectId: string,
     versionId: string,
-    payload: { requirement_id: string; dimensions: CaseDimension[]; target: number; model?: string | null }
+    payload: {
+      requirement_id?: string | null
+      custom_prompt?: string
+      dimensions: CaseDimension[]
+      target: number
+      model?: string | null
+    }
   ) =>
     request<{ task_id: string; status: string }>(`/projects/${projectId}/versions/${versionId}/test-cases/generate`, {
       method: 'POST',
@@ -400,7 +406,13 @@ export const testCasesApi = {
   review: (
     projectId: string,
     versionId: string,
-    payload: { requirement_id: string; checklist_id?: string | null; auto_fix: boolean; model?: string | null }
+    payload: {
+      requirement_id?: string | null
+      case_ids?: string[]
+      checklist_id?: string | null
+      auto_fix: boolean
+      model?: string | null
+    }
   ) =>
     request<{ task_id: string; status: string }>(`/projects/${projectId}/versions/${versionId}/test-cases/review`, {
       method: 'POST',

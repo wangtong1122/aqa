@@ -156,25 +156,27 @@ watch([filterReq, filterDimension, filterPriority, filterStatus], () => {
   void loadCases()
 })
 
-// ---- W1 AI 生成用例
+// ---- W1 AI 生成用例（支持关联需求、纯文字描述测试目的，或完全留空由 AI 基于已有资料自主生成）
 const genDialog = ref(false)
 const generating = ref(false)
 const genForm = reactive({
   requirement_id: '',
+  custom_prompt: '',
   dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
   target: 15,
 })
 
 function openGenerateDialog() {
-  genForm.requirement_id = filterReq.value || requirements.value[0]?.id || ''
+  genForm.requirement_id = filterReq.value || ''
+  genForm.custom_prompt = ''
   genForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
   genForm.target = 15
   genDialog.value = true
 }
 
 async function submitGenerate() {
-  if (!store.activeProjectId || !store.activeVersionId || !genForm.requirement_id) {
-    ElMessage.warning('请选择要生成用例的需求')
+  if (!store.activeProjectId || !store.activeVersionId) {
+    ElMessage.warning('请先选择项目与版本')
     return
   }
   if (!genForm.dimensions.length) {
@@ -184,12 +186,19 @@ async function submitGenerate() {
   generating.value = true
   try {
     const res = await testCasesApi.generate(store.activeProjectId, store.activeVersionId, {
-      requirement_id: genForm.requirement_id,
+      requirement_id: genForm.requirement_id || null,
+      custom_prompt: genForm.custom_prompt.trim(),
       dimensions: genForm.dimensions,
       target: genForm.target,
     })
     genDialog.value = false
-    ElMessage.success('已开始 AI 生成测试用例')
+    ElMessage.success(
+      genForm.requirement_id
+        ? '已开始按所选需求 AI 生成测试用例'
+        : genForm.custom_prompt.trim()
+          ? '已开始按您的文字描述结合已有资料 AI 生成测试用例'
+          : '已开始由 AI 根据业务规则、知识库与代码库自主生成测试用例'
+    )
     await store.openTaskStream(res.task_id, () => {
       void loadCases()
     })
@@ -296,21 +305,22 @@ const reviewHistoryDrawer = ref(false)
 const loadingReviews = ref(false)
 
 function openReviewDialog() {
-  reviewForm.requirement_id = filterReq.value || requirements.value[0]?.id || ''
+  reviewForm.requirement_id = filterReq.value || ''
   reviewForm.checklist_id = checklists.value[0]?.id || ''
   reviewForm.auto_fix = true
   reviewDialog.value = true
 }
 
 async function submitReview() {
-  if (!store.activeProjectId || !store.activeVersionId || !reviewForm.requirement_id) {
-    ElMessage.warning('请选择待评审需求')
+  if (!store.activeProjectId || !store.activeVersionId) {
+    ElMessage.warning('请先选择项目与版本')
     return
   }
   triggeringReview.value = true
   try {
     const res = await testCasesApi.review(store.activeProjectId, store.activeVersionId, {
-      requirement_id: reviewForm.requirement_id,
+      requirement_id: reviewForm.requirement_id || null,
+      case_ids: !reviewForm.requirement_id && selectedCases.value.length ? selectedCases.value.map((c) => c.id) : undefined,
       checklist_id: reviewForm.checklist_id || null,
       auto_fix: reviewForm.auto_fix,
     })
@@ -896,13 +906,26 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
       </el-table>
     </div>
 
-    <!-- AI 生成用例弹窗 -->
-    <el-dialog v-model="genDialog" title="AI 生成测试用例" width="540px" destroy-on-close>
+    <!-- AI 生成用例弹窗（支持不选需求 + 用文字描述测试目的由 AI 结合已知资料自主生成） -->
+    <el-dialog v-model="genDialog" title="AI 生成测试用例" width="600px" destroy-on-close>
       <el-form label-position="top">
-        <el-form-item label="目标需求" required>
-          <el-select v-model="genForm.requirement_id" style="width: 100%" placeholder="选择当前版本下的需求">
+        <el-form-item label="目标需求（选填）">
+          <el-select
+            v-model="genForm.requirement_id"
+            clearable
+            style="width: 100%"
+            placeholder="不关联特定需求（由 AI 根据业务规则、知识库与代码库自主分析）"
+          >
             <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
           </el-select>
+        </el-form-item>
+        <el-form-item label="测试目的 / 用例作用描述（选填，用大白话写即可）">
+          <el-input
+            v-model="genForm.custom_prompt"
+            type="textarea"
+            :rows="4"
+            placeholder="例如：重点测试工作号绑定与换绑频次限制（当月2次、此后每3个月1次）、Excel 批量导入异常格式校验与敏感操作短信验证。&#10;若同时不选需求且此处留空，AI 会直接根据项目已有的业务规则、知识库和代码库自主提炼高价值测试用例。"
+          />
         </el-form-item>
         <el-form-item label="覆盖维度">
           <el-checkbox-group v-model="genForm.dimensions">
@@ -922,8 +945,17 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
     <!-- AI 辅助评审弹窗 -->
     <el-dialog v-model="reviewDialog" title="AI 辅助评审测试用例" width="540px" destroy-on-close>
       <el-form label-position="top">
-        <el-form-item label="待评审需求" required>
-          <el-select v-model="reviewForm.requirement_id" style="width: 100%">
+        <el-form-item label="待评审需求（选填）">
+          <el-select
+            v-model="reviewForm.requirement_id"
+            clearable
+            style="width: 100%"
+            :placeholder="
+              selectedCases.length
+                ? `不选需求则评审当前已勾选的 ${selectedCases.length} 条用例`
+                : '不选需求则评审当前版本全部待评审用例'
+            "
+          >
             <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
           </el-select>
         </el-form-item>
@@ -1040,7 +1072,7 @@ function priorityTagType(p: string): 'danger' | 'warning' | 'primary' | 'info' {
           <div class="review-card-head">
             <div>
               <div style="font-weight: 600; color: var(--text-strong)">
-                {{ reqTitleMap[rev.requirement_id] || '需求评审记录' }}
+                {{ rev.requirement_id ? (reqTitleMap[rev.requirement_id] || '需求评审记录') : '版本综合评审记录' }}
               </div>
               <div class="mono" style="color: var(--text-muted)">
                 {{ formatTime(rev.created_at) }} <template v-if="rev.model">· 模型 {{ rev.model }}</template>

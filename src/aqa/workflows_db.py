@@ -418,35 +418,52 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
 
 
 async def run_w1_requirement_design(
-    task_id: str, project_id: str, version_id: str, requirement_id: str,
-    dimensions: list[str], target: int, model: str | None,
+    task_id: str, project_id: str, version_id: str, requirement_id: str | None,
+    dimensions: list[str], target: int, model: str | None, custom_prompt: str = "",
 ) -> None:
-    emit_task_event(task_id, "started", "开始 W1 多维度测试用例生成")
+    emit_task_event(task_id, "started", "开始 AI 多维度测试用例生成")
     try:
         with session_scope() as db:
             proj = db.get(ProjectRow, project_id)
-            req = db.get(RequirementRow, requirement_id)
-            if not proj or not req:
-                raise KeyError("项目或需求不存在")
-            files = db.scalars(select(RequirementFileRow).where(RequirementFileRow.requirement_id == requirement_id)).all()
+            if not proj:
+                raise KeyError("项目不存在")
+            req = db.get(RequirementRow, requirement_id) if requirement_id else None
+            if requirement_id and not req:
+                raise KeyError("需求不存在")
+            files = (
+                db.scalars(select(RequirementFileRow).where(RequirementFileRow.requirement_id == requirement_id)).all()
+                if requirement_id
+                else []
+            )
             rules = db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")).all()
+            knowledge_docs = db.scalars(
+                select(KnowledgeDocRow).where(KnowledgeDocRow.project_id == project_id).order_by(KnowledgeDocRow.updated_at.desc())
+            ).all()
             contracts = db.scalars(select(SurfaceContractRow).where(SurfaceContractRow.project_id == project_id)).all()
             patterns = db.scalars(select(DefectPatternRow).where(DefectPatternRow.project_id == project_id)).all()
             cfg, _ = db_to_project_config(db, project_id)
             project_code = proj.code
 
             req_docs = "\n\n---\n\n".join(f"### 文件：{f.filename}（{f.file_role}）\n{f.parsed_md[:8000]}" for f in files if f.parsed_md)
+            knowledge_txt = "\n\n---\n\n".join(
+                f"### 资料：{d.title}（{d.category}）\n{d.content_md[:4500]}" for d in knowledge_docs[:8] if d.content_md
+            )
             rules_txt = "\n".join(f"- [{r.code}] ({r.category}/{r.module}) {r.title}：{r.content}" for r in rules[:40])
             contracts_txt = "\n".join(
                 f"- {c.name}：{c.source_surface} -> {c.target_surface}（接口 {c.shared_apis}，库表 {c.shared_tables}）：{c.description}"
                 for c in contracts
             )
             patterns_txt = "\n".join(f"- [{p.defect_type}/{p.severity}] {p.title}：预防={p.prevention_rule}" for p in patterns[:15])
-            req_title, req_summary, req_ac, repo_doc_paths = req.title, req.summary, req.acceptance_criteria_md, list(req.repo_doc_paths or [])
+            if req:
+                req_title, req_summary, req_ac, repo_doc_paths = req.title, req.summary, req.acceptance_criteria_md, list(req.repo_doc_paths or [])
+            else:
+                req_title, req_summary, req_ac, repo_doc_paths = "", "", "", []
 
         created_ids: list[str] = []
         rule_code_to_id = {r.code: r.id for r in rules}
         alias = load_models().model_for("w1_design", model)
+        custom_prompt_clean = (custom_prompt or "").strip()
+        default_module = req_title[:40] if req_title else (custom_prompt_clean.splitlines()[0][:24] if custom_prompt_clean else "核心业务")
 
         @tool(
             "save_test_cases",
@@ -503,7 +520,7 @@ async def run_w1_requirement_design(
                     kinds = raw.get("kinds") or (["ui"] if raw.get("dimension") == "ux" else ["api"])
                     row = TestCaseRow(
                         code=code, project_id=project_id, version_id=version_id, requirement_id=requirement_id,
-                        title=raw["title"], module=raw.get("module") or req_title[:40],
+                        title=raw["title"], module=raw.get("module") or default_module,
                         dimension=raw["dimension"], priority=raw["priority"], kinds=kinds,
                         surfaces=raw.get("surfaces") or [], actor=raw["actor"], actors=[raw["actor"]],
                         preconditions=raw.get("preconditions") or [], setup_steps=raw.get("setup_steps") or [],
@@ -519,19 +536,35 @@ async def run_w1_requirement_design(
             emit_task_event(task_id, "cases_saved", f"已保存 {len(saved)} 条测试用例", {"items": saved})
             return _text({"saved": saved})
 
-        prompt = f"""# W1 多维度测试用例生成
-项目：{cfg.name}（{project_id}）
-需求：{req_title}
-需求摘要：{req_summary}
-验收要点：
-{req_ac}
-关联仓库文档：{repo_doc_paths or '无'}
+        if req_title:
+            target_section = f"""## 关联目标需求
+- 需求名称：{req_title}
+- 需求摘要：{req_summary or '无'}
+- 验收要点：
+{req_ac or '无'}
+- 关联仓库文档：{repo_doc_paths or '无'}
 
 ## 已上传需求/原型/设计文档解析内容
-{req_docs or '（无上传文件，请查阅关联仓库文档与代码）'}
+{req_docs or '（无上传文件，请结合下方已知资料与代码库分析）'}"""
+        else:
+            target_section = """## 生成模式：自主分析（未指定需求文档）
+当前未关联特定需求文档。请结合下方人工测试目标说明、项目业务规则、知识库与代码库扫描摘要，按需抽查代码库中的核心源码，自主识别最有测试价值的业务流程、边界条件、权限与安全风险点并设计测试用例。"""
 
+        focus_section = (
+            f"\n## 人工补充测试目标 / 用例作用说明（最高优先级聚焦）\n{custom_prompt_clean}\n"
+            if custom_prompt_clean
+            else ""
+        )
+
+        prompt = f"""# 多维度测试用例生成
+项目：{cfg.name}（{project_id}）
+{target_section}
+{focus_section}
 ## 业务规则中心（必须对齐）
 {rules_txt or '（暂无）'}
+
+## 项目知识库与代码库扫描摘要
+{knowledge_txt or '（暂无，可直接通过 Read/Grep/Glob 查阅项目关联代码库）'}
 
 ## 多端交互契约
 {contracts_txt or '（无）'}
@@ -543,7 +576,7 @@ async def run_w1_requirement_design(
 - 覆盖维度：{', '.join(dimensions)}，目标约 {target} 条高质量用例；
 - 写操作用例必须写清 setup_steps（测试数据准备）与 teardown_steps（数据清理）；
 - 合理设定 P0/P1/P2/P3（P0/P1 评审后会自动纳入版本自动化接口回归池）；
-- 逐批调用 mcp__aqa__save_test_cases 保存。
+- 请控制代码抽查轮次，逐批调用 mcp__aqa__save_test_cases（每批 5~10 条）保存。
 """
         settings = RuntimeSettings()
         dummy_ctx = type("_C", (), {"project": cfg})()
@@ -573,25 +606,62 @@ async def run_w1_requirement_design(
 
 
 async def run_w15_case_review(
-    task_id: str, project_id: str, version_id: str, requirement_id: str,
-    checklist_id: str | None, auto_fix: bool, model: str | None,
+    task_id: str, project_id: str, version_id: str, requirement_id: str | None,
+    checklist_id: str | None, auto_fix: bool, model: str | None, case_ids: list[str] | None = None,
 ) -> None:
-    emit_task_event(task_id, "started", "开始 W1.5 AI 用例评审")
+    emit_task_event(task_id, "started", "开始 AI 辅助用例评审")
     try:
         with session_scope() as db:
-            req = db.get(RequirementRow, requirement_id)
-            if not req:
+            req = db.get(RequirementRow, requirement_id) if requirement_id else None
+            if requirement_id and not req:
                 raise KeyError("需求不存在")
             cl = db.get(ReviewChecklistRow, checklist_id) if checklist_id else db.scalar(
                 select(ReviewChecklistRow).where(
                     (ReviewChecklistRow.project_id == project_id) | (ReviewChecklistRow.project_id.is_(None))
                 ).order_by(ReviewChecklistRow.project_id.desc(), ReviewChecklistRow.is_default.desc())
             )
-            cases = db.scalars(
-                select(TestCaseRow).where(TestCaseRow.requirement_id == requirement_id, TestCaseRow.status != "deprecated")
-            ).all()
+            if case_ids:
+                cases = db.scalars(
+                    select(TestCaseRow).where(
+                        TestCaseRow.project_id == project_id,
+                        TestCaseRow.version_id == version_id,
+                        TestCaseRow.id.in_(case_ids),
+                        TestCaseRow.status != "deprecated",
+                    )
+                ).all()
+            elif requirement_id:
+                cases = db.scalars(
+                    select(TestCaseRow).where(TestCaseRow.requirement_id == requirement_id, TestCaseRow.status != "deprecated")
+                ).all()
+            else:
+                cases = db.scalars(
+                    select(TestCaseRow).where(
+                        TestCaseRow.project_id == project_id,
+                        TestCaseRow.version_id == version_id,
+                        TestCaseRow.status.in_(["in_review", "draft", "rule_changed"]),
+                    )
+                ).all()
+                if not cases:
+                    cases = db.scalars(
+                        select(TestCaseRow).where(
+                            TestCaseRow.project_id == project_id,
+                            TestCaseRow.version_id == version_id,
+                            TestCaseRow.status != "deprecated",
+                        )
+                    ).all()
             rules = db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")).all()
-            files = db.scalars(select(RequirementFileRow).where(RequirementFileRow.requirement_id == requirement_id)).all()
+            files = (
+                db.scalars(select(RequirementFileRow).where(RequirementFileRow.requirement_id == requirement_id)).all()
+                if requirement_id
+                else []
+            )
+            knowledge_docs = (
+                []
+                if files
+                else db.scalars(
+                    select(KnowledgeDocRow).where(KnowledgeDocRow.project_id == project_id).order_by(KnowledgeDocRow.updated_at.desc())
+                ).all()[:5]
+            )
             cfg, _ = db_to_project_config(db, project_id)
 
             cl_items = [i for i in (cl.items if cl else []) if i.get("enabled", True)]
@@ -607,6 +677,14 @@ async def run_w15_case_review(
             ]
             rules_txt = "\n".join(f"- [{r.code}] {r.title}：{r.content}" for r in rules[:40])
             docs_txt = "\n\n".join(f"### {f.filename}\n{f.parsed_md[:4000]}" for f in files if f.parsed_md)
+            if not docs_txt and knowledge_docs:
+                docs_txt = "\n\n".join(f"### {d.title}\n{d.content_md[:3000]}" for d in knowledge_docs if d.content_md)
+            scope_title = req.title if req else f"当前版本综合评审（{len(cases_payload)} 条用例）"
+            req_summary_fallback = req.summary if req else "无特定需求文档，请对照业务规则与知识库评审"
+
+        if not cases_payload:
+            _finish_task(task_id, "completed", {"note": "当前范围内暂无可评审的测试用例"})
+            return
 
         alias = load_models().model_for("w1_design", model)
         review_saved: dict[str, Any] = {}
@@ -665,8 +743,8 @@ async def run_w15_case_review(
             return _text(review_saved)
 
         checklist_md = "\n".join(f"- [{i['id']}][{i.get('severity', 'blocking')}] {i['title']}：{i['rule']}" for i in cl_items)
-        prompt = f"""# W1.5 用例评审
-需求：{req.title}
+        prompt = f"""# AI 用例评审
+评审范围：{scope_title}
 评审规则与检查清单：
 {checklist_md}
 
@@ -675,8 +753,8 @@ async def run_w15_case_review(
 ## 业务规则中心
 {rules_txt or '（无）'}
 
-## 需求文档摘录
-{docs_txt or req.summary}
+## 参考文档 / 知识库摘录
+{docs_txt or req_summary_fallback}
 
 ## 待评审测试用例（共 {len(cases_payload)} 条）
 ```json
@@ -692,8 +770,10 @@ async def run_w15_case_review(
             builtin_tools=["Read", "Grep"], mcp_tools=[submit_review_tool], skills=["case-review"], max_turns=25,
         )
         res = await run_agent(task, settings)
-        _finish_task(task_id, "completed" if res.status == "completed" else "failed",
-                     {**review_saved, "turns": res.num_turns}, error="; ".join(res.errors))
+        partial_ok = res.status == "max_turns" and bool(review_saved)
+        final_status = "completed" if (res.status == "completed" or partial_ok) else "failed"
+        _finish_task(task_id, final_status,
+                     {**review_saved, "turns": res.num_turns}, error="" if partial_ok else "; ".join(res.errors))
     except Exception as exc:  # noqa: BLE001
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
 

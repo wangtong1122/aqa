@@ -88,6 +88,39 @@ def init_db(url: str | None = None) -> Engine:
             for col_name, col_ddl in db_upgrades:
                 if col_name not in existing_db_cols:
                     conn.execute(text(f"ALTER TABLE project_databases ADD COLUMN {col_name} {col_ddl}"))
+    # 兼容旧库：将 test_reviews.requirement_id 放开为可空，以支持无需求文档的自主用例评审
+    if insp.has_table("test_reviews"):
+        rev_cols = {c["name"]: c for c in insp.get_columns("test_reviews")}
+        req_col = rev_cols.get("requirement_id")
+        if req_col and not req_col.get("nullable", True):
+            if str(eng.url).startswith("sqlite"):
+                with eng.begin() as conn:
+                    conn.execute(text("PRAGMA foreign_keys=OFF"))
+                    conn.execute(text("ALTER TABLE test_reviews RENAME TO _test_reviews_old"))
+                    conn.execute(
+                        text(
+                            "CREATE TABLE test_reviews ("
+                            "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                            "project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+                            "version_id VARCHAR(36) NOT NULL REFERENCES versions(id) ON DELETE CASCADE, "
+                            "requirement_id VARCHAR(36) REFERENCES requirements(id) ON DELETE SET NULL, "
+                            "checklist_id VARCHAR(36) REFERENCES review_checklists(id) ON DELETE SET NULL, "
+                            "model VARCHAR(64) NOT NULL, summary TEXT NOT NULL, items JSON NOT NULL, "
+                            "missing_scenarios JSON NOT NULL, status VARCHAR(24) NOT NULL, "
+                            "created_by VARCHAR(64) NOT NULL, created_at DATETIME NOT NULL)"
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            "INSERT INTO test_reviews SELECT id, project_id, version_id, requirement_id, checklist_id, "
+                            "model, summary, items, missing_scenarios, status, created_by, created_at FROM _test_reviews_old"
+                        )
+                    )
+                    conn.execute(text("DROP TABLE _test_reviews_old"))
+                    conn.execute(text("PRAGMA foreign_keys=ON"))
+            else:
+                with eng.begin() as conn:
+                    conn.execute(text("ALTER TABLE test_reviews ALTER COLUMN requirement_id DROP NOT NULL"))
     return eng
 
 

@@ -60,14 +60,16 @@ class TestCaseIn(BaseModel):
 
 
 class GenerateReq(BaseModel):
-    requirement_id: str
+    requirement_id: str | None = None
+    custom_prompt: str = ""
     dimensions: list[str] = Field(default_factory=lambda: ["functional", "ux", "unit", "security", "integration"])
     target: int = 15
     model: str | None = None
 
 
 class ReviewTriggerReq(BaseModel):
-    requirement_id: str
+    requirement_id: str | None = None
+    case_ids: list[str] | None = None
     checklist_id: str | None = None
     auto_fix: bool = False
     model: str | None = None
@@ -252,12 +254,20 @@ def trigger_generate(
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     assert_project_access(db, user, project_id)
-    req = db.get(RequirementRow, body.requirement_id)
-    if not req or req.version_id != version_id:
-        raise HTTPException(status_code=404, detail="需求不存在")
+    ver = db.get(VersionRow, version_id)
+    if not ver or ver.project_id != project_id:
+        raise HTTPException(status_code=404, detail="版本不存在")
+    req_id = (body.requirement_id or "").strip() or None
+    if req_id:
+        req = db.get(RequirementRow, req_id)
+        if not req or req.version_id != version_id:
+            raise HTTPException(status_code=404, detail="需求不存在")
+    payload = body.model_dump()
+    payload["requirement_id"] = req_id
+    payload["custom_prompt"] = (body.custom_prompt or "").strip()
     task = AgentTaskRow(
         project_id=project_id, version_id=version_id, workflow="w1_design", status="running",
-        model=body.model or "", payload=body.model_dump(), created_by=user.username,
+        model=body.model or "", payload=payload, created_by=user.username,
     )
     db.add(task)
     db.commit()
@@ -271,12 +281,19 @@ def trigger_review(
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     assert_project_access(db, user, project_id)
-    req = db.get(RequirementRow, body.requirement_id)
-    if not req or req.version_id != version_id:
-        raise HTTPException(status_code=404, detail="需求不存在")
+    ver = db.get(VersionRow, version_id)
+    if not ver or ver.project_id != project_id:
+        raise HTTPException(status_code=404, detail="版本不存在")
+    req_id = (body.requirement_id or "").strip() or None
+    if req_id:
+        req = db.get(RequirementRow, req_id)
+        if not req or req.version_id != version_id:
+            raise HTTPException(status_code=404, detail="需求不存在")
+    payload = body.model_dump()
+    payload["requirement_id"] = req_id
     task = AgentTaskRow(
         project_id=project_id, version_id=version_id, workflow="w15_review", status="running",
-        model=body.model or "", payload=body.model_dump(), created_by=user.username,
+        model=body.model or "", payload=payload, created_by=user.username,
     )
     db.add(task)
     db.commit()

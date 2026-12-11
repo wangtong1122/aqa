@@ -469,5 +469,74 @@ def test_w0_scan_multiple_repos_no_sqlite_lock(tmp_path: Path, monkeypatch: pyte
         assert any("已扫描代码库 前端" in (e.get("message") or "") for e in (t.events or []))
 
 
+def test_generate_and_review_without_requirement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证不关联需求文档时，AI 生成用例（支持文字描述测试目的或全留空）与 AI 辅助评审接口均可正常受理。"""
+    from aqa.db.session import session_scope
+    from aqa.db.tables import AgentTaskRow, TestReviewRow
+    from aqa.secrets import generate_master_key
+
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'noreq.db'}")
+    monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
+    reset_engine()
+
+    # 拦截后台异步调度，只验证 API 校验、入库参数与 TestReviewRow 可空外键
+    async def _noop_dispatch(_task_id: str) -> None:
+        return None
+
+    import aqa.api.routers.test_cases as tc_router
+
+    monkeypatch.setattr(tc_router, "dispatch_task", _noop_dispatch)
+
+    from aqa.api.app import create_app
+
+    with TestClient(create_app()) as client:
+        tok = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"}).json()["access_token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        p = client.post("/api/v1/projects", headers=headers, json={"id": "noreq", "code": "NOREQ", "name": "无需求测试项目"}).json()
+        vid = p["latest_version"]["id"]
+
+        # 1. 无需求 + 自定义文字描述
+        g1 = client.post(
+            f"/api/v1/projects/noreq/versions/{vid}/test-cases/generate",
+            headers=headers,
+            json={"custom_prompt": "重点测试登录越权与批量导入边界", "dimensions": ["functional", "security"], "target": 8},
+        )
+        assert g1.status_code == 200, g1.text
+        tid1 = g1.json()["task_id"]
+
+        # 2. 无需求 + 描述留空（完全由 AI 自主分析）
+        g2 = client.post(
+            f"/api/v1/projects/noreq/versions/{vid}/test-cases/generate",
+            headers=headers,
+            json={"dimensions": ["functional"], "target": 5},
+        )
+        assert g2.status_code == 200, g2.text
+
+        # 3. 无需求触发 AI 辅助评审
+        rv = client.post(
+            f"/api/v1/projects/noreq/versions/{vid}/test-cases/review",
+            headers=headers,
+            json={"auto_fix": True},
+        )
+        assert rv.status_code == 200, rv.text
+
+        with session_scope() as db:
+            t1 = db.get(AgentTaskRow, tid1)
+            assert t1 is not None
+            assert t1.payload["requirement_id"] is None
+            assert t1.payload["custom_prompt"] == "重点测试登录越权与批量导入边界"
+            # 直接写入 requirement_id=None 的评审记录验证表结构可空
+            rev = TestReviewRow(
+                project_id="noreq", version_id=vid, requirement_id=None, model="qwen4-max", summary="综合评审通过", items=[], missing_scenarios=[]
+            )
+            db.add(rev)
+            db.flush()
+            assert rev.requirement_id is None
+
+
+
 
 

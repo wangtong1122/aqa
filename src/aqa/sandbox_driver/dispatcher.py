@@ -191,13 +191,15 @@ async def execute_task_in_process(task_id: str) -> None:
         await run_w0_cold_start(task_id, pid, p.get("knowledge_doc_ids") or [], bool(p.get("scan_repos", True)), model)
     elif wf == "w1_design":
         await run_w1_requirement_design(
-            task_id, pid, vid, p["requirement_id"],
+            task_id, pid, vid, p.get("requirement_id") or None,
             p.get("dimensions") or ["functional", "ux", "unit", "security", "integration"],
             int(p.get("target") or 15), model,
+            custom_prompt=str(p.get("custom_prompt") or ""),
         )
     elif wf == "w15_review":
         await run_w15_case_review(
-            task_id, pid, vid, p["requirement_id"], p.get("checklist_id"), bool(p.get("auto_fix", False)), model
+            task_id, pid, vid, p.get("requirement_id") or None, p.get("checklist_id"),
+            bool(p.get("auto_fix", False)), model, case_ids=p.get("case_ids"),
         )
     elif wf == "w2_script":
         await run_w2_script_generation(task_id, pid, p.get("case_ids") or [], p.get("kind", "executable"), model)
