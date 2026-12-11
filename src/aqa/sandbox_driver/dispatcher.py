@@ -1,6 +1,6 @@
 """统一任务派发器（local | docker | kubernetes）与沙箱内 worker 执行入口。
 
-控制面所有 6 条工作流（W0 / W1 / W1.5 / W2 / W3 / W4）统一调用 `dispatch_task(task_id)`：
+控制面所有 6 条工作流（规则提炼 / 用例设计 / 用例评审 / 脚本生成 / 测试执行 / 自主探索）统一调用 `dispatch_task(task_id)`：
 - `local`：在当前控制面直接执行 `execute_task_in_process(task_id)`；
 - `docker` / `kubernetes`：通过对应 `SandboxDriver` 为该任务拉起一个**独立一次性容器 / Job Pod**，
   容器内执行 `aqa worker-exec --task-id <task_id>`，跑完自动销毁。
@@ -16,7 +16,7 @@ from typing import Any
 
 from sqlalchemy import select
 
-from aqa.config import RuntimeSettings
+from aqa.config import RuntimeSettings, normalize_workflow
 from aqa.db.session import session_scope
 from aqa.db.tables import AgentTaskRow, ProjectDatabaseRow, ProjectRow
 from aqa.db.utils import build_database_dsn, collect_project_repos, db_env_key
@@ -169,46 +169,46 @@ async def cancel_dispatched_task(task_id: str) -> bool:
 async def execute_task_in_process(task_id: str) -> None:
     """沙箱容器内（或 local 模式下）根据数据库中的 AgentTaskRow 执行具体工作流。"""
     from aqa.workflows_db import (
-        run_w0_cold_start,
-        run_w1_requirement_design,
-        run_w2_script_generation,
-        run_w3_execute_run,
-        run_w4_exploration,
-        run_w15_case_review,
+        run_case_design,
+        run_case_review,
+        run_exploration,
+        run_rule_extraction,
+        run_script_generation,
+        run_test_execution,
     )
 
     with session_scope() as db:
         row = db.get(AgentTaskRow, task_id)
         if not row:
             raise KeyError(f"任务不存在: {task_id}")
-        wf = row.workflow
+        wf = normalize_workflow(row.workflow)
         pid = row.project_id
         vid = row.version_id or ""
         model = row.model or None
         p = dict(row.payload or {})
 
-    if wf == "w0_import":
-        await run_w0_cold_start(task_id, pid, p.get("knowledge_doc_ids") or [], bool(p.get("scan_repos", True)), model)
-    elif wf == "w1_design":
-        await run_w1_requirement_design(
+    if wf == "rule_extraction":
+        await run_rule_extraction(task_id, pid, p.get("knowledge_doc_ids") or [], bool(p.get("scan_repos", True)), model)
+    elif wf == "case_design":
+        await run_case_design(
             task_id, pid, vid, p.get("requirement_id") or None,
             p.get("dimensions") or ["functional", "ux", "unit", "security", "integration"],
             int(p.get("target") or 15), model,
             custom_prompt=str(p.get("custom_prompt") or ""),
         )
-    elif wf == "w15_review":
-        await run_w15_case_review(
+    elif wf == "case_review":
+        await run_case_review(
             task_id, pid, vid, p.get("requirement_id") or None, p.get("checklist_id"),
             bool(p.get("auto_fix", False)), model, case_ids=p.get("case_ids"),
         )
-    elif wf == "w2_script":
-        await run_w2_script_generation(task_id, pid, p.get("case_ids") or [], p.get("kind", "executable"), model)
-    elif wf == "w3_run":
-        await run_w3_execute_run(
+    elif wf == "script_generation":
+        await run_script_generation(task_id, pid, p.get("case_ids") or [], p.get("kind", "executable"), model)
+    elif wf == "test_execution":
+        await run_test_execution(
             task_id, pid, vid, p["run_id"], p.get("case_ids") or [], p.get("kind", "requirement"),
             bool(p.get("auto_diagnose", True)), model,
         )
-    elif wf == "w4_exploration":
-        await run_w4_exploration(task_id, p["session_id"], model)
+    elif wf == "exploration":
+        await run_exploration(task_id, p["session_id"], model)
     else:
         raise ValueError(f"未知工作流类型: {wf}")

@@ -3,7 +3,7 @@
 > 本文整理自 `/grill-me` 访谈共识，旨在彻底解决当前 `aqa-v2` 智能体测试过程中的“信息饥饿”与“盲写失真”问题，在不计较 Token 消耗、以极致测试效果为核心目标的前提下，为现有 6 条工作流智能体构建全量项目上下文原生挂载底座与实跑验证闭环。
 
 > [!IMPORTANT]
-> **状态：待实施**（核对日期 2026-12-11）。本文中的 `src/aqa/context/`、`describe_db_schema` / `git_inspect` / `probe_api` / `search_project_assets` 工具、`verification_status` 字段、`context-status` / `context-refresh` 接口、`AQA_MAX_TURNS_W15` / `AQA_MAX_TURNS_W4` 等均**尚未落地**；§1「现状诊断」与当前代码一致。当前已实现的行为请以 [system-guide.md](system-guide.md) 为准。
+> **状态：待实施**（核对日期 2026-12-11）。本文中的 `src/aqa/context/`、`describe_db_schema` / `git_inspect` / `probe_api` / `search_project_assets` 工具、`verification_status` 字段、`context-status` / `context-refresh` 接口、`AQA_MAX_TURNS_CASE_REVIEW` / `AQA_MAX_TURNS_EXPLORATION` 等均**尚未落地**；§1「现状诊断」与当前代码一致。当前已实现的行为请以 [system-guide.md](system-guide.md) 为准。
 
 ---
 
@@ -11,10 +11,10 @@
 
 通过对 `aqa-v2` 当前代码库的梳理，明确了以下两类现状与短板：
 
-1. **角色范围对齐**：当前系统运行 **6 条核心工作流智能体**（`w0_import` 规则提炼、`w1_design` 多维用例设计、`w15_review` 用例评审、`w2_script` 脚本生成、`w3_triage` 失败诊断与自愈、`w4_exploration` 自主探索含 5 种测试人设）以及 2 个单轮辅助能力（`ai_login` / `vision`）。本次改造聚焦这 **6 条工作流智能体**，不新增冗余角色，先把全量项目信息彻底挂满、做出极致效果。
+1. **角色范围对齐**：当前系统运行 **6 条核心工作流智能体**（`rule_extraction` 规则提炼、`case_design` 多维用例设计、`case_review` 用例评审、`script_generation` 脚本生成、`failure_triage` 失败诊断与自愈、`exploration` 自主探索含 5 种测试人设）以及 2 个单轮辅助能力（`ai_login` / `vision`）。本次改造聚焦这 **6 条工作流智能体**，不新增冗余角色，先把全量项目信息彻底挂满、做出极致效果。
 2. **当前上下文挂载的真实短板**：
    - **资产重度截断**：`src/aqa/workflows_db.py` 与 `src/aqa/agent/runner.py` 中对需求文档（`[:8000]` / `[:4000]`）、知识库（`[:4500]` / `[:3000]` / `[:20000]`）、业务规则（`[:40]` / `[:25]`）、缺陷模式（`[:15]`）存在大量截断与数量上限。
-   - **能力与工具不均**：所有工作流均未开放 `Bash`，无法直接执行只读 `git log / git diff / git blame`；`W0` / `W1.5` / `W3` 未挂载 `query_readonly_db`；`W2`（脚本生成）在数据库驱动工作流中仅有 `save_verified_script` 静态检查，未挂载 `run_tests` 实跑闭环。
+   - **能力与工具不均**：所有工作流均未开放 `Bash`，无法直接执行只读 `git log / git diff / git blame`；规则提炼 / 用例评审 / 失败诊断未挂载 `query_readonly_db`；脚本生成在数据库驱动工作流中仅有 `save_verified_script` 静态检查，未挂载 `run_tests` 实跑闭环。
    - **缺失 Git 变更与全库 Schema 视图**：无各本地代码仓的 Git 分支、HEAD、提交历史、修改热点与近期 Diff 快照；无数据库全表 DDL Schema 与样例预挂载；且 `local` 模式下库凭证环境变量 `extra_env` 未线程安全地注入只读查询。
    - **Prompt 保守限制过多**：Prompt 与 Skills 中存在“控制在 10~15 次文件读取内”“控制代码抽查轮次”“最多修改 3 轮”等省 Token 约束，限制了智能体深度交叉验证的能力。
 
@@ -24,12 +24,12 @@
 
 | 维度 | 最终决策 |
 | :--- | :--- |
-| **目标范围** | 聚焦 `aqa-v2` 现有的 **6 条工作流智能体**（`W0` / `W1` / `W1.5` / `W2` / `W3` / `W4` 含 5 种人设），不新增角色 |
+| **目标范围** | 聚焦现有的 **6 条工作流智能体**（`rule_extraction` / `case_design` / `case_review` / `script_generation` / `failure_triage` / `exploration` 含 5 种人设），不新增角色 |
 | **四大原生数据源** | ① **多仓源码**（纯本地 `local_path` 只读挂载，不做远程 `git clone/pull` 与 Git 凭证托管，严禁修改宿主机分支与工作区）<br>② **Git 历史与变更**（任务前只读提取分支、HEAD、近期提交、热点文件与 Diff；任务中支持只读 `git` 命令与 Git MCP 工具）<br>③ **只读数据库全量上下文**（自动采集全库表/视图 DDL、列注释、主外键索引、近似行数 + 每表前 3~5 行自动脱敏样例，30 分钟项目级缓存 + 一键刷新）<br>④ **平台全量业务与测试资产**（无截断需求原文与原图路径、全部知识库与代码扫描、全部业务规则、多端契约、已有用例、已通过参考脚本、历史缺陷与缺陷模式、完整运行证据） |
 | **原生挂载架构** | **纯原生文件挂载 + 极简 Prompt**：全部信息无截断物化到工作区 `.aqa-context/` 并生成 `MANIFEST.json` 与 `INDEX.md`；`CLAUDE.md` 提供全景导航；Prompt 只保留任务目标、范围与目录索引，彻底移除所有截断与“少读文件/控轮次”指令 |
 | **工具与安全边界** | **全员不限制工具种类**（统一标配 `Read / Grep / Glob / Bash / Write / Edit` + 全套平台 MCP 工具），死守 **4 条安全底线**：① 被测代码仓只读；② 数据库只读；③ 测试账号凭证与系统密钥对 Agent 不可见；④ 禁止提权/容器逃逸命令 |
-| **W2 实跑闭环** | W2 强制接入 `run_tests` 实跑自修闭环，采用**三态落库**：`passed`（实跑通过）、`product_defect`（真 Bug 落库并自动写入缺陷中心 `pending_confirm`）、`unverified`（环境不可达时降级落库并在前端标红提示“未经实跑验证”） |
-| **W3 / W4 与轮次** | 放宽轮次上限（80~150 轮可配置）并重写 5 套 Skills；W3 挂载完整运行证据目录 + Git Commit/代码行精准归因 + 自愈脚本必实跑通过；W4 升级为“源码路由 + 权限注解 + Git 变更 + DB 对账”驱动的灰盒探索 |
+| **脚本实跑闭环** | 脚本生成（`script_generation`）强制接入 `run_tests` 实跑自修闭环，采用**三态落库**：`passed`（实跑通过）、`product_defect`（真 Bug 落库并自动写入缺陷中心 `pending_confirm`）、`unverified`（环境不可达时降级落库并在前端标红提示“未经实跑验证”） |
+| **诊断 / 探索与轮次** | 放宽轮次上限（80~150 轮可配置）并重写 5 套 Skills；失败诊断（`failure_triage`）挂载完整运行证据目录 + Git Commit/代码行精准归因 + 自愈脚本必实跑通过；自主探索（`exploration`）升级为“源码路由 + 权限注解 + Git 变更 + DB 对账”驱动的灰盒探索 |
 | **运行态与前端** | 同步适配 `local` 与 `docker` 沙箱模式；前端补齐：① 项目管理页本地仓 Git 状态与只读库 Schema 缓存状态 + 一键刷新按钮；② 任务工作台展示 `.aqa-context/` 挂载清单与文件统计；③ 用例/回归页对 `unverified` 脚本显式标红 |
 
 ---
@@ -60,12 +60,12 @@ flowchart TB
     end
 
     subgraph Workflows["六大工作流深度闭环"]
-        W0["W0 业务规则深度提炼"]
-        W1["W1 五维用例深度设计"]
-        W15["W1.5 源码+真库级用例评审"]
-        W2["W2 run_tests 实跑三态闭环"]
-        W3["W3 完整证据+Git 归因+自愈实跑"]
-        W4["W4 源码+DB+Git 灰盒探索"]
+        RuleExt["业务规则深度提炼<br/>(rule_extraction)"]
+        CaseDes["五维用例深度设计<br/>(case_design)"]
+        CaseRev["源码+真库级用例评审<br/>(case_review)"]
+        ScriptGen["run_tests 实跑三态闭环<br/>(script_generation)"]
+        Triage["完整证据+Git 归因+自愈实跑<br/>(failure_triage)"]
+        Explore["源码+DB+Git 灰盒探索<br/>(exploration)"]
     end
 
     Repos --> GitCol --> CtxHub
@@ -103,13 +103,13 @@ flowchart TB
   - `test_cases.md` 与 `test_cases.json`（版本/项目内全部未废弃用例）
   - `reference_scripts/`（同项目近期最多 15 个已通过 `verification_status == "passed"` 的高质量脚本范例）
   - `defects.md` 与 `defect_patterns.md`（历史有效缺陷与缺陷模式库）
-- `.aqa-context/evidence/<run_id>/`（W3/W2 运行证据目录，包含 `http.jsonl`、`db.jsonl`、`dom-*.html`、`screenshot-*.png`、`stdout.txt`、`stderr.txt`、`outcomes.json`）
+- `.aqa-context/evidence/<run_id>/`（脚本试跑与测试执行的运行证据目录，包含 `http.jsonl`、`db.jsonl`、`dom-*.html`、`screenshot-*.png`、`stdout.txt`、`stderr.txt`、`outcomes.json`）
 
 ---
 
 ## 4. 分步详细实施方案
 
-### Step 1：数据库 Schema 轻量升级（支持 W2 三态验证状态）
+### Step 1：数据库 Schema 轻量升级（支持脚本实跑三态验证状态）
 - **`src/aqa/db/tables.py`**
   - 在 `TestScriptRow` 新增字段：
     - `verification_status: Mapped[str] = mapped_column(String(24), default="passed")`（可选值：`passed` | `product_defect` | `unverified`）
@@ -154,13 +154,13 @@ flowchart TB
 ### Step 4：升级 `AgentTask`、运行器与轮次配置
 1. **`src/aqa/config.py`**
    - `RuntimeSettings` 放宽并补齐全部 6 条工作流轮次上限（支持环境变量覆写）：
-     - `max_turns_w0 = 100` (`AQA_MAX_TURNS_W0`)
-     - `max_turns_w1 = 120` (`AQA_MAX_TURNS_W1`)
-     - `max_turns_w15 = 80` (`AQA_MAX_TURNS_W15`)
-     - `max_turns_w2 = 100` (`AQA_MAX_TURNS_W2`)
-     - `max_turns_w3 = 80` (`AQA_MAX_TURNS_W3`)
-     - `max_turns_w4 = 120` (`AQA_MAX_TURNS_W4`)
-     - `w2_max_rounds = 5` (`AQA_W2_MAX_ROUNDS`)
+     - `max_turns_rule_extraction = 100` (`AQA_MAX_TURNS_RULE_EXTRACTION`)
+     - `max_turns_case_design = 120` (`AQA_MAX_TURNS_CASE_DESIGN`)
+     - `max_turns_case_review = 80` (`AQA_MAX_TURNS_CASE_REVIEW`)
+     - `max_turns_script_generation = 100` (`AQA_MAX_TURNS_SCRIPT_GENERATION`)
+     - `max_turns_failure_triage = 80` (`AQA_MAX_TURNS_FAILURE_TRIAGE`)
+     - `max_turns_exploration = 120` (`AQA_MAX_TURNS_EXPLORATION`)
+     - `script_max_rounds = 5` (`AQA_SCRIPT_MAX_ROUNDS`)
 2. **`src/aqa/agent/runner.py`**
    - `AgentTask` 新增 `context_manifest` 与 `prepare_workdir_hook: Callable[[Path], dict[str, Any] | None] | None`。
    - `run_agent()` 创建 `work` 目录后先执行 `prepare_workdir_hook(work)` 完成 `.aqa-context/` 物化，并将返回的 `extra_read_roots` 合并进 `read_roots` 与 `add_dirs`。
@@ -171,22 +171,22 @@ flowchart TB
 1. **统一工作流配置（`src/aqa/workflows_db.py`）**：
    - 全员统一内置工具：`ALL_BUILTIN_TOOLS = ["Read", "Grep", "Glob", "Bash", "Write", "Edit"]`。
    - `_build_agent_telemetry(..., context_manifest=...)` 持久化挂载清单到 `agent_tasks.result.agent_telemetry.context_manifest`。
-   - **W0 (`run_w0_cold_start`)**：全量挂载 `.aqa-context/` 与全套工具，取消“10~15 次文件读取”与“8~15 条”限制，引导深入多仓源码、库表结构与知识库提炼完备业务规则。
-   - **W1 (`run_w1_requirement_design`)**：改为极简导航 Prompt + `.aqa-context/` 全量文件，强制结合源码、库表、近期 Git 变更、多端契约与历史缺陷模式交叉验证后设计高价值用例。
-   - **W1.5 (`run_w15_case_review`)**：将待审用例与检查清单写入 `.aqa-context/review_input.json`，引导评审专家直查源码接口/权限逻辑与只读库真实数据实证每条用例与预期，识别遗漏场景。
-   - **W2 (`run_w2_script_generation`)**：
+   - **业务规则提炼 (`run_rule_extraction`)**：全量挂载 `.aqa-context/` 与全套工具，取消“10~15 次文件读取”与“8~15 条”限制，引导深入多仓源码、库表结构与知识库提炼完备业务规则。
+   - **测试用例设计 (`run_case_design`)**：改为极简导航 Prompt + `.aqa-context/` 全量文件，强制结合源码、库表、近期 Git 变更、多端契约与历史缺陷模式交叉验证后设计高价值用例。
+   - **测试用例评审 (`run_case_review`)**：将待审用例与检查清单写入 `.aqa-context/review_input.json`，引导评审专家直查源码接口/权限逻辑与只读库真实数据实证每条用例与预期，识别遗漏场景。
+   - **自动化脚本生成 (`run_script_generation`)**：
      - 挂载 `mcp__aqa__run_tests`：在工作区实际运行脚本，并将 `run_dir` 全部证据复制进工作区 `evidence/<run_id>/` 方便 `Read` 排查。
      - 升级 `mcp__aqa__save_verified_script`：支持三态提交：
        1. `verdict="passed"`：强制要求最近一次 `run_tests` 全部通过且过 AST 守卫；
        2. `verdict="product_defect"`：确认脚本正确且在断言处失败（非语法/收集错），落库脚本（`verification_status="product_defect"`）并自动在 `DefectRow` 建缺陷单；
        3. `verdict="unverified"`：环境不可达/连接失败时降级落库（`verification_status="unverified"`，记录 `verification_note`），不阻断资产沉淀。
-   - **W3 (`_ai_diagnose_failure`)**：
+   - **失败诊断与自愈 (`_ai_diagnose_failure`)**：
      - 挂载失败运行完整证据目录 `.aqa-context/evidence/<run_id>/` 及全量项目上下文。
      - 挂载 `run_tests` 与 `submit_diagnosis`；判定 `script_issue` 提交 `healed_source_code` 时，除过断言防篡改守卫外，强制要求自愈脚本在 `run_tests` 实跑全绿后才允许落库；鼓励用 `git_inspect` 将 `product_defect` 精准归因到 Commit 与代码行。
-   - **W4 (`run_w4_exploration`)**：
+   - **AI 自主探索 (`run_exploration`)**：
      - 升级为**灰盒自主探索**：先读取 `.aqa-context/repos/` 路由表与权限注解、`.aqa-context/git/recent_log.md` 近期变动与 `.aqa-context/db/` 库表结构制定狩猎清单，再操控真实浏览器配合 `query_readonly_db` 对账与 `browser_switch_actor` 越权对比。
 2. **重写 5 套 Skills（`skills/*/SKILL.md`）**：
-   - 同步更新 `test-design`、`case-review`、`pytest-script`、`triage`、`exploration` 五份手册，加入 `.aqa-context/` 标准阅读路径、源码/Git/DB 交叉验证规范、W2 三态实跑流程、W3 证据与 Commit 归因流程及 W4 灰盒探索守则，全面移除省步数/截断引导。
+   - 同步更新 `test-design`、`case-review`、`pytest-script`、`triage`、`exploration` 五份手册，加入 `.aqa-context/` 标准阅读路径、源码/Git/DB 交叉验证规范、脚本实跑三态流程、失败诊断的证据与 Commit 归因流程及灰盒探索守则，全面移除省步数/截断引导。
 
 ### Step 6：Docker 沙箱驱动适配 (`src/aqa/sandbox_driver/docker_driver.py`)
 - 保持 `workspace`、 `storage` 与所有 `spec.repo_paths` 只读同路径挂载。
@@ -204,7 +204,7 @@ flowchart TB
    - `web/src/views/TestCasesView.vue` & `web/src/views/RegressionView.vue`：根据 `latest_script.verification_status` 区分展示状态标签（`unverified` 使用醒目红色 `pill-danger` 提示“未经实跑验证”并展示原因说明，`product_defect` 使用 `pill-warning`，`passed` 保持绿色 `pill-success`）。
 
 ### Step 8：自动化测试与验收标准
-1. **新增单测 `tests/test_context_hub_and_workflows.py`**：覆盖 Git 只读采集与不改工作区验证、DB Schema 采集与敏感字段自动脱敏及 30 分钟缓存/强制刷新、`ProjectContextHub` 无截断物化与软链/证据映射、`GuardPolicy` 只读 git 放行与 Bash 写代码仓拦截、`ReadonlyDB` `dsn_overrides` 与 `git_inspect` / `probe_api` 工具行为、W2 三态落库、项目上下文 API 与 Docker `safe.directory` 环境变量检查。
+1. **新增单测 `tests/test_context_hub_and_workflows.py`**：覆盖 Git 只读采集与不改工作区验证、DB Schema 采集与敏感字段自动脱敏及 30 分钟缓存/强制刷新、`ProjectContextHub` 无截断物化与软链/证据映射、`GuardPolicy` 只读 git 放行与 Bash 写代码仓拦截、`ReadonlyDB` `dsn_overrides` 与 `git_inspect` / `probe_api` 工具行为、脚本实跑三态落库、项目上下文 API 与 Docker `safe.directory` 环境变量检查。
 2. **验收标准**：
    - `uv run pytest -q` 全量测试 100% 通过。
    - `cd web && npm run typecheck && npm run build` 0 类型错误且生产构建通过。
@@ -215,6 +215,6 @@ flowchart TB
 
 1. **Docker 容器 Git 属主冲突**：非 root uid `10000` 访问宿主机只读挂载的 `.git` 必须带 `safe.directory=*`（命令行参数 + 容器环境变量双保险）。
 2. **`ReadonlyDB` 并发环境变量竞态**：必须通过 `dsn_overrides` 传参实现协程安全，禁止在异步任务中直接覆写全局 `os.environ`。
-3. **W2/W3 证据目录读取权限**：`run_pytest` 默认输出在 `workspace/<project>/runs/<run_id>/`，`run_tests` 工具需同步将证据复制到 `workdir/evidence/<run_id>/`，确保容器/本地模式下 Agent 都能直接 `Read` 截图与 `http.jsonl`。
+3. **脚本试跑/失败诊断证据目录读取权限**：`run_pytest` 默认输出在 `workspace/<project>/runs/<run_id>/`，`run_tests` 工具需同步将证据复制到 `workdir/evidence/<run_id>/`，确保容器/本地模式下 Agent 都能直接 `Read` 截图与 `http.jsonl`。
 4. **守卫回归兼容**：白名单接口探测通过 MCP 工具 `probe_api` 实现，保留 `GuardPolicy` 对 Bash 侧 `curl`、`pytest`、`mysql`、`printenv`、`git push` 的拦截，确保原有守卫测试不变红。
 5. **SQLite 并发短事务**：在 `ProjectContextHub` 中先用短事务快照平台资产后立即释放 DB session，再执行 Git/外部数据库采样与写文件操作，防止与异步工作流事件写入产生锁冲突。

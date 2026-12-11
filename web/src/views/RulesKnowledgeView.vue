@@ -300,9 +300,9 @@ async function removeDoc(row: KnowledgeDoc) {
   }
 }
 
-// ---- W0 冷启动扫描代码库并 AI 沉淀业务规则
+// ---- 业务规则提炼：扫描代码库并 AI 沉淀业务规则
 const coldStartDialog = ref(false)
-const triggeringW0 = ref(false)
+const triggeringExtract = ref(false)
 const availableModels = ref<string[]>([])
 const coldStartForm = reactive({
   scan_repos: true,
@@ -323,7 +323,7 @@ async function openColdStartDialog() {
 
 async function submitColdStart() {
   if (!store.activeProjectId) return
-  triggeringW0.value = true
+  triggeringExtract.value = true
   try {
     const docIds = coldStartForm.use_selected_only ? selectedDocIds.value : docs.value.map((d) => d.id)
     const res = await knowledgeApi.coldStart(store.activeProjectId, {
@@ -337,7 +337,7 @@ async function submitColdStart() {
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '启动代码扫描失败')
   } finally {
-    triggeringW0.value = false
+    triggeringExtract.value = false
   }
 }
 
@@ -612,7 +612,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
       </el-form>
       <template #footer>
         <el-button @click="coldStartDialog = false">取消</el-button>
-        <el-button type="primary" :icon="Cpu" :loading="triggeringW0" @click="submitColdStart">开始扫描并提炼</el-button>
+        <el-button type="primary" :icon="Cpu" :loading="triggeringExtract" @click="submitColdStart">开始扫描并提炼</el-button>
       </template>
     </el-dialog>
   </div>

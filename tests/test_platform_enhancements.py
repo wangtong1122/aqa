@@ -431,11 +431,11 @@ def test_w0_scan_multiple_repos_no_sqlite_lock(tmp_path: Path, monkeypatch: pyte
 
     from aqa.db.session import init_db, session_scope
     from aqa.db.tables import AgentTaskRow, KnowledgeDocRow, ProjectRepoRow, ProjectRow
-    from aqa.workflows_db import run_w0_cold_start
+    from aqa.workflows_db import run_rule_extraction
 
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
-    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'w0_lock.db'}")
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'rule_extract_lock.db'}")
     monkeypatch.delenv("AQA_TASK_TOKEN_SECRET", raising=False)
     reset_engine()
     init_db()
@@ -452,12 +452,12 @@ def test_w0_scan_multiple_repos_no_sqlite_lock(tmp_path: Path, monkeypatch: pyte
         db.flush()
         db.add(ProjectRepoRow(project_id="locktest", name="后端", repo_type="backend", local_path=str(r1)))
         db.add(ProjectRepoRow(project_id="locktest", name="前端", repo_type="frontend", local_path=str(r2)))
-        task = AgentTaskRow(project_id="locktest", workflow="w0_import", status="running", created_by="admin")
+        task = AgentTaskRow(project_id="locktest", workflow="rule_extraction", status="running", created_by="admin")
         db.add(task)
         db.flush()
         tid = task.id
 
-    asyncio.run(run_w0_cold_start(tid, "locktest", [], True, None))
+    asyncio.run(run_rule_extraction(tid, "locktest", [], True, None))
 
     with session_scope() as db:
         t = db.get(AgentTaskRow, tid)
@@ -543,17 +543,28 @@ def test_per_feature_model_routes_and_fallbacks() -> None:
 
     cfg = ModelsConfig(
         models={"m_def": {}, "m_design": {}, "m_triage": {}, "m_exp": {}, "m_login": {}},
-        routes={"default": "m_def", "w1_design": "m_design", "w3_triage": "m_triage", "w4_exploration": "m_exp"},
+        routes={"default": "m_def", "case_design": "m_design", "failure_triage": "m_triage", "exploration": "m_exp"},
     )
     # 独立配置生效
-    assert cfg.model_for("w4_exploration") == "m_exp"
+    assert cfg.model_for("exploration") == "m_exp"
     # 单次任务覆盖优先
-    assert cfg.model_for("w4_exploration", "m_login") == "m_login"
+    assert cfg.model_for("exploration", "m_login") == "m_login"
     # 未单独配置时平滑回退到关联上级再回退 default
-    assert cfg.model_for("w0_import") == "m_design"
-    assert cfg.model_for("w15_review") == "m_design"
+    assert cfg.model_for("rule_extraction") == "m_design"
+    assert cfg.model_for("case_review") == "m_design"
     assert cfg.model_for("ai_login") == "m_triage"
-    assert cfg.model_for("w2_script") == "m_def"
+    assert cfg.model_for("script_generation") == "m_def"
+
+    # 兼容历史旧配置键名（w0_import / w1_design 等自动归一化）
+    legacy_cfg = ModelsConfig(
+        models={"m_def": {}, "m_design": {}, "m_triage": {}, "m_exp": {}},
+        routes={"default": "m_def", "w1_design": "m_design", "w3_triage": "m_triage", "w4_exploration": "m_exp"},
+    )
+    assert legacy_cfg.routes["case_design"] == "m_design"
+    assert legacy_cfg.model_for("case_design") == "m_design"
+    assert legacy_cfg.model_for("exploration") == "m_exp"
+    assert legacy_cfg.model_for("rule_extraction") == "m_design"
+    assert legacy_cfg.model_for("ai_login") == "m_triage"
 
 
 

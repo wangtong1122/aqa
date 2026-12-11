@@ -1,4 +1,4 @@
-"""W4 AI 自主探索浏览器会话引擎（Playwright 同步封装，运行在独立线程中供 MCP 工具调用）。
+"""AI 自主探索浏览器会话引擎（Playwright 同步封装，运行在独立线程中供 MCP 工具调用）。
 
 核心能力：
 - 复用 4 种内置认证策略与自定义插件（AuthManager.ui_login）自动登录被测 Web / H5；
@@ -112,7 +112,7 @@ class StepEvent:
 
 
 class BrowserExplorerSession:
-    """管理一次 W4 自主探索的 Playwright 生命周期、安全守卫与状态追踪。"""
+    """管理一次 AI 自主探索的 Playwright 生命周期、安全守卫与状态追踪。"""
 
     def __init__(
         self,

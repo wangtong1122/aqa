@@ -1,4 +1,4 @@
-"""数据库驱动的平台工作流引擎（W0 / W1 / W1.5 / W2 / W3）与实时 SSE 事件总线。
+"""数据库驱动的平台工作流引擎（规则提炼 / 用例设计 / 用例评审 / 脚本生成 / 测试执行与失败诊断 / 自主探索）与实时 SSE 事件总线。
 
 所有后台 AI 任务均走 Claude Agent SDK -> Provider Proxy；
 确定性执行、只读库守卫、断言防削弱守卫和数据清理均由平台控制面执行。
@@ -359,10 +359,10 @@ def _text(payload: Any, is_error: bool = False) -> dict[str, Any]:
     return out
 
 
-# ---------------------------------------------------------------- W0 冷启动导入与扫描
+# ---------------------------------------------------------------- 业务规则提炼（历史资料与代码扫描）
 
 
-async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: list[str], scan_repos: bool, model: str | None) -> None:
+async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: list[str], scan_repos: bool, model: str | None) -> None:
     emit_task_event(task_id, "started", "开始整理历史资料、扫描代码库并提炼业务规则")
     try:
         with session_scope() as db:
@@ -383,7 +383,7 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
                     category="code_scan",
                     content_md=summary_md,
                     source_file=repo_item["local_path"],
-                    updated_by="aqa-w0",
+                    updated_by="aqa-rule-extraction",
                 )
                 db.add(kd)
                 db.flush()
@@ -430,7 +430,7 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
                         row = BusinessRuleRow(
                             project_id=project_id, code=code, title=item["title"], module=item.get("module", ""),
                             surface_code=item.get("surface_code", ""), category=item["category"],
-                            content=item["content"], source="import", updated_by="aqa-w0",
+                            content=item["content"], source="import", updated_by="aqa-rule-extraction",
                         )
                         db2.add(row)
                         db2.flush()
@@ -451,7 +451,7 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
                     row = BusinessRuleRow(
                         project_id=project_id, code=code, title=args["title"], module=args.get("module", ""),
                         surface_code=args.get("surface_code", ""), category=args["category"],
-                        content=args["content"], source="import", updated_by="aqa-w0",
+                        content=args["content"], source="import", updated_by="aqa-rule-extraction",
                     )
                     db2.add(row)
                     db2.flush()
@@ -459,10 +459,10 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
                 emit_task_event(task_id, "rule_created", f"沉淀规则 {code}: {args['title']}")
                 return _text({"code": code})
 
-            alias = load_models().model_for("w0_import", model)
+            alias = load_models().model_for("rule_extraction", model)
             _set_task_model(task_id, alias)
             task = AgentTask(
-                workflow="w0_import", project=cfg, model=alias, task_id=task_id,
+                workflow="rule_extraction", project=cfg, model=alias, task_id=task_id,
                 label="业务规则提炼智能体",
                 prompt=(
                     "请分析以下已导入的历史资料与代码库扫描摘要，按需抽查最核心的源码文件（控制在 10~15 次文件读取内），"
@@ -474,16 +474,16 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
                 builtin_tools=["Read", "Grep", "Glob"],
                 mcp_tools=[save_rules_batch_tool, create_rule_tool],
                 skills=[],
-                max_turns=settings.max_turns_w0,
+                max_turns=settings.max_turns_rule_extraction,
                 on_event=lambda k, m, d: emit_task_event(task_id, k, m, d),
             )
             emit_task_event(task_id, "agent_running", f"调用模型 {alias} 提炼业务规则…")
             res = await run_agent(task, settings)
             partial_ok = res.status == "max_turns" and len(rules_created) > 0
             final_status = "completed" if (res.status == "completed" or partial_ok) else "failed"
-            note = f"已达单次最大分析轮数（{settings.max_turns_w0} 轮），本次已成功沉淀 {len(rules_created)} 条业务规则" if partial_ok else ""
+            note = f"已达单次最大分析轮数（{settings.max_turns_rule_extraction} 轮），本次已成功沉淀 {len(rules_created)} 条业务规则" if partial_ok else ""
             err_text = "" if partial_ok else (
-                f"AI 达到单次最大分析轮数（{settings.max_turns_w0} 轮）但尚未沉淀规则，建议补充资料或缩小扫描范围后重试"
+                f"AI 达到单次最大分析轮数（{settings.max_turns_rule_extraction} 轮）但尚未沉淀规则，建议补充资料或缩小扫描范围后重试"
                 if res.status == "max_turns"
                 else "; ".join(res.errors)
             )
@@ -505,10 +505,10 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
 
 
-# ---------------------------------------------------------------- W1 多维度测试用例生成
+# ---------------------------------------------------------------- 多维度测试用例设计
 
 
-async def run_w1_requirement_design(
+async def run_case_design(
     task_id: str, project_id: str, version_id: str, requirement_id: str | None,
     dimensions: list[str], target: int, model: str | None, custom_prompt: str = "",
 ) -> None:
@@ -552,7 +552,7 @@ async def run_w1_requirement_design(
 
         created_ids: list[str] = []
         rule_code_to_id = {r.code: r.id for r in rules}
-        alias = load_models().model_for("w1_design", model)
+        alias = load_models().model_for("case_design", model)
         _set_task_model(task_id, alias)
         custom_prompt_clean = (custom_prompt or "").strip()
         default_module = req_title[:40] if req_title else (custom_prompt_clean.splitlines()[0][:24] if custom_prompt_clean else "核心业务")
@@ -619,7 +619,7 @@ async def run_w1_requirement_design(
                         steps=raw["steps"], teardown_steps=raw.get("teardown_steps") or [],
                         expectations=raw["expectations"], rule_ids=r_ids, rationale=raw.get("rationale", ""),
                         status="in_review", regression_kind=("ui" if kinds == ["ui"] else "api"),
-                        created_by={"task_id": task_id, "workflow": "w1_design", "model": alias},
+                        created_by={"task_id": task_id, "workflow": "case_design", "model": alias},
                     )
                     db2.add(row)
                     db2.flush()
@@ -673,11 +673,11 @@ async def run_w1_requirement_design(
         settings = RuntimeSettings()
         dummy_ctx = type("_C", (), {"project": cfg})()
         task = AgentTask(
-            workflow="w1_design", project=cfg, model=alias, task_id=task_id, prompt=prompt,
+            workflow="case_design", project=cfg, model=alias, task_id=task_id, prompt=prompt,
             label="多维度测试设计智能体",
             system_append="你是资深多维度测试设计专家。先阅读 test-design 技能并严格按要求保存高质量测试用例。",
             builtin_tools=["Read", "Grep", "Glob"], mcp_tools=[*common_tools(dummy_ctx), save_test_cases_tool],  # type: ignore[arg-type]
-            skills=["test-design"], max_turns=settings.max_turns_w1,
+            skills=["test-design"], max_turns=settings.max_turns_case_design,
             on_event=lambda k, m, d: emit_task_event(task_id, k, m, d),
         )
         emit_task_event(task_id, "agent_running", f"模型 {alias} 正在分析文档与规则…")
@@ -685,7 +685,7 @@ async def run_w1_requirement_design(
         partial_ok = res.status == "max_turns" and len(created_ids) > 0
         final_status = "completed" if (res.status == "completed" or partial_ok) else "failed"
         err_text = "" if partial_ok else (
-            f"AI 达到单次最大分析轮数（{settings.max_turns_w1} 轮）尚未生成用例，可重试或拆分需求"
+            f"AI 达到单次最大分析轮数（{settings.max_turns_case_design} 轮）尚未生成用例，可重试或拆分需求"
             if res.status == "max_turns"
             else "; ".join(res.errors)
         )
@@ -704,10 +704,10 @@ async def run_w1_requirement_design(
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
 
 
-# ---------------------------------------------------------------- W1.5 自定义规则用例评审
+# ---------------------------------------------------------------- 自定义规则用例评审
 
 
-async def run_w15_case_review(
+async def run_case_review(
     task_id: str, project_id: str, version_id: str, requirement_id: str | None,
     checklist_id: str | None, auto_fix: bool, model: str | None, case_ids: list[str] | None = None,
 ) -> None:
@@ -788,7 +788,7 @@ async def run_w15_case_review(
             _finish_task(task_id, "completed", {"note": "当前范围内暂无可评审的测试用例"})
             return
 
-        alias = load_models().model_for("w15_review", model)
+        alias = load_models().model_for("case_review", model)
         _set_task_model(task_id, alias)
         review_saved: dict[str, Any] = {}
 
@@ -823,7 +823,7 @@ async def run_w15_case_review(
                 rev = TestReviewRow(
                     project_id=project_id, version_id=version_id, requirement_id=requirement_id,
                     checklist_id=cl_id_resolved, model=alias, summary=args["summary"],
-                    items=args["items"], missing_scenarios=args.get("missing_scenarios") or [], created_by="aqa-w15",
+                    items=args["items"], missing_scenarios=args.get("missing_scenarios") or [], created_by="aqa-case-review",
                 )
                 db2.add(rev)
                 db2.flush()
@@ -868,7 +868,7 @@ async def run_w15_case_review(
 """
         settings = RuntimeSettings()
         task = AgentTask(
-            workflow="w15_review", project=cfg, model=alias, task_id=task_id, prompt=prompt,
+            workflow="case_review", project=cfg, model=alias, task_id=task_id, prompt=prompt,
             label="用例评审智能体",
             system_append="你是资深测试评审专家，请严格按照自定义检查清单与业务规则中心评审用例。",
             builtin_tools=["Read", "Grep"], mcp_tools=[submit_review_tool], skills=["case-review"], max_turns=25,
@@ -892,18 +892,18 @@ async def run_w15_case_review(
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
 
 
-# ---------------------------------------------------------------- W2 脚本生成（可执行 / 回归接口自动化）
+# ---------------------------------------------------------------- 自动化脚本生成（可执行 / 回归接口自动化）
 
 
-async def run_w2_script_generation(
+async def run_script_generation(
     task_id: str, project_id: str, case_ids: list[str], script_kind: str, model: str | None
 ) -> None:
-    emit_task_event(task_id, "started", f"开始 W2 生成脚本（{len(case_ids)} 条，类型={script_kind}）")
+    emit_task_event(task_id, "started", f"开始生成自动化脚本（{len(case_ids)} 条，类型={script_kind}）")
     try:
         with session_scope() as db:
             cfg, _ = db_to_project_config(db, project_id)
             cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(case_ids))).all()
-        alias = load_models().model_for("w2_script", model)
+        alias = load_models().model_for("script_generation", model)
         _set_task_model(task_id, alias)
         settings = RuntimeSettings()
         results_summary: list[dict[str, Any]] = []
@@ -944,7 +944,7 @@ async def run_w2_script_generation(
                     row = TestScriptRow(
                         test_case_id=_tc.id, test_case_version=_tc.version, kind=script_kind, version=ver,
                         filename=_fn, source_code=src, assertions=[a.model_dump() for a in analysis.assertions],
-                        change_reason=args.get("change_reason", "W2 生成"), created_by={"task_id": task_id, "model": alias},
+                        change_reason=args.get("change_reason", "AI 生成脚本"), created_by={"task_id": task_id, "model": alias},
                     )
                     db2.add(row)
                     _out.append(ver)
@@ -969,11 +969,11 @@ async def run_w2_script_generation(
 """
             dummy_ctx = type("_C", (), {"project": cfg})()
             sub_task = AgentTask(
-                workflow="w2_script", project=cfg, model=alias, task_id=f"{task_id}-{tc.code}", prompt=prompt,
+                workflow="script_generation", project=cfg, model=alias, task_id=f"{task_id}-{tc.code}", prompt=prompt,
                 label=f"[{idx}/{len(cases)}] {tc.code}",
                 system_append="你是资深测试开发工程师，请遵循 pytest-script 技能编写可重放、含数据清理的脚本。",
                 builtin_tools=["Read", "Grep", "Glob"], mcp_tools=[*common_tools(dummy_ctx), save_script_tool],  # type: ignore[arg-type]
-                skills=["pytest-script"], max_turns=settings.max_turns_w2,
+                skills=["pytest-script"], max_turns=settings.max_turns_script_generation,
                 on_event=lambda k, m, d: emit_task_event(task_id, k, m, d),
             )
             res = await run_agent(sub_task, settings)
@@ -992,10 +992,10 @@ async def run_w2_script_generation(
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
 
 
-# ---------------------------------------------------------------- W3 执行 + 根因诊断 + 自动入缺陷中心
+# ---------------------------------------------------------------- 测试执行 + 失败诊断 + 自动入缺陷中心
 
 
-async def run_w3_execute_run(
+async def run_test_execution(
     task_id: str, project_id: str, version_id: str, run_id: str, case_ids: list[str],
     run_kind: str, auto_diagnose: bool, model: str | None,
 ) -> None:
@@ -1113,7 +1113,7 @@ async def run_w3_execute_run(
                         steps=tc.steps, expected="; ".join(e.get("text", "") for e in (tc.expectations or [])),
                         actual=res_row.error_message[:1200], root_cause=root_cause, evidence=res_row.evidence,
                         repro_count=1, repro_total=1, source_kind="regression" if run_kind == "regression" else "executable",
-                        created_by={"task_id": task_id, "workflow": "w3_run", "model": model or ""},
+                        created_by={"task_id": task_id, "workflow": "test_execution", "model": model or ""},
                     )
                     db2.add(defect)
                     db2.flush()
@@ -1140,7 +1140,7 @@ async def _ai_diagnose_failure(
 ) -> tuple[dict[str, Any], AgentResult]:
     with session_scope() as db:
         cfg, _ = db_to_project_config(db, project_id)
-    alias = load_models().model_for("w3_triage", model)
+    alias = load_models().model_for("failure_triage", model)
     _set_task_model(task_id, alias)
     tp = _case_to_test_point(tc)
     old_refs = [AssertionRef.model_validate(a) for a in (sc.assertions or [])]
@@ -1189,7 +1189,7 @@ async def _ai_diagnose_failure(
                         test_case_id=tc.id, test_case_version=tc.version, kind=sc.kind, version=ver,
                         filename=sc.filename, source_code=args["healed_source_code"],
                         assertions=[a.model_dump() for a in new_analysis.assertions],
-                        change_reason=f"W3 自动自愈：{args['root_cause'][:120]}",
+                        change_reason=f"AI 自动自愈：{args['root_cause'][:120]}",
                         created_by={"task_id": task_id, "model": alias},
                     )
                 )
@@ -1214,7 +1214,7 @@ async def _ai_diagnose_failure(
 请判断根因并调用 mcp__aqa__submit_diagnosis。
 """
     task = AgentTask(
-        workflow="w3_triage", project=cfg, model=alias, task_id=f"{task_id}-diag-{tc.code}", prompt=prompt,
+        workflow="failure_triage", project=cfg, model=alias, task_id=f"{task_id}-diag-{tc.code}", prompt=prompt,
         label=f"根因诊断 {tc.code}",
         system_append="你是测试失败根因诊断专家，遵循 triage 技能。",
         builtin_tools=["Read", "Grep"], mcp_tools=[submit_diag], skills=["triage", "pytest-script"], max_turns=20,
@@ -1238,7 +1238,7 @@ def _finish_task(task_id: str, status: str, result: dict[str, Any], error: str =
         print(f"@@AQA_EVENT@@{json.dumps(done_ev, ensure_ascii=False)}", flush=True)
 
 
-# ---------------------------------------------------------------- W4 章程式 AI 自主探索逛页面
+# ---------------------------------------------------------------- AI 自主探索逛页面
 
 PERSONA_PROMPTS = {
     "security_auditor": "角色人设【权限与越权审计员】：优先试探菜单外的直访路由、低权限按钮、跨部门/跨租户筛选、敏感字段脱敏，并善用 browser_switch_actor 切换高低权限账号对比同一页面。",
@@ -1249,8 +1249,8 @@ PERSONA_PROMPTS = {
 }
 
 
-async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -> None:
-    """运行 W4 章程式自主探索：单线程 Playwright 浏览器 + Claude Agent SDK + 截图时间线 + 自动沉淀缺陷与用例。"""
+async def run_exploration(task_id: str, session_id: str, model: str | None) -> None:
+    """运行 AI 自主探索：单线程 Playwright 浏览器 + Claude Agent SDK + 截图时间线 + 自动沉淀缺陷与用例。"""
     from concurrent.futures import ThreadPoolExecutor
 
     from aqa.db.session import storage_root
@@ -1321,7 +1321,7 @@ async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -
 
         defect_ids: list[str] = []
         case_ids: list[str] = []
-        alias = load_models().model_for("w4_exploration", model)
+        alias = load_models().model_for("exploration", model)
         _set_task_model(task_id, alias)
 
         async def _call_browser(fn: Any, label: str) -> dict[str, Any]:
@@ -1423,7 +1423,7 @@ async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -
                     steps=args.get("steps") or [f"探索步骤 {len(browser_session.steps)}"],
                     expected=args["expected"], actual=args["actual"], root_cause=args.get("root_cause", ""),
                     evidence=ev, repro_count=1, repro_total=1, source_kind="exploration",
-                    created_by={"task_id": task_id, "workflow": "w4_exploration", "model": alias, "session_id": session_id},
+                    created_by={"task_id": task_id, "workflow": "exploration", "model": alias, "session_id": session_id},
                 )
                 db2.add(d)
                 db2.flush()
@@ -1473,9 +1473,9 @@ async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -
                     actors=[browser_session._current_actor or (actor or "")],
                     setup_steps=[f"以账号 {browser_session._current_actor or '匿名'} 登录 {browser_session.surface_code}"],
                     steps=args["steps"], teardown_steps=["清理 [AQA-TEST] 临时数据"],
-                    expectations=args["expectations"], rationale=args.get("rationale", "W4 AI 自主探索沉淀"),
+                    expectations=args["expectations"], rationale=args.get("rationale", "AI 自主探索沉淀"),
                     status="in_review", regression_kind=("ui" if args["dimension"] == "ux" else "api"),
-                    created_by={"task_id": task_id, "workflow": "w4_exploration", "model": alias, "session_id": session_id},
+                    created_by={"task_id": task_id, "workflow": "exploration", "model": alias, "session_id": session_id},
                 )
                 db2.add(tc)
                 db2.flush()
@@ -1487,7 +1487,7 @@ async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -
             return _text({"case_code": code})
 
         persona_hint = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["security_auditor"])
-        prompt = f"""# W4 章程式 AI 自主探索任务
+        prompt = f"""# AI 自主探索任务
 标题：{title}
 探索章程：{charter}
 {persona_hint}
@@ -1510,7 +1510,7 @@ async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -
         settings = RuntimeSettings()
         dummy_ctx = type("_C", (), {"project": cfg})()
         task = AgentTask(
-            workflow="w4_exploration", project=cfg, model=alias, task_id=task_id, prompt=prompt,
+            workflow="exploration", project=cfg, model=alias, task_id=task_id, prompt=prompt,
             label=f"自主探索智能体 ({persona})",
             system_append="你是资深探索式测试专家，请先阅读 exploration 技能，围绕章程自主操作真实浏览器发现隐藏缺陷。",
             builtin_tools=["Read", "Grep"],

@@ -42,7 +42,7 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
     spec = TaskLaunchSpec(
         task_id="task-abc123456789",
         project_id="finops",
-        workflow="w4_exploration",
+        workflow="exploration",
         repo_paths=[repo],
         secret_env={"AQA_TASK_TOKEN_SECRET": "sec-123", "AQA_DB_MAIN_DSN": "postgresql://u:p@127.0.0.1:5439/app"},
         proxy_url="http://127.0.0.1:8790",
@@ -76,7 +76,7 @@ async def test_k8s_driver_lifecycle_and_cancel(tmp_path: Path, monkeypatch: pyte
     init_db()
     with session_scope() as db:
         seed_demo_projects(db)
-        task = AgentTaskRow(project_id="finops", workflow="w4_exploration", status="running", created_by="admin")
+        task = AgentTaskRow(project_id="finops", workflow="exploration", status="running", created_by="admin")
         db.add(task)
         db.flush()
         task_id = task.id
@@ -162,7 +162,7 @@ async def test_k8s_driver_lifecycle_and_cancel(tmp_path: Path, monkeypatch: pyte
             spec = TaskLaunchSpec(
                 task_id=task_id,
                 project_id="finops",
-                workflow="w4_exploration",
+                workflow="exploration",
                 secret_env={"AQA_TASK_TOKEN_SECRET": "k8s-secret"},
                 proxy_url="http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790",
             )
@@ -225,7 +225,7 @@ def test_runtime_status_and_task_cancel_api(tmp_path: Path, monkeypatch: pytest.
         seed_demo_projects(db)
         task = AgentTaskRow(
             project_id="finops",
-            workflow="w4_exploration",
+            workflow="exploration",
             status="running",
             execution_mode="local",
             container_ref="local-pid-9999",

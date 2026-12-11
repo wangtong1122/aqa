@@ -120,13 +120,29 @@ export const DEFECT_SOURCE_LABELS: Record<string, string> = {
   manual: '手动录入',
 }
 
+const LEGACY_WORKFLOW_ALIASES: Record<string, string> = {
+  w0_import: 'rule_extraction',
+  w1_design: 'case_design',
+  w15_review: 'case_review',
+  w2_script: 'script_generation',
+  w3_run: 'test_execution',
+  w3_triage: 'failure_triage',
+  w4_exploration: 'exploration',
+}
+
+export function normalizeWorkflow(workflow?: string | null): string {
+  const key = (workflow || '').trim()
+  return LEGACY_WORKFLOW_ALIASES[key] || key
+}
+
 export const WORKFLOW_LABELS: Record<string, string> = {
-  w0_import: '从历史资料与代码提炼规则',
-  w1_design: 'AI 生成测试用例',
-  w15_review: 'AI 辅助评审用例',
-  w2_script: 'AI 生成自动化脚本',
-  w3_run: '执行测试并分析失败原因',
-  w4_exploration: 'AI 自主逛页面找问题',
+  rule_extraction: '从历史资料与代码提炼规则',
+  case_design: 'AI 生成测试用例',
+  case_review: 'AI 辅助评审用例',
+  script_generation: 'AI 生成自动化脚本',
+  test_execution: '执行测试并分析失败原因',
+  failure_triage: '失败原因分析与自愈',
+  exploration: 'AI 自主逛页面找问题',
 }
 
 export const DIAGNOSIS_LABELS: Record<string, { label: string; pill: string }> = {
@@ -144,12 +160,12 @@ export const GATE_DECISION_MAP: Record<string, { label: string; pill: string; bo
 
 export const ROUTE_KEY_LABELS: Record<string, { label: string; desc: string }> = {
   default: { label: '全局默认模型', desc: '下面未单独指定的环节，统一默认使用这个模型' },
-  w0_import: { label: '提炼业务规则（代码/历史资料）', desc: '扫描本地代码库、整理历史资料并提炼项目业务规则' },
-  w1_design: { label: 'AI 生成测试用例', desc: '根据需求文档、文字描述、业务规则与代码库设计五维测试用例' },
-  w15_review: { label: 'AI 辅助评审用例', desc: '按自定义检查清单与业务规则对用例挑刺、查漏补缺并自动修订' },
-  w2_script: { label: '自动化脚本编写', desc: '将已生效测试用例编写成可执行 / 接口回归 pytest 脚本' },
-  w3_triage: { label: '失败原因分析与自愈', desc: '测试失败后自动区分产品 Bug、脚本问题、环境波动或预期过期' },
-  w4_exploration: { label: 'AI 自主探索（逛页面）', desc: '操作真实浏览器自主点击巡检、发现 500/JS 报错与越权漏洞' },
+  rule_extraction: { label: '提炼业务规则（代码/历史资料）', desc: '扫描本地代码库、整理历史资料并提炼项目业务规则' },
+  case_design: { label: 'AI 生成测试用例', desc: '根据需求文档、文字描述、业务规则与代码库设计五维测试用例' },
+  case_review: { label: 'AI 辅助评审用例', desc: '按自定义检查清单与业务规则对用例挑刺、查漏补缺并自动修订' },
+  script_generation: { label: '自动化脚本编写', desc: '将已生效测试用例编写成可执行 / 接口回归 pytest 脚本' },
+  failure_triage: { label: '失败原因分析与自愈', desc: '测试失败后自动区分产品 Bug、脚本问题、环境波动或预期过期' },
+  exploration: { label: 'AI 自主探索（逛页面）', desc: '操作真实浏览器自主点击巡检、发现 500/JS 报错与越权漏洞' },
   ai_login: { label: 'AI 自动看页面登录', desc: '识别登录页控件结构并规划自动登录步骤（仅看结构，不碰密码）' },
   vision: { label: '原型图与截图识别（多模态）', desc: '上传 png/jpg 原型图或设计稿时，用来自动看懂页面布局与按钮' },
 }

@@ -100,7 +100,7 @@ class TestPoint(BaseModel):
 
 
 class RequirementQuestion(BaseModel):
-    """W1 产出的“需求疑问”：文档没写清、需 QA 或产品确认的点。"""
+    """用例设计阶段产出的“需求疑问”：文档没写清、需 QA 或产品确认的点。"""
 
     id: str
     project: str

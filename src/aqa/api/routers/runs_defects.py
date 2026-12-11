@@ -149,7 +149,7 @@ def trigger_run(
     db.add(run)
     db.flush()
     task = AgentTaskRow(
-        project_id=project_id, version_id=version_id, workflow="w3_run", status="running",
+        project_id=project_id, version_id=version_id, workflow="test_execution", status="running",
         model=body.model or "",
         payload={"run_id": run.id, "case_ids": case_ids, "kind": body.kind, "auto_diagnose": body.auto_diagnose},
         created_by=user.username,
@@ -252,7 +252,7 @@ def update_defect(
                 DefectPatternRow(
                     project_id=project_id, title=f"{d.defect_type}：{d.title[:80]}", defect_type=d.defect_type,
                     severity=d.severity, symptom=d.actual[:300], root_cause_pattern=d.root_cause[:500],
-                    prevention_rule=f"针对 {d.defect_type} 补充 W1.5 评审检查项与 P0/P1 接口回归用例。",
+                    prevention_rule=f"针对 {d.defect_type} 补充用例评审检查项与 P0/P1 接口回归用例。",
                     occurrence_count=1, linked_defect_ids=[d.id],
                 )
             )

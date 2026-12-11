@@ -127,7 +127,7 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path, monkeypatch: pyte
             raise AssertionError(f"provider-proxy 启动超时: {proc.stderr.read().decode() if proc.stderr else ''}")
 
         # 3. 用 Python 签发任务 token，发 Anthropic /v1/messages 请求
-        token = sign_task_token(secret, task_id="TASK-INTEROP", project="finops", workflow="w1_design", model="glm-5.1")
+        token = sign_task_token(secret, task_id="TASK-INTEROP", project="finops", workflow="case_design", model="glm-5.1")
         r = httpx.post(
             f"{base}/v1/messages",
             headers={"Authorization": f"Bearer {token}", "anthropic-version": "2023-06-01"},

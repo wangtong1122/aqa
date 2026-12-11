@@ -1,4 +1,4 @@
-"""测试用例管理（按版本）、自定义评审清单、W1 生成、W1.5 评审、评审落库（P0/P1 自动进回归池）、W2 脚本与回归池管理。"""
+"""测试用例管理（按版本）、自定义评审清单、AI 用例设计、AI 用例评审、评审落库（P0/P1 自动进回归池）、脚本生成与回归池管理。"""
 
 from __future__ import annotations
 
@@ -247,7 +247,7 @@ def delete_test_case(project_id: str, version_id: str, case_id: str, user: UserR
     return {"deleted": case_id}
 
 
-# ---- W1 触发生成 & W1.5 触发评审 & 人工关卡 ① 落库锁定（P0/P1 自动入回归）
+# ---- AI 用例设计、AI 用例评审与人工关卡 ① 落库锁定（P0/P1 自动入回归）
 @router.post("/versions/{version_id}/test-cases/generate")
 def trigger_generate(
     project_id: str, version_id: str, body: GenerateReq, bg: BackgroundTasks,
@@ -266,7 +266,7 @@ def trigger_generate(
     payload["requirement_id"] = req_id
     payload["custom_prompt"] = (body.custom_prompt or "").strip()
     task = AgentTaskRow(
-        project_id=project_id, version_id=version_id, workflow="w1_design", status="running",
+        project_id=project_id, version_id=version_id, workflow="case_design", status="running",
         model=body.model or "", payload=payload, created_by=user.username,
     )
     db.add(task)
@@ -292,7 +292,7 @@ def trigger_review(
     payload = body.model_dump()
     payload["requirement_id"] = req_id
     task = AgentTaskRow(
-        project_id=project_id, version_id=version_id, workflow="w15_review", status="running",
+        project_id=project_id, version_id=version_id, workflow="case_review", status="running",
         model=body.model or "", payload=payload, created_by=user.username,
     )
     db.add(task)
@@ -487,7 +487,7 @@ def select_regression_by_diff(
     }
 
 
-# ---- W2 脚本生成与手动编辑（均走断言守卫）
+# ---- 自动化脚本生成与手动编辑（均走断言守卫）
 @router.post("/versions/{version_id}/scripts/generate")
 def trigger_script_gen(
     project_id: str, version_id: str, body: ScriptGenReq, bg: BackgroundTasks,
@@ -495,7 +495,7 @@ def trigger_script_gen(
 ) -> dict:
     assert_project_access(db, user, project_id)
     task = AgentTaskRow(
-        project_id=project_id, version_id=version_id, workflow="w2_script", status="running",
+        project_id=project_id, version_id=version_id, workflow="script_generation", status="running",
         model=body.model or "", payload=body.model_dump(), created_by=user.username,
     )
     db.add(task)

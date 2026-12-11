@@ -96,7 +96,7 @@ uv run pytest -v
 (cd web && npm run typecheck && npm run build)
 
 # 测试环境服务器四模型 PoC 对比与盲评 CLI
-uv run aqa eval run-w1 finops-poc -m glm-5.1 -m glm-5.2 -m minimax-m2.7 -m deepseek-v4-flash --repeats 2
+uv run aqa eval run-design finops-poc -m glm-5.1 -m glm-5.2 -m minimax-m2.7 -m deepseek-v4-flash --repeats 2
 uv run aqa eval export-review finops
 uv run aqa eval scorecard finops
 ```

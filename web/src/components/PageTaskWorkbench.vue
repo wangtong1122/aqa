@@ -23,7 +23,7 @@ import { subscribeTaskStream } from '@/api/client'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import { useAppStore } from '@/stores/app'
 import type { AgentTaskItem, AgentTelemetry, TaskEventItem, TaskScope } from '@/types/api'
-import { WORKFLOW_LABELS, formatNumber, formatTime } from '@/utils/labels'
+import { WORKFLOW_LABELS, formatNumber, formatTime, normalizeWorkflow } from '@/utils/labels'
 
 const props = withDefaults(
   defineProps<{
@@ -88,27 +88,27 @@ const PROGRESS_EVENT_TYPES = new Set([
 
 function clientMatchesScope(task: AgentTaskItem, scope: TaskScope, versionId?: string): boolean {
   if (props.projectId && task.project_id !== props.projectId) return false
-  const wf = task.workflow
+  const wf = normalizeWorkflow(task.workflow)
   const payload = task.payload || {}
   if (scope === 'rules') {
-    return wf === 'w0_import'
+    return wf === 'rule_extraction'
   }
   if (versionId && task.version_id && task.version_id !== versionId) {
     return false
   }
   if (scope === 'test_cases') {
-    if (wf === 'w1_design' || wf === 'w15_review') return true
-    if (wf === 'w2_script') return payload.kind !== 'regression_api'
-    if (wf === 'w3_run') return payload.kind !== 'regression'
+    if (wf === 'case_design' || wf === 'case_review') return true
+    if (wf === 'script_generation') return payload.kind !== 'regression_api'
+    if (wf === 'test_execution') return payload.kind !== 'regression'
     return false
   }
   if (scope === 'regression') {
-    if (wf === 'w2_script') return payload.kind === 'regression_api'
-    if (wf === 'w3_run') return payload.kind === 'regression'
+    if (wf === 'script_generation') return payload.kind === 'regression_api'
+    if (wf === 'test_execution') return payload.kind === 'regression'
     return false
   }
   if (scope === 'exploration') {
-    return wf === 'w4_exploration'
+    return wf === 'exploration'
   }
   return true
 }
@@ -621,27 +621,28 @@ function formatDurationMs(ms?: number): string {
 }
 
 function summarizePayloadShort(task: AgentTaskItem): string {
+  const wf = normalizeWorkflow(task.workflow)
   const p = task.payload || {}
-  if (task.workflow === 'w0_import') {
+  if (wf === 'rule_extraction') {
     const docs = Array.isArray(p.knowledge_doc_ids) ? p.knowledge_doc_ids.length : 0
     return `${p.scan_repos ? '扫仓库 + ' : ''}${docs} 份资料`
   }
-  if (task.workflow === 'w1_design') {
+  if (wf === 'case_design') {
     const dims = Array.isArray(p.dimensions) ? p.dimensions.length : 0
     return `${dims} 维度 · 目标 ${p.target ?? '-'} 条`
   }
-  if (task.workflow === 'w15_review') {
+  if (wf === 'case_review') {
     return p.auto_fix ? '评审并自动修订' : '仅输出评审意见'
   }
-  if (task.workflow === 'w2_script') {
+  if (wf === 'script_generation') {
     const cnt = Array.isArray(p.case_ids) ? p.case_ids.length : 0
     return `${cnt} 条用例 · ${p.kind === 'regression_api' ? '接口回归' : '可执行'}`
   }
-  if (task.workflow === 'w3_run') {
+  if (wf === 'test_execution') {
     const cnt = Array.isArray(p.case_ids) ? p.case_ids.length : 0
     return `${cnt} 条用例${p.auto_diagnose ? ' + AI 诊断' : ''}`
   }
-  if (task.workflow === 'w4_exploration') {
+  if (wf === 'exploration') {
     return `${p.surface_code || 'web'} · 上限 ${p.max_steps || 20} 步`
   }
   return ''
@@ -749,7 +750,7 @@ async function handleDeleteTask(task: AgentTaskItem) {
   }
   try {
     await ElMessageBox.confirm(
-      `确认删除任务记录「${WORKFLOW_LABELS[task.workflow] || task.workflow}」（${task.id.slice(0, 12)}）？`,
+      `确认删除任务记录「${WORKFLOW_LABELS[normalizeWorkflow(task.workflow)] || task.workflow}」（${task.id.slice(0, 12)}）？`,
       '删除任务记录',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
     )
@@ -832,7 +833,7 @@ async function handleCleanupFinished() {
             <span v-if="!fixedTaskId" class="wb-count num">共 {{ tasks.length }} 条本页任务</span>
           </div>
           <div v-if="activeTask" class="wb-sub">
-            当前检视：{{ WORKFLOW_LABELS[activeTask.workflow] || activeTask.workflow }}
+            当前检视：{{ WORKFLOW_LABELS[normalizeWorkflow(activeTask.workflow)] || activeTask.workflow }}
             <template v-if="liveMetrics.modelAlias"> · 模型 <span class="mono">{{ liveMetrics.modelAlias }}</span></template>
             <template v-if="liveMetrics.currentTurn"> · 第 <span class="num">{{ liveMetrics.currentTurn }}</span> 轮</template>
             <template v-if="liveMetrics.totalTokens"> · {{ formatNumber(liveMetrics.totalTokens) }} Tokens</template>
@@ -922,7 +923,7 @@ async function handleCleanupFinished() {
             </span>
             <span class="task-card-time num">{{ formatTime(item.started_at).slice(5) }}</span>
           </div>
-          <div class="task-card-title">{{ WORKFLOW_LABELS[item.workflow] || item.workflow }}</div>
+          <div class="task-card-title">{{ WORKFLOW_LABELS[normalizeWorkflow(item.workflow)] || item.workflow }}</div>
           <div class="task-card-meta">
             <span v-if="item.model" class="mono">{{ item.model }}</span>
             <span v-if="summarizePayloadShort(item)">{{ summarizePayloadShort(item) }}</span>

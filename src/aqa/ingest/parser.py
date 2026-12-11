@@ -1,7 +1,7 @@
 """多格式文档与原型图解析管道。
 
 支持格式：md / txt / doc / docx / xlsx / csv / pdf / html / htm / png / jpg / jpeg / webp。
-解析产物统一为结构化 Markdown，供 W0（冷启动导入）和 W1/W1.5（用例生成与评审）检索使用。
+解析产物统一为结构化 Markdown，供业务规则提炼和用例设计/评审检索使用。
 """
 
 from __future__ import annotations
@@ -309,12 +309,12 @@ def synthesize_requirement_summary(filenames: list[str], parsed_docs: list[str])
     summary_parts = [f"共导入 {len(filenames)} 份文档：{', '.join(filenames[:6])}{' 等' if len(filenames) > 6 else ''}。"]
     if headings:
         summary_parts.append("核心章节：" + " / ".join(headings[:6]) + "。")
-    ac_md = "\n".join(f"- {b}" for b in bullets) if bullets else "- 待补充或由 W1 用例生成自动提炼验收要点"
+    ac_md = "\n".join(f"- {b}" for b in bullets) if bullets else "- 待补充或由 AI 用例设计自动提炼验收要点"
     return title[:200], "".join(summary_parts), ac_md
 
 
 def scan_local_repo_summary(repo_path: Path, max_files: int = 200) -> str:
-    """扫描本地代码库目录结构、路由/Controller 与文档清单，产出供知识库与 W0 使用的摘要 Markdown。"""
+    """扫描本地代码库目录结构、路由/Controller 与文档清单，产出供知识库与业务规则提炼使用的摘要 Markdown。"""
     if not repo_path.exists():
         return f"代码库路径不存在：{repo_path}"
     ignore = {"node_modules", ".git", "dist", "target", ".venv", "__pycache__", ".idea", "build", ".next"}

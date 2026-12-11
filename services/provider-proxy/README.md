@@ -106,7 +106,7 @@ token 可放在 `Authorization: Bearer <t>` 或 `x-api-key: <t>`。签名比较�
 手工签发（调试用）：
 
 ```bash
-npm run sign-token -- --tid t-001 --prj demo --wf w1_design --mdl glm-5.1 --ttl 3600
+npm run sign-token -- --tid t-001 --prj demo --wf case_design --mdl glm-5.1 --ttl 3600
 # 容器内（无 tsx）：node dist/cli/sign-token.js --tid ... 
 ```
 
@@ -136,7 +136,7 @@ Agent SDK 中同样通过 `env` 传入上述变量（或 `model: "glm-5.1"`）�
 **用量 JSONL**（`proxy.usage_log`，每个模型请求一行）：
 
 ```json
-{"ts":"...","request_id":"...","task_id":"t-001","project":"demo","workflow":"w1_design",
+{"ts":"...","request_id":"...","task_id":"t-001","project":"demo","workflow":"case_design",
  "model_alias":"glm-5.1","upstream_model":"GLM-5.1","provider":"cangqiong","endpoint":"messages",
  "stream":true,"status":200,"outcome":"completed","duration_ms":5321,"input_tokens":120,"output_tokens":35}
 ```

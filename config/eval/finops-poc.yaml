@@ -1,6 +1,6 @@
 # AQA v2 PoC 评测任务集（FinOps，对应 PoC 方案 §2.1）
 #
-# 批量执行：aqa eval run-w1 finops-poc -m glm-5.1 -m glm-5.2 -m minimax-m2.7 -m deepseek-v4-flash --repeats 2
+# 批量执行：aqa eval run-design finops-poc -m glm-5.1 -m glm-5.2 -m minimax-m2.7 -m deepseek-v4-flash --repeats 2
 
 project: finops
 name: FinOps M0 PoC 评测套件

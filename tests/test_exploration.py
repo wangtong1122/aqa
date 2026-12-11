@@ -1,4 +1,4 @@
-"""W4 AI 自主探索测试：真实 Playwright 浏览器会话、危险按钮守卫、JS报错/500捕获、截图落盘与 API 闭环。"""
+"""AI 自主探索测试：真实 Playwright 浏览器会话、危险按钮守卫、JS报错/500捕获、截图落盘与 API 闭环。"""
 
 from __future__ import annotations
 

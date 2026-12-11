@@ -2,12 +2,12 @@
 
 覆盖完整闭环：
 - 环境与密钥：aqa init / doctor / secret
-- W1 测试设计：aqa design
+- 测试用例设计：aqa design
 - 人工关卡 ①：aqa tp list|show|approve|reject
-- W2 脚本生成：aqa script
-- W3 执行与分诊：aqa run
+- 自动化脚本生成：aqa script
+- 测试执行与失败分诊：aqa run
 - 人工关卡 ②：aqa defect list|show|confirm|reject|repro
-- PoC 评测：aqa eval run-w1|export-review|import-review|scorecard
+- 模型评测：aqa eval run-design|export-review|import-review|scorecard
 - 加固沙箱：aqa sandbox build|run
 """
 
@@ -205,7 +205,7 @@ def cmd_secret_encrypt_project(project: str = typer.Argument(..., help="项目 I
         console.print("[dim]所有凭证字段均已加密，无需修改[/dim]")
 
 
-# ---------------------------------------------------------------- W1 测试设计
+# ---------------------------------------------------------------- 测试用例设计
 
 
 @app.command("design")
@@ -219,7 +219,7 @@ def cmd_design(
     model: str | None = typer.Option(None, "--model", "-m", help="覆盖模型别名"),
     label: str = typer.Option("", "--label", "-l", help="批次标签（用于盲评筛选）"),
 ) -> None:
-    """运行 W1：读文档与代码，生成待审核的测试点和需求疑问。"""
+    """测试用例设计：读文档与代码，生成待审核的测试点和需求疑问。"""
     if task:
         ev = load_eval_suite(suite).get(task)
         scope = scope or ev.scope
@@ -228,7 +228,7 @@ def cmd_design(
         label = label or ev.id
     if not scope:
         raise typer.BadParameter("请指定 --scope 或 --task")
-    console.print(f"[bold]开始 W1 测试设计[/bold] project={project} model={model or 'default'} label={label or '-'}")
+    console.print(f"[bold]开始测试用例设计[/bold] project={project} model={model or 'default'} label={label or '-'}")
     report = asyncio.run(run_design(project, scope=scope, focus=focus, target=target, model=model, label=label))
     t = report.tasks[0]
     console.print(
@@ -237,7 +237,7 @@ def cmd_design(
             f"保存测试点: {len(t['saved_test_points'])} 条  需求疑问: {len(t['questions'])} 条  守卫拦截: {t['guard_denials']} 次\n"
             f"测试点编号: {', '.join(t['saved_test_points']) or '-'}\n"
             f"错误: {', '.join(t['errors']) or '无'}",
-            title=f"W1 完成（{report.model}）",
+            title=f"用例设计完成（{report.model}）",
         )
     )
 
@@ -308,7 +308,7 @@ def cmd_tp_reject(
     console.print(f"[red]已驳回[/red] {tp.id} v{tp.version}: {note}")
 
 
-# ---------------------------------------------------------------- W2 脚本生成
+# ---------------------------------------------------------------- 自动化脚本生成
 
 
 @app.command("script")
@@ -319,10 +319,10 @@ def cmd_script(
     label: str = typer.Option("", "--label", "-l"),
     force: bool = typer.Option(False, "--force", help="即使已有脚本也重新生成"),
 ) -> None:
-    """运行 W2：为已锁定的测试点生成并调试 pytest 脚本。"""
-    console.print(f"[bold]开始 W2 脚本生成[/bold] project={project} model={model or 'default'}")
+    """自动化脚本生成：为已锁定的测试点生成并调试 pytest 脚本。"""
+    console.print(f"[bold]开始自动化脚本生成[/bold] project={project} model={model or 'default'}")
     report = asyncio.run(run_scripting(project, tp_ids=tp, model=model, label=label, force=force))
-    table = Table(title=f"W2 结果（{report.model}）")
+    table = Table(title=f"脚本生成结果（{report.model}）")
     table.add_column("测试点")
     table.add_column("状态")
     table.add_column("试跑次数")
@@ -339,7 +339,7 @@ def cmd_script(
     console.print(table)
 
 
-# ---------------------------------------------------------------- W3 执行 + 自愈 + 分诊
+# ---------------------------------------------------------------- 测试执行 + 自愈 + 失败分诊
 
 
 @app.command("run")
@@ -350,12 +350,12 @@ def cmd_run(
     label: str = typer.Option("", "--label", "-l"),
     triage: bool = typer.Option(True, "--triage/--no-triage", help="失败时是否自动分诊与自愈"),
 ) -> None:
-    """运行 W3：执行回归脚本，失败后自动分诊、自愈与缺陷复现。"""
-    console.print(f"[bold]开始 W3 回归执行[/bold] project={project} triage={triage}")
+    """测试执行与失败分诊：执行回归脚本，失败后自动分诊、自愈与缺陷复现。"""
+    console.print(f"[bold]开始回归执行[/bold] project={project} triage={triage}")
     report = asyncio.run(run_regression(project, tp_ids=tp, model=model, label=label, triage=triage))
     console.print(f"运行编号: [cyan]{report.extra.get('run_id', '-')}[/cyan]  汇总: {report.extra.get('summary', {})}")
     if report.tasks:
-        table = Table(title=f"W3 分诊结果（{report.model}）")
+        table = Table(title=f"失败分诊结果（{report.model}）")
         table.add_column("测试点")
         table.add_column("会话状态")
         table.add_column("分诊结论")
@@ -449,14 +449,14 @@ def cmd_defect_repro(
 # ---------------------------------------------------------------- PoC 评测
 
 
-@eval_app.command("run-w1")
-def cmd_eval_run_w1(
+@eval_app.command("run-design")
+def cmd_eval_run_design(
     suite: str = typer.Argument("finops-poc", help="评测配置文件（config/eval/<name>.yaml）"),
     models: list[str] = typer.Option(..., "--model", "-m", help="参与对比的模型别名（可多次传入）"),
     tasks: list[str] | None = typer.Option(None, "--task", "-t", help="只跑指定任务（默认全部）"),
     repeats: int = typer.Option(2, "--repeats", "-r", help="每个模型×任务重复次数"),
 ) -> None:
-    """批量运行 W1 评测矩阵：models × tasks × repeats。"""
+    """批量运行用例设计评测矩阵：models × tasks × repeats。"""
     ev = load_eval_suite(suite)
     selected = [ev.get(t) for t in tasks] if tasks else ev.tasks
     total = len(models) * len(selected) * repeats

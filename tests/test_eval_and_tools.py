@@ -33,7 +33,7 @@ def _seed_tp(store: Store, tp_id: str, model: str, label: str = "T1-r1") -> Test
         steps=["GET /api/x"],
         expectations=[Expectation(id="E1", check="api", text="返回 403", key_values=["403"])],
         status=TestPointStatus.IN_REVIEW,
-        created_by={"task_id": f"TASK-{tp_id}", "model": model, "label": label, "workflow": "w1_design"},
+        created_by={"task_id": f"TASK-{tp_id}", "model": model, "label": label, "workflow": "case_design"},
     )
     return store.save_tp_new_version(tp)
 
@@ -75,7 +75,7 @@ def test_blind_review_and_scorecard(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert store.get_tp("TP-FINOPS-0001").status == TestPointStatus.APPROVED
     assert store.get_tp("TP-FINOPS-0001").locked_hash is not None
 
-    # 补充会话、W2 报告、分诊、缺陷、用量，测试计分卡汇总
+    # 补充会话、脚本生成报告、分诊、缺陷、用量，测试计分卡汇总
     sdir = store.session_dir("TASK-1")
     (sdir / "summary.json").write_text(
         json.dumps({"task_id": "TASK-1", "model": "glm-5.1", "status": "completed", "num_turns": 12, "duration_ms": 15000, "guard_denials": []}),
@@ -83,7 +83,7 @@ def test_blind_review_and_scorecard(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     )
     rep_dir = store.path("reports")
     rep_dir.mkdir(parents=True, exist_ok=True)
-    (rep_dir / "w2_script-R1.json").write_text(
+    (rep_dir / "script_generation-R1.json").write_text(
         json.dumps({"model": "glm-5.1", "tasks": [{"test_point_id": "TP-FINOPS-0001", "first_pass": True, "pass_round": 1}]}),
         encoding="utf-8",
     )
@@ -132,7 +132,7 @@ async def test_mcp_tools_design_script_heal_and_triage(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()
 
-    ctx = ToolContext(project=proj, store=store, workdir=work, task_id="T1", workflow="w1_design", model="glm-5.1")
+    ctx = ToolContext(project=proj, store=store, workdir=work, task_id="T1", workflow="case_design", model="glm-5.1")
     dtools = {t.name: t.handler for t in design_tools(ctx)}
 
     # 未知账号被拒绝
@@ -172,53 +172,53 @@ async def test_mcp_tools_design_script_heal_and_triage(tmp_path: Path) -> None:
     assert tp_id == "TP-DEMO-0001"
     store.approve_tp(tp_id, reviewer="qa")
 
-    # W2 提交脚本：必须先运行过，且通过断言守卫
-    w2_ctx = ToolContext(
-        project=proj, store=store, workdir=work, task_id="T2", workflow="w2_script", model="glm-5.1", allowed_tp_ids={tp_id}
+    # 脚本生成提交：必须先运行过，且通过断言守卫
+    script_ctx = ToolContext(
+        project=proj, store=store, workdir=work, task_id="T2", workflow="script_generation", model="glm-5.1", allowed_tp_ids={tp_id}
     )
-    w2_tools = {t.name: t.handler for t in script_tools(w2_ctx, heal_mode=False)}
+    script_handlers = {t.name: t.handler for t in script_tools(script_ctx, heal_mode=False)}
     script_file = work / "test_tp_demo_0001.py"
     script_file.write_text(
         'from aqa.runtime import check\nTEST_POINT_ID = "TP-DEMO-0001"\ndef test_a(api):\n    check("E1", 403, "==", 403)\n',
         encoding="utf-8",
     )
     # 未运行就提交 -> 拒绝
-    r_unrun = await w2_tools["submit_script"]({"test_point_id": tp_id, "file": script_file.name, "verdict": "passed"})
+    r_unrun = await script_handlers["submit_script"]({"test_point_id": tp_id, "file": script_file.name, "verdict": "passed"})
     assert r_unrun.get("is_error") is True
 
     # 模拟一次通过的运行记录后提交 -> 接受
-    w2_ctx.run_history[str(script_file.resolve())] = [
+    script_ctx.run_history[str(script_file.resolve())] = [
         RunRecord(
             id="RUN-1", project="demo", kind="script_trial",
             outcomes=[TestOutcome(nodeid="test_a", test_point_id=tp_id, outcome="passed")], exit_code=0,
         )
     ]
-    r_sub = await w2_tools["submit_script"]({"test_point_id": tp_id, "file": script_file.name, "verdict": "passed"})
+    r_sub = await script_handlers["submit_script"]({"test_point_id": tp_id, "file": script_file.name, "verdict": "passed"})
     assert not r_sub.get("is_error")
-    assert w2_ctx.submitted[tp_id] == 1
+    assert script_ctx.submitted[tp_id] == 1
 
-    # W3 自愈：如果把 == 403 改成 in [403, 200] -> submit_heal 拒绝！
-    w3_ctx = ToolContext(
-        project=proj, store=store, workdir=work, task_id="T3", workflow="w3_triage", model="glm-5.1",
+    # 失败诊断自愈：如果把 == 403 改成 in [403, 200] -> submit_heal 拒绝！
+    triage_ctx = ToolContext(
+        project=proj, store=store, workdir=work, task_id="T3", workflow="failure_triage", model="glm-5.1",
         current_run_id="RUN-FAIL", allowed_tp_ids={tp_id},
     )
-    w3_tools = {t.name: t.handler for t in script_tools(w3_ctx, heal_mode=True)}
+    triage_handlers = {t.name: t.handler for t in script_tools(triage_ctx, heal_mode=True)}
     script_file.write_text(
         'from aqa.runtime import check\nTEST_POINT_ID = "TP-DEMO-0001"\ndef test_a(api):\n    check("E1", 200, "in", [403, 200])\n',
         encoding="utf-8",
     )
-    w3_ctx.run_history[str(script_file.resolve())] = w2_ctx.run_history[str(script_file.resolve())]
-    r_bad_heal = await w3_tools["submit_heal"]({"test_point_id": tp_id, "file": script_file.name, "reason": "放宽断言"})
+    triage_ctx.run_history[str(script_file.resolve())] = script_ctx.run_history[str(script_file.resolve())]
+    r_bad_heal = await triage_handlers["submit_heal"]({"test_point_id": tp_id, "file": script_file.name, "reason": "放宽断言"})
     assert r_bad_heal.get("is_error") is True
     assert "断言被修改" in r_bad_heal["content"][0]["text"]
 
     # 未自愈成功不能记为 script_issue
-    r_bad_tri = await w3_tools["record_triage"]({"test_point_id": tp_id, "category": "script_issue", "reasoning": "未修"})
+    r_bad_tri = await triage_handlers["record_triage"]({"test_point_id": tp_id, "category": "script_issue", "reasoning": "未修"})
     assert r_bad_tri.get("is_error") is True
 
     # 归类为 expectation_outdated 成功
-    r_ok_tri = await w3_tools["record_triage"](
+    r_ok_tri = await triage_handlers["record_triage"](
         {"test_point_id": tp_id, "category": "expectation_outdated", "reasoning": "需求改了"}
     )
     assert not r_ok_tri.get("is_error")
-    assert w3_ctx.triage[tp_id] == "expectation_outdated"
+    assert triage_ctx.triage[tp_id] == "expectation_outdated"

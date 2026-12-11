@@ -35,7 +35,7 @@ from claude_agent_sdk import (
     create_sdk_mcp_server,
 )
 
-from aqa.config import ModelsConfig, ProjectConfig, RuntimeSettings, aqa_home, load_models
+from aqa.config import ModelsConfig, ProjectConfig, RuntimeSettings, aqa_home, load_models, normalize_workflow
 from aqa.guard.hooks import GuardPolicy
 from aqa.secrets import sign_task_token
 from aqa.store import Store, new_id
@@ -86,7 +86,8 @@ class AgentResult:
 
 def resolve_model_metadata(models_cfg: ModelsConfig, workflow: str, override: str | None = None) -> dict[str, str]:
     """解析模型别名及其上游供应商、真实模型名、协议与路由来源。"""
-    alias = models_cfg.model_for(workflow, override)
+    wf = normalize_workflow(workflow)
+    alias = models_cfg.model_for(wf, override)
     model_def = models_cfg.models.get(alias) or {}
     provider = str(model_def.get("provider") or "")
     upstream_model = str(model_def.get("upstream_model") or model_def.get("model") or alias)
@@ -94,8 +95,8 @@ def resolve_model_metadata(models_cfg: ModelsConfig, workflow: str, override: st
     protocol = str(model_def.get("protocol") or provider_def.get("protocol") or provider_def.get("type") or "anthropic")
     if override:
         route_source = "手动指定"
-    elif workflow in (models_cfg.routes or {}):
-        route_source = f"工作流路由 ({workflow})"
+    elif wf in (models_cfg.routes or {}):
+        route_source = f"工作流路由 ({wf})"
     else:
         route_source = "默认路由 (default)"
     return {

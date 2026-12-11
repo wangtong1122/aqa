@@ -199,10 +199,10 @@ def trigger_cold_start(
     project_id: str, body: ColdStartReq, bg: BackgroundTasks,
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
-    """触发 W0：扫描项目多仓代码 + 结合已导入历史资产沉淀知识库与业务规则。"""
+    """触发业务规则提炼：扫描项目多仓代码 + 结合已导入历史资产沉淀知识库与业务规则。"""
     assert_project_access(db, user, project_id)
     task = AgentTaskRow(
-        project_id=project_id, workflow="w0_import", status="running", model=body.model or "",
+        project_id=project_id, workflow="rule_extraction", status="running", model=body.model or "",
         payload=body.model_dump(), created_by=user.username,
     )
     db.add(task)

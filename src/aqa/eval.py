@@ -1,9 +1,9 @@
-"""PoC 评测工具：任务加载、W1 批量评测、QA 盲评导出/导入、四模型对比计分卡。
+"""模型评测工具：任务加载、用例设计批量评测、QA 盲评导出/导入、多模型对比计分卡。
 
 盲评流程：
 1. `export_blind_review` 把多个模型生成的待审测试点打乱并匿名编号（R-001...），导出 CSV（UTF-8-SIG，Excel 直接打开不乱码）和 Markdown，同时把真实归属保存在 reviews/<review_id>-map.json。
 2. QA 在 CSV 中填写 verdict（有效-直接采纳 / 有效-小改 / 重复 / 无价值）、expectation_ok（是 / 否）和 note。
-3. `import_blind_review` 读回 CSV，按模型汇总有效率与预期正确率；若开启 apply=True，自动把采纳的测试点审核锁定、驳回的置为 rejected，形成 W2 统一基准。
+3. `import_blind_review` 读回 CSV，按模型汇总有效率与预期正确率；若开启 apply=True，自动把采纳的测试点审核锁定、驳回的置为 rejected，形成脚本生成阶段的统一基准。
 4. `build_scorecard` 汇总 Q1~Q5 指标、硬门槛判定与加权总分，输出 Markdown 对比报告。
 """
 
@@ -271,17 +271,17 @@ class ModelScore:
     avg_duration_s: float = 0.0
     guard_denials: int = 0
     # Q2 测试设计（来自盲评结果）
-    w1_reviewed: int = 0
-    w1_valid_rate: float | None = None
-    w1_exp_ok_rate: float | None = None
+    design_reviewed: int = 0
+    design_valid_rate: float | None = None
+    design_exp_ok_rate: float | None = None
     # Q3 脚本生成
-    w2_total: int = 0
-    w2_first_pass: int = 0
-    w2_3round_pass: int = 0
+    script_total: int = 0
+    script_first_pass: int = 0
+    script_3round_pass: int = 0
     # Q4 自愈与预期过期判定
-    w3_script_issues: int = 0
-    w3_healed_ok: int = 0
-    w3_outdated_count: int = 0
+    triage_script_issues: int = 0
+    triage_healed_ok: int = 0
+    triage_outdated_count: int = 0
     # Q5 缺陷发现
     defects_confirmed: int = 0
     defects_rejected: int = 0
@@ -330,44 +330,45 @@ def build_scorecard(project_id: str, usage_log: Path | None = None) -> tuple[lis
     # 2. 盲评结果（Q2）
     rev_dir = store.path("reviews")
     if rev_dir.exists():
-        w1_agg: dict[str, dict[str, int]] = {}
+        design_agg: dict[str, dict[str, int]] = {}
         for p in sorted(rev_dir.glob("*-result.json")):
             data = json.loads(p.read_text(encoding="utf-8"))
             for m, s in (data.get("by_model") or {}).items():
-                a = w1_agg.setdefault(m, {"total": 0, "valid": 0, "exp_ok": 0, "exp_total": 0})
+                a = design_agg.setdefault(m, {"total": 0, "valid": 0, "exp_ok": 0, "exp_total": 0})
                 a["total"] += int(s.get("total", 0))
                 a["valid"] += int(s.get("adopt", 0)) + int(s.get("adopt_minor", 0))
                 a["exp_ok"] += int(s.get("exp_ok", 0))
                 a["exp_total"] += int(s.get("exp_ok", 0)) + int(s.get("exp_bad", 0))
-        for m, a in w1_agg.items():
+        for m, a in design_agg.items():
             sc = get(m)
-            sc.w1_reviewed = a["total"]
-            sc.w1_valid_rate = _pct(a["valid"], a["total"])
-            sc.w1_exp_ok_rate = _pct(a["exp_ok"], a["exp_total"])
+            sc.design_reviewed = a["total"]
+            sc.design_valid_rate = _pct(a["valid"], a["total"])
+            sc.design_exp_ok_rate = _pct(a["exp_ok"], a["exp_total"])
 
-    # 3. W2 脚本报告（Q3）
+    # 3. 脚本生成报告（Q3，兼容历史文件名）
     rep_dir = store.path("reports")
     if rep_dir.exists():
-        for p in sorted(rep_dir.glob("w2_script-*.json")):
+        script_reports = sorted({*rep_dir.glob("script_generation-*.json"), *rep_dir.glob("w2_script-*.json")})
+        for p in script_reports:
             data = json.loads(p.read_text(encoding="utf-8"))
             sc = get(data.get("model") or "unknown")
             for t in data.get("tasks") or []:
-                sc.w2_total += 1
+                sc.script_total += 1
                 if t.get("first_pass"):
-                    sc.w2_first_pass += 1
+                    sc.script_first_pass += 1
                 pr = t.get("pass_round")
                 if pr is not None and int(pr) <= 3:
-                    sc.w2_3round_pass += 1
+                    sc.script_3round_pass += 1
 
     # 4. 分诊记录（Q4）
     for tri in store.list_triage():
         sc = get(tri.created_by.get("model") or "unknown")
         if tri.category == TriageCategory.SCRIPT_ISSUE:
-            sc.w3_script_issues += 1
+            sc.triage_script_issues += 1
             if tri.healed:
-                sc.w3_healed_ok += 1
+                sc.triage_healed_ok += 1
         elif tri.category == TriageCategory.EXPECTATION_OUTDATED:
-            sc.w3_outdated_count += 1
+            sc.triage_outdated_count += 1
 
     # 5. 缺陷候选（Q5）
     for d in store.list_defects():
@@ -401,10 +402,10 @@ def build_scorecard(project_id: str, usage_log: Path | None = None) -> tuple[lis
     ordered = sorted(scores.values(), key=lambda x: x.model)
     for sc in ordered:
         q1 = _pct(sc.sessions_completed, sc.sessions)
-        q2_v, q2_e = sc.w1_valid_rate, sc.w1_exp_ok_rate
-        q3_1 = _pct(sc.w2_first_pass, sc.w2_total)
-        q3_3 = _pct(sc.w2_3round_pass, sc.w2_total)
-        q4 = _pct(sc.w3_healed_ok, sc.w3_script_issues)
+        q2_v, q2_e = sc.design_valid_rate, sc.design_exp_ok_rate
+        q3_1 = _pct(sc.script_first_pass, sc.script_total)
+        q3_3 = _pct(sc.script_3round_pass, sc.script_total)
+        q4 = _pct(sc.triage_healed_ok, sc.triage_script_issues)
         fp_den = sc.defects_confirmed + sc.defects_rejected
         fp_rate = _pct(sc.defects_rejected, fp_den)
 
@@ -462,15 +463,15 @@ def _render_scorecard_md(project_id: str, rows: list[ModelScore]) -> str:
     ]
     for r in rows:
         q1 = _fmt_pct(_pct(r.sessions_completed, r.sessions))
-        q2 = f"{_fmt_pct(r.w1_valid_rate)} / {_fmt_pct(r.w1_exp_ok_rate)}"
-        q3 = f"{_fmt_pct(_pct(r.w2_first_pass, r.w2_total))} / {_fmt_pct(_pct(r.w2_3round_pass, r.w2_total))}"
-        q4 = _fmt_pct(_pct(r.w3_healed_ok, r.w3_script_issues))
+        q2 = f"{_fmt_pct(r.design_valid_rate)} / {_fmt_pct(r.design_exp_ok_rate)}"
+        q3 = f"{_fmt_pct(_pct(r.script_first_pass, r.script_total))} / {_fmt_pct(_pct(r.script_3round_pass, r.script_total))}"
+        q4 = _fmt_pct(_pct(r.triage_healed_ok, r.triage_script_issues))
         fp = _fmt_pct(_pct(r.defects_rejected, r.defects_confirmed + r.defects_rejected))
         q5 = f"{r.defects_confirmed} / {fp}"
         tok = f"{r.input_tokens:,} / {r.output_tokens:,}" if r.proxy_requests else "-"
         score = f"{r.weighted_score:.1f}" if r.weighted_score is not None else "-"
         gate = "PASS" if r.hard_gate_passed else ("FAIL" if r.hard_gate_passed is False else "-")
-        lines.append(f"| `{r.model}` | {q1} ({r.sessions_completed}/{r.sessions}) | {q2} ({r.w1_reviewed}) | {q3} ({r.w2_total}) | {q4} | {q5} | {r.guard_denials} | {tok} | **{score}** | {gate} |")
+        lines.append(f"| `{r.model}` | {q1} ({r.sessions_completed}/{r.sessions}) | {q2} ({r.design_reviewed}) | {q3} ({r.script_total}) | {q4} | {q5} | {r.guard_denials} | {tok} | **{score}** | {gate} |")
 
     failed_any = [r for r in rows if r.failed_gates]
     if failed_any:

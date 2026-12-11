@@ -243,7 +243,7 @@ class RequirementFileRow(Base):
 
 
 class ReviewChecklistRow(Base):
-    """自定义用例评审规则与检查清单（写入 W1.5 评审 Prompt）。"""
+    """自定义用例评审规则与检查清单（写入 AI 用例评审 Prompt）。"""
 
     __tablename__ = "review_checklists"
 
@@ -467,7 +467,7 @@ class AgentTaskRow(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     project_id: Mapped[str] = mapped_column(String(64), ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     version_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("versions.id", ondelete="SET NULL"), nullable=True)
-    workflow: Mapped[str] = mapped_column(String(32))  # w0_import|w1_design|w15_review|w2_script|w3_run|w6_report
+    workflow: Mapped[str] = mapped_column(String(32))  # rule_extraction|case_design|case_review|script_generation|test_execution|exploration
     status: Mapped[str] = mapped_column(String(24), default="queued")  # queued|running|completed|failed
     model: Mapped[str] = mapped_column(String(64), default="")
     execution_mode: Mapped[str] = mapped_column(String(24), default="local")  # local | docker | kubernetes
@@ -482,7 +482,7 @@ class AgentTaskRow(Base):
 
 
 class ExplorationSessionRow(Base):
-    """W4 章程式 AI 自主探索测试会话（含步进截图时间线、访问路由、发现缺陷与沉淀用例）。"""
+    """AI 自主探索测试会话（含步进截图时间线、访问路由、发现缺陷与沉淀用例）。"""
 
     __tablename__ = "exploration_sessions"
 

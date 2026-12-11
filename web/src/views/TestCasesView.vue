@@ -188,7 +188,7 @@ watch([filterReq, filterDimension, filterPriority, filterStatus], () => {
   void loadCases()
 })
 
-// ---- W1 AI 生成用例（支持关联需求、纯文字描述测试目的，或完全留空由 AI 基于已有资料自主生成）
+// ---- AI 生成用例（支持关联需求、纯文字描述测试目的，或完全留空由 AI 基于已有资料自主生成）
 const genDialog = ref(false)
 const generating = ref(false)
 const availableModels = ref<string[]>([])
@@ -336,7 +336,7 @@ async function saveChecklist() {
   }
 }
 
-// ---- W1.5 AI 用例评审 & 历史评审报告
+// ---- AI 用例评审 & 历史评审报告
 const reviewDialog = ref(false)
 const triggeringReview = ref(false)
 const reviewForm = reactive({
@@ -442,7 +442,7 @@ async function handleApproveSelected() {
   }
 }
 
-// ---- W2 生成可执行脚本
+// ---- 生成可执行脚本
 const generatingScripts = ref(false)
 
 async function handleGenerateScripts() {
@@ -467,7 +467,7 @@ async function handleGenerateScripts() {
   }
 }
 
-// ---- W3 执行所选用例或单/多需求批量执行
+// ---- 执行所选用例或单/多需求批量执行
 const runDialog = ref(false)
 const triggeringRun = ref(false)
 const runMode = ref<'selected' | 'requirements'>('selected')

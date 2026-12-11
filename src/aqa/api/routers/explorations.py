@@ -1,4 +1,4 @@
-"""W4 章程式 AI 自主探索接口：智能推荐章程、发起探索会话、实时步进回放与截图访问。"""
+"""AI 自主探索接口：智能推荐章程、发起探索会话、实时步进回放与截图访问。"""
 
 from __future__ import annotations
 
@@ -184,7 +184,7 @@ def start_exploration(
         raise HTTPException(status_code=404, detail="版本不存在")
 
     task = AgentTaskRow(
-        project_id=project_id, version_id=version_id, workflow="w4_exploration", status="running",
+        project_id=project_id, version_id=version_id, workflow="exploration", status="running",
         model=body.model or "", payload=body.model_dump(), created_by=user.username,
     )
     db.add(task)

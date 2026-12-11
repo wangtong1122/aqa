@@ -47,12 +47,12 @@ def test_credential_encrypt_decrypt(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_task_token_sign_verify_expiry_and_tamper() -> None:
     secret = "s" * 40
-    tok = sign_task_token(secret, task_id="TASK-1", project="finops", workflow="w1_design", model="glm-5.1", ttl_s=60)
+    tok = sign_task_token(secret, task_id="TASK-1", project="finops", workflow="case_design", model="glm-5.1", ttl_s=60)
     assert tok.startswith("aqa1.")
     payload = verify_task_token(secret, tok)
     assert payload["tid"] == "TASK-1"
     assert payload["prj"] == "finops"
-    assert payload["wf"] == "w1_design"
+    assert payload["wf"] == "case_design"
     assert payload["mdl"] == "glm-5.1"
 
     # 篡改签名
@@ -61,7 +61,7 @@ def test_task_token_sign_verify_expiry_and_tamper() -> None:
         verify_task_token(secret, bad)
 
     # 过期
-    expired = sign_task_token(secret, task_id="TASK-2", project="finops", workflow="w1", model="glm-5.1", ttl_s=-5)
+    expired = sign_task_token(secret, task_id="TASK-2", project="finops", workflow="case_design", model="glm-5.1", ttl_s=-5)
     with pytest.raises(SecretError, match="过期"):
         verify_task_token(secret, expired)
 

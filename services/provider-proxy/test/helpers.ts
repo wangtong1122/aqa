@@ -24,7 +24,7 @@ export function makeToken(overrides: Partial<TaskTokenPayload> = {}, secret = TE
     {
       tid: "task-1",
       prj: "demo",
-      wf: "w1_design",
+      wf: "case_design",
       mdl: "glm-5.1",
       exp: Math.floor(Date.now() / 1000) + 3600,
       ...overrides,

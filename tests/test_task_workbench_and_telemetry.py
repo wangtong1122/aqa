@@ -62,14 +62,14 @@ async def test_runner_telemetry_events_and_helpers(tmp_path: Path, monkeypatch: 
     models_cfg = ModelsConfig(
         providers={"cangqiong": {"type": "cangqiong"}},
         models={"glm-5.1": {"provider": "cangqiong", "protocol": "openai_chat", "upstream_model": "GLM-5.1"}},
-        routes={"default": "glm-5.1", "w1_design": "glm-5.1"},
+        routes={"default": "glm-5.1", "case_design": "glm-5.1"},
     )
-    meta = resolve_model_metadata(models_cfg, "w1_design", None)
+    meta = resolve_model_metadata(models_cfg, "case_design", None)
     assert meta["alias"] == "glm-5.1"
     assert meta["upstream_model"] == "GLM-5.1"
     assert meta["provider"] == "cangqiong"
     assert meta["protocol"] == "openai_chat"
-    assert "w1_design" in meta["route_source"]
+    assert "case_design" in meta["route_source"]
 
     assert "读取文件" in _summarize_tool_call("Read", {"file_path": "src/main.py"})
     assert "3 条" in _summarize_tool_call("mcp__aqa__save_test_cases", {"test_cases": [1, 2, 3]})
@@ -91,7 +91,7 @@ models:
     upstream_model: GLM-5.1
 routes:
   default: glm-5.1
-  w1_design: glm-5.1
+  case_design: glm-5.1
 """,
         encoding="utf-8",
     )
@@ -156,7 +156,7 @@ routes:
         environment=EnvironmentConfig(base_urls={"web": "http://127.0.0.1:3000"}),
     )
     task = AgentTask(
-        workflow="w1_design",
+        workflow="case_design",
         project=proj,
         prompt="请生成测试",
         system_append="保持简洁",
@@ -212,26 +212,26 @@ def test_task_scope_filtering_delete_and_cleanup_api(tmp_path: Path, monkeypatch
     vid = proj["versions"][0]["id"]
 
     with session_scope() as db:
-        t_rules = AgentTaskRow(project_id="finops", version_id=None, workflow="w0_import", status="completed", created_by="admin")
-        t_tc_design = AgentTaskRow(project_id="finops", version_id=vid, workflow="w1_design", status="completed", created_by="admin")
-        t_tc_review = AgentTaskRow(project_id="finops", version_id=vid, workflow="w15_review", status="running", created_by="admin")
+        t_rules = AgentTaskRow(project_id="finops", version_id=None, workflow="rule_extraction", status="completed", created_by="admin")
+        t_tc_design = AgentTaskRow(project_id="finops", version_id=vid, workflow="case_design", status="completed", created_by="admin")
+        t_tc_review = AgentTaskRow(project_id="finops", version_id=vid, workflow="case_review", status="running", created_by="admin")
         t_tc_script = AgentTaskRow(
-            project_id="finops", version_id=vid, workflow="w2_script", status="failed",
+            project_id="finops", version_id=vid, workflow="script_generation", status="failed",
             payload={"kind": "executable"}, created_by="admin",
         )
         t_tc_run = AgentTaskRow(
-            project_id="finops", version_id=vid, workflow="w3_run", status="completed",
+            project_id="finops", version_id=vid, workflow="test_execution", status="completed",
             payload={"kind": "requirement"}, created_by="admin",
         )
         t_reg_script = AgentTaskRow(
-            project_id="finops", version_id=vid, workflow="w2_script", status="completed",
+            project_id="finops", version_id=vid, workflow="script_generation", status="completed",
             payload={"kind": "regression_api"}, created_by="admin",
         )
         t_reg_run = AgentTaskRow(
-            project_id="finops", version_id=vid, workflow="w3_run", status="cancelled",
+            project_id="finops", version_id=vid, workflow="test_execution", status="cancelled",
             payload={"kind": "regression"}, created_by="admin",
         )
-        t_exp = AgentTaskRow(project_id="finops", version_id=vid, workflow="w4_exploration", status="completed", created_by="admin")
+        t_exp = AgentTaskRow(project_id="finops", version_id=vid, workflow="exploration", status="completed", created_by="admin")
         db.add_all([t_rules, t_tc_design, t_tc_review, t_tc_script, t_tc_run, t_reg_script, t_reg_run, t_exp])
         db.flush()
         ids = {
@@ -245,9 +245,10 @@ def test_task_scope_filtering_delete_and_cleanup_api(tmp_path: Path, monkeypatch
             "exp": t_exp.id,
         }
 
-    # 1. 各页面作用域互不串页
+    # 1. 各页面作用域互不串页（且 API 统一输出规范 workflow 名称）
     rules_list = client.get(f"/api/v1/tasks?project_id=finops&version_id={vid}&scope=rules", headers=headers).json()
     assert [x["id"] for x in rules_list] == [ids["rules"]]
+    assert rules_list[0]["workflow"] == "rule_extraction"
 
     tc_list = client.get(f"/api/v1/tasks?project_id=finops&version_id={vid}&scope=test_cases", headers=headers).json()
     assert {x["id"] for x in tc_list} == {ids["tc_design"], ids["tc_review"], ids["tc_script"], ids["tc_run"]}

@@ -142,7 +142,7 @@ test("(1) openai_chat non-stream tool-call response -> Anthropic JSON with tool_
       assert.equal(usage[0].output_tokens, 12);
       assert.equal(usage[0].task_id, "task-1");
       assert.equal(usage[0].project, "demo");
-      assert.equal(usage[0].workflow, "w1_design");
+      assert.equal(usage[0].workflow, "case_design");
       assert.equal(usage[0].status, 200);
       assert.equal(usage[0].outcome, "completed");
     }

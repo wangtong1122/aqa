@@ -112,7 +112,7 @@ def common_tools(ctx: ToolContext) -> list[Any]:
     return [list_accounts, list_databases, query_readonly_db]
 
 
-# ---------------------------------------------------------------- W1 测试设计
+# ---------------------------------------------------------------- 用例设计
 
 TP_INPUT_SCHEMA = {
     "type": "object",
@@ -234,7 +234,7 @@ def design_tools(ctx: ToolContext) -> list[Any]:
     return [list_existing, save_test_points, report_question]
 
 
-# ---------------------------------------------------------------- W2 / W3 脚本与分诊
+# ---------------------------------------------------------------- 脚本生成与失败分诊
 
 
 def script_tools(ctx: ToolContext, *, heal_mode: bool = False) -> list[Any]:
@@ -370,7 +370,7 @@ def script_tools(ctx: ToolContext, *, heal_mode: bool = False) -> list[Any]:
         tools.append(submit_script)
         return tools
 
-    # ---- W3：自愈 + 分诊
+    # ---- 失败诊断：自愈 + 分诊
     @tool(
         "submit_heal",
         "提交自愈后的脚本：断言（操作符与期望值）必须与原脚本完全一致，且最近一次运行全部通过。",

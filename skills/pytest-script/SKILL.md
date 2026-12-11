@@ -1,9 +1,9 @@
 ---
 name: pytest-script
-description: 把已锁定的测试点转成可重放的 pytest 脚本（httpx 接口 / Playwright 页面 / 只读库对账），使用 AQA 运行时的 check()/check_ui() 断言。W2 脚本生成与 W3 自愈使用。
+description: 把已锁定的测试点转成可重放的 pytest 脚本（httpx 接口 / Playwright 页面 / 只读库对账），使用 AQA 运行时的 check()/check_ui() 断言。脚本生成与失败自愈使用。
 ---
 
-# 脚本编写手册（W2 / W3）
+# 脚本编写手册（脚本生成 / 失败自愈）
 
 ## 铁律
 1. **预期不可改**：测试点里的每条预期（E1、E2…）都必须有对应的 `check("E1", ...)` 或 `check_ui("E1", ...)`，期望值必须体现预期的 `key_values`。守卫会静态检查，不满足就拒收。
@@ -17,8 +17,8 @@ description: 把已锁定的测试点转成可重放的 pytest 脚本（httpx �
 | --- | --- | --- |
 | 读取锁定的测试点 | `mcp__aqa__get_test_point` | 预期已写在任务提示词里 |
 | 执行脚本 | `mcp__aqa__run_tests` | 无（由平台在脚本落库后统一执行） |
-| W2 提交脚本 | `mcp__aqa__submit_script(verdict=...)` | `mcp__aqa__save_verified_script(source_code, change_reason)`：未通过断言守卫会返回原因，修正后重新提交 |
-| W3 提交自愈脚本 | `mcp__aqa__submit_heal` | 放在 `mcp__aqa__submit_diagnosis` 的 `healed_source_code` 字段 |
+| 提交新脚本 | `mcp__aqa__submit_script(verdict=...)` | `mcp__aqa__save_verified_script(source_code, change_reason)`：未通过断言守卫会返回原因，修正后重新提交 |
+| 提交自愈脚本 | `mcp__aqa__submit_heal` | 放在 `mcp__aqa__submit_diagnosis` 的 `healed_source_code` 字段 |
 
 下文提到的工具如果在本次任务中不存在，按上表换成对应工具；铁律不变。
 
@@ -58,12 +58,12 @@ def test_pm_cannot_list_raw_person_rate(api, db, aqa):
 - **P0/P1 回归自动化接口用例**：当生成 `regression_api` 类型脚本时，全部采用 `pytest + httpx`（`api("别名")` + `db.query(...)`），不依赖浏览器启动，保证回归快速、稳定、可重复执行。
 - **一个测试点一个文件**，可以有多个 `test_` 函数，但每条预期至少被断言一次。
 
-## 调试流程（W2）
+## 调试流程（脚本生成）
 1. 读测试点（`mcp__aqa__get_test_point`）→ 必要时读被测代码确认接口/页面。
 2. 在工作目录写 `test_<编号小写>.py`。
 3. `mcp__aqa__run_tests` 执行；失败就读输出和证据（Read 截图路径、`http.jsonl`、`dom-*.html`），区分是**脚本问题**（路径/参数/定位器/等待）还是**系统真的不符合预期**。
 4. 脚本问题 → 修脚本再跑（最多 3 轮修改）。
 5. 结论：全部通过 → `mcp__aqa__submit_script(verdict="passed")`；脚本确认无误但系统行为与预期不符 → `mcp__aqa__submit_script(verdict="product_defect", ...)` 并写清实际结果。平台会自动重跑复现两次。
 
-## 自愈（W3）
+## 自愈（失败诊断）
 只允许改“怎么做”：定位器、等待、导航路径、请求参数结构、响应字段的取值路径。**不允许改“测什么”**：断言的操作符和期望值必须与原脚本完全一致，守卫会逐条比对。如果要通过测试就必须改断言，说明需求可能变了——请归类为“预期疑似过期”。

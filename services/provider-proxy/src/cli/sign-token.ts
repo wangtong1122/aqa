@@ -1,6 +1,6 @@
 /**
  * 手工签发任务 token（本地调试用）：
- *   npm run sign-token -- --tid t1 --prj demo --wf w1_design --mdl glm-5.1 --ttl 3600
+ *   npm run sign-token -- --tid t1 --prj demo --wf case_design --mdl glm-5.1 --ttl 3600
  *
  * 密钥读取顺序：--secret-env 指定的环境变量 > 配置文件 proxy.task_token_secret_env > AQA_TASK_TOKEN_SECRET。
  */

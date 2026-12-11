@@ -246,7 +246,7 @@ def seed_demo_projects(db: Session) -> list[str]:
             steps=["以 pm_lin（dept_id=2010, can_view_raw_rate=0）身份登录", "直接调用 GET /company-api/finops/person-rate/list"],
             expected="返回 HTTP 403 且不包含部门 2020/2021 人员记录", actual="返回 HTTP 200 并返回部门 2021 人员原始单价",
             root_cause="PersonRateController 未绑定单价查看权限注解，SQL 查询未按当前用户部门树过滤。",
-            repro_count=2, repro_total=2, source_kind="regression", created_by={"workflow": "w3_triage", "model": "glm-5.1"},
+            repro_count=2, repro_total=2, source_kind="regression", created_by={"workflow": "failure_triage", "model": "glm-5.1"},
             confirmed_by="qa_wang",
         )
         db.add(d1)

@@ -39,7 +39,7 @@ AQA v2 通过 **4 条通道** 让 AI 在安全可控的前提下看清真实业�
 
 ### 通道 2：多格式文档与原型图解析
 - 外部项目往往不止有 `.md`，还有 Word、Excel、PDF 需求文档和界面原型图。
-- 解析管道 [parser.py](../src/aqa/ingest/parser.py) 的 `parse_file` 支持 `md / markdown / txt / doc / docx / xlsx / csv / pdf / html / htm / png / jpg / jpeg / webp` 共 14 种扩展名（其中图片原型图可走识图模型解析），统一转成结构化 Markdown 存入数据库，供 W0 冷启动和 W1/W1.5 设计、评审使用。
+- 解析管道 [parser.py](../src/aqa/ingest/parser.py) 的 `parse_file` 支持 `md / markdown / txt / doc / docx / xlsx / csv / pdf / html / htm / png / jpg / jpeg / webp` 共 14 种扩展名（其中图片原型图可走识图模型解析），统一转成结构化 Markdown 存入数据库，供业务规则提炼和用例设计、评审使用。
 
 ### 通道 3：直查外部只读数据库（摸清真实数据结构与数据）
 - 写用例和做核对时，Agent 不能瞎编测试部门编号或金额，而是直接调用平台提供的 MCP 工具 `mcp__aqa__list_databases` 和 `mcp__aqa__query_readonly_db`（实现见 [tools.py](../src/aqa/agent/tools.py) 与 [runtime/db.py](../src/aqa/runtime/db.py)）。
@@ -67,12 +67,12 @@ AQA v2 通过 **4 条通道** 让 AI 在安全可控的前提下看清真实业�
 | 所属阶段 | MCP 工具名（前缀均为 `mcp__aqa__`） | 接入/输出什么信息，干什么用 |
 | :--- | :--- | :--- |
 | **全流程通用** | `list_accounts`<br>`list_databases`<br>`query_readonly_db` | 返回测试账号别名（绝不返回密码/Token）、可查库清单，以及经 `sqlglot` 校验后的只读 `SELECT` 查询结果。 |
-| **W0 冷启动扫描** | `save_business_rules`<br>`create_business_rule` | 把 AI 读代码和历史资料后提炼出的业务规则，批量/单条写入业务规则中心。 |
-| **W1 用例设计** | `save_test_cases`<br>*(文件模式另有 `list_existing_test_points`、`save_test_points`、`report_requirement_question`)* | 校验账号别名和字段格式后，将 AI 设计的五维测试用例草稿入库，或上报需求疑问。 |
-| **W1.5 用例评审** | `submit_review` | 提交每条用例的评审结论（通过/需修改/不通过），开启自动修订时可同时更新草稿。 |
-| **W2 脚本生成** | `save_verified_script`<br>*(文件模式另有 `get_test_point`、`run_tests`、`submit_script`)* | 接收 AI 写的 `pytest` 脚本，立刻跑 **AST 断言守卫**检查，通过后才落库成新版本脚本。 |
-| **W3 失败分诊** | `submit_diagnosis`<br>*(文件模式另有 `submit_heal`、`record_triage`)* | 提交失败根因分类（产品 Bug / 脚本问题 / 环境异常 / 预期过期），若为脚本问题且附上自愈代码，必须先过断言防篡改对比。 |
-| **W4 自主探索** | `browser_snapshot`、`browser_goto`、`browser_click`、`browser_fill`、`browser_press`、`browser_scroll`、`browser_back`、`browser_switch_actor`<br>`report_finding`、`propose_test_case` | 让 AI 像真人一样控制浏览器（带编号点选、切账号/切企管与员工端、域名白名单与防误删拦截），发现真 Bug 直接写入缺陷中心关联截图，高价值路径沉淀为用例草稿。 |
+| **业务规则提炼 (`rule_extraction`)** | `save_business_rules`<br>`create_business_rule` | 把 AI 读代码和历史资料后提炼出的业务规则，批量/单条写入业务规则中心。 |
+| **测试用例设计 (`case_design`)** | `save_test_cases`<br>*(文件模式另有 `list_existing_test_points`、`save_test_points`、`report_requirement_question`)* | 校验账号别名和字段格式后，将 AI 设计的五维测试用例草稿入库，或上报需求疑问。 |
+| **测试用例评审 (`case_review`)** | `submit_review` | 提交每条用例的评审结论（通过/需修改/不通过），开启自动修订时可同时更新草稿。 |
+| **自动化脚本生成 (`script_generation`)** | `save_verified_script`<br>*(文件模式另有 `get_test_point`、`run_tests`、`submit_script`)* | 接收 AI 写的 `pytest` 脚本，立刻跑 **AST 断言守卫**检查，通过后才落库成新版本脚本。 |
+| **失败诊断与自愈 (`failure_triage`)** | `submit_diagnosis`<br>*(文件模式另有 `submit_heal`、`record_triage`)* | 提交失败根因分类（产品 Bug / 脚本问题 / 环境异常 / 预期过期），若为脚本问题且附上自愈代码，必须先过断言防篡改对比。 |
+| **AI 自主探索 (`exploration`)** | `browser_snapshot`、`browser_goto`、`browser_click`、`browser_fill`、`browser_press`、`browser_scroll`、`browser_back`、`browser_switch_actor`<br>`report_finding`、`propose_test_case` | 让 AI 像真人一样控制浏览器（带编号点选、切账号/切企管与员工端、域名白名单与防误删拦截），发现真 Bug 直接写入缺陷中心关联截图，高价值路径沉淀为用例草稿。 |
 
 ---
 
@@ -100,7 +100,7 @@ flowchart TB
 2. **智能体（Agent）**：
    - 底层基于 `claude_agent_sdk`（`ClaudeSDKClient` + `ClaudeAgentOptions`），**按当前工作流（甚至按单条测试用例）动态生成独立 `AgentTask`** 执行，全过程事件会落盘到 `transcript.jsonl` 并实时推送前端 SSE。
    - 同时通过 `DISABLED_TOOLS` 禁用 `WebFetch`、`WebSearch`、`Task`、`NotebookEdit` 等危险或冗余内置工具，并用 `AGENT_ENV_ALLOWLIST` 清空父进程多余环境变量。
-   - 内置工具按任务白名单开放：Web 控制台的平台工作流（[workflows_db.py](../src/aqa/workflows_db.py)）只给 `Read` / `Grep` / `Glob`（部分工作流仅 `Read` / `Grep`），写入与执行全部走 `mcp__aqa__*` 工具；CLI 文件模式（[workflows.py](../src/aqa/workflows.py)）的 W2/W3 额外开放 `Write` / `Edit` / `Bash` / `TodoWrite`，由 `PreToolUse` 守卫兜底。
+   - 内置工具按任务白名单开放：Web 控制台的平台工作流（[workflows_db.py](../src/aqa/workflows_db.py)）只给 `Read` / `Grep` / `Glob`（部分工作流仅 `Read` / `Grep`），写入与执行全部走 `mcp__aqa__*` 工具；CLI 文件模式（[workflows.py](../src/aqa/workflows.py)）的脚本生成与失败分诊额外开放 `Write` / `Edit` / `Bash` / `TodoWrite`，由 `PreToolUse` 守卫兜底。
 3. **容器（Container）**：
    - 由统一派发器 [dispatcher.py](../src/aqa/sandbox_driver/dispatcher.py) 的 `dispatch_task` 控制，支持三种模式：
      - `local`：本地调试直接跑；
@@ -117,17 +117,17 @@ flowchart TB
 
 v2 不是让十几个 Agent 在群里自由聊天，而是**“数据库主轴状态流转 + 任务级串并行调度 + 实时 SSE 事件流”**，所有核心编排都在 [workflows_db.py](../src/aqa/workflows_db.py)：
 
-1. **W0 冷启动沉淀（`run_w0_cold_start`）**  
+1. **业务规则提炼（`run_rule_extraction` / `rule_extraction`）**  
    汇总解析后的知识文档 + 挂载本地代码库 → 派 Agent 读文档和关键代码 → 调 `save_business_rules` 把提炼出的业务规则存入 `business_rules` 表。
-2. **W1 需求设计与用例生成（`run_w1_requirement_design`）**  
+2. **测试用例设计（`run_case_design` / `case_design`）**  
    把该版本的解析后需求文档、业务规则、各端接口契约、历史避坑模式一起拼进上下文，同时允许 Agent 自己用 `Read`/`Grep` 翻代码、用 `query_readonly_db` 查真实数据 → 调 `save_test_cases` 批量写入五维测试用例草稿（状态为待评审）。
-3. **W1.5 AI 辅助评审（`run_w15_case_review`）→ 人工关卡 ①**  
+3. **AI 辅助评审（`run_case_review` / `case_review`）→ 人工关卡 ①**  
    加载团队自定义的评审检查清单，派 Agent 逐条评审草稿并给出修改建议（可自动修订草稿）→ **人工在界面确认用例生效**，确认后预期字段即被锁定。
-4. **W2 自动化脚本生成（`run_w2_script_generation`）**  
+4. **自动化脚本生成（`run_script_generation` / `script_generation`）**  
    为每条待自动化用例单独派一个聚焦的 Agent 子任务：读取已锁定的用例预期 + 源码路由 + 运行时夹具说明 → 编写 `pytest` 脚本 → 调 `save_verified_script` 通过 AST 断言守卫检查后入库。
-5. **W3 确定性执行与失败分诊（`run_w3_execute_run`）→ 人工关卡 ②**  
+5. **测试执行与失败诊断（`run_test_execution` / `test_execution` + `failure_triage`）→ 人工关卡 ②**  
    **先不调 AI**：平台通过 [execution.py](../src/aqa/execution.py) 在独立子进程里确定性跑完 `pytest`（只向该执行子进程注入必要凭证和清理钩子）；**只针对失败的用例**，把报错堆栈、接口日志、截图证据喂给分诊 Agent，让它调用 `submit_diagnosis` 判断是 `product_defect`（进人工缺陷确认队列）、`script_issue`（受控自愈重跑）、`env_issue` 还是 `expectation_outdated`。
-6. **W4 AI 自主探索（`run_w4_exploration`）**  
+6. **AI 自主探索（`run_exploration` / `exploration`）**  
    不依赖预设脚本，Agent 按指定测试视角（如越权检查、边界挑刺、跨端联动）通过 `browser_*` MCP 工具操作真实浏览器，直接用 `report_finding` 报缺陷或用 `propose_test_case` 沉淀用例草稿。
 
 ---
@@ -167,7 +167,7 @@ v2 不是让十几个 Agent 在群里自由聊天，而是**“数据库主轴�
 | :--- | :--- |
 | **Agent 会话启动、工作目录/Skills 准备与事件采集** | [src/aqa/agent/runner.py](../src/aqa/agent/runner.py) |
 | **进程内 MCP 工具（查库 / 测试点 / 脚本 / 分诊）** | [src/aqa/agent/tools.py](../src/aqa/agent/tools.py) |
-| **W0 / W1 / W1.5 / W2 / W3 / W4 全流程编排与其余 MCP 工具** | [src/aqa/workflows_db.py](../src/aqa/workflows_db.py) |
+| **六大核心工作流编排与其余 MCP 工具** | [src/aqa/workflows_db.py](../src/aqa/workflows_db.py) |
 | **各工作流系统提示词与任务模板** | [src/aqa/agent/prompts.py](../src/aqa/agent/prompts.py) |
 | **5 套 AI 测试规范（Skills）** | [skills/](../skills/) |
 | **多格式文档与原型图解析** | [src/aqa/ingest/parser.py](../src/aqa/ingest/parser.py) |

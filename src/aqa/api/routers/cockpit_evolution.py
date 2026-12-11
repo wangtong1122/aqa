@@ -19,7 +19,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, maybe_encrypt, require_qa
-from aqa.config import RuntimeSettings, aqa_home, config_dir, load_models
+from aqa.config import (
+    RuntimeSettings,
+    aqa_home,
+    config_dir,
+    load_models,
+    normalize_routes,
+    normalize_workflow,
+    workflow_query_values,
+)
 from aqa.db.session import get_session
 from aqa.db.tables import (
     AgentTaskRow,
@@ -552,10 +560,10 @@ def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_qa
             cleaned_models[alias] = entry
         raw["models"] = cleaned_models
 
-    # 仅保留指向有效模型的路由；若无 default 但已配模型，自动把首个模型设为默认兜底
+    # 仅保留指向有效模型的路由，并将历史代号归一化为语义化键；若无 default 但已配模型，自动把首个模型设为默认兜底
     models_dict = raw.get("models") or {}
     valid_aliases = set(models_dict.keys())
-    routes = {k: v for k, v in body.routes.items() if v in valid_aliases}
+    routes = {k: v for k, v in normalize_routes(body.routes).items() if v in valid_aliases}
     if "default" not in routes and models_dict:
         routes["default"] = next(iter(models_dict.keys()))
     raw["routes"] = routes
@@ -693,7 +701,7 @@ def webhook_trigger_run(
     db.add(run)
     db.flush()
     task = AgentTaskRow(
-        project_id=body.project_id, version_id=ver.id, workflow="w3_run", status="running", model="",
+        project_id=body.project_id, version_id=ver.id, workflow="test_execution", status="running", model="",
         payload={"run_id": run.id, "case_ids": case_ids, "kind": body.kind, "auto_diagnose": True},
         created_by=body.triggered_by,
     )
@@ -718,26 +726,26 @@ class TaskCleanupReq(BaseModel):
 def _task_matches_scope(t: AgentTaskRow, scope: str | None) -> bool:
     if not scope:
         return True
-    wf = t.workflow
+    wf = normalize_workflow(t.workflow)
     payload = t.payload or {}
     if scope == "rules":
-        return wf == "w0_import"
+        return wf == "rule_extraction"
     if scope == "test_cases":
-        if wf in ("w1_design", "w15_review"):
+        if wf in ("case_design", "case_review"):
             return True
-        if wf == "w2_script":
+        if wf == "script_generation":
             return payload.get("kind") != "regression_api"
-        if wf == "w3_run":
+        if wf == "test_execution":
             return payload.get("kind") != "regression"
         return False
     if scope == "regression":
-        if wf == "w2_script":
+        if wf == "script_generation":
             return payload.get("kind") == "regression_api"
-        if wf == "w3_run":
+        if wf == "test_execution":
             return payload.get("kind") == "regression"
         return False
     if scope == "exploration":
-        return wf == "w4_exploration"
+        return wf == "exploration"
     return True
 
 
@@ -747,7 +755,7 @@ def _serialize_task(t: AgentTaskRow) -> dict[str, Any]:
         "id": t.id,
         "project_id": t.project_id,
         "version_id": t.version_id,
-        "workflow": t.workflow,
+        "workflow": normalize_workflow(t.workflow),
         "status": t.status,
         "model": t.model,
         "execution_mode": t.execution_mode,
@@ -782,7 +790,12 @@ def list_tasks(
     if version_id and scope != "rules":
         stmt = stmt.where(AgentTaskRow.version_id == version_id)
     if workflow:
-        wfs = [w.strip() for w in workflow.split(",") if w.strip()]
+        wfs: list[str] = []
+        for w in workflow.split(","):
+            if w.strip():
+                for candidate in workflow_query_values(w):
+                    if candidate not in wfs:
+                        wfs.append(candidate)
         if len(wfs) == 1:
             stmt = stmt.where(AgentTaskRow.workflow == wfs[0])
         elif wfs:

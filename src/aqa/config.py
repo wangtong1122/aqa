@@ -171,14 +171,56 @@ def save_project(cfg: ProjectConfig) -> None:
     cfg.config_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
 
-# ---------------------------------------------------------------- 模型路由
+# ---------------------------------------------------------------- 工作流标识与模型路由
+
+# 历史代号 -> 语义化工作流标识（用于兼容存量配置、环境变量与历史任务记录）
+WORKFLOW_ALIASES: dict[str, str] = {
+    "w0_import": "rule_extraction",
+    "w1_design": "case_design",
+    "w15_review": "case_review",
+    "w2_script": "script_generation",
+    "w3_run": "test_execution",
+    "w3_triage": "failure_triage",
+    "w3_regression": "regression_execution",
+    "w4_exploration": "exploration",
+}
+
+
+def normalize_workflow(workflow: str) -> str:
+    """将历史代号（如 w1_design）归一化为语义化工作流标识（如 case_design）。"""
+    key = (workflow or "").strip()
+    return WORKFLOW_ALIASES.get(key, key)
+
+
+def workflow_query_values(workflow: str) -> list[str]:
+    """返回某工作流对应的规范名与全部历史代号，用于查询兼容存量任务记录。"""
+    norm = normalize_workflow(workflow)
+    vals = [norm]
+    for legacy, canonical in WORKFLOW_ALIASES.items():
+        if canonical == norm and legacy not in vals:
+            vals.append(legacy)
+    return vals
+
+
+def normalize_routes(routes: dict[str, str] | None) -> dict[str, str]:
+    """将模型路由表中的历史代号归一化为语义化键；新键优先于旧代号。"""
+    if not routes:
+        return {}
+    out: dict[str, str] = {}
+    for k, v in routes.items():
+        if k in WORKFLOW_ALIASES:
+            out.setdefault(WORKFLOW_ALIASES[k], v)
+    for k, v in routes.items():
+        if k not in WORKFLOW_ALIASES:
+            out[k] = v
+    return out
 
 
 _ROUTE_FALLBACKS: dict[str, tuple[str, ...]] = {
-    "w0_import": ("w1_design",),
-    "w15_review": ("w1_design",),
-    "w4_exploration": ("w1_design",),
-    "ai_login": ("w3_triage",),
+    "rule_extraction": ("case_design",),
+    "case_review": ("case_design",),
+    "exploration": ("case_design",),
+    "ai_login": ("failure_triage",),
 }
 
 
@@ -188,10 +230,16 @@ class ModelsConfig(BaseModel):
     models: dict[str, dict[str, Any]]
     routes: dict[str, str] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _normalize_routes(self) -> ModelsConfig:
+        self.routes = normalize_routes(self.routes)
+        return self
+
     def model_for(self, workflow: str, override: str | None = None) -> str:
-        alias = override or self.routes.get(workflow)
+        wf = normalize_workflow(workflow)
+        alias = override or self.routes.get(wf)
         if not alias:
-            for fb in _ROUTE_FALLBACKS.get(workflow, ()):
+            for fb in _ROUTE_FALLBACKS.get(wf, ()):
                 if self.routes.get(fb):
                     alias = self.routes[fb]
                     break
@@ -200,7 +248,7 @@ class ModelsConfig(BaseModel):
         if not alias and self.models:
             alias = next(iter(self.models))
         if not alias:
-            raise ValueError(f"工作流 {workflow} 没有配置模型路由，且未指定 --model")
+            raise ValueError(f"工作流 {wf} 没有配置模型路由，且未指定 --model")
         if alias not in self.models:
             raise ValueError(f"模型别名 {alias!r} 未在 models 中定义，可用: {sorted(self.models)}")
         return alias
@@ -217,15 +265,30 @@ def load_models() -> ModelsConfig:
     return ModelsConfig.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
 
 
+def _env_int(primary: str, legacy: str, default: int) -> int:
+    raw = os.environ.get(primary) or os.environ.get(legacy)
+    return int(raw) if raw else default
+
+
 class RuntimeSettings(BaseModel):
     """Agent 运行器设置，全部来自环境变量。"""
 
     proxy_url: str = Field(default_factory=lambda: os.environ.get("AQA_PROXY_URL", "http://127.0.0.1:8790"))
     task_token_secret: str = Field(default_factory=lambda: os.environ.get("AQA_TASK_TOKEN_SECRET", ""))
     claude_cli_path: str | None = Field(default_factory=lambda: os.environ.get("AQA_CLAUDE_CLI_PATH") or None)
-    max_turns_w0: int = Field(default_factory=lambda: int(os.environ.get("AQA_MAX_TURNS_W0", "60")))
-    max_turns_w1: int = Field(default_factory=lambda: int(os.environ.get("AQA_MAX_TURNS_W1", "80")))
-    max_turns_w2: int = Field(default_factory=lambda: int(os.environ.get("AQA_MAX_TURNS_W2", "60")))
-    max_turns_w3: int = Field(default_factory=lambda: int(os.environ.get("AQA_MAX_TURNS_W3", "40")))
-    w2_max_rounds: int = Field(default_factory=lambda: int(os.environ.get("AQA_W2_MAX_ROUNDS", "3")))
+    max_turns_rule_extraction: int = Field(
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_RULE_EXTRACTION", "AQA_MAX_TURNS_W0", 60)
+    )
+    max_turns_case_design: int = Field(
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_CASE_DESIGN", "AQA_MAX_TURNS_W1", 80)
+    )
+    max_turns_script_generation: int = Field(
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_SCRIPT_GENERATION", "AQA_MAX_TURNS_W2", 60)
+    )
+    max_turns_failure_triage: int = Field(
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_FAILURE_TRIAGE", "AQA_MAX_TURNS_W3", 40)
+    )
+    script_max_rounds: int = Field(
+        default_factory=lambda: _env_int("AQA_SCRIPT_MAX_ROUNDS", "AQA_W2_MAX_ROUNDS", 3)
+    )
     repro_times: int = Field(default_factory=lambda: int(os.environ.get("AQA_REPRO_TIMES", "2")))

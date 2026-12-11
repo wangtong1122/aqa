@@ -5,7 +5,7 @@ import { extractTaskToken, signTaskToken, verifyTaskToken } from "../src/task-to
 import { TEST_SECRET } from "./helpers.js";
 
 const now = 1_800_000_000;
-const payload = { tid: "t-1", prj: "demo", wf: "w1_design", mdl: "glm-5.1", exp: now + 60 };
+const payload = { tid: "t-1", prj: "demo", wf: "case_design", mdl: "glm-5.1", exp: now + 60 };
 
 test("signTaskToken/verifyTaskToken roundtrip", () => {
   const token = signTaskToken(payload, TEST_SECRET);
