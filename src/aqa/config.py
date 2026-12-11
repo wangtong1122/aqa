@@ -204,6 +204,7 @@ class RuntimeSettings(BaseModel):
     proxy_url: str = Field(default_factory=lambda: os.environ.get("AQA_PROXY_URL", "http://127.0.0.1:8790"))
     task_token_secret: str = Field(default_factory=lambda: os.environ.get("AQA_TASK_TOKEN_SECRET", ""))
     claude_cli_path: str | None = Field(default_factory=lambda: os.environ.get("AQA_CLAUDE_CLI_PATH") or None)
+    max_turns_w0: int = Field(default_factory=lambda: int(os.environ.get("AQA_MAX_TURNS_W0", "60")))
     max_turns_w1: int = Field(default_factory=lambda: int(os.environ.get("AQA_MAX_TURNS_W1", "80")))
     max_turns_w2: int = Field(default_factory=lambda: int(os.environ.get("AQA_MAX_TURNS_W2", "60")))
     max_turns_w3: int = Field(default_factory=lambda: int(os.environ.get("AQA_MAX_TURNS_W3", "40")))

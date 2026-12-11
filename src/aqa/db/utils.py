@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -12,6 +13,18 @@ from sqlalchemy.orm import Session
 
 from aqa.db.tables import AppSurfaceRow, ProjectDatabaseRow, ProjectRepoRow
 from aqa.secrets import decrypt_value
+
+
+def normalize_local_path(raw: str | None) -> str:
+    """容错修正本地代码库路径：支持 ~ 展开，以及 macOS/Linux 下漏打开头斜杠（如 Users/xxx/...）自动补齐。"""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if s.startswith("~"):
+        s = str(Path(s).expanduser())
+    if not s.startswith("/") and not re.match(r"^[A-Za-z]:[/\\]", s) and not Path(s).exists() and Path("/" + s).exists():
+        return "/" + s
+    return s
 
 
 def db_env_key(d: ProjectDatabaseRow) -> str:
@@ -61,7 +74,8 @@ def collect_project_repos(db: Session, project_id: str) -> list[dict[str, Any]]:
     seen_keys: set[str] = set()
 
     for r in repo_rows:
-        key = (r.local_path or "").strip() or (r.git_url or "").strip() or f"repo:{r.id}"
+        lp = normalize_local_path(r.local_path)
+        key = lp or (r.git_url or "").strip() or f"repo:{r.id}"
         if key in seen_keys:
             continue
         seen_keys.add(key)
@@ -69,7 +83,7 @@ def collect_project_repos(db: Session, project_id: str) -> list[dict[str, Any]]:
             {
                 "name": r.name,
                 "repo_type": r.repo_type,
-                "local_path": (r.local_path or "").strip(),
+                "local_path": lp,
                 "git_url": (r.git_url or "").strip(),
                 "branch": r.branch or "main",
                 "docs_dir": r.docs_dir or "docs",
@@ -79,7 +93,7 @@ def collect_project_repos(db: Session, project_id: str) -> list[dict[str, Any]]:
         )
 
     for s in surfaces:
-        lp = (s.repo_path or "").strip()
+        lp = normalize_local_path(s.repo_path)
         gu = (s.repo_git_url or "").strip()
         if not lp and not gu:
             continue

@@ -29,6 +29,7 @@ from aqa.db.tables import (
     UserRow,
     VersionRow,
 )
+from aqa.db.utils import normalize_local_path
 from aqa.runtime.db import ReadonlyDB
 from aqa.workflows_db import db_to_project_config
 
@@ -332,7 +333,9 @@ def delete_account(project_id: str, account_id: str, user: UserRow = Depends(req
 @router.post("/{project_id}/repos")
 def create_repo(project_id: str, body: RepoIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
     assert_project_access(db, user, project_id)
-    r = ProjectRepoRow(project_id=project_id, **body.model_dump())
+    data = body.model_dump()
+    data["local_path"] = normalize_local_path(data.get("local_path"))
+    r = ProjectRepoRow(project_id=project_id, **data)
     db.add(r)
     db.commit()
     return _repo_view(r)
@@ -344,7 +347,9 @@ def update_repo(project_id: str, repo_id: str, body: RepoIn, user: UserRow = Dep
     r = db.get(ProjectRepoRow, repo_id)
     if not r or r.project_id != project_id:
         raise HTTPException(status_code=404, detail="代码库不存在")
-    for k, v in body.model_dump().items():
+    data = body.model_dump()
+    data["local_path"] = normalize_local_path(data.get("local_path"))
+    for k, v in data.items():
         setattr(r, k, v)
     db.commit()
     return _repo_view(r)

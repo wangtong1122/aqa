@@ -322,20 +322,46 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
         settings = RuntimeSettings()
         rules_created: list[str] = []
         if settings.task_token_secret:
+            _rule_item_schema = {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "module": {"type": "string"},
+                    "surface_code": {"type": "string"},
+                    "category": {"type": "string", "enum": ["business", "permission", "calc", "state", "validation", "integration", "security"]},
+                    "content": {"type": "string"},
+                },
+                "required": ["title", "category", "content"],
+            }
+
+            @tool(
+                "save_business_rules",
+                "批量沉淀多条项目业务规则到业务规则中心（推荐：一次提交 5~15 条，节省调用轮次）。",
+                {"type": "object", "properties": {"rules": {"type": "array", "items": _rule_item_schema}}, "required": ["rules"]},
+            )
+            async def save_rules_batch_tool(args: dict[str, Any]) -> dict[str, Any]:
+                items = args.get("rules") or []
+                saved_batch: list[dict[str, str]] = []
+                with session_scope() as db2:
+                    for item in items:
+                        code = _next_code(db2, BusinessRuleRow, project_id, "BR")
+                        row = BusinessRuleRow(
+                            project_id=project_id, code=code, title=item["title"], module=item.get("module", ""),
+                            surface_code=item.get("surface_code", ""), category=item["category"],
+                            content=item["content"], source="import", updated_by="aqa-w0",
+                        )
+                        db2.add(row)
+                        db2.flush()
+                        rules_created.append(code)
+                        saved_batch.append({"code": code, "title": item["title"]})
+                for s in saved_batch:
+                    emit_task_event(task_id, "rule_created", f"沉淀规则 {s['code']}: {s['title']}")
+                return _text({"saved": saved_batch, "count": len(saved_batch)})
+
             @tool(
                 "create_business_rule",
-                "沉淀一条项目业务规则到业务规则中心。",
-                {
-                    "type": "object",
-                    "properties": {
-                        "title": {"type": "string"},
-                        "module": {"type": "string"},
-                        "surface_code": {"type": "string"},
-                        "category": {"type": "string", "enum": ["business", "permission", "calc", "state", "validation", "integration", "security"]},
-                        "content": {"type": "string"},
-                    },
-                    "required": ["title", "category", "content"],
-                },
+                "沉淀单条项目业务规则到业务规则中心（多条规则请优先使用 save_business_rules 批量保存）。",
+                _rule_item_schema,
             )
             async def create_rule_tool(args: dict[str, Any]) -> dict[str, Any]:
                 with session_scope() as db2:
@@ -354,15 +380,34 @@ async def run_w0_cold_start(task_id: str, project_id: str, knowledge_doc_ids: li
             alias = load_models().model_for("w1_design", model)
             task = AgentTask(
                 workflow="w0_import", project=cfg, model=alias, task_id=task_id,
-                prompt=f"请分析以下已导入的历史资产与代码库扫描结果，提炼 5~15 条最关键的业务规则（权限、计算口径、状态流转、跨端协同、参数校验），逐条调用 mcp__aqa__create_business_rule 保存。\n\n{doc_context}",
-                system_append="你是资深业务架构与测试专家，负责从历史文档和代码库中建立精准、无冗余的项目业务规则。",
-                builtin_tools=["Read", "Grep", "Glob"], mcp_tools=[create_rule_tool], skills=[], max_turns=30,
+                prompt=(
+                    "请分析以下已导入的历史资料与代码库扫描摘要，按需抽查最核心的源码文件（控制在 10~15 次文件读取内），"
+                    "提炼 8~15 条最关键的业务规则（覆盖权限控制、计算口径、状态流转、跨端协同、参数校验与安全限制）。\n"
+                    "请优先一次性调用 mcp__aqa__save_business_rules 批量保存所有规则，保存完成后立即输出简短中文总结并结束。\n\n"
+                    f"{doc_context}"
+                ),
+                system_append="你是资深业务架构与测试专家，负责从历史文档和代码库中高效建立精准、无冗余的项目业务规则，注意控制探索步数并批量提交结果。",
+                builtin_tools=["Read", "Grep", "Glob"],
+                mcp_tools=[save_rules_batch_tool, create_rule_tool],
+                skills=[],
+                max_turns=settings.max_turns_w0,
             )
             emit_task_event(task_id, "agent_running", f"调用模型 {alias} 提炼业务规则…")
             res = await run_agent(task, settings)
-            _finish_task(task_id, "completed" if res.status == "completed" else "failed",
-                         {"scanned_docs": scanned_docs, "rules_created": rules_created, "agent_status": res.status},
-                         error="; ".join(res.errors))
+            partial_ok = res.status == "max_turns" and len(rules_created) > 0
+            final_status = "completed" if (res.status == "completed" or partial_ok) else "failed"
+            note = f"已达单次最大分析轮数（{settings.max_turns_w0} 轮），本次已成功沉淀 {len(rules_created)} 条业务规则" if partial_ok else ""
+            err_text = "" if partial_ok else (
+                f"AI 达到单次最大分析轮数（{settings.max_turns_w0} 轮）但尚未沉淀规则，建议补充资料或缩小扫描范围后重试"
+                if res.status == "max_turns"
+                else "; ".join(res.errors)
+            )
+            _finish_task(
+                task_id,
+                final_status,
+                {"scanned_docs": scanned_docs, "rules_created": rules_created, "agent_status": res.status, **({"note": note} if note else {})},
+                error=err_text,
+            )
         else:
             _finish_task(task_id, "completed", {"scanned_docs": scanned_docs, "rules_created": [], "note": "已完成文件解析与代码扫描；配置模型密钥后可自动 AI 提炼规则"})
     except Exception as exc:  # noqa: BLE001
@@ -510,9 +555,16 @@ async def run_w1_requirement_design(
         )
         emit_task_event(task_id, "agent_running", f"模型 {alias} 正在分析文档与规则…")
         res = await run_agent(task, settings)
-        _finish_task(task_id, "completed" if res.status == "completed" else "failed",
+        partial_ok = res.status == "max_turns" and len(created_ids) > 0
+        final_status = "completed" if (res.status == "completed" or partial_ok) else "failed"
+        err_text = "" if partial_ok else (
+            f"AI 达到单次最大分析轮数（{settings.max_turns_w1} 轮）尚未生成用例，可重试或拆分需求"
+            if res.status == "max_turns"
+            else "; ".join(res.errors)
+        )
+        _finish_task(task_id, final_status,
                      {"created_case_ids": created_ids, "count": len(created_ids), "turns": res.num_turns},
-                     error="; ".join(res.errors))
+                     error=err_text)
     except Exception as exc:  # noqa: BLE001
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
 
@@ -1221,20 +1273,23 @@ async def run_w4_exploration(task_id: str, session_id: str, model: str | None) -
         res = await run_agent(task, settings)
 
         _sync_progress()
+        partial_ok = res.status == "max_turns" and (len(browser_session.steps) > 1 or bool(defect_ids) or bool(case_ids))
+        final_status = "completed" if (res.status == "completed" or partial_ok) else "failed"
+        err_text = "" if partial_ok else "; ".join(res.errors)
         with session_scope() as db2:
             row = db2.get(ExplorationSessionRow, session_id)
             if row:
-                row.status = "completed" if res.status == "completed" else "failed"
+                row.status = final_status
                 row.model = alias
                 row.summary = res.result_text[:4000] or f"共执行 {len(browser_session.steps)} 步，访问 {len(browser_session.visited_urls)} 个页面。"
-                row.error = "; ".join(res.errors)
+                row.error = err_text
                 row.finished_at = datetime.now(UTC)
         _finish_task(
             task_id,
-            "completed" if res.status == "completed" else "failed",
+            final_status,
             {"session_id": session_id, "steps": len(browser_session.steps), "pages": len(browser_session.visited_urls),
              "defects": len(defect_ids), "proposed_cases": len(case_ids)},
-            error="; ".join(res.errors),
+            error=err_text,
         )
     except Exception as exc:  # noqa: BLE001
         with session_scope() as db2:
