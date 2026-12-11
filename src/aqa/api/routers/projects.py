@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -256,12 +257,26 @@ def delete_project(project_id: str, user: UserRow = Depends(require_qa), db: Ses
     return {"deleted": project_id}
 
 
+def _sync_surface_host_to_project(db: Session, project_id: str, base_url: str) -> None:
+    host = (urlparse((base_url or "").strip()).hostname or "").strip()
+    if not host:
+        return
+    proj = db.get(ProjectRow, project_id)
+    if not proj:
+        return
+    hosts = list(proj.allowed_hosts or [])
+    if host not in hosts:
+        hosts.append(host)
+        proj.allowed_hosts = hosts
+
+
 # ---- 多端配置
 @router.post("/{project_id}/surfaces")
 def create_surface(project_id: str, body: SurfaceIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
     assert_project_access(db, user, project_id)
     s = AppSurfaceRow(project_id=project_id, **body.model_dump())
     db.add(s)
+    _sync_surface_host_to_project(db, project_id, body.base_url)
     db.commit()
     return _surface_view(s)
 
@@ -274,6 +289,7 @@ def update_surface(project_id: str, surface_id: str, body: SurfaceIn, user: User
         raise HTTPException(status_code=404, detail="端配置不存在")
     for k, v in body.model_dump().items():
         setattr(s, k, v)
+    _sync_surface_host_to_project(db, project_id, body.base_url)
     db.commit()
     return _surface_view(s)
 

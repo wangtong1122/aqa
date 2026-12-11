@@ -159,8 +159,15 @@ class BrowserExplorerSession:
         self._pw = sync_playwright().start()
         self._browser = self._pw.chromium.launch(headless=True, executable_path=exe, args=launch_args)
         self._open_context(actor=actor, surface_code=self.surface_code)
-        if start_path:
-            self.goto(start_path, record_step=False)
+        base_url = self.project.environment.base_urls.get(self.surface_code) or next(
+            iter(self.project.environment.base_urls.values()), "/"
+        )
+        cur_url = self._page.url if self._page else ""
+        already_loaded = cur_url.startswith(("http://", "https://"))
+        if start_path and start_path.strip() != "/":
+            self.goto(start_path.strip(), record_step=False)
+        elif not already_loaded:
+            self.goto(base_url, record_step=False)
         return self.snapshot(action="start", target=f"{actor or 'anonymous'}@{self.surface_code}{start_path}")
 
     def _open_context(self, *, actor: str | None, surface_code: str) -> None:

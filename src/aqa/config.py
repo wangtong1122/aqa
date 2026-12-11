@@ -107,8 +107,12 @@ class EnvironmentConfig(BaseModel):
             }
             if rewrite not in self.allowed_hosts and self.allowed_hosts:
                 self.allowed_hosts = [*self.allowed_hosts, rewrite]
-        if not self.allowed_hosts:
-            self.allowed_hosts = sorted({urlparse(u).hostname or "" for u in self.base_urls.values()} - {""})
+        base_hosts = {urlparse(u).hostname or "" for u in self.base_urls.values()} - {""}
+        if "localhost" in base_hosts:
+            base_hosts.add("127.0.0.1")
+        if "127.0.0.1" in base_hosts:
+            base_hosts.add("localhost")
+        self.allowed_hosts = list(dict.fromkeys([*self.allowed_hosts, *sorted(base_hosts)]))
         return self
 
 
