@@ -44,7 +44,7 @@ uv run playwright install chromium
 (cd services/provider-proxy && npm install && npm run build)
 (cd web && npm install && npm run build)
 
-# 2. 初始化 .env 与 config/models.yaml，并写入默认账号与 4 个示范项目
+# 2. 初始化 .env 与 config/models.yaml，并写入默认平台账号（不写入示范项目）
 uv run aqa init
 uv run aqa seed
 
@@ -56,7 +56,7 @@ uv run aqa seed
 - 管理员：`admin` / `Admin@123456`
 - 测试工程师：`qa_wang` / `Qa@123456`
 
-已预置 4 个典型业务示范项目：`finops`（自定义两步加密登录）、`worknumber`（企管端 → 员工端多端多仓 + 手机号固定验证码 + 固定 Token 覆盖）、`allmedia`（全媒体测试模式直登）、`audit`（智慧审计平台）。
+登录后在左侧 **「项目管理」** 新建你的测试项目即可开始使用。
 
 停止或查看状态：`./scripts/platform-ctl.sh stop` / `./scripts/platform-ctl.sh status`。
 

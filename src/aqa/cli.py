@@ -570,14 +570,14 @@ def cmd_serve(
 
 @app.command("seed")
 def cmd_seed() -> None:
-    """初始化数据库并写入默认管理员、评审清单、报告模板与 4 个典型示范项目。"""
-    from aqa.db.seed import seed_demo_projects
+    """初始化数据库并写入默认平台账号（admin / qa_wang）及系统默认模板，不写入示范项目。"""
+    from aqa.db.seed import ensure_defaults
     from aqa.db.session import init_db, session_scope
 
     init_db()
     with session_scope() as db:
-        created = seed_demo_projects(db)
-    console.print(f"[green]数据库初始化完成[/green] 新增示范项目: {', '.join(created) or '均已存在'}")
+        created = ensure_defaults(db)
+    console.print(f"[green]数据库账号初始化完成[/green] 本次新增账号: {', '.join(created) or '均已存在（admin / qa_wang）'}")
 
 
 @app.command("worker-exec")

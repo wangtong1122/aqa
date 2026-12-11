@@ -130,8 +130,6 @@ spec:
               value: aqa-sandbox
             - name: AQA_K8S_DATA_PVC
               value: aqa-data-pvc
-            - name: AQA_SEED_DEMO
-              value: "0"
           envFrom:
             - secretRef:
                 name: aqa-secrets

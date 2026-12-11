@@ -42,17 +42,20 @@ def _exp_hash(exps: list[dict]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def ensure_defaults(db: Session) -> None:
-    """每次启动幂等确保：默认用户、全局评审清单、全局测试报告模板。"""
+def ensure_defaults(db: Session) -> list[str]:
+    """每次启动或执行 `aqa seed` 时幂等确保：默认登录账号（admin / qa_wang）以及默认评审清单、默认报告模板（不写入任何示范项目）。"""
+    created_users: list[str] = []
     admin = db.scalar(select(UserRow).where(UserRow.username == "admin"))
     if not admin:
         admin_pw = os.environ.get("AQA_ADMIN_PASSWORD", "Admin@123456")
         admin = UserRow(username="admin", display_name="平台管理员", role="admin", password_hash=hash_password(admin_pw))
         db.add(admin)
+        created_users.append("admin")
     qa = db.scalar(select(UserRow).where(UserRow.username == "qa_wang"))
     if not qa:
         qa = UserRow(username="qa_wang", display_name="王测试", role="qa", password_hash=hash_password("Qa@123456"))
         db.add(qa)
+        created_users.append("qa_wang")
 
     if not db.scalar(select(ReviewChecklistRow).where(ReviewChecklistRow.project_id.is_(None), ReviewChecklistRow.is_default.is_(True))):
         db.add(
@@ -84,6 +87,7 @@ def ensure_defaults(db: Session) -> None:
             )
         )
     db.flush()
+    return created_users
 
 
 def seed_demo_projects(db: Session) -> list[str]:

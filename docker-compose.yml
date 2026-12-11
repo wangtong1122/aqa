@@ -65,7 +65,6 @@ services:
     environment:
       AQA_DATABASE_URL: postgresql+psycopg://${AQA_PG_USER:-aqa}:${AQA_PG_PASSWORD:-aqa_local_2026}@postgres:5432/${AQA_PG_DB:-aqa_platform}
       AQA_PROXY_URL: http://provider-proxy:8790
-      AQA_SEED_DEMO: ${AQA_SEED_DEMO:-1}
     volumes:
       - ./workspace:/data/workspace:rw
       - ./.aqa:/opt/aqa/.aqa:ro

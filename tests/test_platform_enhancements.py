@@ -152,3 +152,26 @@ def test_platform_enhancements_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     # 7. CI Webhook 鉴权校验
     bad_wh = client.post("/api/v1/webhooks/trigger", json={"project_id": "finops"}, headers={"X-AQA-Webhook-Token": "wrong"})
     assert bad_wh.status_code == 401
+
+
+def test_seed_only_creates_accounts_without_demo_projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'clean.db'}")
+    reset_engine()
+
+    from aqa.cli import cmd_seed
+
+    cmd_seed()
+
+    from aqa.api.app import create_app
+
+    with TestClient(create_app()) as client:
+        login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"})
+        assert login.status_code == 200
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        projs = client.get("/api/v1/projects", headers=headers).json()
+        assert projs == []
+        users = client.get("/api/v1/auth/users", headers=headers).json()
+        assert {u["username"] for u in users} == {"admin", "qa_wang"}
+

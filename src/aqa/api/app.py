@@ -21,7 +21,7 @@ from aqa.api.routers import (
     test_cases,
 )
 from aqa.config import aqa_home
-from aqa.db.seed import ensure_defaults, seed_demo_projects
+from aqa.db.seed import ensure_defaults
 from aqa.db.session import init_db, session_scope
 
 
@@ -30,8 +30,6 @@ async def _lifespan(_app: FastAPI):
     init_db()
     with session_scope() as db:
         ensure_defaults(db)
-        if os.environ.get("AQA_SEED_DEMO", "1") == "1":
-            seed_demo_projects(db)
     yield
 
 
