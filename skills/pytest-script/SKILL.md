@@ -13,6 +13,9 @@ description: 基于 .aqa-context/ 全量项目源码/code_map/库表画像/参�
    - 脚本中绝不出现密码、Token、验证码或 DSN，登录一律使用 `api("别名")`、`page_as("别名")`；
    - `db.query()`/`db.scalar()` 仅允许只读 SELECT；
    - 严禁在 Bash 中直接运行 `pytest`，必须调用 `mcp__aqa__run_tests` 执行并查看平台同步落盘到工作区 `evidence/<run_id>/` 的完整证据。
+5. **严禁篡改/重置/删除平台托管账号凭证（强制红线）**：
+   - **绝对禁止**对平台托管账号（通过 `api("alias")` 或 `page_as("alias")` 登录的账号）执行修改密码（change-password）、重置密码（reset-password）、注销/删除账号（delete/erasure）或永久封禁操作，否则会导致后续用例与连续双跑幂等性彻底崩溃；
+   - 凡测试修改密码、重置密码、安全问题找回或账号注销/删除等破坏性账户流程，**必须在 `setup` 阶段通过注册接口动态注册一个带 `[AQA-TEST]` 标识的临时账号（ephemeral account）**，仅对该临时账号执行登录与改密/删号验证，并在清理回调中妥善回收。
 
 ## 写脚本前必做的 `.aqa-context/` 调研与实时探测
 不限修改轮次，以**精准、稳定、双跑幂等**为唯一目标：
@@ -53,7 +56,7 @@ def test_pm_cannot_list_raw_person_rate(api, db, aqa):
 ## 编写与幂等最佳实践
 - **动态列表断言防 0 命中**：绝不要写 `for row in rows: check("E2", ...)`（若 `rows` 为空则 E2 命中 0 次会被门禁拒绝！）；应先断言列表非空或对提取后的集合一次性断言，例如 `check("E2", {r["deptId"] for r in rows}, "disjoint_from", [2020])`。
 - **清理回调必须健壮且幂等**：清理回调内部先检查资源是否已创建，删除接口返回成功或“已不存在”均应正常返回；禁止让清理回调抛出未处理异常。
-- **金额与数据库对账**：使用 `Decimal(str(...))` 或精确到分比对，避免浮点误差；变量名与 SQL 清晰表达字段与表名。
+- **金额、库存与数据库账实守恒对账**：使用 `Decimal(str(...))` 或精确到分比对，避免浮点误差；变量名与 SQL 清晰表达字段与表名。编写 **checkout / wallet / order / membership** 等交易与资金类脚本时，必须在操作前后分别采样钱包余额与商品库存/数量（通过接口及/或 `db.scalar`/`db.query`），显式断言 **pre- vs post-balance & stock 守恒不变量**（正常下单：`pre_balance - post_balance == paid_amount` 且 `pre_stock - post_stock == ordered_qty`；被拒绝的负数量/负金额/非法优惠券/无支付升级请求：`post_balance == pre_balance` 且 `post_stock == pre_stock`）。
 - **并发竞态与守恒断言**：遇到防重提交、并发审批、库存/余额/优惠券防超卖等用例，优先调用 `res = aqa.race_burst(req_or_fn, count=10)`（或直接注入 `race_burst` 夹具），随后结合 `check()` 校验 `res.biz_success_count`（如 `<= 1` 或 `<= init_stock`）、`res.server_error_count == 0`、`res.spread_ms` 并发汇聚度，并用 `db.scalar(...)` 核验落库守恒（如 `init_stock - final_stock == res.biz_success_count`）。
 - **页面定位稳健性**：严格优先 `probe_ui_page` 验证过的 `get_by_test_id` / `get_by_role` / `get_by_label` / `get_by_placeholder` / `get_by_text`，避免脆弱的深层 CSS 与动态 class；页面跳转用 `page.wait_for_url(...)` 或 `check_ui`，禁止 `time.sleep`。
 - **接口回归脚本**：纯接口/权限/对账类型用例优先采用 `api(...)` + `db.query(...)`，不启动多余浏览器，保证回归池极速稳定。

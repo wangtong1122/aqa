@@ -199,7 +199,7 @@ def _collect_python_dtos(py_files: list[Path]) -> dict[str, list[str]]:
                     ftype = ast.unparse(stmt.annotation) if stmt.annotation else "Any"
                     fields.append(f"{fname}: {ftype}")
             if fields:
-                dtos[node.name] = fields[:20]
+                dtos[node.name] = fields[:40]
     return dtos
 
 
@@ -324,7 +324,7 @@ def _extract_python_file(
                 continue
             base_type = ann_str.split("[", 1)[0].split(".")[-1].strip()
             if base_type in dto_map:
-                dto_hints.append(f"{base_type}({', '.join(dto_map[base_type][:12])})")
+                dto_hints.append(f"{base_type}({', '.join(dto_map[base_type][:20])})")
             elif (
                 ann_str and dflt is not None and any(k in ast.unparse(dflt) for k in ("Body(", "Query(", "Form(", "File("))
             ) or (
@@ -439,7 +439,7 @@ def _collect_java_dtos(java_files: list[Path]) -> dict[str, list[str]]:
             fname = fm.group(3)
             fields.append(f"{fname}: {ftype}" + (f" [{annos}]" if annos else ""))
         if fields:
-            dtos[cls_name] = fields[:20]
+            dtos[cls_name] = fields[:40]
     return dtos
 
 
@@ -515,7 +515,7 @@ def _extract_spring_file(
             ptype = pm.group(1).strip().split("<", 1)[0].split(".")[-1]
             pname = pm.group(2).strip()
             if ptype in dto_map:
-                dto_hints.append(f"{ptype}({', '.join(dto_map[ptype][:12])})")
+                dto_hints.append(f"{ptype}({', '.join(dto_map[ptype][:20])})")
             else:
                 dto_hints.append(f"{pname}: {ptype}")
 
@@ -579,7 +579,7 @@ def _extract_go_file(path: Path, repo_name: str, repo_path: Path) -> tuple[list[
                 hint = f"{fname}: {fm.group(2)}" + (f" [{btag.group(1)}]" if btag else "")
                 sfields.append(hint)
         if sfields:
-            go_structs[sname] = sfields[:15]
+            go_structs[sname] = sfields[:30]
 
     groups: dict[str, tuple[str, list[str]]] = {}
     for gm in _GO_GROUP_RE.finditer(src):
@@ -609,7 +609,7 @@ def _extract_go_file(path: Path, repo_name: str, repo_path: Path) -> tuple[list[
                 "handler": handler,
                 "framework": fw,
                 "auth": auth_list,
-                "dto_hints": [f"{k}({', '.join(v[:8])})" for k, v in list(go_structs.items())[:2]] if go_structs else [],
+                "dto_hints": [f"{k}({', '.join(v[:15])})" for k, v in list(go_structs.items())[:5]] if go_structs else [],
             }
         )
 
@@ -1030,7 +1030,7 @@ def _extract_node_backend_file(
             stacks.add("node/express")
             auth_hints = re.findall(r"""\b(?:security\.[A-Za-z0-9_]+|auth[A-Za-z0-9_]*|require[A-Za-z0-9_]*|isAdmin|isAuthorized)\b""", rest)
             handler_parts = [p.strip() for p in rest.lstrip(",").split(",") if p.strip()]
-            handler = handler_parts[-1].rstrip("); ")[:80] if handler_parts else ""
+            handler = handler_parts[-1].rstrip("); ")[:120] if handler_parts else ""
             key = (method, route_path, lineno)
             if key in seen:
                 continue
@@ -1077,7 +1077,7 @@ def _extract_node_backend_file(
                         "line": lineno,
                         "method": "ANY" if method == "ALL" else method,
                         "path": route_path,
-                        "handler": rest.strip().rstrip("); ")[:80],
+                        "handler": rest.strip().rstrip("); ")[:120],
                         "framework": "express",
                         "auth": list(dict.fromkeys(auth_hints)),
                         "dto_hints": [],
@@ -1444,7 +1444,7 @@ def collect_repo_code_map(
 _RISK_SENSITIVE_PATH_RE = re.compile(
     r"/(?:admin|manage|users|ftp|metrics|config|configuration|wallet|wallets|cards|"
     r"b2b|export|logs|support|orders|basket|baskets|memories|recycles|complaints|"
-    r"erasure|data-export)(?:/|$)",
+    r"erasure|data-export|deluxe|membership|address|addresses|payment|payments|checkout|invoice|invoices)(?:/|$)",
     re.IGNORECASE,
 )
 _RISK_PUBLIC_WRITE_PATH_RE = re.compile(
@@ -1487,7 +1487,7 @@ def collect_repo_risk_hints(
     repos: list[dict[str, Any]],
     backend_apis: list[dict[str, Any]],
     *,
-    max_hints: int = 80,
+    max_hints: int = 300,
 ) -> list[dict[str, Any]]:
     """对后端路由与源码执行轻量防御性静态风险线索扫描，供测试用例动态实证（零破坏性载荷）。"""
     hints: list[dict[str, Any]] = []
@@ -1527,7 +1527,7 @@ def collect_repo_risk_hints(
                 "file": str(ep.get("file") or ""),
                 "line": int(ep.get("line") or 0),
                 "endpoint": f"{method} {path}",
-                "snippet": str(ep.get("handler") or "")[:100],
+                "snippet": str(ep.get("handler") or "")[:180],
                 "qa_goal": "验证匿名及越权低权账号调用时是否严格返回 401/403，跨用户资源 ID 操作是否校验归属",
             }
         )
@@ -1567,7 +1567,7 @@ def collect_repo_risk_hints(
                             "file": rel,
                             "line": lineno,
                             "endpoint": "",
-                            "snippet": stripped[:120],
+                            "snippet": stripped[:180],
                             "qa_goal": "验证特殊字符与边界查询参数已参数化绑定，不得触发 500 数据库异常或泄露未授权记录",
                         }
                     )
@@ -1580,7 +1580,7 @@ def collect_repo_risk_hints(
                             "file": rel,
                             "line": lineno,
                             "endpoint": "",
-                            "snippet": stripped[:120],
+                            "snippet": stripped[:180],
                             "qa_goal": "验证请求体附加特权字段（如 role/isAdmin/balance/UserId/deluxeToken）时服务端必须忽略或 400/403 拒绝",
                         }
                     )
@@ -1593,7 +1593,7 @@ def collect_repo_risk_hints(
                             "file": rel,
                             "line": lineno,
                             "endpoint": "",
-                            "snippet": stripped[:120],
+                            "snippet": stripped[:180],
                             "qa_goal": "验证跳转地址白名单与文件路径边界校验，非白名单跳转或非法路径参数必须返回 400/403",
                         }
                     )

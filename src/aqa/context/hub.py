@@ -230,7 +230,7 @@ def _snapshot_project_assets(
             tc_stmt = tc_stmt.where(TestCaseRow.version_id == version_id)
         test_cases = db.scalars(tc_stmt.order_by(TestCaseRow.code)).all()
 
-        # 近期最多 15 个双跑幂等通过的参考脚本（verification_status == "passed"）
+        # 近期最多 40 个双跑幂等通过的参考脚本（verification_status == "passed"）
         ref_script_rows = db.execute(
             select(TestScriptRow, TestCaseRow.code, TestCaseRow.title, TestCaseRow.kinds, TestCaseRow.surfaces)
             .join(TestCaseRow, TestScriptRow.test_case_id == TestCaseRow.id)
@@ -239,7 +239,7 @@ def _snapshot_project_assets(
                 TestScriptRow.verification_status == "passed",
             )
             .order_by(TestScriptRow.created_at.desc())
-            .limit(15)
+            .limit(40)
         ).all()
 
         defects = db.scalars(
@@ -655,12 +655,367 @@ def _module_key_for_path(norm_path: str) -> str:
     return "misc_other"
 
 
+_FK_SUMMARY_LINE_RE = re.compile(
+    r"`([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)`\s*(?:→|->)\s*`([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)`"
+)
+_FK_PLAIN_STR_RE = re.compile(
+    r"([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s*(?:→|->)\s*([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)"
+)
+_OWNER_FK_COL_RE = re.compile(r"^(?:user|owner|creator|customer|member|account|tenant|dept|department)_?id$", re.IGNORECASE)
+_OWNER_REF_TABLE_RE = re.compile(r"^(?:users?|accounts?|customers?|members?|tenants?|depts?|departments?)$", re.IGNORECASE)
+
+
+def _path_tokens(raw_path: str) -> list[str]:
+    """将 URL 路径或表名拆分为小写语义词元（兼容驼峰、下划线与连字符）。"""
+    cleaned = (raw_path or "").split("?", 1)[0].split("#", 1)[0]
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", cleaned)
+    return [t.lower() for t in re.findall(r"[A-Za-z]+", spaced)]
+
+
+def _tokens_match(
+    tokens: list[str],
+    *,
+    exact: frozenset[str] = frozenset(),
+    prefixes: tuple[str, ...] = (),
+) -> bool:
+    for tok in tokens:
+        if tok in exact:
+            return True
+        if prefixes and tok.startswith(prefixes):
+            return True
+    return False
+
+
+def _extract_db_tables_and_fks(
+    db_schemas: list[dict[str, Any]] | None,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """从 db_schema_collector 产出的 db_schemas（或测试构造结构）提取规范化表名与外键边。"""
+    tables: list[str] = []
+    seen_tables: set[str] = set()
+    fk_edges: list[dict[str, str]] = []
+    seen_edges: set[tuple[str, str, str, str]] = set()
+
+    def _add_table(name: str) -> None:
+        t = str(name or "").strip()
+        if t and t.lower() not in seen_tables:
+            seen_tables.add(t.lower())
+            tables.append(t)
+
+    def _add_edge(tbl: str, col: str, ref_tbl: str, ref_col: str) -> None:
+        t, c, rt, rc = tbl.strip(), col.strip(), ref_tbl.strip(), (ref_col or "id").strip()
+        if not (t and c and rt):
+            return
+        _add_table(t)
+        _add_table(rt)
+        key = (t.lower(), c.lower(), rt.lower(), rc.lower())
+        if key not in seen_edges:
+            seen_edges.add(key)
+            fk_edges.append({"table": t, "column": c, "ref_table": rt, "ref_column": rc})
+
+    def _parse_fk_item(item: Any, default_table: str = "") -> None:
+        if isinstance(item, str):
+            m = _FK_PLAIN_STR_RE.search(item)
+            if m:
+                _add_edge(m.group(1), m.group(2), m.group(3), m.group(4))
+            return
+        if not isinstance(item, dict):
+            return
+        tbl = str(item.get("table") or item.get("from_table") or item.get("source_table") or item.get("source") or default_table)
+        col = str(item.get("column") or item.get("from_column") or item.get("fk_column") or item.get("from") or "")
+        rt = str(item.get("ref_table") or item.get("to_table") or item.get("target_table") or item.get("target") or "")
+        rc = str(item.get("ref_column") or item.get("to_column") or item.get("pk_column") or item.get("to") or "id")
+        _add_edge(tbl, col, rt, rc)
+
+    for schema in db_schemas or []:
+        if not isinstance(schema, dict):
+            continue
+        for t in schema.get("tables") or []:
+            if isinstance(t, str):
+                _add_table(t)
+            elif isinstance(t, dict):
+                tname = str(t.get("name") or t.get("table") or "").strip()
+                if tname:
+                    _add_table(tname)
+                for fk in t.get("foreign_keys") or t.get("fks") or []:
+                    _parse_fk_item(fk, default_table=tname)
+
+        schema_fks = (
+            schema.get("foreign_keys")
+            or schema.get("fk_edges")
+            or schema.get("fks")
+            or schema.get("relations")
+            or []
+        )
+        for fk in schema_fks:
+            _parse_fk_item(fk)
+
+        # 兼容历史缓存 meta.json（尚未写入 foreign_keys 时回退解析 SUMMARY.md 中的外键拓扑）
+        if not schema_fks and schema.get("out_dir"):
+            summary_path = Path(str(schema["out_dir"])) / "SUMMARY.md"
+            if summary_path.exists():
+                try:
+                    for m in _FK_SUMMARY_LINE_RE.finditer(summary_path.read_text(encoding="utf-8", errors="ignore")):
+                        _add_edge(m.group(1), m.group(2), m.group(3), m.group(4))
+                except OSError:
+                    pass
+
+    return tables, fk_edges
+
+
+def synthesize_stateful_flows(
+    apis: list[dict[str, Any]],
+    routes: list[dict[str, Any]],
+    db_schemas: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """基于发现的后端接口、前端路由与数据库主外键拓扑，合成跨接口长链路业务交易与对账蓝图。"""
+    unique_eps: list[dict[str, Any]] = []
+    seen_eps: set[tuple[str, str]] = set()
+    for ep in apis or []:
+        if not isinstance(ep, dict):
+            continue
+        method = str(ep.get("method") or "GET").upper()
+        raw_path = str(ep.get("path") or "").strip()
+        if not raw_path:
+            continue
+        np = _normalize_cov_path(raw_path)
+        key = (method, np)
+        if key in seen_eps:
+            continue
+        seen_eps.add(key)
+        unique_eps.append(
+            {
+                "method": method,
+                "path": raw_path,
+                "norm_path": np,
+                "label": f"{method} {raw_path}",
+                "tokens": _path_tokens(raw_path),
+                "covered": bool(ep.get("covered")),
+            }
+        )
+
+    unique_routes: list[dict[str, Any]] = []
+    seen_routes: set[str] = set()
+    for r in routes or []:
+        if not isinstance(r, dict):
+            continue
+        rp = str(r.get("path") or "").strip()
+        if not rp or rp.startswith("(component:") or rp in ("*", "**"):
+            continue
+        np = _normalize_cov_path(rp)
+        if np in seen_routes:
+            continue
+        seen_routes.add(np)
+        full_rp = rp if rp.startswith("/") else "/" + rp
+        unique_routes.append({"path": full_rp, "norm_path": np, "tokens": _path_tokens(full_rp)})
+
+    db_tables, db_fks = _extract_db_tables_and_fks(db_schemas)
+
+    def _checkout_stage(ep: dict[str, Any]) -> int | None:
+        toks = ep["tokens"]
+        if _tokens_match(toks, prefixes=("basket", "cart")):
+            return 0
+        if _tokens_match(toks, prefixes=("address", "deliver", "ship")):
+            return 1
+        if _tokens_match(
+            toks,
+            exact=frozenset({"card", "cards", "pay", "pays", "paid", "balance", "topup", "charge"}),
+            prefixes=("wallet", "coupon", "voucher", "payment", "payout", "payback", "creditcard", "bankcard"),
+        ):
+            return 2
+        if _tokens_match(toks, prefixes=("checkout", "order", "quantit", "inventory", "stock", "refund")):
+            return 3
+        return None
+
+    def _membership_stage(ep: dict[str, Any]) -> int | None:
+        toks = ep["tokens"]
+        if _tokens_match(
+            toks,
+            exact=frozenset({"vip", "vips", "role", "roles"}),
+            prefixes=("deluxe", "member", "subscri", "upgrade", "privileg"),
+        ):
+            return 0
+        return None
+
+    def _ownership_stage(ep: dict[str, Any]) -> int | None:
+        toks = ep["tokens"]
+        if _tokens_match(
+            toks,
+            exact=frozenset({"card", "cards", "profile", "profiles"}),
+            prefixes=("address", "basket", "cart", "order", "wallet", "complain", "recycl", "feedback", "memor"),
+        ):
+            return 0 if ep["method"] == "POST" else (1 if ep["method"] == "GET" else 2)
+        return None
+
+    def _feedback_upload_stage(ep: dict[str, Any]) -> int | None:
+        toks = ep["tokens"]
+        if _tokens_match(
+            toks,
+            exact=frozenset({"like", "likes", "vote", "votes"}),
+            prefixes=("feedback", "review", "rating"),
+        ):
+            return 0
+        if _tokens_match(
+            toks,
+            exact=frozenset({"file", "files"}),
+            prefixes=("complain", "upload", "attachment", "invoice", "recycl", "ticket"),
+        ):
+            return 1
+        return None
+
+    flow_specs: list[dict[str, Any]] = [
+        {
+            "flow_id": "checkout_payment_reconciliation",
+            "title": "购物车 → 地址/配送 → 钱包/银行卡/优惠券 → 结算下单 → 订单/库存/余额对账",
+            "priority": "P0",
+            "stage_fn": _checkout_stage,
+            "route_exact": frozenset({"card", "cards", "pay", "balance", "saved"}),
+            "route_prefixes": ("basket", "cart", "address", "deliver", "wallet", "coupon", "payment", "checkout", "order", "track"),
+            "table_exact": frozenset({"card", "cards", "user", "users"}),
+            "table_prefixes": ("basket", "cart", "address", "deliver", "wallet", "coupon", "payment", "order", "quantit", "inventory", "stock", "product", "invoice"),
+            "ownership_fk": False,
+            "steps_blueprint": [
+                "1. 加购与数量边界：调用购物车/加购接口写入商品，分别验证正常数量与 0/负数/超库存数量处理",
+                "2. 地址、配送与优惠券：绑定收货地址与配送方式，验证有效/过期/伪造/重放优惠券行为",
+                "3. 钱包/银行卡结算下单：采样下单前钱包余额与商品库存后执行结算",
+                "4. 订单历史与账实守恒对账：核验订单记录、只读库落库数据及下单前后余额与库存差额守恒",
+            ],
+            "invariants": [
+                "正常下单余额与库存守恒对账（通过 query_readonly_db 或余额/库存接口比对 pre-vs-post 钱包余额差额与库存扣减量）",
+                "负数/零数量或负金额拦截（Payback Time 负数量下单、钱包负金额充值/扣款必须返回 400/422 且余额与库存不得逆向增加）",
+                "过期/伪造/重放优惠券校验（非法、过期或已核销优惠券必须拒绝，不得重复叠加折扣或产生负金额订单）",
+                "跨用户购物车与订单防篡改（Actor B 不得读取、修改或结算 Actor A 的 basket/order/wallet/address/card）",
+            ],
+        },
+        {
+            "flow_id": "membership_privilege_integrity",
+            "title": "会员/特权升级与支付校验闭环",
+            "priority": "P0",
+            "stage_fn": _membership_stage,
+            "route_exact": frozenset({"vip", "role", "roles"}),
+            "route_prefixes": ("deluxe", "member", "subscri", "upgrade"),
+            "table_exact": frozenset({"user", "users", "role", "roles", "vip", "card", "cards"}),
+            "table_prefixes": ("deluxe", "member", "subscri", "wallet", "payment"),
+            "ownership_fk": False,
+            "steps_blueprint": [
+                "1. 查询基线权限与余额：以普通账号获取当前会员状态、角色与钱包余额",
+                "2. 无支付/篡改参数探测：以无效 paymentMode、零余额或篡改 role/isAdmin 参数直调升级接口",
+                "3. 合法升级与幂等复测：完成合法升级后重复提交升级，核验权限生效且无重复扣款",
+            ],
+            "invariants": [
+                "无有效支付或篡改角色参数升级拦截（Deluxe Fraud：未支付、无效支付方式或篡改 role 升级必须拒绝，严禁非法提权）",
+                "重复升级幂等性与余额守恒（已是会员状态下重复升级不得重复扣减钱包余额）",
+                "垂直越权防护（低权普通用户不得通过会员或角色接口自我提权为管理员/特权角色）",
+            ],
+        },
+        {
+            "flow_id": "cross_actor_ownership_matrix",
+            "title": "多角色资源归属与水平越权矩阵",
+            "priority": "P0",
+            "stage_fn": _ownership_stage,
+            "route_exact": frozenset({"card", "cards", "profile", "profiles"}),
+            "route_prefixes": ("address", "basket", "cart", "order", "wallet", "complain", "recycl", "feedback", "memor", "saved"),
+            "table_exact": frozenset({"card", "cards", "user", "users"}),
+            "table_prefixes": ("address", "basket", "cart", "order", "wallet", "complain", "recycl", "feedback", "memor", "profile"),
+            "ownership_fk": True,
+            "steps_blueprint": [
+                "1. 归属资源造数：Actor A 创建带 [AQA-TEST] 标识的私有资源（地址/银行卡/购物车/订单/工单/回收/反馈/纪念）",
+                "2. 水平越权探测：Actor B 携带 Actor A 的资源 ID 依次发起 GET / PUT / PATCH / DELETE 请求",
+                "3. 批量赋值归属伪造：Actor B 在 POST / PUT 请求体中注入 UserId/userId/ownerId=ActorA，验证服务端归属校验",
+            ],
+            "invariants": [
+                "水平越权拦截（BOLA/IDOR）：Actor A 创建 [AQA-TEST] 资源后，Actor B 发起 GET/PUT/PATCH/DELETE 必须返回 401/403/404",
+                "归属字段防批量赋值（Mass Assignment）：在 POST/PUT 请求体伪造 UserId/userId/owner_id 时服务端必须忽略或拒绝，不得挂账到他人名下",
+                "跨用户写操作隔离与清理：所有造数带 [AQA-TEST] 前缀并在 teardown 清理，绝不修改平台托管账号密码或凭证",
+            ],
+        },
+        {
+            "flow_id": "feedback_upload_workflow",
+            "title": "评价/工单/上传/回收多步业务状态机",
+            "priority": "P1",
+            "stage_fn": _feedback_upload_stage,
+            "route_exact": frozenset({"like", "likes", "vote", "votes", "file", "files"}),
+            "route_prefixes": ("feedback", "review", "complain", "contact", "upload", "invoice", "recycl"),
+            "table_exact": frozenset({"user", "users"}),
+            "table_prefixes": ("feedback", "review", "complain", "upload", "file", "invoice", "recycl", "product", "comment"),
+            "ownership_fk": False,
+            "steps_blueprint": [
+                "1. 评价/工单/回收提交与修改：提交带 [AQA-TEST] 内容的评价、反馈、工单或回收记录并尝试更新",
+                "2. 并发点赞/投票竞态：使用 race_burst 对同一评价并发发起多次点赞/投票，核验重复计数防护",
+                "3. 作者伪造与文件上传边界：篡改评价/反馈的 author/authorId 字段，并验证非法格式与超限文件上传处理",
+            ],
+            "invariants": [
+                "并发重复点赞/投票竞态守恒（通过 race_burst 并发发起点赞/投票，同一账号仅允许成功一次且计数增量守恒）",
+                "禁止伪造评价/反馈作者（请求体篡改 author/authorId/UserId 为他人邮箱或 ID 时必须忽略或拒绝）",
+                "非法或超限文件上传边界校验（不支持的扩展名、畸形文件体或超大体积上传必须返回 400/413/415 且不得抛出 500 堆栈）",
+            ],
+        },
+    ]
+
+    flows: list[dict[str, Any]] = []
+    for spec in flow_specs:
+        stage_fn = spec["stage_fn"]
+        matched_staged: list[tuple[int, dict[str, Any]]] = []
+        for ep in unique_eps:
+            st = stage_fn(ep)
+            if st is not None:
+                matched_staged.append((st, ep))
+        if len(matched_staged) < 2:
+            continue
+        matched_staged.sort(key=lambda pair: (pair[0], pair[1]["norm_path"], pair[1]["method"]))
+        matched_eps = [ep for _, ep in matched_staged]
+
+        matched_routes = [
+            r["path"]
+            for r in unique_routes
+            if _tokens_match(r["tokens"], exact=spec["route_exact"], prefixes=spec["route_prefixes"])
+        ]
+
+        # 结合数据库表与主外键边提取实体关联
+        direct_tables: set[str] = set()
+        for tbl in db_tables:
+            toks = _path_tokens(tbl)
+            if _tokens_match(toks, exact=spec["table_exact"], prefixes=spec["table_prefixes"]):
+                direct_tables.add(tbl)
+
+        matched_fk_strs: list[str] = []
+        related_tables: set[str] = set(direct_tables)
+        for edge in db_fks:
+            t_from, col_from, t_to, col_to = edge["table"], edge["column"], edge["ref_table"], edge["ref_column"]
+            is_owner_edge = bool(
+                spec["ownership_fk"]
+                and (_OWNER_FK_COL_RE.match(col_from) or _OWNER_REF_TABLE_RE.match(t_to))
+            )
+            if (t_from in direct_tables) or (t_to in direct_tables) or is_owner_edge:
+                matched_fk_strs.append(f"{t_from}.{col_from} -> {t_to}.{col_to}")
+                related_tables.add(t_from)
+                related_tables.add(t_to)
+
+        flows.append(
+            {
+                "flow_id": spec["flow_id"],
+                "title": spec["title"],
+                "priority": spec["priority"],
+                "matched_endpoints_count": len(matched_eps),
+                "matched_endpoints": [ep["label"] for ep in matched_eps],
+                "uncovered_endpoints": [ep["label"] for ep in matched_eps if not ep["covered"]],
+                "matched_routes": sorted(dict.fromkeys(matched_routes)),
+                "related_tables": sorted(related_tables),
+                "fk_edges": list(dict.fromkeys(matched_fk_strs)),
+                "steps_blueprint": list(spec["steps_blueprint"]),
+                "invariants": list(spec["invariants"]),
+            }
+        )
+
+    return flows
+
+
 def build_coverage_ledger(
     backend_apis: list[dict[str, Any]],
     frontend_routes: list[dict[str, Any]],
     risk_hints: list[dict[str, Any]],
     test_cases: list[dict[str, Any]],
     visited_urls: list[str] | None = None,
+    db_schemas: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """计算全仓后端接口与前端路由的覆盖率账本，按业务模块聚合未覆盖分片与高危线索。"""
     covered_method_paths: set[tuple[str, str]] = set()
@@ -781,9 +1136,9 @@ def build_coverage_ledger(
                         "line": it["line"],
                         "auth": it["auth"],
                     }
-                    for it in uncovered[:25]
+                    for it in uncovered[:50]
                 ],
-                "uncovered_risk_hints": m_hints[:15],
+                "uncovered_risk_hints": m_hints[:50],
             }
         )
     tier_rank = {"core_business": 2, "general": 1, "specialized_security": 0}
@@ -826,6 +1181,12 @@ def build_coverage_ledger(
     total_fe = len(unique_fe)
     covered_fe_cnt = total_fe - len(uncovered_fe)
 
+    stateful_flows = synthesize_stateful_flows(
+        list(unique_apis.values()),
+        list(unique_fe.values()),
+        db_schemas=db_schemas,
+    )
+
     return {
         "total_apis": total_apis,
         "covered_apis_count": covered_apis_cnt,
@@ -834,28 +1195,74 @@ def build_coverage_ledger(
         "covered_frontend_routes_count": covered_fe_cnt,
         "frontend_coverage_pct": round((covered_fe_cnt / total_fe) * 100, 1) if total_fe else 0.0,
         "shards": shards,
-        "uncovered_frontend_routes": uncovered_fe[:40],
+        "uncovered_frontend_routes": uncovered_fe,
+        "stateful_flows": stateful_flows,
     }
 
 
 def _render_coverage_ledger_md(ledger: dict[str, Any]) -> str:
+    stateful_flows = ledger.get("stateful_flows") or []
     lines = [
         "# 全仓接口与前端路由覆盖率账本（Coverage Ledger）\n",
         f"- 后端接口覆盖：**{ledger['covered_apis_count']} / {ledger['total_apis']}**（{ledger['api_coverage_pct']}%）",
-        f"- 前端路由覆盖：**{ledger['covered_frontend_routes_count']} / {ledger['total_frontend_routes']}**（{ledger['frontend_coverage_pct']}%）\n",
+        f"- 前端路由覆盖：**{ledger['covered_frontend_routes_count']} / {ledger['total_frontend_routes']}**（{ledger['frontend_coverage_pct']}%）",
+        f"- 合成跨接口状态机/交易蓝图：**{len(stateful_flows)}** 条\n",
         "## 按业务模块分片（按未覆盖高危线索优先排序）\n",
         "| 模块分片 | 接口总数 | 已覆盖 | 未覆盖 | 未覆盖风险线索 | 未覆盖接口样例 |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
-    for s in ledger.get("shards") or []:
-        samples = ", ".join(f"`{e['method']} {e['path']}`" for e in (s.get("uncovered_endpoints") or [])[:4]) or "-"
+    shards = ledger.get("shards") or []
+    for s in shards:
+        samples = ", ".join(f"`{e['method']} {e['path']}`" for e in (s.get("uncovered_endpoints") or [])[:6]) or "-"
         lines.append(
             f"| `{s['module_key']}` | {s['total_apis']} | {s['covered_apis']} | {s['uncovered_count']} | {s['risk_hints_count']} | {samples} |"
         )
+
+    shards_with_uncovered = [s for s in shards if s.get("uncovered_endpoints")]
+    if shards_with_uncovered:
+        lines.append("\n### 分片未覆盖接口明细（每分片最多展示 50 个）\n")
+        for s in shards_with_uncovered:
+            eps = (s.get("uncovered_endpoints") or [])[:50]
+            lines.append(
+                f"#### `{s['module_key']}`（{s.get('business_tier', 'general')}，未覆盖 {s['uncovered_count']} / {s['total_apis']}，风险线索 {s['risk_hints_count']}）\n"
+            )
+            for e in eps:
+                loc = f"（`{e['file']}:L{e['line']}`）" if e.get("file") else ""
+                lines.append(f"- `{e['method']} {e['path']}`{loc}")
+            lines.append("")
+
+    if stateful_flows:
+        lines.append("\n## 跨接口长链路交易与账实对账蓝图 (Stateful Flows & Invariants)\n")
+        for flow in stateful_flows:
+            lines.append(f"### `{flow['flow_id']}` — {flow['title']}（优先级：`{flow.get('priority', 'P0')}`）\n")
+            eps = flow.get("matched_endpoints") or []
+            if eps:
+                lines.append("- **匹配真实端点**（共 " + str(len(eps)) + " 个）：" + "、".join(f"`{ep}`" for ep in eps))
+            m_routes = flow.get("matched_routes") or []
+            if m_routes:
+                lines.append("- **关联前端路由**：" + "、".join(f"`{rp}`" for rp in m_routes))
+            rel_tables = flow.get("related_tables") or []
+            if rel_tables:
+                lines.append("- **关联数据表**：" + "、".join(f"`{t}`" for t in rel_tables))
+            fk_edges = flow.get("fk_edges") or []
+            if fk_edges:
+                lines.append("- **数据库外键链路（FK Edges）**：" + "；".join(f"`{edge}`" for edge in fk_edges))
+            steps_bp = flow.get("steps_blueprint") or []
+            if steps_bp:
+                lines.append("- **端到端链路步骤**：")
+                for st in steps_bp:
+                    lines.append(f"  - {st}")
+            invariants = flow.get("invariants") or []
+            if invariants:
+                lines.append("- **必须验证的核心不变量（Invariants）**：")
+                for inv in invariants:
+                    lines.append(f"  - {inv}")
+            lines.append("")
+
     uncovered_fe = ledger.get("uncovered_frontend_routes") or []
     if uncovered_fe:
         lines.append("\n## 高优未访问前端路由（供浏览器路由制导探索优先巡检）\n")
-        for r in uncovered_fe[:20]:
+        for r in uncovered_fe:
             tag = "[高优/隐藏]" if r.get("high_priority") else "[常规]"
             lines.append(f"- {tag} `{r['path']}`（组件：`{r.get('component') or r.get('file') or '-'}`）")
     lines.append("")
@@ -1247,7 +1654,7 @@ class ProjectContextHub:
             tc_lines.append("")
         (assets_dir / "test_cases.md").write_text("\n".join(tc_lines), encoding="utf-8")
 
-        # reference_scripts/（最多 15 个 verification_status == "passed"）
+        # reference_scripts/（最多 40 个 verification_status == "passed"）
         ref_dir = assets_dir / "reference_scripts"
         ref_dir.mkdir(parents=True, exist_ok=True)
         ref_readme = [
@@ -1351,6 +1758,7 @@ class ProjectContextHub:
             cm_routes_data,
             cm_risks_data,
             snap["test_cases"],
+            db_schemas=db_results,
         )
         (cm_dir / "coverage_ledger.json").write_text(
             json.dumps(coverage_ledger, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -1368,6 +1776,7 @@ class ProjectContextHub:
             "backend_apis": code_map_res["backend_apis_count"],
             "frontend_routes": code_map_res["frontend_routes_count"],
             "risk_hints": int(code_map_res.get("risk_hints_count") or len(cm_risks_data)),
+            "stateful_flows": len(coverage_ledger.get("stateful_flows") or []),
             "openapi_specs": len(code_map_res["openapi_specs"]),
             "db_tables": len(valid_db_tables),
             "rules": len(snap["rules"]),
@@ -1395,7 +1804,7 @@ class ProjectContextHub:
             "| --- | --- | --- |",
             f"| `project.json` | 项目信息、多端入口、公开测试账号（无密钥）、数据库列表 | {counts['surfaces']} 端 / {counts['accounts']} 账号 / {counts['databases']} 库 |",
             f"| `repos/` | 宿主机本地多仓只读软链 | {counts['repos']} 个代码仓 |",
-            f"| `code_map/` | 全仓前后端接口/路由图谱、静态风险线索 `code_risk_hints.md` 与覆盖率账本 `coverage_ledger.md` | {counts['backend_apis']} 后端接口（已覆盖 {coverage_ledger['covered_apis_count']}） / {counts['frontend_routes']} 前端路由 / {counts['risk_hints']} 风险线索 |",
+            f"| `code_map/` | 全仓前后端接口/路由图谱、静态风险线索 `code_risk_hints.md` 与覆盖率账本 `coverage_ledger.md` | {counts['backend_apis']} 后端接口（已覆盖 {coverage_ledger['covered_apis_count']}） / {counts['frontend_routes']} 前端路由 / {counts['risk_hints']} 风险线索 / {counts['stateful_flows']} 长链路蓝图 |",
             f"| `git/<repo>/` | 分支、HEAD、近 40 次提交、TOP 50 热点文件与近期 Diff | {counts['repos']} 个仓库快照 |",
             f"| `db/<db>/` | DDL、脱敏样例、枚举 DISTINCT 分布、字典小表、账号数据画像与脏数据报告 | {counts['databases']} 个库 / {counts['db_tables']} 张表视图 |",
             f"| `rules/` | 全量启用业务规则（`all_rules.md` 与按分类拆分） | {counts['rules']} 条 |",
@@ -1595,7 +2004,7 @@ class ProjectContextHub:
                 "requirement_files": req_files_cnt,
                 "test_cases": cases_cnt,
                 "passed_scripts": passed_scripts_cnt,
-                "reference_scripts": min(passed_scripts_cnt, 15),
+                "reference_scripts": min(passed_scripts_cnt, 40),
                 "defects": defects_cnt,
                 "defect_patterns": patterns_cnt,
             },
