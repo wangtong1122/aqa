@@ -68,7 +68,13 @@ from aqa.db.utils import build_database_dsn, collect_project_repos, db_env_key
 from aqa.execution import format_run_for_agent, run_pytest
 from aqa.guard.assertions import analyze_script, compare_for_heal, verify_runtime_execution
 from aqa.ingest.parser import scan_local_repo_summary
-from aqa.models import AssertionRef, Expectation, TestPoint
+from aqa.models import (
+    AssertionRef,
+    Expectation,
+    TestPoint,
+    normalize_business_rule_code,
+    normalize_expectation_id,
+)
 from aqa.reports import render_version_report
 from aqa.runtime.auth import AuthManager
 from aqa.runtime.db import actor_session_lock
@@ -408,7 +414,27 @@ def match_case_trace(trace: dict[str, Any] | None, changed_files: list[str]) -> 
 
 
 def expectation_hash(expectations: list[dict[str, Any]]) -> str:
-    raw = json.dumps(sorted(expectations, key=lambda e: e.get("id", "")), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    safe_items: list[dict[str, Any]] = []
+    for idx, item in enumerate(expectations or [], 1):
+        if isinstance(item, Expectation):
+            safe_items.append(item.model_dump(mode="json"))
+        elif isinstance(item, dict):
+            d = dict(item)
+            raw_id = d.get("id")
+            if raw_id is not None and str(raw_id).strip():
+                with contextlib.suppress(ValueError):
+                    d["id"] = normalize_expectation_id(raw_id)
+            else:
+                d["id"] = f"E{idx}"
+            safe_items.append(d)
+        elif item is not None:
+            safe_items.append({"id": f"E{idx}", "check": "api", "text": str(item)})
+    raw = json.dumps(
+        sorted(safe_items, key=lambda e: str(e.get("id", ""))),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -520,10 +546,18 @@ def _normalize_check_kind(raw: Any) -> str:
 def _normalize_expectation(raw: Any, idx: int) -> Expectation:
     if isinstance(raw, Expectation):
         return raw
+    if raw is None or isinstance(raw, (bool, int, float, list)):
+        raise ValueError(f"无效的预期项结构: {raw!r}")
     d = dict(raw) if isinstance(raw, dict) else {"text": str(raw)}
-    exp_id = str(d.get("id") or f"E{idx}").strip() or f"E{idx}"
+    raw_id = d.get("id")
+    if raw_id is not None and str(raw_id).strip() != "":
+        exp_id = normalize_expectation_id(raw_id)
+    else:
+        exp_id = f"E{idx}"
     check_kind = _normalize_check_kind(d.get("check"))
     text = str(d.get("text") or d.get("expected") or d.get("description") or "满足预期").strip() or "满足预期"
+    if len(text) < 2:
+        text = f"预期：{text}"
     raw_kvs = d.get("key_values")
     if isinstance(raw_kvs, list):
         kvs = [str(x) for x in raw_kvs if str(x).strip()]
@@ -534,34 +568,251 @@ def _normalize_expectation(raw: Any, idx: int) -> Expectation:
     return Expectation(id=exp_id, check=check_kind, text=text, key_values=kvs)  # type: ignore[arg-type]
 
 
-def _case_to_test_point(tc: TestCaseRow) -> TestPoint:
-    raw_exps = tc.expectations or [{"id": "E1", "check": "api", "text": "满足预期"}]
+def _repair_case_expectations_in_memory(raw_exps: Any) -> tuple[list[Expectation], list[dict[str, Any]]]:
+    """将用例原始预期列表修复并归一化为唯一 E1/E2/... 预期对象与 JSON 字典列表；若结构彻底损坏则抛出异常。"""
+    if raw_exps is not None and not isinstance(raw_exps, list):
+        raise ValueError(f"用例 expectations 字段必须是列表，实际为 {type(raw_exps).__name__}")
+    items = raw_exps if raw_exps else [{"id": "E1", "check": "api", "text": "满足预期"}]
     seen_ids: set[str] = set()
     norm_exps: list[Expectation] = []
-    for idx, item in enumerate(raw_exps, 1):
+    for idx, item in enumerate(items, 1):
         exp = _normalize_expectation(item, idx)
         if exp.id in seen_ids:
-            exp = exp.model_copy(update={"id": f"E{len(seen_ids) + 1}"})
+            cand_num = idx
+            while f"E{cand_num}" in seen_ids:
+                cand_num += 1
+            exp = exp.model_copy(update={"id": f"E{cand_num}"})
         seen_ids.add(exp.id)
         norm_exps.append(exp)
+    return norm_exps, [e.model_dump(mode="json") for e in norm_exps]
+
+
+def _safe_format_expectations_text(raw_exps: Any) -> str:
+    if not isinstance(raw_exps, list):
+        return str(raw_exps or "").strip()
+    parts: list[str] = []
+    for item in raw_exps:
+        if isinstance(item, Expectation):
+            if item.text:
+                parts.append(item.text)
+        elif isinstance(item, dict):
+            txt = str(item.get("text") or item.get("expected") or "").strip()
+            if txt:
+                parts.append(txt)
+        elif item is not None and str(item).strip():
+            parts.append(str(item).strip())
+    return "; ".join(parts)
+
+
+def _case_to_test_point(tc: TestCaseRow) -> TestPoint:
+    if tc is None:
+        raise ValueError("测试用例对象为空")
+    code_str = str(getattr(tc, "code", "") or "").strip()
+    title_str = str(getattr(tc, "title", "") or "").strip()
+    if not code_str:
+        raise ValueError(f"测试用例 {getattr(tc, 'id', '<unknown>')} 缺少有效编号 code")
+    if not title_str:
+        raise ValueError(f"测试用例 {code_str} 缺少有效标题 title")
+    if tc.steps is not None and not isinstance(tc.steps, list):
+        raise ValueError(f"测试用例 {code_str} 的 steps 必须是列表")
+    if tc.kinds is not None and not isinstance(tc.kinds, list):
+        raise ValueError(f"测试用例 {code_str} 的 kinds 必须是列表")
+    if tc.preconditions is not None and not isinstance(tc.preconditions, list):
+        raise ValueError(f"测试用例 {code_str} 的 preconditions 必须是列表")
+
+    norm_exps, norm_exps_json = _repair_case_expectations_in_memory(tc.expectations)
+    if tc.expectations != norm_exps_json:
+        with contextlib.suppress(Exception):
+            tc.expectations = norm_exps_json
+
     raw_kinds = tc.kinds or ["api"]
     norm_kinds = list(dict.fromkeys(_normalize_check_kind(k) for k in raw_kinds)) or ["api"]
     prio = str(tc.priority or "P1").upper()
     if prio not in _VALID_PRIORITIES:
         prio = "P1"
+    steps_clean = [str(s).strip() for s in (tc.steps or []) if str(s).strip()] or ["执行用例"]
+    preconds_clean = [str(p).strip() for p in (tc.preconditions or []) if str(p).strip()]
     return TestPoint(
-        id=tc.code,
-        project=tc.project_id,
-        version=tc.version or 1,
-        title=tc.title,
-        feature=tc.module or "未分类",
+        id=code_str,
+        project=str(tc.project_id or "default"),
+        version=int(tc.version or 1),
+        title=title_str,
+        feature=str(tc.module or "未分类"),
         priority=prio,  # type: ignore[arg-type]
         kinds=norm_kinds,  # type: ignore[arg-type]
-        actor=tc.actor or "default",
-        preconditions=tc.preconditions or [],
-        steps=tc.steps or ["执行用例"],
+        actor=str(tc.actor or "default"),
+        preconditions=preconds_clean,
+        steps=steps_clean,
         expectations=norm_exps,
         locked_hash=tc.locked_hash,
+    )
+
+
+def _build_rule_code_map(rules: list[Any]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for r in rules or []:
+        rcode = str(getattr(r, "code", "") or (r.get("code") if isinstance(r, dict) else "") or "").strip()
+        rid = str(getattr(r, "id", "") or (r.get("id") if isinstance(r, dict) else "") or "").strip()
+        if not rcode or not rid:
+            continue
+        mapping[rcode] = rid
+        mapping[rcode.upper()] = rid
+        norm_c = normalize_business_rule_code(rcode)
+        if norm_c:
+            mapping[norm_c] = rid
+    return mapping
+
+
+def _resolve_rule_ids_from_codes(raw_codes: Any, rule_code_to_id: dict[str, str]) -> list[str]:
+    if not isinstance(raw_codes, list) or not rule_code_to_id:
+        return []
+    out: list[str] = []
+    for raw_c in raw_codes:
+        c = str(raw_c or "").strip()
+        if not c:
+            continue
+        rid = (
+            rule_code_to_id.get(c)
+            or rule_code_to_id.get(c.upper())
+            or rule_code_to_id.get(normalize_business_rule_code(c))
+        )
+        if rid and rid not in out:
+            out.append(rid)
+    return out
+
+
+_WEB_UI_CASE_HINT_RE = re.compile(
+    r"(?:"
+    r"页面|浏览器|前端|表单|按钮|点击|输入框|下拉框|下拉选择|弹窗|模态框|对话框|勾选|刷新页面|逐字段|回读|回显|"
+    r"筛选|搜索框|排序|升序|降序|分页|向导|多步|步进器|滑块|购物车|计数器|上传控件|文件上传|面包屑|导航栏|标签页|"
+    r"toast|modal|dialog|drawer|dropdown|select\s+option|checkbox|radio|button|form\b|input\b|reload|"
+    r"filter|sort\b|asc\b|desc\b|pagination|wizard|stepper|slider|counter|upload|playwright|ui_login|page_as|"
+    r"/#/[a-zA-Z0-9_-]+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _collect_active_web_ui_surfaces(db: Session, project_id: str) -> list[dict[str, str]]:
+    """查询项目已启用且配置了 base_url 的 Web / H5 前端入口（按 web 优先排序）。"""
+    rows = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
+    active = [
+        {
+            "code": str(s.code),
+            "name": str(s.name or s.code),
+            "kind": str(s.kind or "web"),
+            "base_url": str(s.base_url or "").strip(),
+        }
+        for s in rows
+        if (s.kind or "").lower() in ("web", "h5") and (s.base_url or "").strip()
+    ]
+    active.sort(key=lambda item: (0 if item["kind"] == "web" else 1, item["code"]))
+    return active
+
+
+def _build_web_ui_e2e_design_mandate(
+    ui_surfaces: list[dict[str, str]],
+    *,
+    stage: str = "case_design",
+    shard_routes: list[dict[str, Any]] | None = None,
+) -> str:
+    """当项目存在活跃 Web/H5 UI 端时，生成高优先级双端均衡（45%-50%+ 浏览器 UI E2E）指令块。"""
+    if not ui_surfaces:
+        return ""
+    primary_code = ui_surfaces[0]["code"]
+    surface_desc = "、".join(f"`{s['code']}` ({s['kind']}: `{s['base_url']}`)" for s in ui_surfaces)
+
+    route_hint = ""
+    if shard_routes:
+        rlines = [
+            f"- `{r.get('path')}`（组件：`{r.get('component') or r.get('file') or '-'}`）"
+            for r in shard_routes[:15]
+            if r.get("path")
+        ]
+        if rlines:
+            route_hint = "### 本分片关联前端页面路由（需优先纳入浏览器 UI E2E 用例）\n" + "\n".join(rlines) + "\n"
+
+    if stage == "case_review":
+        return (
+            f"\n## 【最高优先级】Web/H5 浏览器 UI E2E 与接口双端覆盖均衡审查 (Web UI E2E Mandate)\n"
+            f"- 当前项目已启用前端 UI 入口：{surface_desc}。\n"
+            f"- **45%–50%+ 浏览器 UI E2E 硬性配比**：严禁全量用例退化为纯后端 `api()` 接口测试！请统计 `review_input.json` 中真实覆盖前端页面交互的用例（`surfaces` 含 `{primary_code}` 且 `kinds` 含 `\"ui\"`）；若占比不足 **45%–50%** 或缺失核心前端交互场景，必须在 `missing_scenarios` 中主动补齐高价值 Web UI E2E 用例（或通过 `revised` 修正误标为纯 `api` 的页面交互用例），覆盖：\n"
+            f"  1. **表单输入 → 保存 → 刷新逐字段回读对账**（form input -> save -> reload field-by-field readback，捕获字段错位互换、丢失或 `undefined` 渲染）；\n"
+            f"  2. **列表搜索 / 筛选 / 排序方向与组合筛选状态保持**（list search/filter/sort direction & compound filter retention，核验升降序方向、区间参数不丢失、切换标签/分页不丢筛选条件）；\n"
+            f"  3. **购物车 / 步进器 / 滑块 / 计数器 UI 增量与 API/DB 三角对账**（cart/stepper/slider/counter UI delta vs API/DB state）；\n"
+            f"  4. **多步向导推进与错误 Toast vs 数据库真实副作用一致性**（multi-step wizard progression & error toast vs actual DB side-effect consistency）；\n"
+            f"  5. **文件上传边界类型校验**（valid docs/images vs 0-byte empty files / unsupported file types）。\n"
+            f"- 所有预期编号 `expectations[].id` 必须严格使用标准 `E1`、`E2`、`E3` 格式（匹配 `^E\\d+$`）。\n"
+        )
+
+    header = (
+        "### 【强制】本分片 Web UI E2E + API 双端均衡要求 (45%–50%+ Browser UI E2E)"
+        if stage == "case_design_shard"
+        else "## 【最高优先级】Web/H5 浏览器 UI E2E 与 API 双端均衡强制要求 (Web UI E2E Mandate)"
+    )
+    return (
+        f"\n{header}\n"
+        f"- 当前项目已启用前端 UI 入口：{surface_desc}。\n"
+        f"- **至少 45%–50% 的设计用例必须为真实浏览器端到端（Web UI E2E）交互用例**（显式标记 `surfaces: [\"{primary_code}\"]` 且 `kinds` 包含 `\"ui\"`，如 `[\"ui\", \"api\"]` 或 `[\"ui\", \"db\"]`），严禁将全栈项目设计成 100% 纯 HTTP 接口用例！\n"
+        f"- Web UI E2E 用例必须系统覆盖以下 5 类高捕获率前端业务与三角对账场景：\n"
+        f"  1. **表单写入 → 保存 → 刷新逐字段回读对账**（form input -> save -> reload field-by-field readback：每个字段填入不同特征值，保存并刷新页面后逐字段比对回显，严防字段张冠李戴/互换、丢值或渲染出 `undefined`）；\n"
+        f"  2. **列表搜索 / 筛选 / 排序方向与组合筛选状态保持**（list search/filter/sort direction & compound filter retention：验证 ASC/DESC 排序真实顺序、区间上下限参数不丢失、叠加筛选与切换标签/分页后筛选状态与计数保持一致）；\n"
+        f"  3. **购物车 / 步进器 / 滑块 / 计数器 UI 增量与 API/DB 状态对账**（cart/stepper/slider/counter UI delta vs API/DB state：点击 `+`/`-`/移除/滑块后同时断言 DOM 数值汇总与后端 API/DB 落库一致）；\n"
+        f"  4. **多步向导流转与错误 Toast vs 数据库真实副作用一致性**（multi-step wizard progression & error toast vs actual DB side-effect consistency：验证前端报错提示与后端事务原子性一致，杜绝前端弹错误 Toast 但后台已非原子脏落库、或接口有数据前端却白屏/空态）；\n"
+        f"  5. **文件上传边界类型校验**（file upload boundary types：合法文档/图片上传成功 vs 0 字节空文件与不支持扩展名的前端/后端双重拦截）。\n"
+        f"- 所有用例的预期编号 `expectations[].id` 必须严格使用标准 `E1`、`E2`、`E3` 格式（匹配 `^E\\d+$`）。\n"
+        f"{route_hint}"
+    )
+
+
+def _is_web_ui_e2e_case(tc: TestCaseRow, tp: TestPoint, ui_surfaces: list[dict[str, str]]) -> bool:
+    """判定某条已锁定用例在生成 executable 脚本时是否应强制使用真实 Playwright 浏览器页面驱动。"""
+    if not ui_surfaces:
+        return False
+    ui_codes = {s["code"].lower() for s in ui_surfaces}
+    if "ui" in (tp.kinds or []):
+        return True
+    if any(e.check == "ui" for e in (tp.expectations or [])):
+        return True
+    if str(tc.dimension or "").strip().lower() == "ux":
+        return True
+    tc_surfaces = [str(s).strip().lower() for s in (tc.surfaces or []) if str(s).strip()]
+    if tc_surfaces and tc_surfaces[0] in ui_codes and "api" not in tc_surfaces:
+        return True
+    text_blob = " ".join(
+        [
+            str(tc.title or ""),
+            " ".join(str(s) for s in (tc.steps or [])),
+            _safe_format_expectations_text(tc.expectations),
+        ]
+    )
+    if tc_surfaces and tc_surfaces[0] in ui_codes and _WEB_UI_CASE_HINT_RE.search(text_blob):
+        return True
+    return bool(not tc_surfaces and _WEB_UI_CASE_HINT_RE.search(text_blob))
+
+
+def _build_web_ui_e2e_script_mandate(tc: TestCaseRow, ui_surfaces: list[dict[str, str]]) -> str:
+    if not ui_surfaces:
+        return ""
+    ui_codes = {s["code"]: s for s in ui_surfaces}
+    picked_surface = ui_surfaces[0]["code"]
+    for raw_s in tc.surfaces or []:
+        s_clean = str(raw_s).strip()
+        if s_clean in ui_codes:
+            picked_surface = s_clean
+            break
+    actor_hint = str(tc.actor or "").strip()
+    login_call = (
+        f'page = page_as("{actor_hint}", base="{picked_surface}")'
+        if actor_hint
+        else f'page = page_as(None, base="{picked_surface}")'
+    )
+    return (
+        f"\n## 【强制】Playwright 真实浏览器端到端（Web UI E2E）脚本编写规范\n"
+        f"- 本用例目标覆盖 Web/H5 前端交互或主测端为 `{picked_surface}`：**必须编写并执行真实的 Playwright 浏览器页面 E2E 测试**！\n"
+        f"- **严禁绕过浏览器 UI 用纯 `api()` HTTP 请求替代用户的页面访问、表单输入、按钮点击、筛选排序、向导推进或文件上传步骤**！\n"
+        f"- 请使用运行时夹具 `{login_call}`（内部自动调用 `ui_login` 完成真实登录并挂载 DOM/Console/XHR 监控）及 `page.goto(...)` 打开目标路由，先通过 `probe_ui_page` 确认稳定选择器，再用真实 DOM 操作（`fill` / `click` / `select_option` / `set_input_files`）驱动业务流程；\n"
+        f"- 采用 **UI ↔ API ↔ DB 三角验证**：既用 `check_ui(\"E1\", locator, ...)` / `check(...)` 断言真实页面渲染结果（如保存并 `page.reload()` 后逐字段输入框回显值、排序后列表 DOM 顺序、计数器/金额文本、错误 Toast/校验提示），又结合 `api(...)` 或 `db.query(...)` 交叉核验前后端状态一致性。\n"
     )
 
 
@@ -1891,9 +2142,12 @@ def _make_submit_review_tool(
                     elif isinstance(item.get("revised"), dict) and item["revised"]:
                         revised = dict(item["revised"])
                         if "rule_codes" in revised and "rule_ids" not in revised:
-                            mapped_ids = [rule_code_to_id[c] for c in (revised.get("rule_codes") or []) if c in rule_code_to_id]
+                            mapped_ids = _resolve_rule_ids_from_codes(revised.get("rule_codes"), rule_code_to_id)
                             if mapped_ids:
                                 revised["rule_ids"] = mapped_ids
+                        if "expectations" in revised and revised["expectations"] is not None:
+                            with contextlib.suppress(Exception):
+                                _, revised["expectations"] = _repair_case_expectations_in_memory(revised["expectations"])
                         changed_any = False
                         for k in _MUTABLE_CASE_FIELDS:
                             if k not in revised or revised[k] is None:
@@ -1933,12 +2187,16 @@ def _make_submit_review_tool(
                     actor_val = str(ms.get("actor") or default_actor or "").strip()
                     actors_val = ms.get("actors") if isinstance(ms.get("actors"), list) and ms.get("actors") else ([actor_val] if actor_val else [])
                     steps_val = ms.get("steps") if isinstance(ms.get("steps"), list) and ms.get("steps") else [title]
-                    exp_val = ms.get("expectations") if isinstance(ms.get("expectations"), list) and ms.get("expectations") else [
+                    raw_exp_val = ms.get("expectations") if isinstance(ms.get("expectations"), list) and ms.get("expectations") else [
                         {"id": "E1", "check": kinds[0], "text": str(ms.get("expected") or ms.get("rationale") or f"满足场景：{title}")}
                     ]
+                    try:
+                        _, exp_val = _repair_case_expectations_in_memory(raw_exp_val)
+                    except Exception:  # noqa: BLE001
+                        exp_val = [{"id": "E1", "check": _normalize_check_kind(kinds[0]), "text": f"满足场景：{title}", "key_values": []}]
                     r_ids = list(ms.get("rule_ids") or [])
                     if not r_ids and ms.get("rule_codes"):
-                        r_ids = [rule_code_to_id[c] for c in (ms.get("rule_codes") or []) if c in rule_code_to_id]
+                        r_ids = _resolve_rule_ids_from_codes(ms.get("rule_codes"), rule_code_to_id)
                     code = _next_code(db2, TestCaseRow, project_id, f"TP-{project_code}")
                     new_row = TestCaseRow(
                         code=code,
@@ -2353,6 +2611,7 @@ async def run_case_design(
                 .order_by(ReviewChecklistRow.project_id.desc(), ReviewChecklistRow.is_default.desc())
             )
             cfg, extra_env = db_to_project_config(db, project_id)
+            ui_surfaces = _collect_active_web_ui_surfaces(db, project_id)
             project_code = proj.code
             req_title = req.title if req else ""
             cl_items = [i for i in (cl.items if cl else []) if i.get("enabled", True)]
@@ -2361,7 +2620,7 @@ async def run_case_design(
 
         created_ids: list[str] = []
         spec_conflicts: list[dict[str, Any]] = []
-        rule_code_to_id = {r.code: r.id for r in rules}
+        rule_code_to_id = _build_rule_code_map(list(rules))
         alias = load_models().model_for("case_design", model)
         _set_task_model(task_id, alias)
         custom_prompt_clean = (custom_prompt or "").strip()
@@ -2439,8 +2698,20 @@ async def run_case_design(
             with session_scope() as db2:
                 for raw in raw_list:
                     code = _next_code(db2, TestCaseRow, project_id, f"TP-{project_code}")
-                    r_ids = [rule_code_to_id[c] for c in (raw.get("rule_codes") or []) if c in rule_code_to_id]
-                    kinds = raw.get("kinds") or (["ui"] if raw.get("dimension") == "ux" else ["api"])
+                    r_ids = _resolve_rule_ids_from_codes(raw.get("rule_codes"), rule_code_to_id)
+                    raw_surfaces = [str(s).strip() for s in (raw.get("surfaces") or []) if str(s).strip()]
+                    ui_codes_low = {s["code"].lower() for s in ui_surfaces}
+                    try:
+                        _, norm_exps_saved = _repair_case_expectations_in_memory(raw.get("expectations"))
+                    except Exception:  # noqa: BLE001
+                        norm_exps_saved = raw.get("expectations") or []
+                    has_ui_exp = any(isinstance(e, dict) and e.get("check") == "ui" for e in norm_exps_saved)
+                    default_kinds = (
+                        ["ui", "api"]
+                        if (raw_surfaces and raw_surfaces[0].lower() in ui_codes_low and has_ui_exp)
+                        else (["ui"] if (raw.get("dimension") == "ux" or has_ui_exp) else ["api"])
+                    )
+                    kinds = raw.get("kinds") or default_kinds
                     actor_val = raw["actor"]
                     actors_val = raw.get("actors") or ([actor_val] if actor_val else [])
                     row = TestCaseRow(
@@ -2453,14 +2724,14 @@ async def run_case_design(
                         dimension=raw["dimension"],
                         priority=raw["priority"],
                         kinds=kinds,
-                        surfaces=raw.get("surfaces") or [],
+                        surfaces=raw_surfaces,
                         actor=actor_val,
                         actors=actors_val,
                         preconditions=raw.get("preconditions") or [],
                         setup_steps=raw.get("setup_steps") or [],
                         steps=raw["steps"],
                         teardown_steps=raw.get("teardown_steps") or [],
-                        expectations=raw["expectations"],
+                        expectations=norm_exps_saved,
                         rule_ids=r_ids,
                         trace=raw.get("trace") or {},
                         rationale=raw.get("rationale", ""),
@@ -2486,10 +2757,12 @@ async def run_case_design(
             else ""
         )
 
+        web_ui_mandate_design = _build_web_ui_e2e_design_mandate(ui_surfaces, stage="case_design")
+
         prompt = f"""# 多维度测试用例设计（阶段一：主设计）
 项目：{cfg.name}（{project_id}）
 {target_section}
-{focus_section}
+{focus_section}{web_ui_mandate_design}
 ## 原生上下文挂载导航（全量无截断）
 1. 先读 `.aqa-context/INDEX.md` 了解完整资产清单；
 2. 精读需求原文与原型图（可调 `mcp__aqa__inspect_image` 解析原图/流程图）、`.aqa-context/rules/all_rules.md`、`.aqa-context/contracts/contracts.md`、`.aqa-context/assets/defect_patterns.md`、`.aqa-context/assets/test_cases.md`（防重复）；
@@ -2529,31 +2802,43 @@ async def run_case_design(
 
         # 阶段二：内嵌独立红蓝对抗评审与补漏智能体
         if len(created_ids) > 0:
+            review_cases_payload: list[dict[str, Any]] = []
             with session_scope() as db:
                 stage1_cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(created_ids))).all()
-                review_cases_payload = [
-                    {
-                        "id": c.id,
-                        "code": c.code,
-                        "title": c.title,
-                        "module": c.module,
-                        "dimension": c.dimension,
-                        "priority": c.priority,
-                        "kinds": c.kinds or [],
-                        "surfaces": c.surfaces or [],
-                        "actor": c.actor,
-                        "actors": c.actors or [],
-                        "preconditions": c.preconditions or [],
-                        "setup_steps": c.setup_steps or [],
-                        "steps": c.steps or [],
-                        "teardown_steps": c.teardown_steps or [],
-                        "expectations": c.expectations or [],
-                        "rule_ids": c.rule_ids or [],
-                        "trace": c.trace or {},
-                        "rationale": c.rationale,
-                    }
-                    for c in stage1_cases
-                ]
+                for c in stage1_cases:
+                    try:
+                        tp_c = _case_to_test_point(c)
+                        norm_exps_c = [e.model_dump(mode="json") for e in tp_c.expectations]
+                    except Exception as exc:  # noqa: BLE001
+                        emit_task_event(
+                            task_id,
+                            "case_conversion_warning",
+                            f"红蓝对抗评审跳过损坏用例 {getattr(c, 'code', '') or getattr(c, 'id', '')}：{type(exc).__name__}: {exc}",
+                            {"case_id": getattr(c, "id", None), "case_code": getattr(c, "code", ""), "error": f"{type(exc).__name__}: {exc}"},
+                        )
+                        continue
+                    review_cases_payload.append(
+                        {
+                            "id": c.id,
+                            "code": c.code,
+                            "title": c.title,
+                            "module": c.module,
+                            "dimension": c.dimension,
+                            "priority": c.priority,
+                            "kinds": c.kinds or [],
+                            "surfaces": c.surfaces or [],
+                            "actor": c.actor,
+                            "actors": c.actors or [],
+                            "preconditions": c.preconditions or [],
+                            "setup_steps": c.setup_steps or [],
+                            "steps": c.steps or [],
+                            "teardown_steps": c.teardown_steps or [],
+                            "expectations": norm_exps_c,
+                            "rule_ids": c.rule_ids or [],
+                            "trace": c.trace or {},
+                            "rationale": c.rationale,
+                        }
+                    )
 
             critic_alias = load_models().model_for("case_review", model)
             stage2_task_id = f"{task_id}-critic"
@@ -2594,11 +2879,12 @@ async def run_case_design(
                 ctx_state=ctx_state2,
                 review_saved=critic_review_saved,
             )
+            web_ui_mandate_critic = _build_web_ui_e2e_design_mandate(ui_surfaces, stage="case_review")
             critic_prompt = f"""# 红蓝对抗用例评审与自动补漏（阶段二）
 你是独立的对抗评审专家（蓝军 Critic），刚刚有设计智能体生成了 {len(review_cases_payload)} 条待审用例。
 - 待评审用例与检查清单位于 `.aqa-context/review_input.json`；
 - 全量需求原文、原型图、业务规则、`code_map` 接口权限表、数据库 `account_data_map.md` 与本地源码位于 `.aqa-context/`（先读 `.aqa-context/INDEX.md`）。
-
+{web_ui_mandate_critic}
 ## 对抗核查重点
 1. 核查是否存在**白盒顺从偏差**（看着有 Bug 的源码降低了断言预期），若源码违背需求/规则必须修正为抓 Bug 预期并调用 `mcp__aqa__report_spec_conflict`；
 2. 核查是否遗漏关键分支、越权/跨部门隔离、状态机非法跃迁、边界异常、跨端同步或高危接口，将漏测场景以**完整结构化对象**写入 `missing_scenarios`（平台将自动实例化落库）；
@@ -2716,36 +3002,53 @@ async def run_case_review(
                     ).all()
             rules = db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")).all()
             cfg, extra_env = db_to_project_config(db, project_id)
+            ui_surfaces = _collect_active_web_ui_surfaces(db, project_id)
             project_code = proj.code
 
             cl_items = [i for i in (cl.items if cl else []) if i.get("enabled", True)]
             cl_prompt = cl.prompt_instructions if cl else ""
             cl_id_resolved = cl.id if cl else None
-            cases_payload = [
-                {
-                    "id": c.id,
-                    "code": c.code,
-                    "title": c.title,
-                    "module": c.module,
-                    "dimension": c.dimension,
-                    "priority": c.priority,
-                    "kinds": c.kinds or [],
-                    "surfaces": c.surfaces or [],
-                    "actor": c.actor,
-                    "actors": c.actors or [],
-                    "preconditions": c.preconditions or [],
-                    "setup_steps": c.setup_steps or [],
-                    "steps": c.steps or [],
-                    "teardown_steps": c.teardown_steps or [],
-                    "expectations": c.expectations or [],
-                    "rule_ids": c.rule_ids or [],
-                    "trace": c.trace or {},
-                    "rationale": c.rationale,
-                    "status": c.status,
-                }
-                for c in cases
-            ]
+            cases_payload: list[dict[str, Any]] = []
+            skipped_review_warns: list[tuple[str, dict[str, Any]]] = []
+            for c in cases:
+                try:
+                    tp_c = _case_to_test_point(c)
+                    norm_exps_c = [e.model_dump(mode="json") for e in tp_c.expectations]
+                except Exception as exc:  # noqa: BLE001
+                    skipped_review_warns.append(
+                        (
+                            f"评审阶段隔离跳过损坏用例 {getattr(c, 'code', '') or getattr(c, 'id', '')}：{type(exc).__name__}: {exc}",
+                            {"case_id": getattr(c, "id", None), "case_code": getattr(c, "code", ""), "error": f"{type(exc).__name__}: {exc}"},
+                        )
+                    )
+                    continue
+                cases_payload.append(
+                    {
+                        "id": c.id,
+                        "code": c.code,
+                        "title": c.title,
+                        "module": c.module,
+                        "dimension": c.dimension,
+                        "priority": c.priority,
+                        "kinds": c.kinds or [],
+                        "surfaces": c.surfaces or [],
+                        "actor": c.actor,
+                        "actors": c.actors or [],
+                        "preconditions": c.preconditions or [],
+                        "setup_steps": c.setup_steps or [],
+                        "steps": c.steps or [],
+                        "teardown_steps": c.teardown_steps or [],
+                        "expectations": norm_exps_c,
+                        "rule_ids": c.rule_ids or [],
+                        "trace": c.trace or {},
+                        "rationale": c.rationale,
+                        "status": c.status,
+                    }
+                )
             scope_title = req.title if req else f"当前版本综合评审（{len(cases_payload)} 条用例）"
+
+        for warn_msg, warn_data in skipped_review_warns:
+            emit_task_event(task_id, "case_conversion_warning", warn_msg, warn_data)
 
         if not cases_payload:
             _finish_task(task_id, "completed", {"note": "当前范围内暂无可评审的测试用例"})
@@ -2755,7 +3058,7 @@ async def run_case_review(
         _set_task_model(task_id, alias)
         review_saved: dict[str, Any] = {}
         spec_conflicts: list[dict[str, Any]] = []
-        rule_code_to_id = {r.code: r.id for r in rules}
+        rule_code_to_id = _build_rule_code_map(list(rules))
         default_module = scope_title[:40]
         default_actor = cfg.accounts[0].alias if cfg.accounts else ""
         existing_repo_paths = [r.path for r in cfg.repos if r.path and r.path.exists()]
@@ -2806,6 +3109,7 @@ async def run_case_review(
             if auto_fix
             else "- 当前为只读评审模式（`auto_fix=False`），请清晰指出问题、修订建议与漏测场景。"
         )
+        web_ui_mandate_review = _build_web_ui_e2e_design_mandate(ui_surfaces, stage="case_review")
         prompt = f"""# AI 源码+真库级测试用例评审
 评审范围：{scope_title}（共 {len(cases_payload)} 条待评审用例）
 
@@ -2813,7 +3117,7 @@ async def run_case_review(
 - 本次待评审用例明细与自定义检查清单已完整写入 `.aqa-context/review_input.json`，请首先读取该文件与 `.aqa-context/INDEX.md`；
 - 对照 `.aqa-context/requirements/`（含原型图，可调 `inspect_image`）、`.aqa-context/rules/`、`.aqa-context/code_map/`、`.aqa-context/db/` 与 `.aqa-context/repos/` 源码逐条核验；
 - 若发现源码违背需求/规则或存在静态鉴权/边界漏洞，调用 `mcp__aqa__report_spec_conflict` 登记冲突单，并严禁将用例预期改弱迎合缺陷代码。
-
+{web_ui_mandate_review}
 ## 输出要求
 {auto_fix_hint}
 - 评审完成后调用 `mcp__aqa__submit_review` 提交最终报告。
@@ -2868,6 +3172,7 @@ async def run_script_generation(
                 raise KeyError("项目不存在")
             auto_confirm = proj.auto_confirm_repro_defect
             cfg, extra_env = db_to_project_config(db, project_id)
+            ui_surfaces = _collect_active_web_ui_surfaces(db, project_id)
             cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(case_ids))).all()
 
         alias = load_models().model_for("script_generation", model)
@@ -2879,18 +3184,44 @@ async def run_script_generation(
         first_manifest: dict[str, Any] | None = None
 
         sem = asyncio.Semaphore(6)
-        ordered_outcomes: dict[int, tuple[dict[str, Any], tuple[str, AgentResult], dict[str, Any] | None]] = {}
+        ordered_outcomes: dict[int, tuple[dict[str, Any], tuple[str, AgentResult] | None, dict[str, Any] | None]] = {}
         total_cases = len(cases)
-        progress_state = {"done": 0, "passed": 0, "defect": 0}
+        progress_state = {"done": 0, "passed": 0, "defect": 0, "skipped": 0}
 
         async def _gen_one(idx: int, tc: TestCaseRow) -> None:
             async with sem:
-                await _gen_one_body(idx, tc)
+                try:
+                    await _gen_one_body(idx, tc)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    bad_code = str(getattr(tc, "code", "") or getattr(tc, "id", f"case-{idx}"))
+                    err_msg = f"{type(exc).__name__}: {exc}"
+                    progress_state["done"] += 1
+                    progress_state["skipped"] += 1
+                    emit_task_event(
+                        task_id,
+                        "case_conversion_warning",
+                        f"[{idx}/{total_cases}] 用例 {bad_code} 脚本生成单条异常，已隔离跳过并继续其余用例：{err_msg}",
+                        {"index": idx, "total": total_cases, "case_id": getattr(tc, "id", None), "case_code": bad_code, "error": err_msg},
+                    )
+                    ordered_outcomes[idx] = (
+                        {
+                            "test_case_code": bad_code,
+                            "status": "skipped_invalid",
+                            "script_version": None,
+                            "verification_status": "skipped",
+                            "verification_note": f"单条异常已隔离跳过：{err_msg}",
+                        },
+                        None,
+                        None,
+                    )
 
         async def _gen_one_body(idx: int, tc: TestCaseRow) -> None:
             tp = _case_to_test_point(tc)
-            fname = f"test_{tc.code.lower().replace('-', '_')}.py"
-            sub_task_id = f"{task_id}-{tc.code}"
+            norm_exps_payload = [e.model_dump(mode="json") for e in tp.expectations]
+            fname = f"test_{tp.id.lower().replace('-', '_')}.py"
+            sub_task_id = f"{task_id}-{tp.id}"
             saved_info: list[dict[str, Any]] = []
             last_run_by_hash: dict[str, Any] = {}
 
@@ -2916,7 +3247,7 @@ async def run_script_generation(
                 "setup_steps": tc.setup_steps or [],
                 "steps": tc.steps or [],
                 "teardown_steps": tc.teardown_steps or [],
-                "expectations": tc.expectations or [],
+                "expectations": norm_exps_payload,
                 "trace": tc.trace or {},
                 "rationale": tc.rationale,
             }
@@ -3228,7 +3559,7 @@ async def run_script_generation(
                             defect_type=str(defect_in.get("defect_type") or "功能/接口缺陷")[:64],
                             auto_confirm=auto_confirm,
                             steps=defect_in.get("steps") or _tc.steps or [],
-                            expected=str(defect_in.get("expected") or "; ".join(e.get("text", "") for e in (_tc.expectations or []))),
+                            expected=str(defect_in.get("expected") or _safe_format_expectations_text(_tc.expectations)),
                             actual=str(defect_in.get("actual") or first_err_msg[:1200]),
                             root_cause=str(defect_in.get("root_cause") or ver_note),
                             evidence=merged_evidence,
@@ -3292,6 +3623,11 @@ async def run_script_generation(
                 emit_task_event(task_id, "script_saved", f"{_tc.code} 脚本 v{ver} 已以 unverified 状态保存（{ver_note}）")
                 return _text({"accepted": True, "version": ver, "verification_status": "unverified", "verification_note": ver_note})
 
+            web_ui_script_mandate = (
+                _build_web_ui_e2e_script_mandate(tc, ui_surfaces)
+                if script_kind != "regression_api" and _is_web_ui_e2e_case(tc, tp, ui_surfaces)
+                else ""
+            )
             mode_hint = (
                 "本脚本将纳入版本回归自动化接口池：请全部采用 pytest + httpx（api('别名') + db.query），不得启动浏览器，务必用 aqa.unique() 与 aqa.register_cleanup() 保证双跑幂等。"
                 if script_kind == "regression_api"
@@ -3299,7 +3635,7 @@ async def run_script_generation(
             )
             prompt = f"""# 自动化脚本编写与实跑双跑验证
 目标用例：{tc.code}（{tc.title}），脚本文件名：`{fname}`
-{mode_hint}
+{mode_hint}{web_ui_script_mandate}
 
 ## 原生上下文导航
 - 目标用例完整定义位于 `.aqa-context/target_case.json`；
@@ -3359,7 +3695,8 @@ async def run_script_generation(
         for i in sorted(ordered_outcomes):
             s_item, sr_tuple, mf = ordered_outcomes[i]
             results_summary.append(s_item)
-            sub_runs.append(sr_tuple)
+            if sr_tuple is not None:
+                sub_runs.append(sr_tuple)
             if first_manifest is None and mf:
                 first_manifest = mf
 
@@ -3798,14 +4135,31 @@ async def run_test_execution(
             if not proj:
                 raise KeyError("项目不存在")
             auto_confirm = proj.auto_confirm_repro_defect
-            cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(case_ids))).all()
-            case_by_code = {c.code: c for c in cases}
+            raw_cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(case_ids))).all()
+            cases: list[TestCaseRow] = []
+            case_by_code: dict[str, TestCaseRow] = {}
             script_map: dict[str, TestScriptRow] = {}
-            for c in cases:
+            exec_skip_warns: list[tuple[str, dict[str, Any]]] = []
+            for c in raw_cases:
+                try:
+                    tp_c = _case_to_test_point(c)
+                    c.expectations = [e.model_dump(mode="json") for e in tp_c.expectations]
+                except Exception as exc:  # noqa: BLE001
+                    exec_skip_warns.append(
+                        (
+                            f"测试执行阶段隔离跳过损坏用例 {getattr(c, 'code', '') or getattr(c, 'id', '')}：{type(exc).__name__}: {exc}",
+                            {"case_id": getattr(c, "id", None), "case_code": getattr(c, "code", ""), "error": f"{type(exc).__name__}: {exc}"},
+                        )
+                    )
+                    continue
+                cases.append(c)
+                case_by_code[c.code] = c
+                if tp_c.id != c.code:
+                    case_by_code.setdefault(tp_c.id, c)
                 sc = db.scalars(
                     select(TestScriptRow).where(TestScriptRow.test_case_id == c.id).order_by(TestScriptRow.version.desc())
                 ).first()
-                if sc:
+                if sc and (sc.filename or "").strip() and sc.source_code is not None:
                     script_map[c.id] = sc
 
             if not script_map:
@@ -3816,6 +4170,9 @@ async def run_test_execution(
                     run_row.finished_at = datetime.now(UTC)
             else:
                 cfg, extra_env = db_to_project_config(db, project_id)
+
+        for warn_msg, warn_data in exec_skip_warns:
+            emit_task_event(task_id, "case_conversion_warning", warn_msg, warn_data)
 
         if not script_map:
             _finish_task(task_id, "failed", {}, error="所选测试用例尚未生成可执行脚本，请先点击“生成脚本”")
@@ -3929,7 +4286,7 @@ async def run_test_execution(
                             defect_type=dtype_fast,
                             auto_confirm=auto_confirm,
                             steps=tc.steps or [],
-                            expected="; ".join(e.get("text", "") for e in (tc.expectations or [])),
+                            expected=_safe_format_expectations_text(tc.expectations),
                             actual=res_row.error_message[:1200],
                             root_cause=rc_fast,
                             evidence=merged_evidence,
@@ -4089,7 +4446,7 @@ async def run_test_execution(
                             defect_type=defect_type,
                             auto_confirm=auto_confirm,
                             steps=tc.steps,
-                            expected="; ".join(e.get("text", "") for e in (tc.expectations or [])),
+                            expected=_safe_format_expectations_text(tc.expectations),
                             actual=res_row.error_message[:1200],
                             root_cause=root_cause,
                             evidence=merged_evidence,
@@ -4123,7 +4480,25 @@ async def run_test_execution(
                 return defect_code_out, diag_entry
 
         if failed_results:
-            triage_outputs = await asyncio.gather(*(_process_one_failed(it) for it in failed_results))
+            async def _safe_process_one_failed(
+                it: tuple[TestResultRow, TestCaseRow, TestScriptRow],
+            ) -> tuple[str | None, tuple[str, AgentResult] | None]:
+                try:
+                    return await _process_one_failed(it)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    _res_r, _tc_r, _ = it
+                    bad_code = str(getattr(_tc_r, "code", "") or getattr(_res_r, "test_case_code", "<unknown>"))
+                    emit_task_event(
+                        task_id,
+                        "case_conversion_warning",
+                        f"失败用例 {bad_code} 根因诊断发生非阻断异常（已隔离跳过）：{type(exc).__name__}: {exc}",
+                        {"case_code": bad_code, "error": f"{type(exc).__name__}: {exc}"},
+                    )
+                    return None, None
+
+            triage_outputs = await asyncio.gather(*(_safe_process_one_failed(it) for it in failed_results))
             for dcode_out, diag_entry in triage_outputs:
                 if dcode_out and dcode_out not in created_defects:
                     created_defects.append(dcode_out)
@@ -4187,7 +4562,13 @@ async def _ai_diagnose_failure(
     _set_task_model(task_id, alias)
     settings = RuntimeSettings()
     tp = _case_to_test_point(tc)
-    old_refs = [AssertionRef.model_validate(a) for a in (sc.assertions or [])]
+    old_refs: list[AssertionRef] = []
+    for raw_a in sc.assertions or []:
+        with contextlib.suppress(Exception):
+            ref = AssertionRef.model_validate(raw_a)
+            with contextlib.suppress(ValueError):
+                ref = ref.model_copy(update={"expectation_id": normalize_expectation_id(ref.expectation_id)})
+            old_refs.append(ref)
     diagnosis: dict[str, Any] = {}
     diag_task_id = f"{task_id}-diag-{tc.code}"
     last_heal_run_by_hash: dict[str, Any] = {}
@@ -4548,7 +4929,7 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
         case_ids: list[str] = []
         spec_conflicts: list[dict[str, Any]] = []
         exp_runs_by_hash: dict[str, Any] = {}
-        rule_code_to_id = {r.code: r.id for r in rules}
+        rule_code_to_id = _build_rule_code_map(list(rules))
         existing_repo_paths = [r.path for r in cfg.repos if r.path and r.path.exists()]
 
         alias = load_models().model_for("exploration", model)
@@ -5042,7 +5423,11 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
             actor_val = str(args.get("actor") or browser_session._current_actor or (actor or ""))
             kinds_val = args.get("kinds") or ["ui", "api"]
             surfaces_val = args.get("surfaces") or [browser_session.surface_code]
-            r_ids = [rule_code_to_id[c] for c in (args.get("rule_codes") or []) if c in rule_code_to_id]
+            r_ids = _resolve_rule_ids_from_codes(args.get("rule_codes"), rule_code_to_id)
+            try:
+                _, norm_prop_exps = _repair_case_expectations_in_memory(args.get("expectations"))
+            except Exception:  # noqa: BLE001
+                norm_prop_exps = args.get("expectations") or []
 
             with session_scope() as db2:
                 code = _next_code(db2, TestCaseRow, project_id, f"TP-{project_code}")
@@ -5062,7 +5447,7 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
                     setup_steps=args.get("setup_steps") or [f"以账号 {actor_val or '匿名'} 登录 {browser_session.surface_code}"],
                     steps=args["steps"],
                     teardown_steps=args.get("teardown_steps") or ["清理 [AQA-TEST] 临时数据"],
-                    expectations=args["expectations"],
+                    expectations=norm_prop_exps,
                     rule_ids=r_ids,
                     trace=args.get("trace") or {},
                     rationale=args.get("rationale", "AI 自主探索沉淀"),
@@ -5128,18 +5513,28 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
             ledger_rg = await asyncio.to_thread(
                 _load_project_coverage_ledger, project_id, cfg, repos_rg, visited_urls=visited_all
             )
-            uncovered_fe = (ledger_rg.get("uncovered_frontend_routes") or [])[:15]
+            all_uncovered_fe = list(ledger_rg.get("uncovered_frontend_routes") or [])
+            clean_start_for_filter = start_path.strip().removeprefix("/#").removeprefix("#").rstrip("/")
+            if clean_start_for_filter and clean_start_for_filter != "/":
+                area_prefix = "/" + clean_start_for_filter.lstrip("/").split("/")[0].lower()
+                scoped_fe = [
+                    r for r in all_uncovered_fe
+                    if str(r.get("path") or "").lower().removeprefix("/#").startswith(area_prefix)
+                ]
+                uncovered_fe = scoped_fe[:12]
+            else:
+                uncovered_fe = all_uncovered_fe[:15]
             if uncovered_fe:
                 route_lines = [
                     f"- {'[高优/隐藏]' if r.get('high_priority') else '[未访问]'} `{r['path']}`（组件：{r.get('component') or r.get('file') or '-'}）"
                     for r in uncovered_fe
                 ]
                 route_guide_section = (
-                    "\n## 源码前端路由地图制导清单（优先使用 `browser_goto` 巡检未访问/隐藏路由）\n"
+                    "\n## 源码前端路由地图制导清单（优先使用 `browser_goto` 巡检本域未访问/隐藏路由）\n"
                     "以下路由提取自项目前端源码且尚未充分巡检（`browser_goto` 会自动适配 `/#/` Hash 路由）；"
-                    "请优先跳转巡检：1) 普通/匿名账号直接访问管理/后台/敏感路由是否存在前端路由守卫缺失；"
-                    "2) 页面 `ui_anomalies` 与 XHR 是否返回未脱敏敏感字段或 5xx 报错；"
-                    "3) 表单/搜索框使用无害边界输入（空值、0、负数、`[AQA-TEST]`）验证校验与转义：\n"
+                    "请聚焦本次探索章程范围内的路由深入交互：1) 表单写入 → 保存 → 刷新逐字段回读验证；"
+                    "2) 页面 `ui_anomalies`（破图、空按钮、`undefined` 占位符、排版重叠）与 XHR 敏感字段/5xx 报错；"
+                    "3) 列表筛选/排序状态保持与无害边界输入（空值、0、负数、`[AQA-TEST]`）：\n"
                     + "\n".join(route_lines)
                     + "\n"
                 )
@@ -5150,8 +5545,8 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
 {persona_hint}
 最大步数预算：{max_steps} 步（当前已在第 1 步）
 {route_guide_section}
-## 先读图谱再狩猎（全量上下文位于 `.aqa-context/`）
-- 先阅读 `.aqa-context/INDEX.md`、`.aqa-context/code_map/coverage_ledger.md`、`.aqa-context/code_map/code_risk_hints.md`、`.aqa-context/code_map/`（全仓路由/受限接口/权限指令）、`.aqa-context/git/hotspots.md`、`.aqa-context/db/<db>/account_data_map.md`、`.aqa-context/rules/` 与 `.aqa-context/contracts/` 制定高价值灰盒狩猎清单；
+## 探索执行纪律与上下文速览（`.aqa-context/`）
+- **交互优先铁律**：严禁把轮数浪费在翻阅 `.aqa-context/repos/` 后端源码文件上（前期阶段已完成源码静态审计）；如需速览路由/规则/账号画像，仅花 1 轮查阅 `.aqa-context/code_map/frontend_routes.md` 或 `.aqa-context/db/<db>/account_data_map.md`，将 **75%+ 步数预算投入真实浏览器交互**（`browser_click` / `browser_fill` / `browser_select` / `browser_upload` / `browser_press`），且严禁退回首页 `/` 泛泛观光！
 - 浏览器工具已全面升级：每次快照附带 `som_screenshot`（带 `[idx]` 编号框的视觉标注图 `step-NNN-som.jpg`）、`aria_snapshot`（无障碍语义树）与 `ui_anomalies`（破图、卡死 loading、H5 横向溢出、白屏、React/Vue hydration 告警、网络请求失败）；支持 `browser_click_xy`（Canvas/图标坐标点击兜底）、`browser_select`、`browser_hover`、`browser_handle_dialog`、`browser_upload`、`browser_network_log`（审查 HTTP 200 `business_errors` 与敏感字段越权泄露），以及 `mcp__aqa__scan_cross_actor_auth`（随时发起只读跨账号差分越权扫描，探索结束后平台也会自动复扫一次）；截图保存在 `{shot_dir}`，可随时调 `mcp__aqa__inspect_image` 结合原型图与 `som_screenshot` 视觉走查；
 - 发现高价值缺陷时，可当场调用 `probe_api` 或写最小复现脚本调 `run_tests` 实证，随后立即 `report_finding` 并用 `propose_test_case`（附 `trace` 与可选 `verified_script_code`）沉淀回归用例。
 
@@ -5295,36 +5690,932 @@ _AUTOPILOT_DEFAULT_PROMPT = (
 )
 
 
-def _pick_autopilot_actor(accounts: list[ProjectAccountRow], persona: str) -> str:
+_PRIVILEGED_AREA_TOKEN_RE = re.compile(
+    r"(?:^|[/._\-\s])("
+    r"admin|administration|administrator|settings?|management|manage|manager|dashboards?|"
+    r"reports?|reporting|analytics|accounting|organizations?|orgs?|configs?|configuration|"
+    r"system|sys|audit|backoffice|console|staff|permissions?|roles?|rbac|billing|ops"
+    r")(?:$|[/._\-\s])",
+    re.IGNORECASE,
+)
+_PRIVILEGED_AREA_CN_KEYWORDS = (
+    "后台",
+    "管理",
+    "设置",
+    "配置",
+    "报表",
+    "统计",
+    "看板",
+    "仪表盘",
+    "组织",
+    "权限",
+    "角色",
+    "审计",
+    "运维",
+)
+_NEGATED_ADMIN_RE = re.compile(
+    r"(?:non[-_\s]?admin\w*|not\s+an?\s+admin\w*|without\s+admin\w*|unprivileged|非管理员|非超管|无管理权限|普通用户|普通成员)",
+    re.IGNORECASE,
+)
+_EXCLUDED_UI_ROUTE_EXACT = {
+    "",
+    "/",
+    "*",
+    "**",
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/sign_in",
+    "/logon",
+    "/logout",
+    "/signout",
+    "/sign-out",
+    "/sign_out",
+    "/user/login",
+    "/user/logout",
+    "/users/login",
+    "/users/logout",
+    "/auth/login",
+    "/auth/logout",
+    "/account/login",
+    "/account/logout",
+    "/sso/login",
+    "/sso/logout",
+    "/callback",
+    "/auth/callback",
+    "/oauth/callback",
+    "/oauth/authorize",
+    "/401",
+    "/403",
+    "/404",
+    "/500",
+    "/error",
+    "/not-found",
+    "/health",
+    "/healthz",
+    "/ready",
+    "/readyz",
+    "/ping",
+    "/metrics",
+    "/favicon.ico",
+    "/robots.txt",
+}
+_EXCLUDED_UI_ROUTE_PREFIXES = (
+    "/api/",
+    "/rest/",
+    "/graphql",
+    "/v1/",
+    "/v2/",
+    "/v3/",
+    "/swagger",
+    "/openapi",
+    "/socket.io",
+    "/static/",
+    "/assets/",
+    "/public/",
+    "/dist/",
+    "/build/",
+    "/vendor/",
+    "/node_modules/",
+    "/fonts/",
+    "/css/",
+    "/js/",
+    "/img/",
+    "/images/",
+    "/users/",
+    "/home/",
+    "/var/",
+    "/tmp/",
+    "/etc/",
+    "/usr/",
+    "/opt/",
+)
+_EXCLUDED_UI_ROUTE_EXTS = (
+    *_DEFECT_STATIC_ASSET_EXTS,
+    *_DEFECT_SOURCE_FILE_EXTS,
+    ".json",
+    ".yaml",
+    ".yml",
+    ".xml",
+    ".md",
+    ".html",
+    ".htm",
+    ".scss",
+    ".less",
+    ".sql",
+    ".sh",
+)
+_GENERIC_DOC_SECTION_TITLES = {
+    "overview",
+    "introduction",
+    "summary",
+    "architecture",
+    "setup",
+    "installation",
+    "dependencies",
+    "environment",
+    "changelog",
+    "license",
+    "readme",
+    "table of contents",
+    "endpoints",
+    "routes",
+    "概览",
+    "简介",
+    "概述",
+    "目录",
+    "技术栈",
+    "环境配置",
+    "部署",
+    "依赖",
+    "代码库扫描",
+}
+_GENERIC_RULE_MODULES = {"", "未分类", "核心业务", "其他", "general", "default", "common"}
+
+
+def _acc_field(acc: Any, key: str, default: Any = "") -> Any:
+    if isinstance(acc, dict):
+        return acc.get(key, default)
+    return getattr(acc, key, default)
+
+
+def _is_privileged_area(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if _PRIVILEGED_AREA_TOKEN_RE.search(s):
+        return True
+    low = s.lower()
+    return any(kw in low for kw in _PRIVILEGED_AREA_CN_KEYWORDS)
+
+
+def _account_privilege_rank(acc: Any) -> int:
+    """账号权限等级打分：4=OWNER/SUPER/ROOT，3=ADMIN，2=MANAGER/STAFF，1=STANDARD_USER，0=GUEST/VIEWER。"""
+    alias = str(_acc_field(acc, "alias", "") or "").strip().lower()
+    role = str(_acc_field(acc, "role", "") or "").strip().lower()
+    desc_raw = str(_acc_field(acc, "description", "") or "").strip().lower()
+    desc = _NEGATED_ADMIN_RE.sub(" ", desc_raw)
+    attrs = _acc_field(acc, "attributes", None) or {}
+    attr_blob = json.dumps(attrs, ensure_ascii=False).lower() if isinstance(attrs, dict) and attrs else ""
+    attr_clean = _NEGATED_ADMIN_RE.sub(" ", attr_blob)
+
+    primary_blob = f"{role} {alias}"
+    full_blob = f"{role} {alias} {desc} {attr_clean}"
+
+    owner_tokens = ("owner", "superadmin", "super_admin", "super-admin", "sysadmin", "root", "超管", "超级管理员", "拥有者")
+    admin_tokens = ("admin", "administrator", "管理员")
+    manager_tokens = ("manager", "maintainer", "leader", "lead", "supervisor", "auditor", "moderator", "operator", "主管", "经理", "运维", "负责人")
+    guest_tokens = ("guest", "viewer", "readonly", "read_only", "read-only", "anonymous", "anon", "访客", "只读")
+
+    if any(re.search(rf"(?:^|[^a-z]){re.escape(t)}(?:$|[^a-z])", primary_blob) if t.isascii() else (t in primary_blob) for t in owner_tokens):
+        return 4
+    if any(re.search(rf"(?:^|[^a-z]){re.escape(t)}(?:$|[^a-z])", primary_blob) if t.isascii() else (t in primary_blob) for t in admin_tokens):
+        return 3
+    if any(re.search(rf"(?:^|[^a-z]){re.escape(t)}(?:$|[^a-z])", full_blob) if t.isascii() else (t in full_blob) for t in owner_tokens):
+        return 4
+    if any(re.search(rf"(?:^|[^a-z]){re.escape(t)}(?:$|[^a-z])", full_blob) if t.isascii() else (t in full_blob) for t in admin_tokens):
+        return 3
+    if any(re.search(rf"(?:^|[^a-z]){re.escape(t)}(?:$|[^a-z])", full_blob) if t.isascii() else (t in full_blob) for t in guest_tokens):
+        return 0
+    if any(re.search(rf"(?:^|[^a-z]){re.escape(t)}(?:$|[^a-z])", full_blob) if t.isascii() else (t in full_blob) for t in manager_tokens):
+        return 2
+    return 1
+
+
+def _pick_autopilot_actor(
+    accounts: list[Any],
+    persona: str,
+    *,
+    area_hint: str = "",
+    healthy_actors: set[str] | None = None,
+) -> str:
+    """按功能域权限需求与探索人设智能匹配测试账号：管理/设置/报表/组织域优先绑定 ADMIN/OWNER，越权/客户流优先绑定标准用户。"""
     if not accounts:
         return ""
-    default_actor = accounts[0].alias
-    if persona not in ("flow_walker", "boundary_breaker", "security_auditor"):
-        return default_actor
-    low_keywords = (
-        "customer",
-        "buyer",
-        "client",
-        "emp",
-        "staff",
-        "user",
-        "pm",
-        "viewer",
-        "guest",
-        "member",
-        "normal",
-        "low",
-        "operator",
+    pool = [
+        a for a in accounts
+        if str(_acc_field(a, "alias", "") or "").strip() in healthy_actors
+    ] if healthy_actors else []
+    if not pool:
+        pool = [a for a in accounts if str(_acc_field(a, "alias", "") or "").strip()]
+    if not pool:
+        return ""
+
+    ranks = [_account_privilege_rank(a) for a in pool]
+
+    if _is_privileged_area(area_hint):
+        best_idx = max(range(len(pool)), key=lambda i: (ranks[i], -i))
+        return str(_acc_field(pool[best_idx], "alias", ""))
+
+    if persona in ("flow_walker", "boundary_breaker", "security_auditor"):
+        for target_rank in (1, 2, 0):
+            for i, acc in enumerate(pool):
+                if ranks[i] == target_rank:
+                    return str(_acc_field(acc, "alias", ""))
+        return str(_acc_field(pool[0], "alias", ""))
+
+    best_idx = max(range(len(pool)), key=lambda i: (ranks[i], -i))
+    return str(_acc_field(pool[best_idx], "alias", ""))
+
+
+def _is_route_param_seg(seg: str) -> bool:
+    s = (seg or "").strip()
+    if not s:
+        return True
+    return bool(
+        s.startswith((":", "{", "<", "[", "*"))
+        or s.endswith(("}", ">", "]"))
+        or _RE_DEFECT_PARAM_SEG.match(s)
+        or _RE_DEFECT_UUID_SEG.match(s)
+        or _RE_DEFECT_HEX24_SEG.match(s)
     )
-    admin_keywords = ("admin", "super", "root", "owner")
-    for acc in accounts:
-        blob = f"{acc.alias} {acc.role} {acc.description}".lower()
-        if any(k in blob for k in low_keywords) and not any(k in blob for k in admin_keywords):
-            return acc.alias
-    non_admin = [acc for acc in accounts if not any(k in f"{acc.alias} {acc.role}".lower() for k in admin_keywords)]
-    if non_admin:
-        return non_admin[0].alias
-    return default_actor
+
+
+def _clean_ui_route_candidate(raw: str) -> tuple[str, bool] | None:
+    """清洗并校验候选前端页面路由，返回 (标准化无#斜杠路径, 原始是否带/#/)；登录/登出/静态资源/纯API返回 None。"""
+    s = str(raw or "").strip().strip("\"'`()[]<>，。；：")
+    if not s or s.startswith("(component:"):
+        return None
+    had_hash = False
+    if s.startswith(("http://", "https://")):
+        parsed = urlsplit(s)
+        if parsed.fragment and (parsed.fragment.startswith("/") or parsed.fragment.startswith("!/")):
+            frag = parsed.fragment.lstrip("!").split("?", 1)[0]
+            s = "/#" + (frag if frag.startswith("/") else "/" + frag)
+            had_hash = True
+        else:
+            s = parsed.path or "/"
+    s = s.split("?", 1)[0].strip()
+    if s.startswith("/#/"):
+        had_hash = True
+        s = "/" + s[3:]
+    elif s.startswith("#/"):
+        had_hash = True
+        s = "/" + s[2:]
+    elif "/#/" in s:
+        had_hash = True
+        s = "/" + s.split("/#/", 1)[1]
+    if not s.startswith("/"):
+        return None
+    s = re.sub(r"/+", "/", s).rstrip("/") or "/"
+    low = s.lower()
+    if low in _EXCLUDED_UI_ROUTE_EXACT:
+        return None
+    if any(low == pref.rstrip("/") or low.startswith(pref) for pref in _EXCLUDED_UI_ROUTE_PREFIXES):
+        return None
+    if any(low.endswith(ext) for ext in _EXCLUDED_UI_ROUTE_EXTS):
+        return None
+    last_seg = low.rsplit("/", 1)[-1]
+    if last_seg in ("login", "signin", "sign-in", "logout", "signout", "sign-out"):
+        return None
+    non_param_segs = [seg for seg in s.strip("/").split("/") if seg and not _is_route_param_seg(seg)]
+    if not non_param_segs:
+        return None
+    return s, had_hash
+
+
+def _detect_uses_hash_routing(
+    cfg_exp: ProjectConfig | None,
+    accounts: list[Any] | None,
+    code_map: Any,
+    knowledge_docs: list[Any] | None,
+    options: dict[str, Any] | None,
+) -> bool:
+    opts = options or {}
+    if isinstance(opts.get("use_hash_routing"), bool):
+        return bool(opts["use_hash_routing"])
+    if isinstance(opts.get("login_url"), str) and ("/#/" in opts["login_url"] or "#/" in opts["login_url"]):
+        return True
+
+    def _dict_has_hash_url(obj: Any) -> bool:
+        if isinstance(obj, str):
+            return "/#/" in obj or obj.strip().startswith("#/")
+        if isinstance(obj, dict):
+            return any(_dict_has_hash_url(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(_dict_has_hash_url(v) for v in obj)
+        return False
+
+    if cfg_exp is not None:
+        for u in (cfg_exp.environment.base_urls or {}).values():
+            if "/#/" in str(u) or str(u).rstrip().endswith("/#"):
+                return True
+        if _dict_has_hash_url(cfg_exp.auth.options):
+            return True
+        for st in cfg_exp.auth.ui_login_steps or []:
+            if "/#/" in str(st.target or "") or str(st.target or "").strip().startswith("#/"):
+                return True
+        for acc in cfg_exp.accounts or []:
+            if _dict_has_hash_url(acc.auth_override):
+                return True
+
+    for acc in accounts or []:
+        if _dict_has_hash_url(_acc_field(acc, "auth_override", None)):
+            return True
+
+    fe_routes: list[Any] = []
+    if isinstance(code_map, dict):
+        if code_map.get("use_hash") is True:
+            return True
+        fe_routes = list(code_map.get("frontend_routes") or code_map.get("routes") or [])
+    elif isinstance(code_map, list):
+        fe_routes = list(code_map)
+
+    for r in fe_routes:
+        rp = str(r.get("path") if isinstance(r, dict) else r or "").strip()
+        if "/#/" in rp or rp.startswith("#/"):
+            return True
+
+    hash_route_hits = 0
+    for doc in knowledge_docs or []:
+        md = str(_acc_field(doc, "content_md", "") or _acc_field(doc, "content", "") or "")
+        if re.search(r"(?:https?://[^\s)\"']+)?/#/[a-zA-Z0-9_\-]{2,}", md):
+            hash_route_hits += 1
+            if hash_route_hits >= 1:
+                return True
+    return False
+
+
+def _format_exploration_start_path(clean_route: str, *, uses_hash: bool) -> str:
+    """将标准化路由模板转换为可直接导航的具体 start_path（剥离动态 :id 段并自动适配 /#/ Hash 路由）。"""
+    raw = str(clean_route or "/").strip()
+    if raw.startswith("/#/"):
+        raw = "/" + raw[3:]
+    elif raw.startswith("#/"):
+        raw = "/" + raw[2:]
+    segs = [seg for seg in raw.strip("/").split("/") if seg]
+    concrete_segs: list[str] = []
+    for seg in segs:
+        if _is_route_param_seg(seg):
+            break
+        concrete_segs.append(seg)
+    if not concrete_segs:
+        return "/#/" if uses_hash else "/"
+    concrete_path = "/" + "/".join(concrete_segs)
+    return f"/#{concrete_path}" if uses_hash else concrete_path
+
+
+def _area_key_for_ui_route(clean_route: str, *, split_containers: set[str] | None = None) -> str:
+    raw_segs = [seg for seg in clean_route.strip("/").split("/") if seg]
+    segs = [seg for seg in raw_segs if not _is_route_param_seg(seg)]
+    if not segs:
+        return "root"
+    if len(segs) >= 2 and segs[0].lower() in ("app", "web", "h5", "portal", "pages", "views", "front", "client", "ui"):
+        segs = segs[1:]
+    first = segs[0].lower()
+    if len(segs) >= 2:
+        second = segs[1].lower()
+        if first in ("user", "users", "account", "my", "member") and second in (
+            "settings",
+            "security",
+            "profile",
+            "notifications",
+            "keys",
+            "tokens",
+            "billing",
+            "addresses",
+            "orders",
+            "wallet",
+            "applications",
+        ):
+            return f"{first}/{second}"
+        if split_containers and first in split_containers:
+            return f"{first}/{second}"
+    return first
+
+
+def _humanize_area_name(area_key: str, labels: list[str]) -> str:
+    for lbl in labels:
+        cleaned = str(lbl or "").strip()
+        if cleaned and len(cleaned) <= 48 and not cleaned.startswith("/"):
+            return cleaned
+    pretty = area_key.replace("/", " · ").replace("-", " ").replace("_", " ").strip()
+    return pretty.title() if pretty.isascii() else (pretty or "核心功能域")
+
+
+def _discover_functional_areas(
+    *,
+    code_map: Any,
+    knowledge_docs: list[Any] | None,
+    rules: list[Any] | None,
+    uses_hash: bool,
+) -> list[dict[str, Any]]:
+    """从前端路由图谱、知识库章节/入口与业务规则模块中提取去重后的功能域清单（剔除 /login、/logout 与静态资源）。"""
+    fe_routes_raw: list[dict[str, Any]] = []
+    if isinstance(code_map, dict):
+        for item in code_map.get("frontend_routes") or code_map.get("routes") or []:
+            if isinstance(item, dict):
+                fe_routes_raw.append(item)
+            elif isinstance(item, str):
+                fe_routes_raw.append({"path": item})
+    elif isinstance(code_map, list):
+        for item in code_map:
+            if isinstance(item, dict):
+                fe_routes_raw.append(item)
+            elif isinstance(item, str):
+                fe_routes_raw.append({"path": item})
+
+    parsed_routes: list[dict[str, Any]] = []
+    seen_clean_paths: set[str] = set()
+
+    for r in fe_routes_raw:
+        cleaned = _clean_ui_route_candidate(str(r.get("path") or ""))
+        if cleaned is None:
+            continue
+        cpath, _ = cleaned
+        if cpath in seen_clean_paths:
+            continue
+        seen_clean_paths.add(cpath)
+        lbl = str(r.get("title") or r.get("label") or r.get("name") or "").strip()
+        comp = str(r.get("component") or "").strip()
+        scope_bits: list[str] = []
+        if comp:
+            scope_bits.append(f"组件 {Path(comp).name}")
+        perms = [str(p) for p in (r.get("meta_permissions") or []) + (r.get("button_permissions") or []) if p]
+        if perms:
+            scope_bits.append("权限 " + ",".join(perms[:3]))
+        apis = [str(a) for a in (r.get("api_calls") or []) if a]
+        if apis:
+            scope_bits.append("关联接口 " + ",".join(apis[:3]))
+        parsed_routes.append(
+            {
+                "clean_path": cpath,
+                "label": lbl,
+                "scope_bits": scope_bits,
+                "source": "code_map",
+            }
+        )
+
+    # 从知识库文档提取前端路由/entryPoints 与所属功能章节
+    doc_route_pattern = re.compile(
+        r"(?:`((?:/#)?/[A-Za-z0-9_\-./:{}]+)`"
+        r"|(?:entry[_-]?points?|routes?|url|路径|入口)\s*[:：]\s*[`'\"]?((?:/#)?/[A-Za-z0-9_\-./:{}]+)"
+        r"|https?://[^\s)\"'`]+((?:/#/[A-Za-z0-9_\-./:{}]+)))",
+        re.IGNORECASE,
+    )
+    doc_sections_without_route: list[tuple[str, str]] = []
+    for doc in knowledge_docs or []:
+        doc_cat = str(_acc_field(doc, "category", "") or "").strip().lower()
+        doc_title = str(_acc_field(doc, "title", "") or "").strip()
+        md = str(_acc_field(doc, "content_md", "") or _acc_field(doc, "content", "") or "")
+        if not md.strip():
+            continue
+        cur_heading = doc_title if doc_cat != "code_scan" else ""
+        section_found_route = False
+        section_summary_lines: list[str] = []
+
+        def _flush_doc_section(heading: str, had_r: bool, lines_buf: list[str], cat_val: str = doc_cat) -> None:
+            h_clean = re.sub(r"^[#\d.\s、\-]+", "", (heading or "").strip()).strip()
+            if (
+                not had_r
+                and cat_val != "code_scan"
+                and h_clean
+                and h_clean.lower() not in _GENERIC_DOC_SECTION_TITLES
+                and len(h_clean) <= 48
+                and lines_buf
+            ):
+                doc_sections_without_route.append((h_clean, "；".join(lines_buf[:2])[:140]))
+
+        for line in md.splitlines():
+            sline = line.strip()
+            hm = re.match(r"^#{1,3}\s+(.+)$", sline)
+            if hm:
+                _flush_doc_section(cur_heading, section_found_route, section_summary_lines)
+                cur_heading = hm.group(1).strip()
+                section_found_route = False
+                section_summary_lines = []
+                # 标题本身也可能带路径，如 "## 仓库设置 (/repo/settings)"
+            for rm in doc_route_pattern.finditer(sline):
+                cand_raw = rm.group(1) or rm.group(2) or rm.group(3) or ""
+                cleaned = _clean_ui_route_candidate(cand_raw)
+                if cleaned is None:
+                    continue
+                cpath, _ = cleaned
+                section_found_route = True
+                h_clean = re.sub(r"\s*\([^)]*\)\s*$", "", re.sub(r"^[#\d.\s、\-]+", "", cur_heading)).strip()
+                if h_clean.lower() in _GENERIC_DOC_SECTION_TITLES:
+                    h_clean = ""
+                if cpath not in seen_clean_paths:
+                    seen_clean_paths.add(cpath)
+                    parsed_routes.append(
+                        {
+                            "clean_path": cpath,
+                            "label": h_clean,
+                            "scope_bits": [h_clean] if h_clean else [],
+                            "source": "knowledge_doc",
+                        }
+                    )
+            if sline and not hm and len(section_summary_lines) < 3 and not sline.startswith(("```", "| ---", "---")):
+                section_summary_lines.append(re.sub(r"^[-*+]\s+", "", sline)[:80])
+        _flush_doc_section(cur_heading, section_found_route, section_summary_lines)
+
+    # 检测是否需要对顶层容器前缀（如 /admin/*、/system/*、/manage/*）按二级子系统展开分片
+    top_sub_counts: dict[str, set[str]] = defaultdict(set)
+    distinct_top_keys: set[str] = set()
+    for pr in parsed_routes:
+        raw_segs = [seg for seg in pr["clean_path"].strip("/").split("/") if seg and not _is_route_param_seg(seg)]
+        if len(raw_segs) >= 2 and raw_segs[0].lower() in ("app", "web", "h5", "portal", "pages", "views", "front", "client", "ui"):
+            raw_segs = raw_segs[1:]
+        if raw_segs:
+            t0 = raw_segs[0].lower()
+            distinct_top_keys.add(t0)
+            if len(raw_segs) >= 2:
+                top_sub_counts[t0].add(raw_segs[1].lower())
+
+    split_containers: set[str] = set()
+    container_candidates = {"admin", "administration", "system", "sys", "manage", "management", "settings", "dashboard", "workspace", "console", "explore"}
+    for t0, subs in top_sub_counts.items():
+        if len(subs) >= 3 and (t0 in container_candidates or len(distinct_top_keys) <= 2):
+            split_containers.add(t0)
+
+    areas_by_key: dict[str, dict[str, Any]] = {}
+    for pr in parsed_routes:
+        cpath = pr["clean_path"]
+        akey = _area_key_for_ui_route(cpath, split_containers=split_containers)
+        if akey == "root":
+            continue
+        bucket = areas_by_key.setdefault(
+            akey,
+            {
+                "area_key": akey,
+                "labels": [],
+                "raw_routes": [],
+                "key_scope": [],
+            },
+        )
+        if pr["label"] and pr["label"] not in bucket["labels"]:
+            bucket["labels"].append(pr["label"])
+        if cpath not in bucket["raw_routes"]:
+            bucket["raw_routes"].append(cpath)
+        for sb in pr["scope_bits"]:
+            if sb and sb not in bucket["key_scope"]:
+                bucket["key_scope"].append(sb)
+
+    # 融合业务规则模块（关联已有路由功能域或补充纯 UI 业务模块）
+    for r in rules or []:
+        mod = str(_acc_field(r, "module", "") or "").strip()
+        r_title = str(_acc_field(r, "title", "") or "").strip()
+        r_surface = str(_acc_field(r, "surface_code", "") or "").strip().lower()
+        r_trace = _acc_field(r, "trace", None) or {}
+        r_content = str(_acc_field(r, "content", "") or "")
+
+        rule_ui_routes: list[str] = []
+        trace_Blob_candidates: list[str] = []
+        if isinstance(r_trace, dict):
+            for k in ("doc_refs", "api_endpoints"):
+                vals = r_trace.get(k) or []
+                if isinstance(vals, list):
+                    trace_Blob_candidates.extend(str(v) for v in vals if v)
+        for m_rt in re.finditer(r"(?<![A-Za-z0-9_.-])((?:/#)?/[A-Za-z0-9_\-./:{}]+)", " ".join(trace_Blob_candidates) + " " + r_content):
+            cleaned_rt = _clean_ui_route_candidate(m_rt.group(1))
+            if cleaned_rt is not None:
+                rule_ui_routes.append(cleaned_rt[0])
+
+        matched_key: str | None = None
+        if rule_ui_routes:
+            cand_k = _area_key_for_ui_route(rule_ui_routes[0], split_containers=split_containers)
+            if cand_k != "root":
+                matched_key = cand_k
+        if matched_key is None and mod and mod.lower() not in _GENERIC_RULE_MODULES:
+            mod_low = mod.lower()
+            for ex_k, ex_b in areas_by_key.items():
+                lbl_blob = " ".join(ex_b["labels"]).lower()
+                if mod_low == ex_k or mod_low in ex_k or ex_k in mod_low or (lbl_blob and mod_low in lbl_blob):
+                    matched_key = ex_k
+                    break
+
+        if matched_key is not None:
+            bucket = areas_by_key.setdefault(
+                matched_key,
+                {"area_key": matched_key, "labels": [], "raw_routes": [], "key_scope": []},
+            )
+            if mod and mod.lower() not in _GENERIC_RULE_MODULES and mod not in bucket["labels"]:
+                bucket["labels"].append(mod)
+            for r_rt in rule_ui_routes:
+                if r_rt not in bucket["raw_routes"]:
+                    bucket["raw_routes"].append(r_rt)
+            if r_title and f"规则：{r_title}" not in bucket["key_scope"]:
+                bucket["key_scope"].append(f"规则：{r_title[:60]}")
+        elif mod and mod.lower() not in _GENERIC_RULE_MODULES and r_surface != "api":
+            mod_slug = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "_", mod.lower()).strip("_") or "module"
+            akey = f"module:{mod_slug}"
+            bucket = areas_by_key.setdefault(
+                akey,
+                {"area_key": akey, "labels": [mod], "raw_routes": [], "key_scope": []},
+            )
+            if r_title and f"规则：{r_title}" not in bucket["key_scope"]:
+                bucket["key_scope"].append(f"规则：{r_title[:60]}")
+
+    # 若前端路由较少但知识库明确列出了多个独立功能模块章节，补充进入功能域列表
+    for sec_title, sec_desc in doc_sections_without_route:
+        sec_low = sec_title.lower()
+        already = any(
+            sec_low in k or any(sec_low in lbl.lower() or lbl.lower() in sec_low for lbl in b["labels"])
+            for k, b in areas_by_key.items()
+        )
+        if not already:
+            sec_slug = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "_", sec_low).strip("_")
+            if sec_slug:
+                areas_by_key[f"doc:{sec_slug}"] = {
+                    "area_key": f"doc:{sec_slug}",
+                    "labels": [sec_title],
+                    "raw_routes": [],
+                    "key_scope": [sec_desc] if sec_desc else [],
+                }
+
+    areas_out: list[dict[str, Any]] = []
+    for akey, b in areas_by_key.items():
+        raw_routes: list[str] = list(b["raw_routes"])
+        # 优先选择无动态参数、层级最浅的入口路由作为 start_path
+        concrete_candidates = [
+            rt for rt in raw_routes
+            if not any(_is_route_param_seg(seg) for seg in rt.strip("/").split("/") if seg)
+        ]
+        if concrete_candidates:
+            concrete_candidates.sort(key=lambda rt: (rt.count("/"), len(rt), rt))
+            primary_raw = concrete_candidates[0]
+        elif raw_routes:
+            raw_routes_sorted = sorted(raw_routes, key=lambda rt: (rt.count("/"), len(rt), rt))
+            primary_raw = raw_routes_sorted[0]
+        else:
+            primary_raw = "/"
+
+        entry_route = _format_exploration_start_path(primary_raw, uses_hash=uses_hash)
+        formatted_siblings: list[str] = []
+        for rt in raw_routes:
+            disp = (f"/#{rt}" if uses_hash and not rt.startswith("/#/") else rt)
+            if disp not in formatted_siblings:
+                formatted_siblings.append(disp)
+
+        area_name = _humanize_area_name(akey.removeprefix("module:").removeprefix("doc:"), b["labels"])
+        priv_blob = f"{akey} {area_name} {' '.join(raw_routes[:5])} {' '.join(b['key_scope'][:4])}"
+        requires_priv = _is_privileged_area(priv_blob)
+        has_concrete_entry = entry_route not in ("/", "/#/")
+        areas_out.append(
+            {
+                "area_key": akey,
+                "area_name": area_name,
+                "entry_route": entry_route,
+                "sibling_routes": formatted_siblings[:10],
+                "key_scope": list(b["key_scope"])[:8],
+                "requires_privileged": requires_priv,
+                "has_concrete_entry": has_concrete_entry,
+                "route_count": len(raw_routes),
+            }
+        )
+
+    # 排序：具备明确路由入口的功能域优先，其次按子路由+业务范围丰富度降序，保持确定性顺序
+    areas_out.sort(
+        key=lambda a: (
+            0 if a["has_concrete_entry"] else 1,
+            -(a["route_count"] * 2 + len(a["key_scope"])),
+            a["area_key"],
+        )
+    )
+    return areas_out
+
+
+def _plan_exploration_missions(
+    project_id: str,
+    cfg_exp: ProjectConfig | None,
+    accounts: list[Any],
+    personas: list[str],
+    options: dict[str, Any] | None = None,
+    code_map: Any = None,
+    knowledge_docs: list[Any] | None = None,
+    rules: list[Any] | None = None,
+    *,
+    surface_code: str = "web",
+    healthy_actors: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """规划互不重叠的灰盒浏览器探索任务：
+    - 兼容已有 exploration_personas 配置；
+    - 当项目存在 >=3 个独立功能域且开启 enable_area_exploration（默认 True）时，自动按功能域分片（默认最多 10 并发会话），
+      直达各域 entry start_path（自动适配 /path 与 /#/path），按功能域权限智能绑定 ADMIN/OWNER 或标准用户账号，
+      并在章程中注入兄弟路由、对端协作账号别名及“禁止退回 / 观光、禁止读后端源码空耗轮数”纪律。
+    """
+    opts = dict(options or {})
+    active_personas = [str(p).strip() for p in (personas or []) if str(p).strip()]
+    if not active_personas:
+        return []
+
+    enable_area = bool(opts.get("enable_area_exploration", True))
+    max_sessions = max(1, min(30, int(opts.get("exploration_max_sessions") or 10)))
+    uses_hash = _detect_uses_hash_routing(cfg_exp, accounts, code_map, knowledge_docs, opts)
+    areas = _discover_functional_areas(
+        code_map=code_map,
+        knowledge_docs=knowledge_docs,
+        rules=rules,
+        uses_hash=uses_hash,
+    )
+
+    healthy_pool = [
+        a for a in (accounts or [])
+        if (not healthy_actors or str(_acc_field(a, "alias", "") or "").strip() in healthy_actors)
+        and str(_acc_field(a, "alias", "") or "").strip()
+    ]
+    if not healthy_pool:
+        healthy_pool = [a for a in (accounts or []) if str(_acc_field(a, "alias", "") or "").strip()]
+
+    def _peer_accounts_hint(current_alias: str) -> tuple[list[str], str]:
+        peers: list[str] = []
+        peer_labels: list[str] = []
+        for acc in healthy_pool:
+            al = str(_acc_field(acc, "alias", "") or "").strip()
+            rl = str(_acc_field(acc, "role", "") or "USER").strip()
+            if al and al != current_alias and al not in peers:
+                peers.append(al)
+                peer_labels.append(f"{al}({rl})")
+        if not peer_labels:
+            return [], ""
+        return peers, (
+            f"可用协作/对端测试账号别名：{', '.join(peer_labels)}（可通过 `browser_switch_actor` 或 `probe_api` "
+            f"执行跨用户水平/垂直越权验证及“账号 A 打开页面 -> 账号 B 变更状态/锁定/归档 -> 账号 A 提交”陈旧状态生命周期检查）。"
+        )
+
+    anti_drift_common = (
+        "请将 75%+ 步数投入真实浏览器交互（点击、填表保存后刷新逐字段回读、筛选排序联动、弹窗与响应式/DOM 异常核验），"
+        "严禁浪费轮数去读取后端代码仓源码文件！"
+    )
+
+    # 小型项目（<3 个功能域）或显式关闭分区探索：保持原有人设任务1:1向后兼容
+    if not enable_area or len(areas) < 3:
+        baseline_missions: list[dict[str, Any]] = []
+        for persona in active_personas[:max_sessions]:
+            actor_alias = _pick_autopilot_actor(
+                accounts,
+                persona,
+                area_hint="",
+                healthy_actors=healthy_actors,
+            )
+            peers, peer_note = _peer_accounts_hint(actor_alias)
+            p_title = f"[全自动] {_AUTOPILOT_PERSONA_TITLES.get(persona, persona)}"
+            p_charter = (
+                f"全自动 AI 测试流水线自主探索（项目：{project_id}，人设：{persona}，端：{surface_code}，"
+                f"账号：{actor_alias or '匿名'}）。{PERSONA_PROMPTS.get(persona, '')} "
+                f"{peer_note} {anti_drift_common}"
+            ).strip()
+            baseline_missions.append(
+                {
+                    "persona": persona,
+                    "area_key": "",
+                    "area_name": "",
+                    "requires_privileged": False,
+                    "surface_code": surface_code,
+                    "actor": actor_alias,
+                    "peer_actors": peers,
+                    "start_path": "/",
+                    "sibling_routes": [],
+                    "title": p_title,
+                    "charter": p_charter,
+                }
+            )
+        return baseline_missions
+
+    # 多功能域项目（>=3 个独立业务区）：构建互不重叠的 Area-Focused Missions（上限 max_sessions）
+    target_sessions = min(max_sessions, max(len(active_personas), len(areas)))
+    primary_areas = [dict(a, sibling_routes=list(a["sibling_routes"]), key_scope=list(a["key_scope"])) for a in areas[:target_sessions]]
+    overflow_areas = areas[target_sessions:]
+
+    # 将超出 max_sessions 的尾部功能域按权限属性折叠挂载到主功能域的兄弟路由中，确保 0 功能域遗漏
+    for ov_idx, ov in enumerate(overflow_areas):
+        compat_indices = [
+            i for i, pa in enumerate(primary_areas) if pa["requires_privileged"] == ov["requires_privileged"]
+        ] or list(range(len(primary_areas)))
+        dest = primary_areas[compat_indices[ov_idx % len(compat_indices)]]
+        for rt in ([ov["entry_route"], *ov["sibling_routes"]]):
+            if rt and rt not in ("/", "/#/") and rt not in dest["sibling_routes"] and len(dest["sibling_routes"]) < 14:
+                dest["sibling_routes"].append(rt)
+        ov_tag = f"附带子域「{ov['area_name']}」({ov['entry_route']})"
+        if ov_tag not in dest["key_scope"]:
+            dest["key_scope"].append(ov_tag)
+
+    # 智能分配人设到各功能域：保证所有请求的 active_personas 全部覆盖，同时管理/配置特权域优先分配非 security_auditor 人设以便绑定 ADMIN/OWNER 深挖后台功能
+    assigned_personas: list[str] = [""] * len(primary_areas)
+    unassigned = list(active_personas)
+
+    # 1) 先把 security_auditor 优先绑定到非特权标准业务域（便于以普通账号身份做跨用户 BOLA / 陈旧状态对抗）
+    if "security_auditor" in unassigned:
+        std_idx = next((i for i, a in enumerate(primary_areas) if not a["requires_privileged"]), None)
+        if std_idx is not None:
+            assigned_personas[std_idx] = "security_auditor"
+            unassigned.remove("security_auditor")
+
+    # 2) 将其余请求人设优先分配给特权管理域，再分配给剩余标准业务域
+    non_sec_unassigned = [p for p in unassigned if p != "security_auditor"]
+    sec_unassigned = [p for p in unassigned if p == "security_auditor"]
+    for i, area in enumerate(primary_areas):
+        if not assigned_personas[i] and area["requires_privileged"] and non_sec_unassigned:
+            assigned_personas[i] = non_sec_unassigned.pop(0)
+    for i in range(len(primary_areas)):
+        if assigned_personas[i]:
+            continue
+        if non_sec_unassigned:
+            assigned_personas[i] = non_sec_unassigned.pop(0)
+        elif sec_unassigned:
+            assigned_personas[i] = sec_unassigned.pop(0)
+
+    leftover_personas = [*non_sec_unassigned, *sec_unassigned]
+    area_cycle_personas = [p for p in ("flow_walker", "boundary_breaker", "ux_inspector") if p in PERSONA_PROMPTS]
+    cycle_cursor = 0
+    for i in range(len(primary_areas)):
+        if not assigned_personas[i]:
+            assigned_personas[i] = area_cycle_personas[cycle_cursor % len(area_cycle_personas)]
+            cycle_cursor += 1
+
+    missions: list[dict[str, Any]] = []
+    for i, area in enumerate(primary_areas):
+        persona = assigned_personas[i]
+        area_hint = (
+            f"{area['area_key']} {area['area_name']} {area['entry_route']} {' '.join(area['sibling_routes'][:4])}"
+            if area["requires_privileged"]
+            else ""
+        )
+        # 在多分片模式下，非特权普通业务域即便是 ux_inspector 也优先使用标准用户（若有），将特权账号聚焦于特权管理域；无标准用户时自动优雅回退
+        effective_persona_for_actor = (
+            persona
+            if area["requires_privileged"] or persona != "ux_inspector"
+            else "flow_walker"
+        )
+        actor_alias = _pick_autopilot_actor(
+            accounts,
+            effective_persona_for_actor,
+            area_hint=area_hint,
+            healthy_actors=healthy_actors,
+        )
+        peers, peer_note = _peer_accounts_hint(actor_alias)
+        start_path = area["entry_route"]
+        siblings = [r for r in area["sibling_routes"] if r != start_path][:8]
+        siblings_txt = f"本功能域关联子路由/表单：{', '.join(f'`{r}`' for r in siblings)}。" if siblings else ""
+        scope_txt = f"核心业务核查范围：{'；'.join(area['key_scope'][:5])}。" if area["key_scope"] else ""
+        param_entry_note = (
+            f"（若起始页为列表/导航入口，请先点击进入具体业务实体再深入 `{area['sibling_routes'][0]}` 子页面）"
+            if start_path in ("/", "/#/") and area["sibling_routes"]
+            else ""
+        )
+        role_note = "高权限管理/配置域" if area["requires_privileged"] else "标准业务交互域"
+        m_title = f"[全自动·分区探索 {i + 1}/{target_sessions}] {area['area_name']} ({start_path}) · {persona}"
+        m_charter = (
+            f"【功能域专属深度探索任务 {i + 1}/{target_sessions}】目标功能域：「{area['area_name']}」（标识：`{area['area_key']}`，"
+            f"属性：{role_note}，端：`{surface_code}`，绑定账号：`{actor_alias or '匿名'}`，直达起始路由：`{start_path}`）{param_entry_note}。"
+            f"{siblings_txt}{scope_txt}"
+            f"{PERSONA_PROMPTS.get(persona, '')} "
+            f"{peer_note} "
+            f"【分区专注与反空转铁律】本会话仅负责深挖「{area['area_name']}」功能域及其子路由表单（表单写入→保存→刷新逐字段回读、筛选排序状态保持、"
+            f"DOM/排版/无障碍异常与只读库三角对账）：严禁退回首页 `/` 泛泛漫游观光（Do NOT drift back to generic `/` tourism），"
+            f"严禁浪费轮数去读取 `.aqa-context/repos/` 后端代码仓源码文件（Do NOT waste turns reading backend repo files）！"
+        ).strip()
+        missions.append(
+            {
+                "persona": persona,
+                "area_key": area["area_key"],
+                "area_name": area["area_name"],
+                "requires_privileged": bool(area["requires_privileged"]),
+                "surface_code": surface_code,
+                "actor": actor_alias,
+                "peer_actors": peers,
+                "start_path": start_path,
+                "sibling_routes": list(area["sibling_routes"]),
+                "title": m_title,
+                "charter": m_charter,
+            }
+        )
+
+    # 若请求人设多于发现的功能域数（如 3 个功能域、4 个人设且 target_sessions == 4），为剩余请求人设补齐专项跨用户对抗会话
+    for extra_p in leftover_personas:
+        if len(missions) >= target_sessions:
+            break
+        anchor_area = next((a for a in primary_areas if not a["requires_privileged"]), primary_areas[0])
+        actor_alias = _pick_autopilot_actor(
+            accounts,
+            extra_p,
+            area_hint=anchor_area["area_key"] if anchor_area["requires_privileged"] else "",
+            healthy_actors=healthy_actors,
+        )
+        peers, peer_note = _peer_accounts_hint(actor_alias)
+        start_path = anchor_area["entry_route"]
+        m_title = f"[全自动·分区探索 {len(missions) + 1}/{target_sessions}] {anchor_area['area_name']} · {_AUTOPILOT_PERSONA_TITLES.get(extra_p, extra_p)}"
+        m_charter = (
+            f"【跨角色深度对抗探索】聚焦功能域「{anchor_area['area_name']}」（起始路由：`{start_path}`，账号：`{actor_alias or '匿名'}`）。"
+            f"{PERSONA_PROMPTS.get(extra_p, '')} {peer_note} {anti_drift_common} 严禁退回首页 `/` 泛泛观光！"
+        ).strip()
+        missions.append(
+            {
+                "persona": extra_p,
+                "area_key": anchor_area["area_key"],
+                "area_name": anchor_area["area_name"],
+                "requires_privileged": bool(anchor_area["requires_privileged"]),
+                "surface_code": surface_code,
+                "actor": actor_alias,
+                "peer_actors": peers,
+                "start_path": start_path,
+                "sibling_routes": list(anchor_area["sibling_routes"]),
+                "title": m_title,
+                "charter": m_charter,
+            }
+        )
+
+    return missions
 
 
 _AUTOPILOT_MILESTONE_EVENTS: set[str] = {
@@ -6006,6 +7297,7 @@ async def run_full_auto_pipeline(
                 req_stmt = req_stmt.where(RequirementRow.id.in_(req_filter))
             req_rows = db.scalars(req_stmt.order_by(RequirementRow.created_at)).all()
             req_targets = [(r.id, r.title) for r in req_rows]
+            stage3_ui_surfaces = _collect_active_web_ui_surfaces(db, project_id)
 
         stage3_created_ids: list[str] = []
         stage3_child_ids: list[str] = []
@@ -6058,6 +7350,7 @@ async def run_full_auto_pipeline(
             auto_prompt = custom_prompt or _AUTOPILOT_DEFAULT_PROMPT
             picked_shards: list[dict[str, Any]] = []
             stateful_flows: list[dict[str, Any]] = []
+            uncovered_fe_for_shards: list[dict[str, Any]] = []
             if not custom_prompt:
                 with contextlib.suppress(Exception):
                     with session_scope() as db_sh:
@@ -6065,6 +7358,7 @@ async def run_full_auto_pipeline(
                         repos_sh = collect_project_repos(db_sh, project_id)
                     ledger_sh = await asyncio.to_thread(_load_project_coverage_ledger, project_id, cfg_sh, repos_sh)
                     stateful_flows = list(ledger_sh.get("stateful_flows") or [])
+                    uncovered_fe_for_shards = list(ledger_sh.get("uncovered_frontend_routes") or [])
                     uncovered_shards = [
                         s for s in (ledger_sh.get("shards") or []) if int(s.get("uncovered_count") or 0) > 0
                     ]
@@ -6083,6 +7377,16 @@ async def run_full_auto_pipeline(
 
                 async def _run_one_shard(s_idx: int, shard: dict[str, Any]) -> tuple[list[str], str | None]:
                     mk = shard["module_key"]
+                    mk_tokens = [tok for tok in re.split(r"[/_\-]+", mk.lower()) if len(tok) >= 3]
+                    matched_fe = [
+                        r for r in uncovered_fe_for_shards
+                        if any(tok in f"{r.get('path', '')} {r.get('component', '')}".lower() for tok in mk_tokens)
+                    ] or (uncovered_fe_for_shards[:8] if s_idx == 1 else [])
+                    shard_ui_mandate = _build_web_ui_e2e_design_mandate(
+                        stage3_ui_surfaces,
+                        stage="case_design_shard",
+                        shard_routes=matched_fe,
+                    )
                     ep_lines = [
                         f"- `{e['method']} {e['path']}` (`{e.get('file') or '-'}:{e.get('line') or 0}`, auth={e.get('auth') or []})"
                         for e in (shard.get("uncovered_endpoints") or [])[:35]
@@ -6098,9 +7402,10 @@ async def run_full_auto_pipeline(
                         include_all=(s_idx == 1),
                     )
                     shard_prompt = (
-                        f"【核心业务模块分片 {s_idx}/{len(picked_shards)}：`{mk}`】请严格聚焦本分片尚未覆盖的核心业务接口与主流程"
+                        f"【核心业务模块分片 {s_idx}/{len(picked_shards)}：`{mk}`】请严格聚焦本分片尚未覆盖的核心业务流程、前端页面与后端接口"
                         f"（避免与其他分片重复，已存在用例见 `.aqa-context/assets/test_cases.md`），"
-                        f"为本模块设计 {per_shard_target} 条高价值、可执行、可防误报的五维测试用例——**优先覆盖核心业务主流程、状态流转、金额/库存/折扣/数据一致性对账与业务边界校验**（兼顾基础数据归属权限，不纠结生僻密码学或 CTF 攻击）：\n"
+                        f"为本模块设计 {per_shard_target} 条高价值、可执行、可防误报的五维测试用例——**优先覆盖核心业务主流程（Web UI 端到端交互 + 接口双轨）、状态流转、金额/库存/折扣/数据一致性对账与业务边界校验**（兼顾基础数据归属权限，不纠结生僻密码学或 CTF 攻击）：\n"
+                        + shard_ui_mandate
                         + ("### 本分片未覆盖接口\n" + "\n".join(ep_lines) + "\n" if ep_lines else "")
                         + ("### 本分片灰盒源码静态高危线索（需设计真实断言动态实证）\n" + "\n".join(hint_lines) + "\n" if hint_lines else "")
                         + flow_block
@@ -6272,6 +7577,7 @@ async def run_full_auto_pipeline(
         now = datetime.now(UTC)
         newly_approved_ids: list[str] = []
         regression_added_ids: list[str] = []
+        lock_skip_warns: list[tuple[str, dict[str, Any]]] = []
         with session_scope() as db:
             to_lock = db.scalars(
                 select(TestCaseRow).where(
@@ -6281,8 +7587,20 @@ async def run_full_auto_pipeline(
                 )
             ).all()
             for tc in to_lock:
+                try:
+                    tp_lock = _case_to_test_point(tc)
+                    norm_exps_lock = [e.model_dump(mode="json") for e in tp_lock.expectations]
+                except Exception as exc:  # noqa: BLE001
+                    lock_skip_warns.append(
+                        (
+                            f"锁定阶段隔离跳过损坏用例 {getattr(tc, 'code', '') or getattr(tc, 'id', '')}：{type(exc).__name__}: {exc}",
+                            {"case_id": getattr(tc, "id", None), "case_code": getattr(tc, "code", ""), "error": f"{type(exc).__name__}: {exc}"},
+                        )
+                    )
+                    continue
+                tc.expectations = norm_exps_lock
                 tc.status = "approved"
-                tc.locked_hash = expectation_hash(tc.expectations or [])
+                tc.locked_hash = expectation_hash(norm_exps_lock)
                 tc.reviewed_by = created_by
                 tc.reviewed_at = now
                 if tc.priority in ("P0", "P1"):
@@ -6299,6 +7617,9 @@ async def run_full_auto_pipeline(
             ).all()
             total_approved = len(approved_all)
             total_regression = sum(1 for c in approved_all if c.in_regression)
+
+        for warn_msg, warn_data in lock_skip_warns:
+            emit_task_event(task_id, "case_conversion_warning", warn_msg, warn_data)
 
         if total_approved == 0:
             err_msg = "当前版本经设计与评审后无有效可锁定的测试用例（0 条通过），流水线已提前终止"
@@ -6543,7 +7864,7 @@ async def run_full_auto_pipeline(
         exploration_warnings: list[str] = []
         exploration_child_ids: list[str] = []
 
-        # 7a: 灰盒浏览器自主探索
+        # 7a: 灰盒浏览器自主探索（支持按功能域分片直达路由 + 角色权限智能绑定）
         if options.get("run_exploration", True):
             with session_scope() as db:
                 all_surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
@@ -6555,9 +7876,27 @@ async def run_full_auto_pipeline(
                 accounts = list(
                     db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all()
                 )
-                persona_actor_map = {
-                    p_key: _pick_autopilot_actor(accounts, p_key) for p_key in PERSONA_PROMPTS
-                }
+                knowledge_docs_exp = [
+                    {"title": kd.title, "category": kd.category, "content_md": kd.content_md or ""}
+                    for kd in db.scalars(select(KnowledgeDocRow).where(KnowledgeDocRow.project_id == project_id)).all()
+                ]
+                rules_exp = [
+                    {
+                        "code": r.code,
+                        "title": r.title,
+                        "module": r.module or "",
+                        "surface_code": r.surface_code or "",
+                        "content": r.content or "",
+                        "trace": dict(r.trace or {}),
+                    }
+                    for r in db.scalars(
+                        select(BusinessRuleRow).where(
+                            BusinessRuleRow.project_id == project_id,
+                            BusinessRuleRow.status == "active",
+                        )
+                    ).all()
+                ]
+                repos_exp = collect_project_repos(db, project_id)
                 cfg_exp, _ = db_to_project_config(db, project_id)
 
             if not target_surface_code:
@@ -6587,12 +7926,40 @@ async def run_full_auto_pipeline(
                     exploration_sub_status = "skipped"
                     exploration_note = "未指定有效探索人设，已跳过浏览器探索"
                 else:
-                    # 探索前置账号登录体检：探测所选账号是否可正常认证，失效时告警并自动回退至同角色/其他可用账号
+                    code_map_exp: dict[str, Any] = {"frontend_routes": [], "backend_apis": []}
+                    if repos_exp:
+                        with contextlib.suppress(Exception):
+                            def _load_exp_code_map() -> dict[str, Any]:
+                                with tempfile.TemporaryDirectory(prefix="aqa-exp-cm-") as tmp_cm:
+                                    cm_out = Path(tmp_cm) / "code_map"
+                                    collect_repo_code_map(
+                                        repos=repos_exp,
+                                        out_dir=cm_out,
+                                        project_id=project_id,
+                                        base_urls=cfg_exp.environment.base_urls,
+                                        allowed_hosts=cfg_exp.environment.allowed_hosts,
+                                        force_refresh=False,
+                                    )
+                                    fe_r = (
+                                        json.loads((cm_out / "frontend_routes.json").read_text(encoding="utf-8"))
+                                        if (cm_out / "frontend_routes.json").exists()
+                                        else []
+                                    )
+                                    be_a = (
+                                        json.loads((cm_out / "backend_apis.json").read_text(encoding="utf-8"))
+                                        if (cm_out / "backend_apis.json").exists()
+                                        else []
+                                    )
+                                    return {"frontend_routes": fe_r, "backend_apis": be_a}
+
+                            code_map_exp = await asyncio.to_thread(_load_exp_code_map)
+
+                    # 探索前置账号登录体检：探测可用账号集合，失效时告警并自动回退至健康账号
+                    healthy_actors: set[str] | None = None
                     if accounts:
                         auth_mgr = AuthManager(cfg_exp)
                         actor_login_ok: dict[str, bool] = {}
                         actor_login_err: dict[str, str] = {}
-                        account_by_alias = {a.alias: a for a in accounts}
 
                         async def _check_actor_login(alias_name: str) -> bool:
                             if not alias_name:
@@ -6608,74 +7975,79 @@ async def run_full_auto_pipeline(
                                 actor_login_err[alias_name] = f"{type(exc).__name__}: {str(exc)[:180]}"
                                 return False
 
-                        for persona in personas:
-                            picked = persona_actor_map.get(persona, "")
-                            if not picked or await _check_actor_login(picked):
-                                continue
-                            picked_role = (account_by_alias[picked].role or "").lower() if picked in account_by_alias else ""
-                            same_role_cands = [
-                                a.alias
-                                for a in accounts
-                                if a.alias != picked and (a.role or "").lower() == picked_role
-                            ]
-                            other_cands = [
-                                a.alias for a in accounts if a.alias != picked and a.alias not in same_role_cands
-                            ]
-                            fallback_alias = ""
-                            for cand in (*same_role_cands, *other_cands):
-                                if await _check_actor_login(cand):
-                                    fallback_alias = cand
-                                    break
-                            if fallback_alias:
-                                persona_actor_map[persona] = fallback_alias
-                                emit_task_event(
-                                    task_id,
-                                    "exploration_auth_warning",
-                                    f"[{stages[6]['label']}] 账号 {picked} 登录预检失败（{actor_login_err.get(picked, 'unknown')}），"
-                                    f"人设 {persona} 已自动回退至可用账号 {fallback_alias}",
-                                    {
-                                        "autopilot_stage": "exploration_and_report",
-                                        "persona": persona,
-                                        "failed_actor": picked,
-                                        "fallback_actor": fallback_alias,
-                                        "error": actor_login_err.get(picked, ""),
-                                    },
-                                )
-                            else:
-                                emit_task_event(
-                                    task_id,
-                                    "exploration_auth_warning",
-                                    f"[{stages[6]['label']}] 账号 {picked} 登录预检失败且无可用回退账号（{actor_login_err.get(picked, 'unknown')}），"
-                                    f"人设 {persona} 将继续尝试浏览器探索",
-                                    {
-                                        "autopilot_stage": "exploration_and_report",
-                                        "persona": persona,
-                                        "failed_actor": picked,
-                                        "fallback_actor": None,
-                                        "error": actor_login_err.get(picked, ""),
-                                    },
-                                )
+                        for acc in accounts:
+                            await _check_actor_login(acc.alias)
 
-                    exp_sem = asyncio.Semaphore(2)
+                        ok_set = {al for al, is_ok in actor_login_ok.items() if is_ok}
+                        failed_aliases = [a.alias for a in accounts if not actor_login_ok.get(a.alias, True)]
+                        if ok_set:
+                            healthy_actors = ok_set
+                        for bad_alias in failed_aliases:
+                            fallback_alias = next(
+                                (a.alias for a in accounts if a.alias in ok_set),
+                                None,
+                            )
+                            emit_task_event(
+                                task_id,
+                                "exploration_auth_warning",
+                                (
+                                    f"[{stages[6]['label']}] 账号 {bad_alias} 登录预检失败（{actor_login_err.get(bad_alias, 'unknown')}），"
+                                    + (f"探索规划将自动回退至可用健康账号（如 {fallback_alias}）" if fallback_alias else "无可用回退账号，将继续尝试浏览器探索")
+                                ),
+                                {
+                                    "autopilot_stage": "exploration_and_report",
+                                    "failed_actor": bad_alias,
+                                    "fallback_actor": fallback_alias,
+                                    "error": actor_login_err.get(bad_alias, ""),
+                                },
+                            )
+
+                    missions = _plan_exploration_missions(
+                        project_id,
+                        cfg_exp,
+                        accounts,
+                        personas,
+                        options,
+                        code_map_exp,
+                        knowledge_docs_exp,
+                        rules_exp,
+                        surface_code=target_surface_code,
+                        healthy_actors=healthy_actors,
+                    )
+
+                    exp_concurrency = max(
+                        1,
+                        min(4, int(options.get("exploration_concurrency") or (3 if len(missions) > 4 else 2))),
+                    )
+                    exp_sem = asyncio.Semaphore(exp_concurrency)
+                    area_missions_cnt = sum(1 for m in missions if m.get("area_key"))
+                    mode_desc = (
+                        f"{len(missions)} 个功能域分片会话（并发={exp_concurrency}）"
+                        if area_missions_cnt > 0
+                        else f"{len(missions)} 个角色人设（{', '.join(m['persona'] for m in missions)}）"
+                    )
                     _update_stage(
                         6,
                         "running",
-                        f"正在并发执行 {len(personas)} 个角色人设的灰盒自主探索（{', '.join(personas)}）…",
+                        f"正在并发执行灰盒自主探索：{mode_desc}…",
                     )
 
-                    async def _run_one_persona(persona: str) -> tuple[str, str, str | None]:
-                        actor_alias = persona_actor_map.get(persona, "")
-                        p_title = f"[全自动] {_AUTOPILOT_PERSONA_TITLES.get(persona, persona)}"
-                        p_charter = (
-                            f"全自动 AI 测试流水线自主探索（人设：{persona}，端：{target_surface_code}，"
-                            f"账号：{actor_alias or '匿名'}）。{PERSONA_PROMPTS.get(persona, '')}"
-                        )
+                    async def _run_one_mission(m_idx: int, mission: dict[str, Any]) -> tuple[str, str, str | None]:
+                        persona = str(mission["persona"])
+                        actor_alias = str(mission.get("actor") or "")
+                        m_start_path = str(mission.get("start_path") or "/")
+                        p_title = str(mission.get("title") or f"[全自动] {_AUTOPILOT_PERSONA_TITLES.get(persona, persona)}")
+                        p_charter = str(mission.get("charter") or PERSONA_PROMPTS.get(persona, ""))
+                        area_label = str(mission.get("area_name") or persona)
                         exp_child_id = _create_child_task(
                             "exploration",
                             {
                                 "persona": persona,
+                                "area_key": mission.get("area_key") or "",
+                                "area_name": mission.get("area_name") or "",
                                 "surface_code": target_surface_code,
                                 "actor": actor_alias,
+                                "start_path": m_start_path,
                                 "max_steps": max_steps,
                             },
                             created_by,
@@ -6685,12 +8057,12 @@ async def run_full_auto_pipeline(
                                 project_id=project_id,
                                 version_id=resolved_version_id,
                                 requirement_id=None,
-                                title=p_title,
+                                title=p_title[:200],
                                 charter=p_charter,
                                 persona=persona,
                                 surface_code=target_surface_code,
                                 actor=actor_alias,
-                                start_path="/",
+                                start_path=m_start_path,
                                 max_steps=max_steps,
                                 allow_destructive=False,
                                 status="running",
@@ -6710,14 +8082,14 @@ async def run_full_auto_pipeline(
                             _update_stage(
                                 6,
                                 "running",
-                                f"正在执行灰盒自主探索（人设 {persona}，端 {target_surface_code}，账号 {actor_alias or '匿名'}）…",
+                                f"正在执行灰盒自主探索 [{m_idx}/{len(missions)}]（{area_label}，路由 {m_start_path}，人设 {persona}，账号 {actor_alias or '匿名'}）…",
                                 child_task_id=exp_child_id,
                             )
                             try:
                                 exp_status, _exp_res, exp_err = await _run_child_stage(
                                     task_id,
                                     "exploration_and_report",
-                                    f"{stages[6]['label']}·{persona}",
+                                    f"{stages[6]['label']}·{area_label}",
                                     exp_child_id,
                                     run_exploration(exp_child_id, session_id, model),
                                     stage_index=7,
@@ -6725,12 +8097,14 @@ async def run_full_auto_pipeline(
                                     version_id=resolved_version_id,
                                 )
                                 if exp_status != "completed":
-                                    warn_msg = f"{persona}: {exp_err or exp_status}"
+                                    warn_msg = f"{area_label}({persona}): {exp_err or exp_status}"
                             except Exception as exc:  # noqa: BLE001
-                                warn_msg = f"{persona}: {type(exc).__name__}: {exc}"
+                                warn_msg = f"{area_label}({persona}): {type(exc).__name__}: {exc}"
                         return exp_child_id, session_id, warn_msg
 
-                    exp_results = await asyncio.gather(*(_run_one_persona(p) for p in personas))
+                    exp_results = await asyncio.gather(
+                        *(_run_one_mission(idx, m) for idx, m in enumerate(missions, 1))
+                    )
                     for exp_child_id, session_id, warn_msg in exp_results:
                         exploration_child_ids.append(exp_child_id)
                         exploration_session_ids.append(session_id)
@@ -6745,7 +8119,11 @@ async def run_full_auto_pipeline(
                         )
                     else:
                         exploration_sub_status = "completed"
-                        exploration_note = f"已完成 {len(exploration_session_ids)} 个角色人设的灰盒浏览器探索"
+                        exploration_note = (
+                            f"已完成 {len(exploration_session_ids)} 个功能域分片会话的灰盒浏览器探索"
+                            if area_missions_cnt > 0
+                            else f"已完成 {len(exploration_session_ids)} 个角色人设的灰盒浏览器探索"
+                        )
         else:
             exploration_sub_status = "skipped"
             exploration_note = "已按配置跳过浏览器自主探索"
