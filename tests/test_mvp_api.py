@@ -223,14 +223,14 @@ def test_full_mvp_api_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         f"/api/v1/projects/worknumber/versions/{vid}/test-cases/{tc['id']}/script",
         headers=headers,
         json={"filename": "test_wn.py", "kind": "regression_api",
-              "source_code": f'from aqa.runtime import check\nTEST_POINT_ID = "{tc["code"]}"\ndef test_x(api):\n    check("E1", 200, "==", 200)\n'},
+              "source_code": f'from aqa.runtime import check\nTEST_POINT_ID = "{tc["code"]}"\ndef test_x(api):\n    r = api().post("/x")\n    check("E1", r.status_code, "==", 200)\n'},
     )
     assert bad_script.status_code == 422
     ok_script = client.put(
         f"/api/v1/projects/worknumber/versions/{vid}/test-cases/{tc['id']}/script",
         headers=headers,
         json={"filename": "test_wn.py", "kind": "regression_api",
-              "source_code": f'from aqa.runtime import check\nTEST_POINT_ID = "{tc["code"]}"\ndef test_x(api):\n    check("E1", 400, "==", 400)\n'},
+              "source_code": f'from aqa.runtime import check\nTEST_POINT_ID = "{tc["code"]}"\ndef test_x(api):\n    r = api().post("/x")\n    check("E1", r.status_code, "==", 400)\n'},
     )
     assert ok_script.status_code == 200
 

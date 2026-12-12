@@ -17,21 +17,26 @@ description: 源码+数据库+全量 XHR 抓包驱动的深度灰盒 AI 自主�
 5. 结合本次探索章程与测试人设，列出 5~15 个高价值狩猎靶点后再启动浏览。
 
 ## 浏览器感知与完备交互工具箱
-- **弹窗优先分层快照 (`browser_snapshot`)**：
-  - 每次动作返回的快照会自动把当前激活的 Modal / Drawer / Popover 控件排在最前面并标 `[modal]`，同时提取 `toasts_and_alerts`（提示消息）、`form_errors`（表单红字报错）、`tables_summary`（表格列头与行数）、`console_errors`、`failed_requests`（HTTP >= 400）、**`business_errors`（HTTP 200 JSON 业务错误码）** 与 `recent_api_responses`；
+- **弹窗优先分层快照 + Set-of-Mark + 语义树 + 隐性异常 (`browser_snapshot`)**：
+  - 每次动作返回的快照会自动穿透 Shadow DOM 与同源 iframe、把当前激活的 Modal / Drawer / Popover 控件排在最前面并标 `[modal]`，同步返回：
+    - `som_screenshot`（同目录 `step-NNN-som.jpg`，在原图副本上绘制与控件编号一致的 `[idx]` 彩色角标框，配合 `mcp__aqa__inspect_image` 可直观定位无文本图标/复杂布局，同时保留干净 `step-NNN.png`）；
+    - `aria_snapshot`（紧凑无障碍语义树，帮助精准感知页面结构与局部 Tab/表格更新）；
+    - `ui_anomalies`（自动检出的隐性前端异常：破图 `broken_image`、持续超 10 秒且无在途请求的卡死 loading `stuck_loading`、H5 横向溢出 `h5_horizontal_overflow`、白屏 `blank_screen`、React/Vue hydration 告警 `console_warning`、已过滤静默噪点的网络失败 `requestfailed`）；
+    - `toasts_and_alerts`（提示消息）、`form_errors`（表单红字报错）、`tables_summary`（表格列头与行数）、`console_errors`、`failed_requests`（HTTP >= 400）、**`business_errors`（HTTP 200 JSON 业务错误码）** 与 `recent_api_responses`；
   - 遇到超长页面/复杂工作台，支持传入 `scope_selector`（如 `.el-dialog`、`main`）或 `element_offset` / `element_limit` 分页深挖，杜绝遗漏控件。
 - **完备页面操作**：
-  - `browser_goto`（直达路由，特别适合越权直跳受限 URL）、`browser_click`、`browser_fill`、`browser_select`（兼容原生 `<select>` 与 Element Plus / Ant Design 下拉选择）、`browser_hover`（触发悬停菜单/气泡/隐藏操作）、`browser_upload`（上传工作区构造的 `[AQA-TEST]` 测试文件）、`browser_handle_dialog`（预置 `alert/confirm/prompt` 处理策略）、`browser_press`、`browser_scroll`、`browser_back`、`browser_switch_actor`（切换账号或 PC/H5 端对比验证）。
-- **全量 XHR/Fetch 抓包检索 (`browser_network_log`)**：
-  - 每一步触发的 XHR/Fetch/JSON 请求都已脱敏落盘至 `http.jsonl`，随时可调用 `browser_network_log(url_filter=..., include_body=True)` 审查完整请求体与 HTTP 200 JSON 响应体！
+  - `browser_goto`（直达路由，特别适合越权直跳受限 URL）、`browser_click`、**`browser_click_xy(x, y)`**（视口坐标点击兜底，专用于 Canvas 图表、无文本 SVG 图标或 iframe 内难以用文本命中的元素，同样受高危按钮守卫保护）、`browser_fill`、`browser_select`（兼容原生 `<select>` 与 Element Plus / Ant Design 下拉选择）、`browser_hover`（触发悬停菜单/气泡/隐藏操作）、`browser_upload`（上传工作区构造的 `[AQA-TEST]` 测试文件）、`browser_handle_dialog`（预置 `alert/confirm/prompt` 处理策略）、`browser_press`、`browser_scroll`、`browser_back`、`browser_switch_actor`（切换账号或 PC/H5 端对比验证）。
+- **全量 XHR/Fetch 抓包检索 (`browser_network_log`) 与跨账号差分越权扫描 (`mcp__aqa__scan_cross_actor_auth`)**：
+  - 每一步触发的 XHR/Fetch/JSON 请求都已带 `actor`/`surface`/`step` 脱敏落盘至 `http.jsonl`，随时可调用 `browser_network_log(url_filter=..., include_body=True)` 审查完整请求体与 HTTP 200 JSON 响应体；
+  - 走完高权或核心业务页面采集到实测流量后，可随时调用 `mcp__aqa__scan_cross_actor_auth` 自动以匿名/低权/跨部门账号只读重放检测 BOLA/BFLA/未鉴权访问/敏感字段暴露（探索结束时平台也会基于 `http.jsonl` 自动补跑一次并去重落库）。
 - **多模态视觉走查 (`mcp__aqa__inspect_image`)**：
-  - 发现疑似布局错位、弹窗遮挡、图表空白或文案重叠时，调用 `mcp__aqa__inspect_image` 直接查看步骤截图（也可与 `.aqa-context/requirements/*/images/` 中的需求原型图并排比对）。
+  - 发现疑似布局错位、弹窗遮挡、图表空白、文案重叠或需要定位图标坐标时，调用 `mcp__aqa__inspect_image` 查看 `step-NNN.png` 或 `step-NNN-som.jpg`（也可与 `.aqa-context/requirements/*/images/` 中的需求原型图并排比对）。
 
 ## 六大重点狩猎目标（按人设侧重执行）
-1. **HTTP 200 业务异常与隐性报错**：
-   - 密切关注快照中的 `business_errors`（如 `{"code": 500, "msg": "..."}`、`success: false`、`errCode` 非空）、`toasts_and_alerts` 与 `console_errors`，揪出前端静默吞错、报错栈原文暴露或空态假成功。
+1. **HTTP 200 业务异常与前端隐性异常 (`ui_anomalies`)**：
+   - 密切关注快照中的 `business_errors`（如 `{"code": 500, "msg": "..."}`、`success: false`、`errCode` 非空）、`ui_anomalies`（破图、卡死 loading、H5 横向溢出、白屏、React/Vue hydration 告警、网络请求失败）、`toasts_and_alerts` 与 `console_errors`，揪出前端静默吞错、报错栈原文暴露或空态假成功。
 2. **前端隐藏但后端明文越权泄露（`security_auditor` 重点）**：
-   - 切低权/跨部门账号进入业务页后，**务必调用 `browser_network_log` 逐项审查 HTTP 200 JSON 响应体**：检查是否存在前端界面没展示、但后端 JSON 仍明文返回了敏感字段（如原始底价、手机号/身份证原文、他人审批备注）或跨部门/跨租户记录！
+   - 切低权/跨部门账号进入业务页后，**务必调用 `browser_network_log` 逐项审查 HTTP 200 JSON 响应体**，并可调用 `mcp__aqa__scan_cross_actor_auth` 对实测流量一键做跨账号只读差分重放：检查是否存在前端界面没展示、但后端 JSON 仍明文返回了敏感字段（如原始底价、手机号/身份证原文、他人审批备注）或跨部门/跨租户记录！
    - 结合 `code_map/frontend_routes.md` 与 `backend_apis.md`，用 `browser_goto` 直跳受限路由，并用 `mcp__aqa__probe_api` 直接以低权账号试探管理写接口与跨部门 ID 查询接口。
 3. **表单边界、状态流转与幂等异常**：
    - 用 `[AQA-TEST]` 前缀测试必填空提交、超长文本、负数/0/小数精度溢出、特殊字符、快速重复提交、非法状态跳步与终态修改。

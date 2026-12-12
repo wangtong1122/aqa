@@ -857,6 +857,45 @@ def _extract_frontend_repo(
                     }
                 )
 
+        # Angular Router (Routes = [{ path: '...', component: ..., canActivate: [...] }])
+        is_angular_router = (
+            "@angular/router" in src
+            or ("routing" in low and "Routes" in src and "path:" in src)
+        )
+        if is_angular_router and not is_vue_router:
+            stacks.add("frontend/angular")
+            for pm in re.finditer(r"""\{[^{}]*?\bpath\s*:\s*['"]([^'"]*)['"]""", src):
+                brace_pos = pm.start()
+                block = _extract_balanced_block(src, brace_pos)
+                head_part = re.split(r"\bchildren\s*:", block, maxsplit=1)[0]
+                r_path = "/" + pm.group(1).strip().lstrip("/")
+                comp_raw = ""
+                comp_m = re.search(r"""\bcomponent\s*:\s*([A-Za-z0-9_]+)""", head_part)
+                if comp_m:
+                    comp_raw = comp_m.group(1)
+                else:
+                    lc_m = re.search(r"""import\(\s*['"]([^'"]+)['"]\s*\)""", head_part)
+                    if lc_m:
+                        comp_raw = lc_m.group(1)
+                guards: list[str] = []
+                g_m = re.search(r"""\bcanActivate\s*:\s*(\[[^\]]*\])""", head_part)
+                if g_m:
+                    guards.append(f"canActivate: {g_m.group(1).strip()}")
+                lineno = src[:brace_pos].count("\n") + 1
+                routes.append(
+                    {
+                        "repo": repo_name,
+                        "file": rel,
+                        "line": lineno,
+                        "path": r_path,
+                        "name": comp_raw,
+                        "component": comp_raw,
+                        "meta_permissions": guards,
+                        "button_permissions": [],
+                        "api_calls": [],
+                    }
+                )
+
         # React Router JSX <Route path="..." element={<Foo />} />
         if "<Route" in src or "react-router" in src or "createBrowserRouter" in src:
             stacks.add("frontend/react")
@@ -913,6 +952,141 @@ def _extract_frontend_repo(
     return routes, stacks
 
 
+_NODE_EXPRESS_ROUTE_RE = re.compile(
+    r"""\b(?:app|router|expressApp)\s*\.\s*(get|post|put|delete|patch|all)\s*\(\s*['"`]([^'"`\n]+)['"`]([^;\n]*)""",
+    re.IGNORECASE,
+)
+_NODE_ROUTER_CHAIN_RE = re.compile(
+    r"""\b(?:app|router|expressApp)\s*\.\s*route\s*\(\s*['"`]([^'"`\n]+)['"`]\s*\)((?:\s*\.\s*(?:get|post|put|delete|patch|all)\s*\([^)]*\))+)""",
+    re.IGNORECASE,
+)
+_NEST_CTRL_RE = re.compile(r"""@Controller\s*\(\s*(?:['"`]([^'"`]*)['"`])?\s*\)""")
+_NEST_METHOD_RE = re.compile(r"""@(Get|Post|Put|Delete|Patch|All)\s*\(\s*(?:['"`]([^'"`]*)['"`])?\s*\)""")
+_NEST_GUARD_RE = re.compile(r"""@(?:UseGuards|Roles|Permissions|RequirePermissions)\s*\(([^)]*)\)""")
+_NODE_SKIP_SEGMENTS = ("frontend/", "web/", "client/", "/test/", "test/", "tests/", "e2e/", "__tests__/")
+
+
+def _extract_node_backend_file(
+    path: Path, repo_name: str, repo_path: Path
+) -> tuple[list[dict[str, Any]], set[str]]:
+    rel = str(path.relative_to(repo_path))
+    low = rel.lower().replace("\\", "/")
+    if any(seg in low for seg in _NODE_SKIP_SEGMENTS) or low.endswith((".spec.ts", ".test.ts", ".spec.js", ".test.js", ".d.ts")):
+        return [], set()
+
+    src = _read_text_safe(path)
+    if not src:
+        return [], set()
+
+    endpoints: list[dict[str, Any]] = []
+    stacks: set[str] = set()
+    seen: set[tuple[str, str, int]] = set()
+
+    # 1. NestJS (@Controller + @Get/@Post/...)
+    if "@Controller" in src and ("@nestjs/" in src or _NEST_METHOD_RE.search(src)):
+        stacks.add("node/nestjs")
+        ctrl_m = _NEST_CTRL_RE.search(src)
+        prefix = ctrl_m.group(1) if (ctrl_m and ctrl_m.group(1)) else ""
+        class_guards = [g.group(0).strip() for g in _NEST_GUARD_RE.finditer(src[: ctrl_m.end()])] if ctrl_m else []
+        for mm in _NEST_METHOD_RE.finditer(src):
+            method = mm.group(1).upper()
+            sub = mm.group(2) or ""
+            lineno = src[: mm.start()].count("\n") + 1
+            win_before = src[max(0, mm.start() - 300) : mm.end()]
+            win_after = src[mm.end() : min(len(src), mm.end() + 260)]
+            m_guards = [g.group(0).strip() for g in _NEST_GUARD_RE.finditer(win_before)]
+            fn_m = re.search(r"""(?:async\s+)?([A-Za-z0-9_]+)\s*\(""", win_after)
+            handler = fn_m.group(1) if fn_m else ""
+            full_path = _join_url_path(prefix, sub)
+            key = (method, full_path, lineno)
+            if key in seen:
+                continue
+            seen.add(key)
+            endpoints.append(
+                {
+                    "repo": repo_name,
+                    "file": rel,
+                    "line": lineno,
+                    "method": method,
+                    "path": full_path,
+                    "handler": handler,
+                    "framework": "nestjs",
+                    "auth": list(dict.fromkeys([*class_guards, *m_guards])),
+                    "dto_hints": [],
+                }
+            )
+
+    # 2. Express / Koa (app.get/post(...) & router.route(...).get(...))
+    if "express" in src.lower() or _NODE_EXPRESS_ROUTE_RE.search(src) or _NODE_ROUTER_CHAIN_RE.search(src):
+        for rm in _NODE_EXPRESS_ROUTE_RE.finditer(src):
+            method = rm.group(1).upper()
+            route_path = rm.group(2).strip()
+            if not route_path.startswith("/") or route_path.endswith((".html", ".js", ".css", ".png", ".ico")):
+                continue
+            rest = rm.group(3) or ""
+            if method == "GET" and "," not in rest and not rest.strip().startswith(","):
+                continue
+            lineno = src[: rm.start()].count("\n") + 1
+            stacks.add("node/express")
+            auth_hints = re.findall(r"""\b(?:security\.[A-Za-z0-9_]+|auth[A-Za-z0-9_]*|require[A-Za-z0-9_]*|isAdmin|isAuthorized)\b""", rest)
+            handler_parts = [p.strip() for p in rest.lstrip(",").split(",") if p.strip()]
+            handler = handler_parts[-1].rstrip("); ")[:80] if handler_parts else ""
+            key = (method, route_path, lineno)
+            if key in seen:
+                continue
+            seen.add(key)
+            endpoints.append(
+                {
+                    "repo": repo_name,
+                    "file": rel,
+                    "line": lineno,
+                    "method": "ANY" if method == "ALL" else method,
+                    "path": route_path,
+                    "handler": handler,
+                    "framework": "express",
+                    "auth": list(dict.fromkeys(auth_hints)),
+                    "dto_hints": [],
+                }
+            )
+        for cm in _NODE_ROUTER_CHAIN_RE.finditer(src):
+            route_path = cm.group(1).strip()
+            if not route_path.startswith("/"):
+                continue
+            chain_tail = cm.group(2) or ""
+            lineno = src[: cm.start()].count("\n") + 1
+            stacks.add("node/express")
+            for sub_m in re.finditer(
+                r"""\.\s*(get|post|put|delete|patch|all)\s*\(([^)]*)\)""",
+                chain_tail,
+                re.IGNORECASE,
+            ):
+                method = sub_m.group(1).upper()
+                rest = sub_m.group(2) or ""
+                auth_hints = re.findall(
+                    r"""\b(?:security\.[A-Za-z0-9_]+|auth[A-Za-z0-9_]*|require[A-Za-z0-9_]*|isAdmin|isAuthorized)\b""",
+                    rest,
+                )
+                key = (method, route_path, lineno)
+                if key in seen:
+                    continue
+                seen.add(key)
+                endpoints.append(
+                    {
+                        "repo": repo_name,
+                        "file": rel,
+                        "line": lineno,
+                        "method": "ANY" if method == "ALL" else method,
+                        "path": route_path,
+                        "handler": rest.strip().rstrip("); ")[:80],
+                        "framework": "express",
+                        "auth": list(dict.fromkeys(auth_hints)),
+                        "dto_hints": [],
+                    }
+                )
+
+    return endpoints, stacks
+
+
 # ---------------------------------------------------------------- 单仓扫描与缓存
 
 
@@ -922,6 +1096,7 @@ def _scan_single_repo(repo_name: str, repo_path: Path) -> dict[str, Any]:
     java_files = [p for p in files if p.suffix.lower() in (".java", ".kt")]
     go_files = [p for p in files if p.suffix.lower() == ".go"]
     fe_files = [p for p in files if p.suffix.lower() in (".vue", ".ts", ".tsx", ".js", ".jsx")]
+    node_be_files = [p for p in files if p.suffix.lower() in (".ts", ".js", ".mjs")]
 
     stacks: set[str] = set()
     backend_apis: list[dict[str, Any]] = []
@@ -944,6 +1119,12 @@ def _scan_single_repo(repo_name: str, repo_path: Path) -> dict[str, Any]:
     if go_files:
         for p in go_files:
             eps, st = _extract_go_file(p, repo_name, repo_path)
+            backend_apis.extend(eps)
+            stacks.update(st)
+
+    if node_be_files:
+        for p in node_be_files:
+            eps, st = _extract_node_backend_file(p, repo_name, repo_path)
             backend_apis.extend(eps)
             stacks.update(st)
 
@@ -1171,6 +1352,8 @@ def collect_repo_code_map(
         head_sha = git_info.get("head_sha") or ""
         if head_sha:
             cache_key = f"{_safe_slug(repo_name)}_{head_sha}"
+            if git_info.get("dirty"):
+                cache_key += f"_dirty_{_nogit_fingerprint(_walk_repo_files(rp), rp)[:8]}"
         else:
             cache_key = f"{_safe_slug(repo_name)}_{_nogit_fingerprint(_walk_repo_files(rp), rp)}"
 
@@ -1212,6 +1395,7 @@ def collect_repo_code_map(
         )
 
     openapi_specs, openapi_probes = _probe_openapi_specs(base_urls, allowed_hosts, out)
+    risk_hints = collect_repo_risk_hints(repos, all_backend_apis)
 
     (out / "backend_apis.json").write_text(
         json.dumps(all_backend_apis, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -1221,6 +1405,10 @@ def collect_repo_code_map(
         json.dumps(all_frontend_routes, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     (out / "frontend_routes.md").write_text(_render_frontend_routes_md(all_frontend_routes), encoding="utf-8")
+    (out / "code_risk_hints.json").write_text(
+        json.dumps(risk_hints, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (out / "code_risk_hints.md").write_text(_render_risk_hints_md(risk_hints), encoding="utf-8")
     (out / "SUMMARY.md").write_text(
         _render_summary_md(
             repo_summaries,
@@ -1238,6 +1426,7 @@ def collect_repo_code_map(
         "repos": repo_summaries,
         "backend_apis_count": len(all_backend_apis),
         "frontend_routes_count": len(all_frontend_routes),
+        "risk_hints_count": len(risk_hints),
         "openapi_count": len(openapi_specs),
         "openapi_specs": openapi_specs,
         "openapi_probes": openapi_probes,
@@ -1248,6 +1437,188 @@ def collect_repo_code_map(
     # 同步一份最新聚合元信息到缓存根目录，便于 context-status 快速读取
     (cache_root / "_latest_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return meta
+
+
+# ---------------------------------------------------------------- 灰盒源码静态高危验证线索（防御性 QA 索引）
+
+_RISK_SENSITIVE_PATH_RE = re.compile(
+    r"/(?:admin|manage|users|ftp|metrics|config|configuration|wallet|wallets|cards|"
+    r"b2b|export|logs|support|orders|basket|baskets|memories|recycles|complaints|"
+    r"erasure|data-export)(?:/|$)",
+    re.IGNORECASE,
+)
+_RISK_PUBLIC_WRITE_PATH_RE = re.compile(
+    r"/(?:login|signin|register|signup|logout|captcha|sms|health|ping|search|public|webhook|reset-password)(?:/|$)",
+    re.IGNORECASE,
+)
+_RISK_RAW_QUERY_RE = re.compile(
+    r"""(?:sequelize\.query\s*\(\s*(?:`[^`\n]*\$\{|['"][^'"\n]*['"]\s*\+)|"""
+    r"""\.execute\s*\(\s*f['"]|"""
+    r"""\bSELECT\b[^\n;]{0,120}['"`]\s*\+\s*[A-Za-z_]|"""
+    r"""\$where\b)""",
+    re.IGNORECASE,
+)
+_RISK_MASS_ASSIGN_RE = re.compile(
+    r"""(?:\.(?:create|build|update)\s*\(\s*req\.body\b|Object\.assign\s*\([^,\n]+,\s*req\.body\b)""",
+    re.IGNORECASE,
+)
+_RISK_REDIRECT_OR_PATH_RE = re.compile(
+    r"""(?:res\.redirect\s*\([^;\n]*req\.(?:query|body|params)|res\.(?:sendFile|download)\s*\([^;\n]*req\.(?:query|params))""",
+    re.IGNORECASE,
+)
+_RISK_BACKEND_EXTS = frozenset({".py", ".ts", ".js", ".java", ".go"})
+_RISK_SKIP_DIR_FRAGMENTS = (
+    "frontend/",
+    "web/",
+    "client/",
+    "node_modules/",
+    "dist/",
+    "build/",
+    "vendor/",
+    "/test/",
+    "test/",
+    "tests/",
+    "e2e/",
+    "__tests__/",
+)
+
+
+def collect_repo_risk_hints(
+    repos: list[dict[str, Any]],
+    backend_apis: list[dict[str, Any]],
+    *,
+    max_hints: int = 80,
+) -> list[dict[str, Any]]:
+    """对后端路由与源码执行轻量防御性静态风险线索扫描，供测试用例动态实证（零破坏性载荷）。"""
+    hints: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, int, str]] = set()
+
+    def _add(item: dict[str, Any]) -> None:
+        key = (
+            str(item.get("repo") or ""),
+            str(item.get("file") or ""),
+            int(item.get("line") or 0),
+            str(item.get("kind") or ""),
+        )
+        if key in seen:
+            return
+        seen.add(key)
+        hints.append(item)
+
+    # Rule 1: 路由表缺失鉴权提示（高敏路径或非公开写接口）
+    for ep in backend_apis:
+        if ep.get("auth"):
+            continue
+        method = str(ep.get("method") or "GET").upper()
+        path = str(ep.get("path") or "")
+        if not path:
+            continue
+        is_sensitive_path = bool(_RISK_SENSITIVE_PATH_RE.search(path))
+        is_unprotected_write = method in ("POST", "PUT", "DELETE", "PATCH") and not _RISK_PUBLIC_WRITE_PATH_RE.search(
+            path
+        )
+        if not (is_sensitive_path or is_unprotected_write):
+            continue
+        _add(
+            {
+                "kind": "missing_route_auth",
+                "severity": "high",
+                "repo": str(ep.get("repo") or ""),
+                "file": str(ep.get("file") or ""),
+                "line": int(ep.get("line") or 0),
+                "endpoint": f"{method} {path}",
+                "snippet": str(ep.get("handler") or "")[:100],
+                "qa_goal": "验证匿名及越权低权账号调用时是否严格返回 401/403，跨用户资源 ID 操作是否校验归属",
+            }
+        )
+
+    # Rule 2-4: 后端源码防御性静态模式扫描
+    for raw_repo in repos:
+        r = _repo_entry_norm(raw_repo)
+        lp = r["local_path"]
+        if not lp:
+            continue
+        rp = Path(lp).resolve()
+        if not rp.exists() or not rp.is_dir():
+            continue
+        repo_name = r["name"]
+        for fp in _walk_repo_files(rp):
+            if fp.suffix.lower() not in _RISK_BACKEND_EXTS:
+                continue
+            rel = str(fp.relative_to(rp)).replace("\\", "/")
+            low = rel.lower()
+            if any(seg in low for seg in _RISK_SKIP_DIR_FRAGMENTS) or low.endswith(
+                (".spec.ts", ".test.ts", ".spec.js", ".test.js", ".d.ts")
+            ):
+                continue
+            src = _read_text_safe(fp)
+            if not src:
+                continue
+            for lineno, line_text in enumerate(src.splitlines(), start=1):
+                stripped = line_text.strip()
+                if not stripped or stripped.startswith(("//", "#", "/*", "*")):
+                    continue
+                if _RISK_RAW_QUERY_RE.search(line_text):
+                    _add(
+                        {
+                            "kind": "raw_query_interpolation",
+                            "severity": "high",
+                            "repo": repo_name,
+                            "file": rel,
+                            "line": lineno,
+                            "endpoint": "",
+                            "snippet": stripped[:120],
+                            "qa_goal": "验证特殊字符与边界查询参数已参数化绑定，不得触发 500 数据库异常或泄露未授权记录",
+                        }
+                    )
+                if _RISK_MASS_ASSIGN_RE.search(line_text):
+                    _add(
+                        {
+                            "kind": "unfiltered_mass_assignment",
+                            "severity": "medium",
+                            "repo": repo_name,
+                            "file": rel,
+                            "line": lineno,
+                            "endpoint": "",
+                            "snippet": stripped[:120],
+                            "qa_goal": "验证请求体附加特权字段（如 role/isAdmin/balance/UserId/deluxeToken）时服务端必须忽略或 400/403 拒绝",
+                        }
+                    )
+                if _RISK_REDIRECT_OR_PATH_RE.search(line_text):
+                    _add(
+                        {
+                            "kind": "unvalidated_path_or_redirect",
+                            "severity": "medium",
+                            "repo": repo_name,
+                            "file": rel,
+                            "line": lineno,
+                            "endpoint": "",
+                            "snippet": stripped[:120],
+                            "qa_goal": "验证跳转地址白名单与文件路径边界校验，非白名单跳转或非法路径参数必须返回 400/403",
+                        }
+                    )
+
+    sev_rank = {"high": 0, "medium": 1, "low": 2}
+    hints.sort(key=lambda h: (sev_rank.get(h["severity"], 9), h["kind"], h["file"], h["line"]))
+    return hints[: max(1, max_hints)]
+
+
+def _render_risk_hints_md(hints: list[dict[str, Any]]) -> str:
+    lines = [
+        f"# 灰盒源码静态高危验证线索（共 {len(hints)} 条）\n",
+        "> 以上线索由静态分析自动定位，仅作测试设计制导；**必须通过真实 HTTP/UI 测试断言动态实证后才可确认为缺陷**。\n",
+    ]
+    if not hints:
+        lines.append("> 暂未检测到明显的静态风险模式。\n")
+        return "\n".join(lines)
+    lines.append("| 级别 | 风险类型 | 源码位置 | 关联接口 | QA 验证目标 |")
+    lines.append("| --- | --- | --- | --- | --- |")
+    for h in hints:
+        loc = f"`{h['repo']}:{h['file']}:{h['line']}`" if h.get("repo") else f"`{h['file']}:{h['line']}`"
+        ep = f"`{h['endpoint']}`" if h.get("endpoint") else "-"
+        lines.append(f"| `{h['severity']}` | `{h['kind']}` | {loc} | {ep} | {h['qa_goal']} |")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def get_code_map_cache_status(project_id: str, repos: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1271,12 +1642,19 @@ def get_code_map_cache_status(project_id: str, repos: list[dict[str, Any]]) -> d
         r = _repo_entry_norm(raw_repo)
         repo_name = r["name"]
         head_sha = str(raw_repo.get("head_sha") or "") if isinstance(raw_repo, dict) else ""
-        if not head_sha and r["local_path"] and Path(r["local_path"]).exists():
-            head_sha = inspect_repo_git(Path(r["local_path"])).get("head_sha") or ""
+        git_info: dict[str, Any] = {}
+        if r["local_path"] and Path(r["local_path"]).exists():
+            git_info = inspect_repo_git(Path(r["local_path"]))
+            if not head_sha:
+                head_sha = git_info.get("head_sha") or ""
 
         cached_data: dict[str, Any] | None = None
         if head_sha:
-            cf = cache_root / f"{_safe_slug(repo_name)}_{head_sha}" / "repo_code_map.json"
+            key = f"{_safe_slug(repo_name)}_{head_sha}"
+            if git_info.get("dirty") and r["local_path"] and Path(r["local_path"]).exists():
+                rp_local = Path(r["local_path"]).resolve()
+                key += f"_dirty_{_nogit_fingerprint(_walk_repo_files(rp_local), rp_local)[:8]}"
+            cf = cache_root / key / "repo_code_map.json"
             if cf.exists():
                 try:
                     cached_data = json.loads(cf.read_text(encoding="utf-8"))

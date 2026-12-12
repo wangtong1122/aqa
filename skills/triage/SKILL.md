@@ -19,16 +19,20 @@ description: 基于 .aqa-context/ 全量项目上下文、主运行与多次隔�
 | `expectation_outdated`（预期疑似过期） | 系统行为与已锁定预期不符，但有明确源码/Git 提交/需求文档证据表明**产品需求已刻意变更**（例如接口返回语义、校验规则或业务码口径调整），要通过必须修改断言 | 引用具体 `git_inspect` Commit、源码位置或需求文档证据，交由 QA 重新评审更新用例，**严禁在自愈中擅自篡改断言** |
 
 ## 深度根因调查步骤
-1. **核对多轮运行证据与复现率**：
+1. **首读 `failure_context.json` 中的 `trace_dissection` 与 `frontend_invariants`（最快定性）**：
+   - 平台在启动诊断前已自动解析首个 `trace-*.zip` 并聚合 `outcomes.json`/`frontend_invariants.jsonl`，直接写入 `.aqa-context/failure_context.json` 的 `trace_dissection`（含 `failed_action`、动作时间线与可操作性日志 `logs`、`failed_requests`、`business_errors`、`page_errors`、`dom_alerts` 及 `triage_hint`）和 `frontend_invariants`（破图/卡死 loading/H5 溢出/白屏/Console 异常）；
+   - 如需检查 `.aqa-context/evidence/` 中其他复现轮次的 `trace-*.zip` 或提取失败前后关键帧图片，立即调用 `mcp__aqa__dissect_playwright_trace(trace_path=...)`；
+   - 据此确定性区分三类根因：动作超时/严格模式冲突/遮挡且同刻网络与控制台全干净 → 倾向 `script_issue`；出现 HTTP 500、HTTP 200 业务错误码、`page_errors` 或断言值违背业务预期 → 倾向 `product_defect`；出现 502/503/504、`ERR_CONNECTION_REFUSED` / 域名不可达 → 倾向 `env_issue`。
+2. **核对多轮运行证据与复现率**：
    - 读取 `.aqa-context/evidence/` 下主运行与各次复现重跑的 `outcomes.json`、`stdout.txt`、`stderr.txt`、`http.jsonl`、`db.jsonl`、`dom-*.html`；
    - 核查具体失败的 `expectation_id`（`E1..En`）、`actual` vs `expected`、以及 `cleanup_results` 是否有清理异常。
-2. **多模态截图与原型图比对**：
-   - 若存在 `screenshot-*.png`，务必调用 `mcp__aqa__inspect_image` 精读失败现场截图（检查是否出现白屏、Toast 报错、弹窗遮挡、表单校验提示、错位或未登录跳转）；
+3. **多模态截图与原型图比对**：
+   - 若存在 `screenshot-*.png` 或 `dissect_playwright_trace` 提取的 `pre_failure.jpg` / `at_failure.jpg` 关键帧，务必调用 `mcp__aqa__inspect_image` 精读失败现场截图（检查是否出现白屏、Toast 报错、弹窗遮挡、表单校验提示、错位或未登录跳转）；
    - 如涉及 UI/交互差异，把需求原型图（`.aqa-context/requirements/*/images/`）与失败截图一起传入 `mcp__aqa__inspect_image` 做双图逐项比对。
-3. **代码与 Git 提交精准归因**：
+4. **代码与 Git 提交精准归因**：
    - 使用 `Read`/`Grep` 与 `mcp__aqa__git_inspect`（`log` / `diff` / `blame` / `show`）追踪关联接口/组件近期变更，定位根因代码行（`repo:file:line`）及疑似引入的 Commit Hash 与提交说明；
    - 必要时派发 `Task` 只读子智能体并行核查前后端源码与数据库状态（`mcp__aqa__query_readonly_db` / `mcp__aqa__probe_api` / `mcp__aqa__probe_ui_page`）。
-4. **严谨自愈验证（仅限 `script_issue`）**：
+5. **严谨自愈验证（仅限 `script_issue`）**：
    - 先把修复后的脚本写入工作区并调用 `mcp__aqa__run_tests` 实跑确认全部预期命中且清理无报错；
    - 记住：平台收到自愈脚本后会自动执行 `compare_for_heal` + **连续 2 次幂等实跑**，任何一次失败或断言变动都会被拒收并返回详细诊断信息，收到拒收后请继续修复直至彻底通过。
 

@@ -26,62 +26,19 @@ from urllib.parse import urlparse
 from aqa.config import ProjectConfig
 from aqa.guard.hooks import PROTECTED_PATH_PATTERNS
 from aqa.runtime.auth import AuthManager
-from aqa.runtime.context import redact
+from aqa.runtime.ui_perception import (
+    ENHANCED_SNAPSHOT_JS,
+    PassivePageObserver,
+    attach_passive_observers,
+    capture_aria_excerpt,
+    collect_dom_anomalies,
+    render_som_overlay,
+)
 
 DANGEROUS_CLICK_RE = re.compile(
     r"(删除|清空|销毁|注销账号|全部删除|彻底删除|批量删除|重置数据库|格式化|下线全部|delete\s+all|truncate|drop\s+table|destroy)",
     re.IGNORECASE,
 )
-
-_NET_SECRET_KEY_RE = re.compile(
-    r"(authorization|cookie|set-cookie|password|passwd|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|salt|session)",
-    re.IGNORECASE,
-)
-
-_OK_BIZ_CODES = (0, 200, "0", "200", "OK", "ok", "SUCCESS", "success", True, None)
-
-
-def _redact_network_body(value: Any, depth: int = 0) -> Any:
-    """脱敏网络响应/请求体中的凭证字段，同时保留业务字段 code 以便识别 HTTP 200 业务异常。"""
-    if depth > 8:
-        return "…"
-    if isinstance(value, dict):
-        return {
-            k: ("[REDACTED]" if _NET_SECRET_KEY_RE.search(str(k)) else _redact_network_body(v, depth + 1))
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_network_body(v, depth + 1) for v in value[:200]]
-    if isinstance(value, str) and len(value) > 4000:
-        return value[:4000] + f"…(+{len(value) - 4000} chars)"
-    return value
-
-
-def _extract_business_error(parsed: Any) -> dict[str, Any] | None:
-    """检测 HTTP 200 JSON 响应体中的业务错误（code 非成功值 / success=false / errCode 非空）。"""
-    if not isinstance(parsed, dict):
-        return None
-    if parsed.get("success") is False:
-        return {
-            "code": parsed.get("code"),
-            "success": False,
-            "message": str(parsed.get("msg") or parsed.get("message") or parsed.get("error") or "success=false")[:300],
-        }
-    err_code = parsed.get("errCode") if "errCode" in parsed else parsed.get("err_code")
-    if err_code not in (None, 0, "0", "", False):
-        return {
-            "code": err_code,
-            "errCode": err_code,
-            "message": str(parsed.get("errMsg") or parsed.get("msg") or parsed.get("message") or "")[:300],
-        }
-    if "code" in parsed:
-        code = parsed.get("code")
-        if code not in _OK_BIZ_CODES:
-            return {
-                "code": code,
-                "message": str(parsed.get("msg") or parsed.get("message") or parsed.get("error") or "")[:300],
-            }
-    return None
 
 
 @contextmanager
@@ -97,120 +54,8 @@ def _acquire_actor_lock(project_id: str, actor: str | None):
         yield
 
 
-# 在页面中抽取弹窗优先的分层可交互控件清单、Toast/表单报错/表格与正文摘要（纯只读 JS）
-SNAPSHOT_JS = """
-(scopeSelector) => {
-  document.querySelectorAll('[data-aqa-idx]').forEach((el) => el.removeAttribute('data-aqa-idx'));
-  const isVisible = (el) => {
-    const style = window.getComputedStyle(el);
-    if (!style || style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 1 && rect.height > 1;
-  };
-
-  let root = document;
-  if (scopeSelector && typeof scopeSelector === 'string' && scopeSelector.trim()) {
-    const scoped = document.querySelector(scopeSelector.trim());
-    if (scoped) root = scoped;
-  }
-
-  const MODAL_SEL = '.el-dialog, .el-drawer, .ant-modal, .ant-drawer, [role="dialog"], .van-popup, .modal.show';
-  const activeModals = Array.from(document.querySelectorAll(MODAL_SEL)).filter(isVisible);
-  const inActiveModal = (el) => activeModals.some((m) => m.contains(el));
-
-  const INTERACTIVE_SEL = [
-    'a[href]', 'button', 'input:not([type="hidden"])', 'textarea', 'select',
-    '[role="button"]', '[role="tab"]', '[role="menuitem"]', '[role="combobox"]',
-    '[role="checkbox"]', '[role="switch"]',
-    '.el-menu-item', '.el-sub-menu__title', '.el-select', '.ant-select',
-    '.van-tab', '.van-tabbar-item'
-  ].join(', ');
-
-  const rawNodes = Array.from(root.querySelectorAll(INTERACTIVE_SEL)).filter(isVisible);
-  const ordered = [
-    ...rawNodes.filter(inActiveModal),
-    ...rawNodes.filter((el) => !inActiveModal(el)),
-  ];
-
-  const MAX_COLLECT = 350;
-  const elements = [];
-  let idx = 0;
-  for (const el of ordered) {
-    el.setAttribute('data-aqa-idx', String(idx));
-    const tag = el.tagName.toLowerCase();
-    const role = el.getAttribute('role') || '';
-    const text = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
-    const placeholder = (el.getAttribute('placeholder') || '').trim().slice(0, 50);
-    const inputType = el.getAttribute('type') || '';
-    const href = el.getAttribute('href') || '';
-    const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
-    const inModal = inActiveModal(el);
-    elements.push({
-      idx,
-      in_modal: inModal,
-      tag,
-      role,
-      type: inputType,
-      text,
-      placeholder,
-      href: href.slice(0, 100),
-      disabled,
-    });
-    idx += 1;
-    if (idx >= MAX_COLLECT) break;
-  }
-
-  const headings = Array.from(root.querySelectorAll('h1, h2, h3, .el-page-header__content, .el-dialog__title, .ant-modal-title, .van-nav-bar__title'))
-    .filter(isVisible)
-    .map((e) => (e.innerText || '').replace(/\\s+/g, ' ').trim())
-    .filter(Boolean)
-    .slice(0, 15);
-
-  const toastsAndAlerts = Array.from(document.querySelectorAll(
-    '.el-message, .el-notification, .el-alert, .ant-message, .ant-notification, .ant-alert, [role="alert"], .van-toast, .van-notify'
-  ))
-    .filter(isVisible)
-    .map((e) => (e.innerText || '').replace(/\\s+/g, ' ').trim())
-    .filter(Boolean)
-    .slice(0, 15);
-
-  const formErrors = Array.from(document.querySelectorAll(
-    '.el-form-item__error, .ant-form-item-explain-error, .van-field__error-message, .invalid-feedback, [aria-invalid="true"]'
-  ))
-    .filter(isVisible)
-    .map((e) => (e.innerText || e.getAttribute('aria-errormessage') || '').replace(/\\s+/g, ' ').trim())
-    .filter(Boolean)
-    .slice(0, 20);
-
-  const tablesSummary = Array.from(root.querySelectorAll('table, .el-table, .ant-table'))
-    .filter(isVisible)
-    .slice(0, 6)
-    .map((tbl) => {
-      const headers = Array.from(tbl.querySelectorAll('thead th, .el-table__header th'))
-        .map((th) => (th.innerText || '').replace(/\\s+/g, ' ').trim())
-        .filter(Boolean)
-        .slice(0, 20);
-      const rowCount = tbl.querySelectorAll('tbody tr, .el-table__body tr').length;
-      return { headers, row_count: rowCount };
-    });
-
-  const textSource = root === document ? (document.body ? document.body.innerText : '') : (root.innerText || '');
-  const bodyText = textSource.replace(/[ \\t]+/g, ' ').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 6000);
-
-  return {
-    title: document.title || '',
-    url: location.href,
-    has_active_modal: activeModals.length > 0,
-    total_interactive_elements: ordered.length,
-    headings,
-    toasts_and_alerts: toastsAndAlerts,
-    form_errors: formErrors,
-    tables_summary: tablesSummary,
-    elements,
-    bodyText,
-  };
-}
-"""
+# 向后兼容别名：复用统一增强快照脚本（弹窗优先 + Shadow/iframe + rect + locator_hint）
+SNAPSHOT_JS = ENHANCED_SNAPSHOT_JS
 
 
 def _find_chromium_executable() -> str | None:
@@ -239,21 +84,33 @@ class StepEvent:
     url: str
     title: str
     screenshot: str = ""
+    som_screenshot: str = ""
     state_hash: str = ""
     revisited: bool = False
     console_errors: list[str] = field(default_factory=list)
     failed_requests: list[dict[str, Any]] = field(default_factory=list)
     business_errors: list[dict[str, Any]] = field(default_factory=list)
+    ui_anomalies: list[dict[str, Any]] = field(default_factory=list)
     note: str = ""
     ts: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "step": self.step, "action": self.action, "target": self.target, "url": self.url,
-            "title": self.title, "screenshot": self.screenshot, "state_hash": self.state_hash,
-            "revisited": self.revisited, "console_errors": self.console_errors,
-            "failed_requests": self.failed_requests, "business_errors": self.business_errors,
-            "note": self.note, "ts": self.ts,
+            "step": self.step,
+            "action": self.action,
+            "target": self.target,
+            "url": self.url,
+            "title": self.title,
+            "screenshot": self.screenshot,
+            "som_screenshot": self.som_screenshot,
+            "state_hash": self.state_hash,
+            "revisited": self.revisited,
+            "console_errors": self.console_errors,
+            "failed_requests": self.failed_requests,
+            "business_errors": self.business_errors,
+            "ui_anomalies": self.ui_anomalies,
+            "note": self.note,
+            "ts": self.ts,
         }
 
 
@@ -280,6 +137,7 @@ class BrowserExplorerSession:
         self._browser: Any = None
         self._context: Any = None
         self._page: Any = None
+        self._passive_observer: PassivePageObserver | None = None
         self._auth = AuthManager(project)
         self._current_actor: str | None = None
 
@@ -336,22 +194,16 @@ class BrowserExplorerSession:
         self.surface_code = surface_code
         self._current_actor = actor
         base_url = self.project.environment.base_urls.get(surface_code) or next(iter(self.project.environment.base_urls.values()))
+        self._uses_hash_routing = "/#/" in base_url
+        clean_base = base_url.split("#", 1)[0].rstrip("/") or base_url
         is_h5 = "h5" in surface_code.lower()
         viewport = {"width": 390, "height": 844} if is_h5 else {"width": 1440, "height": 900}
         self._context = self._browser.new_context(
-            base_url=base_url, viewport=viewport, is_mobile=is_h5, locale="zh-CN", ignore_https_errors=True
+            base_url=clean_base, viewport=viewport, is_mobile=is_h5, locale="zh-CN", ignore_https_errors=True
         )
         self._context.route("**/*", lambda route: route.continue_() if self._host_allowed(route.request.url) else route.abort())
         self._page = self._context.new_page()
         self._page.set_default_timeout(12000)
-
-        self._page.on("pageerror", lambda exc: self._pending_console_errors.append(f"pageerror: {str(exc)[:300]}"))
-        self._page.on(
-            "console",
-            lambda msg: self._pending_console_errors.append(f"console.error: {msg.text[:300]}")
-            if msg.type == "error"
-            else None,
-        )
 
         def _on_dialog(dialog: Any) -> None:
             cfg = self._next_dialog_action
@@ -371,91 +223,40 @@ class BrowserExplorerSession:
 
         self._page.on("dialog", _on_dialog)
 
-        def _on_resp(resp: Any) -> None:
-            req = resp.request
-            res_type = str(getattr(req, "resource_type", "") or "").lower()
-            ct = str(resp.headers.get("content-type") or "").lower()
-            is_api = res_type in ("xhr", "fetch") or "json" in ct
-            if not is_api and resp.status < 400:
-                return
-
-            req_body: Any = None
-            with suppress(Exception):
-                post_data = req.post_data
-                if post_data:
-                    try:
-                        req_body = _redact_network_body(json.loads(post_data))
-                    except Exception:  # noqa: BLE001
-                        req_body = _redact_network_body(post_data[:1500])
-
-            raw_parsed: Any = None
-            body_redacted: Any = ""
-            with suppress(Exception):
-                if "json" in ct or res_type in ("xhr", "fetch"):
-                    txt = resp.text()
-                    try:
-                        raw_parsed = json.loads(txt)
-                        body_redacted = _redact_network_body(raw_parsed)
-                    except Exception:  # noqa: BLE001
-                        body_redacted = _redact_network_body(txt[:2000])
-                elif "text" in ct:
-                    body_redacted = _redact_network_body(resp.text()[:1000])
-
-            biz_err = _extract_business_error(raw_parsed) if (200 <= resp.status < 300 and raw_parsed is not None) else None
-
-            if resp.status >= 400:
-                preview_text = (
-                    json.dumps(body_redacted, ensure_ascii=False)[:400]
-                    if isinstance(body_redacted, (dict, list))
-                    else str(body_redacted)[:400]
-                )
-                self._pending_failed_requests.append(
-                    {"status": resp.status, "method": req.method, "url": resp.url, "body": preview_text}
-                )
-
-            if biz_err is not None:
-                self._pending_business_errors.append(
-                    {
-                        "status": resp.status,
-                        "method": req.method,
-                        "url": resp.url,
-                        **biz_err,
-                        "body": body_redacted,
-                    }
-                )
-
-            entry = {
-                "ts": datetime.now(UTC).isoformat(),
-                "method": req.method,
-                "url": resp.url,
-                "status": resp.status,
-                "resource_type": res_type,
-                "content_type": ct[:100],
-                "request_headers": redact(dict(req.headers or {})),
-                "request_body": req_body,
-                "response_headers": redact(dict(resp.headers or {})),
-                "response_body": body_redacted,
-                "business_error": biz_err,
+        def _on_http_entry(entry: dict[str, Any]) -> None:
+            enriched = {
+                **entry,
+                "actor": self._current_actor,
+                "surface": self.surface_code,
+                "step": len(self.steps) + 1,
             }
-            self._append_http_log(entry)
-
-            if is_api:
+            self._append_http_log(enriched)
+            res_type = str(enriched.get("resource_type") or "").lower()
+            ct = str(enriched.get("content_type") or "").lower()
+            if res_type in ("xhr", "fetch") or "json" in ct:
+                body_redacted = enriched.get("response_body")
                 preview = (
                     json.dumps(body_redacted, ensure_ascii=False)[:300]
                     if isinstance(body_redacted, (dict, list))
-                    else str(body_redacted)[:300]
+                    else str(body_redacted or "")[:300]
                 )
                 self._pending_api_responses.append(
                     {
-                        "method": req.method,
-                        "url": resp.url,
-                        "status": resp.status,
-                        "business_error": biz_err,
+                        "method": enriched.get("method"),
+                        "url": enriched.get("url"),
+                        "status": enriched.get("status"),
+                        "business_error": enriched.get("business_error"),
                         "body_preview": preview,
                     }
                 )
 
-        self._page.on("response", _on_resp)
+        self._passive_observer = attach_passive_observers(
+            self._page,
+            host_allowed=self._host_allowed,
+            actor=actor,
+            surface=surface_code,
+            on_http_entry=_on_http_entry,
+        )
         if actor:
             with _acquire_actor_lock(self.project.id, actor):
                 self._auth.ui_login(self._page, actor, base=surface_code)
@@ -495,17 +296,19 @@ class BrowserExplorerSession:
         element_limit: int = 200,
     ) -> dict[str, Any]:
         assert self._page is not None
-        if action in ("click", "press", "fill", "select_option", "hover", "upload_file"):
+        if action in ("click", "click_xy", "press", "fill", "select_option", "hover", "upload_file"):
             self._page.wait_for_timeout(250)
         with suppress(Exception):
             self._page.wait_for_load_state("networkidle", timeout=3500)
-        data = self._page.evaluate(SNAPSHOT_JS, scope_selector or "")
+        data = self._page.evaluate(ENHANCED_SNAPSHOT_JS, scope_selector or "")
         self._last_elements = data.get("elements") or []
         url = str(data.get("url") or self._page.url)
         title = str(data.get("title") or "")
         total_elems = int(data.get("total_interactive_elements") or len(self._last_elements))
+        aria_excerpt = capture_aria_excerpt(self._page, scope_selector or "")
 
-        sig_src = f"{url}|{'|'.join(data.get('headings') or [])}|{total_elems}|{bool(data.get('has_active_modal'))}"
+        aria_digest = hashlib.sha256(aria_excerpt.encode("utf-8")).hexdigest()[:8] if aria_excerpt else ""
+        sig_src = f"{url}|{'|'.join(data.get('headings') or [])}|{total_elems}|{bool(data.get('has_active_modal'))}|{aria_digest}"
         state_hash = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:12]
         revisited = state_hash in self.visited_states
         self.visited_states.setdefault(state_hash, url)
@@ -519,6 +322,17 @@ class BrowserExplorerSession:
         except Exception:  # noqa: BLE001
             shot_name = ""
 
+        som_name = ""
+        if shot_name:
+            som_candidate = f"step-{step_no:03d}-som.jpg"
+            if render_som_overlay(
+                self.screenshot_dir / shot_name,
+                self._last_elements,
+                self.screenshot_dir / som_candidate,
+            ):
+                som_name = som_candidate
+
+        ui_anomalies = collect_dom_anomalies(self._page, is_h5=("h5" in self.surface_code.lower()))
         c_errs = self._pending_console_errors[:]
         f_reqs = self._pending_failed_requests[:]
         b_errs = self._pending_business_errors[:]
@@ -530,10 +344,54 @@ class BrowserExplorerSession:
         self._pending_api_responses.clear()
         self._pending_dialogs.clear()
 
+        if self._passive_observer is not None:
+            drained = self._passive_observer.drain_events()
+            for pe in drained.get("page_errors") or []:
+                c_errs.append(f"pageerror: {str(pe.get('message') or '')[:300]}")
+            for ce in drained.get("console_errors") or []:
+                c_errs.append(f"console.error: {str(ce.get('text') or '')[:300]}")
+            for cw in drained.get("console_warnings") or []:
+                w_text = str(cw.get("text") or "")[:300]
+                c_errs.append(f"console.warn: {w_text}")
+                ui_anomalies.append(
+                    {
+                        "kind": "console_warning",
+                        "text": w_text,
+                        "url": str(cw.get("url") or ""),
+                        "detail": f"前端框架告警: {w_text}",
+                    }
+                )
+            for fr in drained.get("failed_requests") or []:
+                if fr.get("kind") == "requestfailed":
+                    ui_anomalies.append(
+                        {
+                            "kind": "requestfailed",
+                            "method": fr.get("method", "GET"),
+                            "url": fr.get("url", ""),
+                            "failure": fr.get("failure", ""),
+                            "detail": f"网络请求失败({fr.get('method', 'GET')} {fr.get('url', '')}): {fr.get('failure', '')}",
+                        }
+                    )
+                else:
+                    f_reqs.append(fr)
+            for be in drained.get("business_errors") or []:
+                b_errs.append(be)
+
         ev = StepEvent(
-            step=step_no, action=action, target=target, url=url, title=title, screenshot=shot_name,
-            state_hash=state_hash, revisited=revisited, console_errors=c_errs[:20],
-            failed_requests=f_reqs[:20], business_errors=b_errs[:20], note=note,
+            step=step_no,
+            action=action,
+            target=target,
+            url=url,
+            title=title,
+            screenshot=shot_name,
+            som_screenshot=som_name,
+            state_hash=state_hash,
+            revisited=revisited,
+            console_errors=c_errs[:20],
+            failed_requests=f_reqs[:20],
+            business_errors=b_errs[:20],
+            ui_anomalies=ui_anomalies[:30],
+            note=note,
         )
         self.steps.append(ev)
 
@@ -541,7 +399,12 @@ class BrowserExplorerSession:
         limit = max(1, min(int(element_limit or 200), 350))
         elem_lines = []
         for e in self._last_elements[offset : offset + limit]:
-            label = e.get("text") or e.get("placeholder") or e.get("href") or ""
+            label = e.get("text") or e.get("placeholder") or e.get("aria_label") or e.get("href") or ""
+            if not label and e.get("tag") in ("canvas", "svg") and isinstance(e.get("rect"), dict):
+                rect = e["rect"]
+                cx = int(rect.get("x", 0)) + int(rect.get("w", 0)) // 2
+                cy = int(rect.get("y", 0)) + int(rect.get("h", 0)) // 2
+                label = f"center=({cx},{cy})"
             extra = f" type={e['type']}" if e.get("type") else ""
             modal_tag = "[modal] " if e.get("in_modal") else ""
             dis = " [disabled]" if e.get("disabled") else ""
@@ -568,21 +431,41 @@ class BrowserExplorerSession:
             "console_errors": c_errs[:20],
             "failed_requests": f_reqs[:20],
             "business_errors": b_errs[:20],
+            "ui_anomalies": ui_anomalies[:30],
             "recent_api_responses": api_resps[-20:],
             "dialogs": dialogs[:10],
             "interactive_elements": elem_lines,
+            "aria_snapshot": aria_excerpt,
             "body_excerpt": data.get("bodyText", "")[:4500],
             "screenshot": shot_name,
+            "som_screenshot": som_name,
         }
+
+    def _normalize_goto_target(self, path_or_url: str) -> str:
+        target = (path_or_url or "").strip()
+        if not target or target.startswith(("http://", "https://")):
+            return target
+        cur_url = (self._page.url or "") if self._page is not None else ""
+        uses_hash = getattr(self, "_uses_hash_routing", False) or ("/#/" in cur_url)
+        if (
+            uses_hash
+            and target.startswith("/")
+            and "#" not in target
+            and not target.startswith(("/api/", "/rest/", "/ftp", "/metrics", "/assets/", "/public/", "/socket.io", "/v1/", "/v2/"))
+            and not re.search(r"\.[A-Za-z0-9]{2,5}$", target.split("?", 1)[0])
+        ):
+            return "/#" + target
+        return target
 
     def goto(self, path_or_url: str, *, record_step: bool = True) -> dict[str, Any]:
         if record_step:
             self._check_budget()
         assert self._page is not None
-        if path_or_url.startswith(("http://", "https://")) and not self._host_allowed(path_or_url):
-            raise PermissionError(f"出口白名单禁止访问外部地址：{path_or_url}")
-        self._page.goto(path_or_url, wait_until="domcontentloaded", timeout=15000)
-        return self.snapshot(action="goto", target=path_or_url) if record_step else {}
+        resolved = self._normalize_goto_target(path_or_url)
+        if resolved.startswith(("http://", "https://")) and not self._host_allowed(resolved):
+            raise PermissionError(f"出口白名单禁止访问外部地址：{resolved}")
+        self._page.goto(resolved, wait_until="domcontentloaded", timeout=15000)
+        return self.snapshot(action="goto", target=resolved) if record_step else {}
 
     def _resolve_locator(self, target: str) -> tuple[Any, str]:
         assert self._page is not None
@@ -615,6 +498,40 @@ class BrowserExplorerSession:
             raise PermissionError(f"安全护栏已拦截高危破坏性按钮「{text_for_guard.strip()[:40]}」（如需点击请在探索配置中显式放开）")
         loc.click(timeout=8000)
         return self.snapshot(action="click", target=f"{target} ({text_for_guard.strip()[:30]})")
+
+    def click_xy(self, x: int, y: int) -> dict[str, Any]:
+        """坐标点击兜底：适用于 Canvas/SVG/图标/无文本元素，仍受危险按钮守卫保护。"""
+        self._check_budget()
+        assert self._page is not None
+        xi, yi = int(x), int(y)
+        if not self.allow_destructive:
+            hit_text = ""
+            with suppress(Exception):
+                hit_text = str(
+                    self._page.evaluate(
+                        """([px, py]) => {
+                            const el = document.elementFromPoint(px, py);
+                            if (!el) return '';
+                            const target = (el.closest && el.closest('button, a, [role="button"], [role="menuitem"]')) || el;
+                            const parts = [
+                                target.innerText || target.textContent || '',
+                                target.getAttribute ? (target.getAttribute('aria-label') || '') : '',
+                                target.getAttribute ? (target.getAttribute('title') || '') : '',
+                                el.getAttribute ? (el.getAttribute('aria-label') || '') : '',
+                                el.getAttribute ? (el.getAttribute('title') || '') : '',
+                            ];
+                            return parts.join(' ').replace(/\\s+/g, ' ').trim().slice(0, 200);
+                        }""",
+                        [xi, yi],
+                    )
+                    or ""
+                )
+            if hit_text and DANGEROUS_CLICK_RE.search(hit_text):
+                raise PermissionError(
+                    f"安全护栏已拦截高危破坏性坐标点击 ({xi},{yi})「{hit_text.strip()[:40]}」（如需点击请在探索配置中显式放开）"
+                )
+        self._page.mouse.click(float(xi), float(yi))
+        return self.snapshot(action="click_xy", target=f"({xi},{yi})")
 
     def fill(self, target: str, value: str) -> dict[str, Any]:
         self._check_budget()

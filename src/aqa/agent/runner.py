@@ -303,6 +303,8 @@ def _extract_tool_result_preview(content: Any, limit: int = 1400) -> str:
             if isinstance(item, dict):
                 if item.get("type") == "text" and isinstance(item.get("text"), str):
                     parts.append(item["text"])
+                elif item.get("type") == "image":
+                    parts.append("[image]")
                 else:
                     parts.append(json.dumps(item, ensure_ascii=False, default=str))
             else:

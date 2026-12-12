@@ -146,7 +146,9 @@ class AutopilotTriggerReq(BaseModel):
     run_case_review: bool = True
     run_script_and_execute: bool = True
     run_exploration: bool = True
-    exploration_personas: list[str] = Field(default_factory=lambda: ["security_auditor", "ux_inspector"])
+    exploration_personas: list[str] = Field(
+        default_factory=lambda: ["flow_walker", "boundary_breaker", "ux_inspector"]
+    )
     exploration_max_steps: int = Field(default=25, ge=5, le=200)
     generate_report: bool = True
     model: str | None = None

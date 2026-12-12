@@ -977,6 +977,20 @@ def collect_database_schema(
                     f"| `{r['account']}` | `{r['own_scope']}` | `{r['table']}` | {_fmt_cell(r['cross_targets'], 220)} |"
                 )
         (cache_dir / "account_data_map.md").write_text("\n".join(adm_lines) + "\n", encoding="utf-8")
+        (cache_dir / "account_data_map.json").write_text(
+            json.dumps(
+                {
+                    "database": db_name,
+                    "accounts": [a.public_view() for a in cfg.accounts],
+                    "ownership": account_ownership_rows,
+                    "cross_targets": cross_target_rows,
+                },
+                ensure_ascii=False,
+                indent=2,
+                default=str,
+            ),
+            encoding="utf-8",
+        )
 
         # dirty_data_report.md
         dirty_lines = [

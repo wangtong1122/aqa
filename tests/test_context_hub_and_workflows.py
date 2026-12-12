@@ -1558,7 +1558,8 @@ async def test_script_generation_three_state_idempotency_and_repro_gates(
                     'from aqa.runtime import check\n'
                     'TEST_POINT_ID = "TP-GATE-0003"\n'
                     'def test_offline(api):\n'
-                    '    check("E1", 200, "==", 200)\n'
+                    '    r = api("emp").get("/api/ping")\n'
+                    '    check("E1", r.status_code, "==", 200)\n'
                 )
                 r_unv = await save_fn(
                     {

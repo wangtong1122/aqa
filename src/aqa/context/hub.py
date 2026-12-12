@@ -581,6 +581,286 @@ def verify_asset_trace(
 
 # ---------------------------------------------------------------- 上下文物化引擎
 
+_COV_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+_COV_GENERIC_PREFIXES = frozenset({"api", "rest", "v1", "v2", "v3", "b2b", "rpc", "graphql"})
+_CORE_BUSINESS_MODULE_RE = re.compile(
+    r"^(?:order|order-history|track-order|track-result|checkout|payment|wallet|card|"
+    r"coupon|delivery|address|product|basket|cart|profile|user|account|customer|"
+    r"member|deluxe|invoice|refund|inventory|quantity|feedback|complaint|review)$",
+    re.IGNORECASE,
+)
+_SPECIALIZED_SECURITY_MODULE_RE = re.compile(
+    r"^(?:web3|nft|passkey|2fa|totp|snippet|vuln|metrics|actuator|easter|redirect|privacy-security)$",
+    re.IGNORECASE,
+)
+_CORE_BUSINESS_FE_ROUTE_RE = re.compile(
+    r"(?:order|checkout|payment|wallet|card|address|delivery|basket|product|search|"
+    r"profile|deluxe|member|track|complain|contact|feedback|saved)",
+    re.IGNORECASE,
+)
+_SPECIALIZED_SEC_FE_ROUTE_RE = re.compile(
+    r"(?:web3|nft|sandbox|2fa|passkey|score-board|privacy)",
+    re.IGNORECASE,
+)
+
+
+def _classify_business_tier(module_key: str) -> str:
+    if _CORE_BUSINESS_MODULE_RE.match(module_key or ""):
+        return "core_business"
+    if _SPECIALIZED_SECURITY_MODULE_RE.match(module_key or ""):
+        return "specialized_security"
+    return "general"
+
+
+def _normalize_cov_path(raw_path: str) -> str:
+    p = (raw_path or "").strip()
+    if "://" in p:
+        p = re.sub(r"^https?://[^/]+", "", p)
+    if "/#/" in p:
+        p = "/" + p.split("/#/", 1)[1].lstrip("/")
+    p = p.split("?", 1)[0].split("#", 1)[0].strip()
+    if not p:
+        return "/"
+    if not p.startswith("/"):
+        p = "/" + p
+    segs = [s for s in p.split("/") if s]
+    norm_segs: list[str] = []
+    for seg in segs:
+        if (
+            seg.startswith(":")
+            or (seg.startswith("{") and seg.endswith("}"))
+            or (seg.startswith("<") and seg.endswith(">"))
+            or seg.isdigit()
+            or _COV_UUID_RE.match(seg)
+        ):
+            norm_segs.append("{id}")
+        else:
+            norm_segs.append(seg.lower())
+    return "/" + "/".join(norm_segs)
+
+
+def _module_key_for_path(norm_path: str) -> str:
+    segs = [s for s in norm_path.split("/") if s and s != "{id}"]
+    for s in segs:
+        if s in _COV_GENERIC_PREFIXES:
+            continue
+        base = re.sub(r"[^a-z0-9_-]", "", s.lower())
+        if len(base) > 3 and base.endswith("ies"):
+            base = base[:-3] + "y"
+        elif len(base) > 4 and base.endswith("sses"):
+            base = base[:-2]
+        elif len(base) > 3 and base.endswith("s") and not base.endswith(("ss", "us", "status")):
+            base = base[:-1]
+        return base or "misc_other"
+    return "misc_other"
+
+
+def build_coverage_ledger(
+    backend_apis: list[dict[str, Any]],
+    frontend_routes: list[dict[str, Any]],
+    risk_hints: list[dict[str, Any]],
+    test_cases: list[dict[str, Any]],
+    visited_urls: list[str] | None = None,
+) -> dict[str, Any]:
+    """计算全仓后端接口与前端路由的覆盖率账本，按业务模块聚合未覆盖分片与高危线索。"""
+    covered_method_paths: set[tuple[str, str]] = set()
+    covered_paths_any_method: set[str] = set()
+    covered_files: set[str] = set()
+    tc_text_blobs: list[str] = []
+
+    for tc in test_cases or []:
+        tr = tc.get("trace") or {}
+        if isinstance(tr, dict):
+            for ep_raw in tr.get("api_endpoints") or []:
+                s = str(ep_raw or "").strip()
+                if not s:
+                    continue
+                parts = s.split(None, 1)
+                if len(parts) == 2 and parts[0].upper() in ("GET", "POST", "PUT", "DELETE", "PATCH", "ANY", "HEAD", "OPTIONS"):
+                    np = _normalize_cov_path(parts[1])
+                    covered_method_paths.add((parts[0].upper(), np))
+                    covered_paths_any_method.add(np)
+                else:
+                    np = _normalize_cov_path(s)
+                    covered_paths_any_method.add(np)
+            for ref in tr.get("code_refs") or []:
+                rs = str(ref or "").strip()
+                if ":" in rs:
+                    chunks = rs.split(":")
+                    covered_files.add(chunks[1] if len(chunks) >= 2 else chunks[0])
+                elif rs:
+                    covered_files.add(rs)
+        blob = " ".join(
+            [
+                str(tc.get("title") or ""),
+                " ".join(str(x) for x in (tc.get("steps") or [])),
+            ]
+        ).lower()
+        tc_text_blobs.append(blob)
+
+    visited_norm: set[str] = set()
+    for u in visited_urls or []:
+        visited_norm.add(_normalize_cov_path(str(u)))
+
+    # 去重归一化后端接口并按模块分桶
+    unique_apis: dict[tuple[str, str], dict[str, Any]] = {}
+    for ep in backend_apis or []:
+        method = str(ep.get("method") or "GET").upper()
+        raw_path = str(ep.get("path") or "").strip()
+        if not raw_path:
+            continue
+        np = _normalize_cov_path(raw_path)
+        key = (method, np)
+        if key not in unique_apis:
+            unique_apis[key] = {
+                "method": method,
+                "path": raw_path,
+                "norm_path": np,
+                "file": str(ep.get("file") or ""),
+                "line": int(ep.get("line") or 0),
+                "auth": list(ep.get("auth") or []),
+                "covered": (key in covered_method_paths) or (method == "ANY" and np in covered_paths_any_method),
+            }
+
+    # 将风险线索映射到模块与接口
+    hints_by_module: dict[str, list[dict[str, Any]]] = {}
+    for h in risk_hints or []:
+        ep_str = str(h.get("endpoint") or "").strip()
+        covered_hint = False
+        mod_key = "misc_other"
+        if ep_str:
+            parts = ep_str.split(None, 1)
+            if len(parts) == 2:
+                m_u, np = parts[0].upper(), _normalize_cov_path(parts[1])
+                mod_key = _module_key_for_path(np)
+                covered_hint = (m_u, np) in covered_method_paths
+        else:
+            f_path = str(h.get("file") or "")
+            covered_hint = f_path in covered_files
+            stem = Path(f_path).stem.lower() if f_path else ""
+            mod_key = _module_key_for_path(f"/{stem}") if stem else "misc_other"
+        if not covered_hint:
+            hints_by_module.setdefault(mod_key, []).append(h)
+
+    raw_buckets: dict[str, list[dict[str, Any]]] = {}
+    for item in unique_apis.values():
+        mk = _module_key_for_path(item["norm_path"])
+        raw_buckets.setdefault(mk, []).append(item)
+
+    # 合并小于 3 个接口的非核心小桶到 misc_other（核心业务模块 >=2 个接口即保留独立分片）
+    merged_buckets: dict[str, list[dict[str, Any]]] = {}
+    merged_hints: dict[str, list[dict[str, Any]]] = {}
+    for mk, items in raw_buckets.items():
+        keep_own = len(items) >= 3 or (len(items) >= 2 and _classify_business_tier(mk) == "core_business") or mk == "misc_other"
+        target_mk = mk if keep_own else "misc_other"
+        merged_buckets.setdefault(target_mk, []).extend(items)
+        if mk in hints_by_module:
+            merged_hints.setdefault(target_mk, []).extend(hints_by_module[mk])
+    for mk, hlist in hints_by_module.items():
+        if mk not in raw_buckets:
+            target_mk = mk if mk in merged_buckets else "misc_other"
+            merged_hints.setdefault(target_mk, []).extend(hlist)
+
+    shards: list[dict[str, Any]] = []
+    for mk, items in merged_buckets.items():
+        uncovered = [it for it in items if not it["covered"]]
+        m_hints = merged_hints.get(mk) or []
+        shards.append(
+            {
+                "module_key": mk,
+                "business_tier": _classify_business_tier(mk),
+                "total_apis": len(items),
+                "covered_apis": len(items) - len(uncovered),
+                "uncovered_count": len(uncovered),
+                "risk_hints_count": len(m_hints),
+                "uncovered_endpoints": [
+                    {
+                        "method": it["method"],
+                        "path": it["path"],
+                        "file": it["file"],
+                        "line": it["line"],
+                        "auth": it["auth"],
+                    }
+                    for it in uncovered[:25]
+                ],
+                "uncovered_risk_hints": m_hints[:15],
+            }
+        )
+    tier_rank = {"core_business": 2, "general": 1, "specialized_security": 0}
+    shards.sort(
+        key=lambda s: (
+            -tier_rank.get(s.get("business_tier", "general"), 1),
+            -(s["uncovered_count"] * 3 + s["risk_hints_count"]),
+            s["module_key"],
+        )
+    )
+
+    # 前端路由覆盖率与高优未访问路由排序（核心业务流程优先，生僻安全/CTF 路由靠后）
+    unique_fe: dict[str, dict[str, Any]] = {}
+    for r in frontend_routes or []:
+        rp = str(r.get("path") or "").strip()
+        if not rp or rp.startswith("(component:") or rp in ("**", "*"):
+            continue
+        np = _normalize_cov_path(rp)
+        if np in unique_fe:
+            continue
+        is_visited = (np in visited_norm) or any(np in blob for blob in tc_text_blobs if np != "/")
+        is_spec_sec = bool(_SPECIALIZED_SEC_FE_ROUTE_RE.search(np))
+        is_core_biz = bool(_CORE_BUSINESS_FE_ROUTE_RE.search(np)) and not is_spec_sec
+        route_tier = 0 if is_core_biz else (2 if is_spec_sec else 1)
+        unique_fe[np] = {
+            "path": rp if rp.startswith("/") else "/" + rp,
+            "norm_path": np,
+            "file": str(r.get("file") or ""),
+            "component": str(r.get("component") or ""),
+            "covered": is_visited,
+            "route_tier": route_tier,
+            "high_priority": route_tier == 0,
+        }
+
+    uncovered_fe = [r for r in unique_fe.values() if not r["covered"]]
+    uncovered_fe.sort(key=lambda r: (int(r.get("route_tier", 1)), r["path"]))
+
+    total_apis = len(unique_apis)
+    covered_apis_cnt = sum(1 for it in unique_apis.values() if it["covered"])
+    total_fe = len(unique_fe)
+    covered_fe_cnt = total_fe - len(uncovered_fe)
+
+    return {
+        "total_apis": total_apis,
+        "covered_apis_count": covered_apis_cnt,
+        "api_coverage_pct": round((covered_apis_cnt / total_apis) * 100, 1) if total_apis else 0.0,
+        "total_frontend_routes": total_fe,
+        "covered_frontend_routes_count": covered_fe_cnt,
+        "frontend_coverage_pct": round((covered_fe_cnt / total_fe) * 100, 1) if total_fe else 0.0,
+        "shards": shards,
+        "uncovered_frontend_routes": uncovered_fe[:40],
+    }
+
+
+def _render_coverage_ledger_md(ledger: dict[str, Any]) -> str:
+    lines = [
+        "# 全仓接口与前端路由覆盖率账本（Coverage Ledger）\n",
+        f"- 后端接口覆盖：**{ledger['covered_apis_count']} / {ledger['total_apis']}**（{ledger['api_coverage_pct']}%）",
+        f"- 前端路由覆盖：**{ledger['covered_frontend_routes_count']} / {ledger['total_frontend_routes']}**（{ledger['frontend_coverage_pct']}%）\n",
+        "## 按业务模块分片（按未覆盖高危线索优先排序）\n",
+        "| 模块分片 | 接口总数 | 已覆盖 | 未覆盖 | 未覆盖风险线索 | 未覆盖接口样例 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for s in ledger.get("shards") or []:
+        samples = ", ".join(f"`{e['method']} {e['path']}`" for e in (s.get("uncovered_endpoints") or [])[:4]) or "-"
+        lines.append(
+            f"| `{s['module_key']}` | {s['total_apis']} | {s['covered_apis']} | {s['uncovered_count']} | {s['risk_hints_count']} | {samples} |"
+        )
+    uncovered_fe = ledger.get("uncovered_frontend_routes") or []
+    if uncovered_fe:
+        lines.append("\n## 高优未访问前端路由（供浏览器路由制导探索优先巡检）\n")
+        for r in uncovered_fe[:20]:
+            tag = "[高优/隐藏]" if r.get("high_priority") else "[常规]"
+            lines.append(f"- {tag} `{r['path']}`（组件：`{r.get('component') or r.get('file') or '-'}`）")
+    lines.append("")
+    return "\n".join(lines)
+
 
 def _count_context_files(ctx_dir: Path) -> tuple[int, int]:
     """统计 `.aqa-context/` 自身物化的文件数与字节数（不递归进入 repos/ 软链仓库）。"""
@@ -1058,6 +1338,27 @@ class ProjectContextHub:
             else:
                 dest.write_text(str(content), encoding="utf-8")
 
+        # 12b. 生成全仓接口/路由覆盖率账本与模块分片（code_map/coverage_ledger.json & .md）
+        cm_dir = ctx_dir / "code_map"
+        try:
+            cm_apis_data = json.loads((cm_dir / "backend_apis.json").read_text(encoding="utf-8")) if (cm_dir / "backend_apis.json").exists() else []
+            cm_routes_data = json.loads((cm_dir / "frontend_routes.json").read_text(encoding="utf-8")) if (cm_dir / "frontend_routes.json").exists() else []
+            cm_risks_data = json.loads((cm_dir / "code_risk_hints.json").read_text(encoding="utf-8")) if (cm_dir / "code_risk_hints.json").exists() else []
+        except Exception:  # noqa: BLE001
+            cm_apis_data, cm_routes_data, cm_risks_data = [], [], []
+        coverage_ledger = build_coverage_ledger(
+            cm_apis_data,
+            cm_routes_data,
+            cm_risks_data,
+            snap["test_cases"],
+        )
+        (cm_dir / "coverage_ledger.json").write_text(
+            json.dumps(coverage_ledger, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        (cm_dir / "coverage_ledger.md").write_text(
+            _render_coverage_ledger_md(coverage_ledger), encoding="utf-8"
+        )
+
         # 13. 生成全景导航 INDEX.md
         counts = {
             "repos": len(snap["repos"]),
@@ -1066,6 +1367,7 @@ class ProjectContextHub:
             "databases": len(snap["databases"]),
             "backend_apis": code_map_res["backend_apis_count"],
             "frontend_routes": code_map_res["frontend_routes_count"],
+            "risk_hints": int(code_map_res.get("risk_hints_count") or len(cm_risks_data)),
             "openapi_specs": len(code_map_res["openapi_specs"]),
             "db_tables": len(valid_db_tables),
             "rules": len(snap["rules"]),
@@ -1093,7 +1395,7 @@ class ProjectContextHub:
             "| --- | --- | --- |",
             f"| `project.json` | 项目信息、多端入口、公开测试账号（无密钥）、数据库列表 | {counts['surfaces']} 端 / {counts['accounts']} 账号 / {counts['databases']} 库 |",
             f"| `repos/` | 宿主机本地多仓只读软链 | {counts['repos']} 个代码仓 |",
-            f"| `code_map/` | 全仓无截断前后端接口/权限/DTO/路由语义图谱 + OpenAPI | {counts['backend_apis']} 后端接口 / {counts['frontend_routes']} 前端路由 / {counts['openapi_specs']} OpenAPI |",
+            f"| `code_map/` | 全仓前后端接口/路由图谱、静态风险线索 `code_risk_hints.md` 与覆盖率账本 `coverage_ledger.md` | {counts['backend_apis']} 后端接口（已覆盖 {coverage_ledger['covered_apis_count']}） / {counts['frontend_routes']} 前端路由 / {counts['risk_hints']} 风险线索 |",
             f"| `git/<repo>/` | 分支、HEAD、近 40 次提交、TOP 50 热点文件与近期 Diff | {counts['repos']} 个仓库快照 |",
             f"| `db/<db>/` | DDL、脱敏样例、枚举 DISTINCT 分布、字典小表、账号数据画像与脏数据报告 | {counts['databases']} 个库 / {counts['db_tables']} 张表视图 |",
             f"| `rules/` | 全量启用业务规则（`all_rules.md` 与按分类拆分） | {counts['rules']} 条 |",

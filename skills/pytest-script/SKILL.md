@@ -6,7 +6,7 @@ description: 基于 .aqa-context/ 全量项目源码/code_map/库表画像/参�
 # 自动化脚本编写与实跑验证手册（三态门禁 + 双跑幂等版）
 
 ## 不可突破的铁律
-1. **锁定预期 100% 保真**：测试用例的每条预期（`E1..En`）都必须有对应的 `check("E1", ...)` 或 `check_ui("E1", ...)`，期望值必须体现 `key_values`（当测试函数使用 `db.query`/`db.scalar` 与非字面量变量动态对账时，守卫会联合核验调用表达式与 SQL 锚点，但字面量如 `403` 绝不可被放宽为 `200`）。
+1. **锁定预期 100% 保真与反永真守卫**：测试用例的每条预期（`E1..En`）都必须有对应的 `check("E1", ...)` 或 `check_ui("E1", ...)`，期望值必须体现 `key_values`（当测试函数使用 `db.query`/`db.scalar` 与非字面量变量动态对账时，守卫会联合核验调用表达式与 SQL 锚点）。**AST 反永真/防稀释守卫**会直接拒绝：把硬编码常量/常量变量传作 `check()` 的 `actual`（如 `check("E1", 200, "==", 200)`）、`actual` 与 `expected` 表达式完全相同的永真断言、以及在要求拒绝码（如 `403`/`401`/`400`）的预期中使用 `in [200, 403]` 混入 `200` 放宽校验！
 2. **禁止 0 执行假通过与绕过**：严禁 `pytest.skip`/`xfail`、严禁 `try/except` 吞掉断言失败、严禁把 `check()` 藏在可能为空的 `for` 循环或未命中的 `if` 分支里！平台运行期守卫 `verify_runtime_execution` 会强制核验：**每条预期 `E1..En` 运行期实际执行命中次数必须 `>= 1` 且全部 `passed=True`，且所有 `cleanup_results` 全部 `ok=True`**。
 3. **连续双跑幂等门禁**：以 `verdict="passed"` 提交或自愈脚本时，平台会强制执行**连续 2 次独立实跑**（按测试账号加互斥锁防止 SSO 互踢 401）。第 2 次必须与第 1 次同样 100% 绿灯且清理零报错，才能获得 `verification_status="passed"` 准入！
 4. **不碰凭证、库表只读、禁直接跑 pytest**：
@@ -46,6 +46,7 @@ def test_pm_cannot_list_raw_person_rate(api, db, aqa):
 | `db.query(name, sql, params)` / `db.scalar(...)` | 只读查询返回 `list[dict]` / 单值；自动记录 `db.jsonl`。 |
 | `aqa.unique("合同")` | 生成带项目 `data_prefix`（如 `[AQA-TEST]`）与随机后缀的唯一标识，**所有写操作造数必须使用它避免双跑撞车**。 |
 | `aqa.register_cleanup(fn, label)` | **幂等清理核心**：创建/修改测试数据后立刻登记清理回调；用例结束（无论成败）按 LIFO 逆序执行，且**任何清理异常都会被门禁拦截**。 |
+| `aqa.race_burst(fn_or_req, count=10)` / `race_burst` 夹具 | **栅栏同步并发突发原语**：支持传入回调 `fn`/`fn(idx)`、回调列表、或请求字典/列表（自动按账号加锁预热会话防 SSO 互踢），返回 `RaceBurstResult`（含 `biz_success_count`、`server_error_count`、`rejected_count`、`status_counts`、`biz_codes`、`spread_ms`、`responses`）。 |
 | `check(exp_id, actual, op, expected, note="")` | op：`== != < <= > >= in not_in contains not_contains matches is_true is_false is_none is_not_none len== len>= len<= subset_of disjoint_from` |
 | `check_ui(exp_id, locator, state, expected=None)` | state：`visible hidden text contains_text count enabled disabled value url_contains`（`url_contains` 传 `page`）。 |
 
@@ -53,13 +54,14 @@ def test_pm_cannot_list_raw_person_rate(api, db, aqa):
 - **动态列表断言防 0 命中**：绝不要写 `for row in rows: check("E2", ...)`（若 `rows` 为空则 E2 命中 0 次会被门禁拒绝！）；应先断言列表非空或对提取后的集合一次性断言，例如 `check("E2", {r["deptId"] for r in rows}, "disjoint_from", [2020])`。
 - **清理回调必须健壮且幂等**：清理回调内部先检查资源是否已创建，删除接口返回成功或“已不存在”均应正常返回；禁止让清理回调抛出未处理异常。
 - **金额与数据库对账**：使用 `Decimal(str(...))` 或精确到分比对，避免浮点误差；变量名与 SQL 清晰表达字段与表名。
+- **并发竞态与守恒断言**：遇到防重提交、并发审批、库存/余额/优惠券防超卖等用例，优先调用 `res = aqa.race_burst(req_or_fn, count=10)`（或直接注入 `race_burst` 夹具），随后结合 `check()` 校验 `res.biz_success_count`（如 `<= 1` 或 `<= init_stock`）、`res.server_error_count == 0`、`res.spread_ms` 并发汇聚度，并用 `db.scalar(...)` 核验落库守恒（如 `init_stock - final_stock == res.biz_success_count`）。
 - **页面定位稳健性**：严格优先 `probe_ui_page` 验证过的 `get_by_test_id` / `get_by_role` / `get_by_label` / `get_by_placeholder` / `get_by_text`，避免脆弱的深层 CSS 与动态 class；页面跳转用 `page.wait_for_url(...)` 或 `check_ui`，禁止 `time.sleep`。
 - **接口回归脚本**：纯接口/权限/对账类型用例优先采用 `api(...)` + `db.query(...)`，不启动多余浏览器，保证回归池极速稳定。
 
 ## 实跑调试与三态门禁提交流程
 1. 在工作目录编写 `test_<case_id小写>.py`，调用 `mcp__aqa__run_tests` 实跑。
-2. 每次运行后平台会将完整证据同步至 `evidence/<run_id>/`（含 `http.jsonl`、`db.jsonl`、`screenshot-*.png`、`dom-*.html`、`outcomes.json`、`stdout.txt`、`stderr.txt`）。
-   - 若失败：逐项阅读 `http.jsonl`、`dom-*.html`，并调用 `mcp__aqa__inspect_image` 查看 `screenshot-*.png`（必要时与需求原型图并排比对），准确区分**脚本写法问题**与**真实产品缺陷**；
+2. 每次运行后平台会将完整证据同步至 `evidence/<run_id>/`（含 `http.jsonl`、`db.jsonl`、`trace-*.zip`、`frontend_invariants.jsonl`、`screenshot-*.png`、`dom-*.html`、`outcomes.json`、`stdout.txt`、`stderr.txt`）。
+   - 若失败：UI 脚本优先调用 `mcp__aqa__dissect_playwright_trace` 解剖 `trace-*.zip`（直接拿到失败动作时间线、可操作性日志、同刻 XHR/业务报错、弹窗/Toast 状态与关键帧），再结合 `http.jsonl`、`dom-*.html` 及 `mcp__aqa__inspect_image` 查看 `screenshot-*.png`（必要时与需求原型图并排比对），准确区分**脚本写法问题**与**真实产品缺陷**；
    - 若为脚本问题：修正脚本并继续调用 `mcp__aqa__run_tests` 验证，直到彻底解决。
 3. **三态准入提交**（平台工作流调用 `mcp__aqa__save_verified_script`；CLI 文件模式调用 `mcp__aqa__submit_script`）：
    - **`verdict="passed"`**：最近一次实跑已全绿且全部预期命中、清理零报错 → 平台将自动执行第 2 次连续幂等实跑；若第 2 次因残留脏数据或状态污染失败，平台会返回二次失败证据，请立即修好清理/隔离逻辑再重新提交；

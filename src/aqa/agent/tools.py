@@ -45,7 +45,16 @@ from aqa.models import (
 from aqa.runtime.auth import AuthManager
 from aqa.runtime.context import redact
 from aqa.runtime.db import ReadonlyDB
+from aqa.runtime.trace_dissector import dissect_trace_zip
+from aqa.runtime.ui_perception import (
+    ENHANCED_SNAPSHOT_JS,
+    attach_passive_observers,
+    capture_aria_excerpt,
+    collect_dom_anomalies,
+    render_som_overlay,
+)
 from aqa.secrets import sign_task_token
+from aqa.security.diff_replay import run_cross_actor_replay
 from aqa.store import Store, new_id
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
@@ -55,139 +64,25 @@ _BODY_SECRET_KEY_RE = re.compile(
     r"(authorization|cookie|set-cookie|password|passwd|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|salt|session)",
     re.IGNORECASE,
 )
-
-_PROBE_UI_JS = """
-() => {
-  const isVisible = (el) => {
-    const st = window.getComputedStyle(el);
-    if (!st || st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 1 && r.height > 1;
-  };
-  const MODAL_SEL = '.el-dialog:not([style*="display: none"]), .el-drawer:not([style*="display: none"]), .ant-modal:not([style*="display: none"]), .ant-drawer:not([style*="display: none"]), [role="dialog"], .van-popup:not([style*="display: none"]), .modal.show';
-  const activeModals = Array.from(document.querySelectorAll(MODAL_SEL)).filter(isVisible);
-  const inActiveModal = (el) => activeModals.some((m) => m.contains(el));
-
-  const getLabel = (el) => {
-    if (el.id) {
-      const lb = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (lb) return (lb.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+_SKIP_WALK_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        "target",
+        ".next",
+        ".nuxt",
     }
-    const item = el.closest('label, .el-form-item, .ant-form-item, .van-field');
-    if (item) {
-      const lbl = item.querySelector('label, .el-form-item__label, .ant-form-item-label, .van-field__label');
-      if (lbl) return (lbl.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
-    }
-    return '';
-  };
+)
 
-  const buildLocatorHint = (el, info) => {
-    if (info.data_testid) return `get_by_test_id("${info.data_testid}")`;
-    if (info.label && ['input', 'textarea', 'select'].includes(info.tag)) return `get_by_label("${info.label}")`;
-    if (info.placeholder) return `get_by_placeholder("${info.placeholder}")`;
-    if ((info.tag === 'button' || info.role === 'button') && info.text) return `get_by_role("button", name="${info.text}")`;
-    if ((info.tag === 'a' || info.role === 'link') && info.text) return `get_by_role("link", name="${info.text}")`;
-    if (info.role === 'tab' && info.text) return `get_by_role("tab", name="${info.text}")`;
-    if (info.aria_label) return `get_by_label("${info.aria_label}")`;
-    if (info.id) return `locator("#${info.id}")`;
-    if (info.text) return `get_by_text("${info.text}")`;
-    return info.name ? `locator('[name="${info.name}"]')` : `locator("${info.tag}")`;
-  };
-
-  const selector = 'a[href], button, input:not([type="hidden"]), textarea, select, [role="button"], [role="tab"], [role="menuitem"], [role="combobox"], [role="checkbox"], [role="switch"], .el-menu-item, .el-sub-menu__title, .el-select, .ant-select, .van-tab, .van-tabbar-item';
-  const rawNodes = Array.from(document.querySelectorAll(selector)).filter(isVisible);
-  const ordered = [
-    ...rawNodes.filter(inActiveModal),
-    ...rawNodes.filter((el) => !inActiveModal(el)),
-  ];
-
-  const elements = [];
-  for (let i = 0; i < Math.min(ordered.length, 200); i++) {
-    const el = ordered[i];
-    const tag = el.tagName.toLowerCase();
-    const role = el.getAttribute('role') || '';
-    const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
-    const aria_label = (el.getAttribute('aria-label') || '').trim().slice(0, 60);
-    const placeholder = (el.getAttribute('placeholder') || '').trim().slice(0, 50);
-    const data_testid = (el.getAttribute('data-testid') || el.getAttribute('data-test') || '').trim().slice(0, 60);
-    const id = (el.id || '').trim().slice(0, 50);
-    const name = (el.getAttribute('name') || '').trim().slice(0, 50);
-    const type = (el.getAttribute('type') || '').trim();
-    const label = ['input', 'textarea', 'select'].includes(tag) ? getLabel(el) : '';
-    const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
-    const info = {
-      idx: i,
-      in_modal: inActiveModal(el),
-      tag,
-      role,
-      type,
-      text,
-      label,
-      placeholder,
-      aria_label,
-      data_testid,
-      id,
-      name,
-      disabled,
-    };
-    info.locator_hint = buildLocatorHint(el, info);
-    elements.push(info);
-  }
-
-  const headings = Array.from(document.querySelectorAll('h1, h2, h3, .el-page-header__content, .el-dialog__title, .ant-modal-title, .van-nav-bar__title'))
-    .filter(isVisible)
-    .map((e) => (e.innerText || '').replace(/\\s+/g, ' ').trim())
-    .filter(Boolean)
-    .slice(0, 15);
-
-  const toasts_and_alerts = Array.from(document.querySelectorAll(
-    '.el-message, .el-notification, .el-alert, .ant-message, .ant-notification, .ant-alert, [role="alert"], .van-toast, .van-notify'
-  ))
-    .filter(isVisible)
-    .map((e) => (e.innerText || '').replace(/\\s+/g, ' ').trim())
-    .filter(Boolean)
-    .slice(0, 15);
-
-  const form_errors = Array.from(document.querySelectorAll(
-    '.el-form-item__error, .ant-form-item-explain-error, .van-field__error-message, .invalid-feedback, [aria-invalid="true"]'
-  ))
-    .filter(isVisible)
-    .map((e) => (e.innerText || e.getAttribute('aria-errormessage') || '').replace(/\\s+/g, ' ').trim())
-    .filter(Boolean)
-    .slice(0, 20);
-
-  const tables_summary = Array.from(document.querySelectorAll('table, .el-table, .ant-table'))
-    .filter(isVisible)
-    .slice(0, 5)
-    .map((tbl) => {
-      const headers = Array.from(tbl.querySelectorAll('thead th, .el-table__header th'))
-        .map((th) => (th.innerText || '').replace(/\\s+/g, ' ').trim())
-        .filter(Boolean)
-        .slice(0, 20);
-      const rows = tbl.querySelectorAll('tbody tr, .el-table__body tr').length;
-      return { headers, row_count: rows };
-    });
-
-  const body_excerpt = (document.body ? document.body.innerText : '')
-    .replace(/[ \\t]+/g, ' ')
-    .replace(/\\n{3,}/g, '\\n\\n')
-    .trim()
-    .slice(0, 4000);
-
-  return {
-    title: document.title || '',
-    url: location.href,
-    has_active_modal: activeModals.length > 0,
-    total_interactive_elements: rawNodes.length,
-    headings,
-    toasts_and_alerts,
-    form_errors,
-    tables_summary,
-    elements,
-    body_excerpt,
-  };
-}
-"""
+_PROBE_UI_JS = ENHANCED_SNAPSHOT_JS
 
 
 @dataclass
@@ -602,7 +497,8 @@ def unified_context_tools(
                 base_url = next(iter(base_urls.values()))
             else:
                 return _text("项目未配置任何 environment.base_urls", is_error=True)
-            target_url = urljoin(base_url.rstrip("/") + "/", raw_path.lstrip("/"))
+            clean_base = base_url.split("#", 1)[0]
+            target_url = urljoin(clean_base.rstrip("/") + "/", raw_path.lstrip("/"))
 
         if not _host_allowed(project, target_url):
             host = urlparse(target_url).hostname or target_url
@@ -679,7 +575,7 @@ def unified_context_tools(
 
     @tool(
         "probe_ui_page",
-        "以无头 Playwright 只读渲染白名单内目标页面（可选托管账号登录），返回弹窗优先的分层可交互元素与定位器候选、表单/Toast 提示、控制台与异常接口报错，并落盘页面截图供 inspect_image 查看。",
+        "以无头 Playwright 只读渲染白名单内目标页面（可选托管账号登录），返回弹窗优先的分层可交互元素（含 Shadow DOM / 同源 iframe / 坐标与 locator_hint）、无障碍语义树 aria_snapshot、隐性 DOM 异常 ui_anomalies、表单/Toast 提示、控制台与异常接口报错，并落盘干净截图与 Set-of-Mark 编号框图（som_screenshot_path）供 inspect_image 查看。",
         {
             "type": "object",
             "properties": {
@@ -701,7 +597,8 @@ def unified_context_tools(
         if raw_path.startswith(("http://", "https://")):
             target_url = raw_path
         elif base_url:
-            target_url = urljoin(base_url.rstrip("/") + "/", raw_path.lstrip("/"))
+            clean_base = base_url.split("#", 1)[0]
+            target_url = urljoin(clean_base.rstrip("/") + "/", raw_path.lstrip("/"))
         else:
             return _text("项目未配置 environment.base_urls，无法打开页面", is_error=True)
 
@@ -721,10 +618,6 @@ def unified_context_tools(
 
         def _do_ui_probe() -> dict[str, Any]:
             from playwright.sync_api import sync_playwright
-
-            console_errors: list[str] = []
-            failed_requests: list[dict[str, Any]] = []
-            business_errors: list[dict[str, Any]] = []
 
             with _acquire_actor_lock(project.id, actor):
                 exe = _find_chromium_exe()
@@ -750,38 +643,13 @@ def unified_context_tools(
                     )
                     page = bctx.new_page()
                     page.set_default_timeout(15000)
-                    page.on("pageerror", lambda exc: console_errors.append(f"pageerror: {str(exc)[:300]}"))
-                    page.on(
-                        "console",
-                        lambda msg: console_errors.append(f"console.error: {msg.text[:300]}") if msg.type == "error" else None,
+                    observer = attach_passive_observers(
+                        page,
+                        host_allowed=lambda u: _host_allowed(project, u),
+                        actor=actor,
+                        surface=surface,
+                        on_http_entry=None,
                     )
-
-                    def _on_resp(resp: Any) -> None:
-                        ct = (resp.headers.get("content-type") or "").lower()
-                        if resp.status >= 400:
-                            body_preview = ""
-                            with contextlib.suppress(Exception):
-                                if "json" in ct or "text" in ct:
-                                    body_preview = resp.text()[:500]
-                            failed_requests.append(
-                                redact({"status": resp.status, "method": resp.request.method, "url": resp.url, "body": body_preview})
-                            )
-                        elif "json" in ct:
-                            with contextlib.suppress(Exception):
-                                parsed = resp.json()
-                                biz = _detect_biz_error(parsed)
-                                if biz:
-                                    business_errors.append(
-                                        {
-                                            "status": resp.status,
-                                            "method": resp.request.method,
-                                            "url": resp.url,
-                                            "error": biz,
-                                            "body": _redact_body(parsed),
-                                        }
-                                    )
-
-                    page.on("response", _on_resp)
                     try:
                         if actor:
                             auth_mgr.ui_login(page, actor, base=surface)
@@ -792,19 +660,63 @@ def unified_context_tools(
                         if wait_ms > 0:
                             page.wait_for_timeout(wait_ms)
 
-                        snap = page.evaluate(_PROBE_UI_JS)
+                        snap = page.evaluate(ENHANCED_SNAPSHOT_JS, "")
+                        aria_excerpt = capture_aria_excerpt(page, "")
+                        ui_anomalies = collect_dom_anomalies(page, is_h5=is_h5)
+
+                        drained = observer.drain_events()
+                        console_errors = [
+                            *(f"pageerror: {str(e.get('message') or '')[:300]}" for e in drained.get("page_errors") or []),
+                            *(f"console.error: {str(e.get('text') or '')[:300]}" for e in drained.get("console_errors") or []),
+                        ]
+                        for cw in drained.get("console_warnings") or []:
+                            w_text = str(cw.get("text") or "")[:300]
+                            console_errors.append(f"console.warn: {w_text}")
+                            ui_anomalies.append(
+                                {
+                                    "kind": "console_warning",
+                                    "text": w_text,
+                                    "url": str(cw.get("url") or ""),
+                                    "detail": f"前端框架告警: {w_text}",
+                                }
+                            )
+                        failed_requests: list[dict[str, Any]] = []
+                        for fr in drained.get("failed_requests") or []:
+                            if fr.get("kind") == "requestfailed":
+                                ui_anomalies.append(
+                                    {
+                                        "kind": "requestfailed",
+                                        "method": fr.get("method", "GET"),
+                                        "url": fr.get("url", ""),
+                                        "failure": fr.get("failure", ""),
+                                        "detail": f"网络请求失败({fr.get('method', 'GET')} {fr.get('url', '')}): {fr.get('failure', '')}",
+                                    }
+                                )
+                            else:
+                                failed_requests.append(fr)
+                        business_errors = list(drained.get("business_errors") or [])
+
                         probes_dir = workdir / "probes"
                         probes_dir.mkdir(parents=True, exist_ok=True)
-                        shot_path = probes_dir / f"probe-{int(time.time() * 1000)}.png"
+                        ts_ms = int(time.time() * 1000)
+                        shot_path = probes_dir / f"probe-{ts_ms}.png"
+                        som_path = probes_dir / f"probe-{ts_ms}-som.jpg"
                         page.screenshot(path=str(shot_path), full_page=full_page)
+                        som_ok = render_som_overlay(shot_path, snap.get("elements") or [], som_path)
+
+                        body_excerpt = str(snap.pop("bodyText", "") or "")[:4000]
                         return {
                             "surface": surface,
                             "actor": actor,
                             "screenshot_path": str(shot_path),
+                            "som_screenshot_path": str(som_path) if som_ok else "",
+                            "aria_snapshot": aria_excerpt,
+                            "ui_anomalies": ui_anomalies[:30],
                             "console_errors": console_errors[:20],
                             "failed_requests": failed_requests[:20],
                             "business_errors": business_errors[:20],
                             **snap,
+                            "body_excerpt": body_excerpt,
                         }
                     finally:
                         with contextlib.suppress(Exception):
@@ -1049,6 +961,145 @@ def unified_context_tools(
             fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
         return _text({"recorded": True, "source_kind": "spec_conflict", "file": str(out_file), "title": payload["title"]})
 
+    @tool(
+        "dissect_playwright_trace",
+        "纯 Python 毫秒级解剖 Playwright 录制的 trace-*.zip 证据包，提取失败前后动作时间线、可操作性日志、同刻网络请求与 HTTP 200 业务报错、弹窗/Toast DOM 状态、关键帧图片与四分类诊断建议。",
+        {
+            "type": "object",
+            "properties": {
+                "trace_path": {"type": "string", "description": "trace-*.zip 文件路径（相对工作目录或允许读取范围内的绝对路径）"},
+                "max_actions": {"type": "integer", "description": "最多返回的操作步骤数（默认 20，最大 200）"},
+            },
+            "required": ["trace_path"],
+        },
+    )
+    async def dissect_playwright_trace(args: dict[str, Any]) -> dict[str, Any]:
+        raw_s = str(args.get("trace_path") or "").strip()
+        if not raw_s:
+            return _text("trace_path 不能为空", is_error=True)
+        norm = raw_s.replace("\\", "/")
+        if any(p.search(norm) for p in PROTECTED_PATH_PATTERNS):
+            return _text(f"安全策略禁止读取受保护路径：{raw_s}", is_error=True)
+        p = Path(norm).expanduser()
+        if not p.is_absolute():
+            p = workdir / p
+        resolved = p.resolve()
+        roots = _effective_read_roots()
+        if not _is_under_any(resolved, roots):
+            return _text(f"trace 路径超出允许读取范围：{raw_s} -> {resolved}", is_error=True)
+        if not resolved.exists() or not resolved.is_file():
+            return _text(f"trace 文件不存在：{raw_s}", is_error=True)
+        if resolved.suffix.lower() != ".zip":
+            return _text(f"trace 文件必须是 .zip 格式：{raw_s}", is_error=True)
+
+        max_actions = max(1, min(int(args.get("max_actions") or 20), 200))
+        extract_dir = workdir / "trace_frames" / resolved.stem
+        try:
+            res = await asyncio.to_thread(
+                dissect_trace_zip,
+                resolved,
+                max_actions=max_actions,
+                extract_dir=extract_dir,
+            )
+            return _text(res)
+        except Exception as exc:  # noqa: BLE001
+            return _text(f"解析 Playwright trace 失败：{type(exc).__name__}: {str(exc)[:500]}", is_error=True)
+
+    @tool(
+        "scan_cross_actor_auth",
+        "复用项目已录入的多账号与实测 http.jsonl 流量，只读跨账号差分重放（匿名/低权限/跨部门），经 5 层防误报过滤与多次复现自动发现水平越权(BOLA)、垂直越权(BFLA)、未鉴权访问与敏感字段泄露。",
+        {
+            "type": "object",
+            "properties": {
+                "http_log_path": {"type": "string", "description": "可选：指定 http.jsonl 文件路径（留空则自动发现工作区与允许读取范围内的最新 http.jsonl，最多 10 个）"},
+                "max_endpoints": {"type": "integer", "description": "最多扫描的高优只读接口数量（默认 20，最大 100）"},
+                "repro_times": {"type": "integer", "description": "命中后追加复现次数（默认 2，最大 5）"},
+            },
+        },
+    )
+    async def scan_cross_actor_auth(args: dict[str, Any]) -> dict[str, Any]:
+        raw_log = str(args.get("http_log_path") or "").strip()
+        max_endpoints = max(1, min(int(args.get("max_endpoints") or 20), 100))
+        raw_repro = args.get("repro_times")
+        repro_times = max(0, min(int(2 if raw_repro is None else raw_repro), 5))
+        roots = _effective_read_roots()
+
+        log_paths: list[Path] = []
+        if raw_log:
+            norm = raw_log.replace("\\", "/")
+            if any(p.search(norm) for p in PROTECTED_PATH_PATTERNS):
+                return _text(f"安全策略禁止读取受保护路径：{raw_log}", is_error=True)
+            p = Path(norm).expanduser()
+            if not p.is_absolute():
+                p = workdir / p
+            resolved = p.resolve()
+            if not _is_under_any(resolved, roots):
+                return _text(f"http.jsonl 路径超出允许读取范围：{raw_log} -> {resolved}", is_error=True)
+            if not resolved.exists() or not resolved.is_file():
+                return _text(f"http.jsonl 文件不存在：{raw_log}", is_error=True)
+            log_paths = [resolved]
+        else:
+            def _discover_http_logs() -> list[Path]:
+                scan_roots: list[Path] = []
+                for cand_root in [workdir, *(allowed_read_roots or [])]:
+                    if not cand_root:
+                        continue
+                    rp = cand_root.resolve()
+                    if rp.exists() and rp.is_dir() and rp not in scan_roots:
+                        scan_roots.append(rp)
+                found_by_path: dict[Path, float] = {}
+                ctx_root = (workdir / ".aqa-context").resolve()
+                for root in scan_roots:
+                    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                        dp = Path(dirpath)
+                        dirnames[:] = [
+                            d
+                            for d in dirnames
+                            if d not in _SKIP_WALK_DIRS and not (dp == ctx_root and d == "repos")
+                        ]
+                        if "http.jsonl" not in filenames:
+                            continue
+                        fp = dp / "http.jsonl"
+                        if fp.is_symlink():
+                            continue
+                        norm_fp = str(fp).replace("\\", "/")
+                        if any(pat.search(norm_fp) for pat in PROTECTED_PATH_PATTERNS):
+                            continue
+                        try:
+                            st = fp.stat()
+                            if st.st_size <= 0:
+                                continue
+                            found_by_path[fp.resolve()] = st.st_mtime
+                        except OSError:
+                            continue
+                ordered = sorted(found_by_path.items(), key=lambda item: item[1], reverse=True)
+                return [item[0] for item in ordered[:10]]
+
+            log_paths = await asyncio.to_thread(_discover_http_logs)
+            if not log_paths:
+                return _text(
+                    {
+                        "scanned_endpoints": 0,
+                        "replays_executed": 0,
+                        "skipped_challengers": {},
+                        "findings": [],
+                        "http_log_paths": [],
+                        "note": "未在工作区及允许读取范围内发现非空 http.jsonl 流量日志",
+                    }
+                )
+
+        try:
+            res = await asyncio.to_thread(
+                run_cross_actor_replay,
+                project,
+                log_paths,
+                max_endpoints=max_endpoints,
+                repro_times=repro_times,
+            )
+            return _text({**res, "http_log_paths": [str(p) for p in log_paths]})
+        except Exception as exc:  # noqa: BLE001
+            return _text(f"跨账号差分越权扫描失败：{type(exc).__name__}: {str(exc)[:500]}", is_error=True)
+
     return [
         list_accounts,
         list_databases,
@@ -1060,6 +1111,8 @@ def unified_context_tools(
         inspect_image,
         search_project_assets,
         report_spec_conflict,
+        dissect_playwright_trace,
+        scan_cross_actor_auth,
     ]
 
 

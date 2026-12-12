@@ -48,9 +48,10 @@ _LOGIN_SNAPSHOT_JS = """
       const lb = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
       if (lb) return (lb.innerText || '').trim();
     }
-    const parentLabel = el.closest('label, .el-form-item, .ant-form-item, .form-group, .field');
+    const parentLabel = el.closest('label, .el-form-item, .ant-form-item, .form-group, .field, mat-form-field, .mat-mdc-form-field');
     if (parentLabel) {
-      return (parentLabel.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+      const ml = parentLabel.querySelector('mat-label, label');
+      return ((ml ? ml.innerText : parentLabel.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
     }
     return '';
   };
@@ -60,6 +61,7 @@ _LOGIN_SNAPSHOT_JS = """
   const elements = [];
   let idx = 0;
   for (const el of nodes) {
+    if (el.closest('.cc-window, .cc-invisible, #cookieconsent')) continue;
     if (!isVisible(el)) continue;
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute('role') || '';
@@ -70,6 +72,7 @@ _LOGIN_SNAPSHOT_JS = """
     // 过滤无文本的非输入元素，保持快照紧凑
     if (tag !== 'input' && !text) continue;
     el.setAttribute('data-aqa-login-idx', String(idx));
+    const inOverlay = Boolean(el.closest('mat-dialog-container, [role="dialog"], .cc-window, .el-dialog, .ant-modal'));
     elements.push({
       idx,
       tag,
@@ -78,6 +81,8 @@ _LOGIN_SNAPSHOT_JS = """
       name,
       placeholder,
       text,
+      aria_label: (el.getAttribute('aria-label') || '').trim().slice(0, 60),
+      in_overlay: inOverlay,
       label: tag === 'input' ? getLabel(el) : '',
       checked: tag === 'input' && (type === 'checkbox' || type === 'radio') ? Boolean(el.checked) : undefined,
       value_len: tag === 'input' && type !== 'checkbox' && type !== 'radio' ? (el.value || '').length : undefined,
@@ -144,7 +149,7 @@ def _plan_login_with_llm(
             '- {"action":"fill","idx":<控件idx>,"cred_key":"<从可用凭证字段名中选一个>"}\n'
             '- {"action":"check","idx":<复选框idx>}\n'
             "规则：\n"
-            "1. 如果需要先切换登录方式（如「测试模式」「验证码登录」「密码登录」），请把切换点击放在第一步（后续输入框如尚未出现，只输出切换步骤即可，我会重新截 DOM）。\n"
+            "1. 如果页面存在遮挡登录表单的欢迎弹窗/引导弹窗/Cookie 横幅（in_overlay=true 且不含登录输入框，如 Dismiss/Close Welcome/Me want it/Accept/关闭/我知道了），请先点击关闭弹窗；如果需要先切换登录方式（如「测试模式」「验证码登录」「密码登录」），也放在第一步。\n"
             "2. 禁止点击「获取验证码」「发送验证码」「注册」「忘记密码」。\n"
             "3. 若页面已有同意协议复选框且未勾选，请在点登录前勾选它。\n\n"
             f"可用凭证字段名：{json.dumps(available_cred_keys, ensure_ascii=False)}\n"
@@ -181,7 +186,8 @@ def _plan_login_heuristic(
     elements: list[dict[str, Any]] = snapshot.get("elements") or []
     avail = set(available_cred_keys)
     has_phone = "phone" in avail
-    has_user = "username" in avail
+    has_user = bool({"username", "email"} & avail)
+    user_cred_key = "email" if "email" in avail and "username" not in avail else "username"
     has_code = bool({"sms_code", "code"} & avail)
     has_pwd = "password" in avail
 
@@ -246,7 +252,7 @@ def _plan_login_heuristic(
             target = next((el for el in inputs if el["idx"] not in used_idx and el.get("type") != "password"), None)
         if target:
             used_idx.add(target["idx"])
-            steps.append({"action": "fill", "idx": target["idx"], "cred_key": "username"})
+            steps.append({"action": "fill", "idx": target["idx"], "cred_key": user_cred_key})
 
     if has_code:
         ck = "sms_code" if "sms_code" in avail else "code"
@@ -292,7 +298,7 @@ def _plan_login_heuristic(
 def _execute_login_steps(page: Any, steps: list[dict[str, Any]], creds: dict[str, str]) -> bool:
     """在本地 Playwright 执行动作计划，仅在本地填充解密后的真实凭证。"""
     submitted = False
-    for st in steps:
+    for step_idx, st in enumerate(steps):
         action = str(st.get("action") or "").lower()
         idx = st.get("idx")
         if idx is None:
@@ -302,15 +308,31 @@ def _execute_login_steps(page: Any, steps: list[dict[str, Any]], creds: dict[str
             continue
         if action == "fill":
             ck = str(st.get("cred_key") or "")
-            val = creds.get(ck) or (creds.get("code") if ck == "sms_code" else creds.get("sms_code") if ck == "code" else "")
+            val = (
+                creds.get(ck)
+                or (creds.get("code") if ck == "sms_code" else creds.get("sms_code") if ck == "code" else "")
+                or (creds.get("email") if ck == "username" else creds.get("username") if ck == "email" else "")
+            )
             if val:
                 loc.fill(val, timeout=5000)
         elif action == "check":
             with contextlib.suppress(Exception):
                 loc.check(timeout=3000)
         elif action == "click":
-            loc.click(timeout=5000)
-            submitted = True
+            visible = False
+            with contextlib.suppress(Exception):
+                visible = bool(loc.is_visible())
+            if not visible:
+                continue
+            has_later_fill = any(
+                str(later.get("action") or "").lower() == "fill" for later in steps[step_idx + 1 :]
+            )
+            if has_later_fill:
+                with contextlib.suppress(Exception):
+                    loc.click(timeout=2500)
+            else:
+                loc.click(timeout=5000)
+                submitted = True
     return submitted
 
 
@@ -357,6 +379,23 @@ def _ai_auto_ui_login(ctx: AuthContext, page: Any, account: Account, creds: dict
         page.goto(login_url, wait_until="domcontentloaded", timeout=20000)
         with contextlib.suppress(Exception):
             page.wait_for_load_state("networkidle", timeout=4000)
+
+        # 先自动关闭遮挡登录表单的常见欢迎弹窗/Cookie 横幅（如 Angular Material Welcome Dialog / cc-dismiss）
+        for dismiss_sel in (
+            'button[aria-label*="Close Welcome" i]',
+            'mat-dialog-container button.close-dialog',
+            '.cc-btn.cc-dismiss',
+            'a[aria-label="dismiss cookie message"]',
+        ):
+            with contextlib.suppress(Exception):
+                btn = page.locator(dismiss_sel).first
+                if btn.count() > 0 and btn.is_visible():
+                    btn.click(timeout=2000)
+                    page.wait_for_timeout(200)
+        with contextlib.suppress(Exception):
+            page.evaluate(
+                "() => document.querySelectorAll('.cc-window, .cc-invisible').forEach(e => { e.style.display = 'none'; })"
+            )
 
         before_url = page.url
         login_hint = " ".join(
@@ -443,18 +482,26 @@ def _ai_auto_api_login(ctx: AuthContext, account: Account, creds: dict[str, str]
     if (creds.get("token") or creds.get("authorization")) and not (creds.get("phone") or creds.get("username") or creds.get("password")):
         return _static_token_login(ctx, account, creds)
 
+    from concurrent.futures import ThreadPoolExecutor
+
     from playwright.sync_api import sync_playwright
 
     base = account.surface if account.surface in ctx.base_urls else ("web" if "web" in ctx.base_urls else next(iter(ctx.base_urls), "api"))
-    with sync_playwright() as pw:
-        exe = _find_chromium_for_auth(pw)
-        browser = pw.chromium.launch(headless=True, executable_path=exe)
-        context = browser.new_context(ignore_https_errors=True)
-        page = context.new_page()
-        try:
-            return _ai_auto_ui_login(ctx, page, account, creds, base=base)
-        finally:
-            browser.close()
+
+    def _run_in_fresh_thread() -> ApiSession:
+        with sync_playwright() as pw:
+            exe = _find_chromium_for_auth(pw)
+            browser = pw.chromium.launch(headless=True, executable_path=exe)
+            context = browser.new_context(ignore_https_errors=True)
+            page = context.new_page()
+            try:
+                return _ai_auto_ui_login(ctx, page, account, creds, base=base)
+            finally:
+                browser.close()
+
+    # 在独立工作线程中启动 sync_playwright，避免与同进程 pytest-playwright 的 asyncio 事件循环冲突
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(_run_in_fresh_thread).result()
 
 
 @dataclass

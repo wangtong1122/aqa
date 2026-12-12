@@ -69,7 +69,7 @@ TEST_POINT_ID = "TP-FINOPS-0001"
 def test_rate_denied(api):
     r = api("pm_lin").get("/company-api/finops/person-rate/list")
     check("E1", r.status_code, "==", 403)
-    check("E2", [2010], "disjoint_from", [2020, 2021])
+    check("E2", r.json().get("dept_ids", []), "disjoint_from", [2020, 2021])
 """
 
 

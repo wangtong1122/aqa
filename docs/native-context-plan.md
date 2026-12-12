@@ -3,7 +3,7 @@
 > 本文整理自两轮 `/grill-me` 深度架构访谈与全栈代码审计共识，旨在彻底解决当前 `aqa-v2` 智能体测试过程中的“信息饥饿”“盲写失真”“长上下文失焦”“白盒顺从洗白 Bug”“代理层吞图失明”以及“0 执行假通过 / 偶发误报”问题。**在不计较 Token 与执行耗时成本、以极致 AI 测试效果为唯一最高优先级**的前提下，为现有 6 条工作流智能体构建全量项目原生挂载底座、红蓝对抗闭环、多模态视觉走查与严苛实跑验证体系。
 
 > [!IMPORTANT]
-> **状态：待实施**（二次深度对齐修订日期：2026-12-11）。本文中的 `src/aqa/context/`（含 `code_map_collector.py` / `account_data_map.md`）、`Task` 受控子智能体放开、`case_design` 内嵌红蓝对抗评审补漏闭环、`inspect_image` / `probe_ui_page` / `report_spec_conflict` / `describe_db_schema` / `git_inspect` / `probe_api` / `search_project_assets` 工具、`provider-proxy` 多模态 `tool_result` 透传修复、脚本运行期预期 100% 命中 + 连续双跑幂等 + 多次隔离复现门禁、`verification_status` 字段、`context-status` / `context-refresh` 接口等均**尚未落地**；§1「现状诊断」与当前代码一致。当前已实现的行为请以 [system-guide.md](system-guide.md) 为准。
+> **状态：已落地（bf3fcad）**（二次深度对齐修订日期：2026-12-11）。本文规划的 `src/aqa/context/`（含 `code_map_collector.py` / `account_data_map.md`）、`Task` 受控子智能体放开、`case_design` 内嵌红蓝对抗评审补漏闭环、`inspect_image` / `probe_ui_page` / `report_spec_conflict` / `describe_db_schema` / `git_inspect` / `probe_api` / `search_project_assets` 工具、`provider-proxy` 多模态 `tool_result` 透传修复、脚本运行期预期 100% 命中 + 连续双跑幂等 + 多次隔离复现门禁、`verification_status` 字段、`context-status` / `context-refresh` 接口等均**已在 `bf3fcad` 落地**；§1「现状诊断」保留作为升级前基线记录。当前已实现的行为请以 [system-guide.md](system-guide.md) 为准。
 
 ---
 

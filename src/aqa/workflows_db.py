@@ -38,6 +38,8 @@ from aqa.config import (
     load_models,
 )
 from aqa.context import ProjectContextHub, verify_asset_trace
+from aqa.context.code_map_collector import collect_repo_code_map
+from aqa.context.hub import build_coverage_ledger
 from aqa.db.session import session_scope, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -68,6 +70,8 @@ from aqa.ingest.parser import scan_local_repo_summary
 from aqa.models import AssertionRef, Expectation, TestPoint
 from aqa.reports import render_version_report
 from aqa.runtime.db import actor_session_lock
+from aqa.runtime.trace_dissector import dissect_trace_zip
+from aqa.security.diff_replay import run_cross_actor_replay
 from aqa.store import Store
 
 ALL_BUILTIN_TOOLS = ["Read", "Grep", "Glob", "Bash", "Write", "Edit", "Task"]
@@ -494,19 +498,67 @@ def db_to_project_config(db: Session, project_id: str) -> tuple[ProjectConfig, d
     return cfg, extra_env
 
 
+_VALID_CHECK_KINDS = {"api", "ui", "db", "permission"}
+_VALID_PRIORITIES = {"P0", "P1", "P2", "P3"}
+
+
+def _normalize_check_kind(raw: Any) -> str:
+    val = str(raw or "api").strip().lower()
+    if val in _VALID_CHECK_KINDS:
+        return val
+    if any(k in val for k in ("ui", "page", "dom", "front", "web", "h5", "visual", "browser", "toast", "img")):
+        return "ui"
+    if any(k in val for k in ("db", "sql", "database", "table", "row", "storage")):
+        return "db"
+    if any(k in val for k in ("perm", "auth", "role", "sec", "bola", "bfla", "idor", "acl", "priv")):
+        return "permission"
+    return "api"
+
+
+def _normalize_expectation(raw: Any, idx: int) -> Expectation:
+    if isinstance(raw, Expectation):
+        return raw
+    d = dict(raw) if isinstance(raw, dict) else {"text": str(raw)}
+    exp_id = str(d.get("id") or f"E{idx}").strip() or f"E{idx}"
+    check_kind = _normalize_check_kind(d.get("check"))
+    text = str(d.get("text") or d.get("expected") or d.get("description") or "满足预期").strip() or "满足预期"
+    raw_kvs = d.get("key_values")
+    if isinstance(raw_kvs, list):
+        kvs = [str(x) for x in raw_kvs if str(x).strip()]
+    elif raw_kvs is not None and str(raw_kvs).strip():
+        kvs = [str(raw_kvs).strip()]
+    else:
+        kvs = []
+    return Expectation(id=exp_id, check=check_kind, text=text, key_values=kvs)  # type: ignore[arg-type]
+
+
 def _case_to_test_point(tc: TestCaseRow) -> TestPoint:
+    raw_exps = tc.expectations or [{"id": "E1", "check": "api", "text": "满足预期"}]
+    seen_ids: set[str] = set()
+    norm_exps: list[Expectation] = []
+    for idx, item in enumerate(raw_exps, 1):
+        exp = _normalize_expectation(item, idx)
+        if exp.id in seen_ids:
+            exp = exp.model_copy(update={"id": f"E{len(seen_ids) + 1}"})
+        seen_ids.add(exp.id)
+        norm_exps.append(exp)
+    raw_kinds = tc.kinds or ["api"]
+    norm_kinds = list(dict.fromkeys(_normalize_check_kind(k) for k in raw_kinds)) or ["api"]
+    prio = str(tc.priority or "P1").upper()
+    if prio not in _VALID_PRIORITIES:
+        prio = "P1"
     return TestPoint(
         id=tc.code,
         project=tc.project_id,
         version=tc.version or 1,
         title=tc.title,
-        feature=tc.module,
-        priority=tc.priority,  # type: ignore[arg-type]
-        kinds=tc.kinds or ["api"],  # type: ignore[arg-type]
+        feature=tc.module or "未分类",
+        priority=prio,  # type: ignore[arg-type]
+        kinds=norm_kinds,  # type: ignore[arg-type]
         actor=tc.actor or "default",
         preconditions=tc.preconditions or [],
         steps=tc.steps or ["执行用例"],
-        expectations=[Expectation.model_validate(e) for e in (tc.expectations or [{"id": "E1", "check": "api", "text": "满足预期"}])],
+        expectations=norm_exps,
         locked_hash=tc.locked_hash,
     )
 
@@ -689,38 +741,71 @@ def _record_spec_conflict(
             resolved_version_id = ver.id if ver else None
 
         if resolved_version_id:
-            dcode = _next_code(db, DefectRow, project_id, "DEF")
-            d = DefectRow(
-                code=dcode,
-                project_id=project_id,
-                version_id=resolved_version_id,
-                requirement_id=requirement_id or args.get("requirement_id"),
-                title=title,
-                severity=severity,
-                defect_type=defect_type,
-                status="pending_confirm",
-                steps=steps or ["静态源码审计 / 需求对照发现冲突"],
-                expected=expected,
-                actual=actual,
-                root_cause=root_cause,
-                evidence=evidence,
-                repro_count=0,
-                repro_total=0,
-                source_kind="spec_conflict",
-                created_by={"task_id": task_id, "workflow": workflow, "model": model},
+            norm_title = re.sub(r"\s+", " ", title.strip().lower())
+            existing_rows = db.scalars(
+                select(DefectRow).where(
+                    DefectRow.project_id == project_id,
+                    DefectRow.version_id == resolved_version_id,
+                    DefectRow.status.notin_(("closed", "rejected_fp")),
+                )
+            ).all()
+            dup = next(
+                (r for r in existing_rows if re.sub(r"\s+", " ", (r.title or "").strip().lower()) == norm_title),
+                None,
             )
-            db.add(d)
-            db.flush()
-            recorded: dict[str, Any] = {
-                "recorded": True,
-                "defect_id": d.id,
-                "defect_code": d.code,
-                "version_id": resolved_version_id,
-                "status": d.status,
-                "source_kind": d.source_kind,
-                "severity": severity,
-                "title": title,
-            }
+            if dup is not None:
+                merged_ev = list(dup.evidence or [])
+                for ev in evidence:
+                    if ev not in merged_ev:
+                        merged_ev.append(ev)
+                dup.evidence = merged_ev
+                if root_cause and len(root_cause) > len(dup.root_cause or ""):
+                    dup.root_cause = root_cause
+                db.flush()
+                recorded = {
+                    "recorded": True,
+                    "deduplicated": True,
+                    "defect_id": dup.id,
+                    "defect_code": dup.code,
+                    "version_id": resolved_version_id,
+                    "status": dup.status,
+                    "source_kind": dup.source_kind,
+                    "severity": dup.severity,
+                    "title": dup.title,
+                }
+            else:
+                dcode = _next_code(db, DefectRow, project_id, "DEF")
+                d = DefectRow(
+                    code=dcode,
+                    project_id=project_id,
+                    version_id=resolved_version_id,
+                    requirement_id=requirement_id or args.get("requirement_id"),
+                    title=title,
+                    severity=severity,
+                    defect_type=defect_type,
+                    status="pending_confirm",
+                    steps=steps or ["静态源码审计 / 需求对照发现冲突"],
+                    expected=expected,
+                    actual=actual,
+                    root_cause=root_cause,
+                    evidence=evidence,
+                    repro_count=0,
+                    repro_total=0,
+                    source_kind="spec_conflict",
+                    created_by={"task_id": task_id, "workflow": workflow, "model": model},
+                )
+                db.add(d)
+                db.flush()
+                recorded = {
+                    "recorded": True,
+                    "defect_id": d.id,
+                    "defect_code": d.code,
+                    "version_id": resolved_version_id,
+                    "status": d.status,
+                    "source_kind": d.source_kind,
+                    "severity": severity,
+                    "title": title,
+                }
         else:
             recorded = {
                 "recorded": True,
@@ -1617,7 +1702,8 @@ async def run_case_design(
 ## 原生上下文挂载导航（全量无截断）
 1. 先读 `.aqa-context/INDEX.md` 了解完整资产清单；
 2. 精读需求原文与原型图（可调 `mcp__aqa__inspect_image` 解析原图/流程图）、`.aqa-context/rules/all_rules.md`、`.aqa-context/contracts/contracts.md`、`.aqa-context/assets/defect_patterns.md`、`.aqa-context/assets/test_cases.md`（防重复）；
-3. 查阅 `.aqa-context/code_map/`（全仓接口/权限注解/DTO/前端路由）、`.aqa-context/db/`（DDL、状态枚举、账号数据归属 `account_data_map.md`）与 `.aqa-context/repos/` 源码，必要时使用 `Task` 子智能体并行深挖或调用 `probe_api` / `probe_ui_page` 实时探测。
+3. 重点查阅 `.aqa-context/code_map/coverage_ledger.md`（未覆盖后端接口与前端路由账本）与 `.aqa-context/code_map/code_risk_hints.md`（灰盒源码静态高危验证线索，如缺鉴权路由、参数化查询边界、特权字段批量赋值防护、跳转/路径白名单），优先覆盖 0 覆盖接口并通过真实断言验证高危线索；
+4. 查阅 `.aqa-context/code_map/`（全仓接口/权限注解/DTO/前端路由）、`.aqa-context/db/`（DDL、状态枚举、账号数据归属 `account_data_map.md`）与 `.aqa-context/repos/` 源码，必要时使用 `Task` 子智能体并行深挖或调用 `probe_api` / `probe_ui_page` 实时探测。
 
 ## 真值优先级铁律与设计要求
 - **怎么调看源码/`code_map`/库表，测什么严格看需求文档 + 业务规则 + 安全边界基线**：绝不可顺从有缺陷的代码降低预期；若发现需求与源码矛盾或源码缺鉴权/校验，必须按正确预期写抓 Bug 用例，并同步调用 `mcp__aqa__report_spec_conflict` 提单！
@@ -2001,7 +2087,14 @@ async def run_script_generation(
         spec_conflicts: list[dict[str, Any]] = []
         first_manifest: dict[str, Any] | None = None
 
-        for idx, tc in enumerate(cases, 1):
+        sem = asyncio.Semaphore(3)
+        ordered_outcomes: dict[int, tuple[dict[str, Any], tuple[str, AgentResult], dict[str, Any] | None]] = {}
+
+        async def _gen_one(idx: int, tc: TestCaseRow) -> None:
+            async with sem:
+                await _gen_one_body(idx, tc)
+
+        async def _gen_one_body(idx: int, tc: TestCaseRow) -> None:
             tp = _case_to_test_point(tc)
             fname = f"test_{tc.code.lower().replace('-', '_')}.py"
             sub_task_id = f"{task_id}-{tc.code}"
@@ -2331,9 +2424,8 @@ async def run_script_generation(
                             created_by={"task_id": task_id, "model": alias},
                         )
                         db2.add(row)
-                        dcode = _next_code(db2, DefectRow, project_id, "DEF")
-                        defect_row = DefectRow(
-                            code=dcode,
+                        defect_row, is_new_defect = _upsert_case_defect(
+                            db2,
                             project_id=project_id,
                             version_id=_tc.version_id,
                             requirement_id=_tc.requirement_id,
@@ -2341,7 +2433,7 @@ async def run_script_generation(
                             title=str(defect_in.get("title") or f"[{_tc.code}] {_tc.title}")[:300],
                             severity=sev,
                             defect_type=str(defect_in.get("defect_type") or "功能/接口缺陷")[:64],
-                            status="open" if auto_confirm else "pending_confirm",
+                            auto_confirm=auto_confirm,
                             steps=defect_in.get("steps") or _tc.steps or [],
                             expected=str(defect_in.get("expected") or "; ".join(e.get("text", "") for e in (_tc.expectations or []))),
                             actual=str(defect_in.get("actual") or first_err_msg[:1200]),
@@ -2352,8 +2444,7 @@ async def run_script_generation(
                             source_kind="regression" if script_kind == "regression_api" else "executable",
                             created_by={"task_id": task_id, "workflow": "script_generation", "model": alias},
                         )
-                        db2.add(defect_row)
-                        db2.flush()
+                        dcode = defect_row.code
 
                     _out.append(
                         {
@@ -2366,7 +2457,10 @@ async def run_script_generation(
                         }
                     )
                     emit_task_event(task_id, "script_saved", f"{_tc.code} 脚本 v{ver} 实跑命中产品缺陷（{repro_count}/{repro_total}）并入库")
-                    emit_task_event(task_id, "defect_created", f"脚本验证命中产品缺陷 {dcode}（复现 {repro_count}/{repro_total}）")
+                    if is_new_defect:
+                        emit_task_event(task_id, "defect_created", f"脚本验证命中产品缺陷 {dcode}（复现 {repro_count}/{repro_total}）")
+                    else:
+                        emit_task_event(task_id, "defect_updated", f"脚本验证复用并更新已有缺陷 {dcode}（复现 {repro_count}/{repro_total}）")
                     return _text(
                         {
                             "accepted": True,
@@ -2436,20 +2530,24 @@ async def run_script_generation(
                 on_event=lambda k, m, d: emit_task_event(task_id, k, m, d),
             )
             res = await run_agent(sub_task, settings)
-            sub_runs.append((f"{tc.code} {tc.title}", res))
-            if first_manifest is None and ctx_state["manifest"]:
-                first_manifest = ctx_state["manifest"]
             last_saved = saved_info[-1] if saved_info else {}
-            results_summary.append(
-                {
-                    "test_case_code": tc.code,
-                    "status": res.status,
-                    "script_version": last_saved.get("version"),
-                    "verification_status": last_saved.get("verification_status"),
-                    "verification_note": last_saved.get("verification_note", ""),
-                    **({"defect_code": last_saved["defect_code"]} if last_saved.get("defect_code") else {}),
-                }
-            )
+            summary_item = {
+                "test_case_code": tc.code,
+                "status": res.status,
+                "script_version": last_saved.get("version"),
+                "verification_status": last_saved.get("verification_status"),
+                "verification_note": last_saved.get("verification_note", ""),
+                **({"defect_code": last_saved["defect_code"]} if last_saved.get("defect_code") else {}),
+            }
+            ordered_outcomes[idx] = (summary_item, (f"{tc.code} {tc.title}", res), ctx_state["manifest"])
+
+        await asyncio.gather(*(_gen_one(i, c) for i, c in enumerate(cases, 1)))
+        for i in sorted(ordered_outcomes):
+            s_item, sr_tuple, mf = ordered_outcomes[i]
+            results_summary.append(s_item)
+            sub_runs.append(sr_tuple)
+            if first_manifest is None and mf:
+                first_manifest = mf
 
         _finish_task(
             task_id,
@@ -2462,6 +2560,360 @@ async def run_script_generation(
         )
     except Exception as exc:  # noqa: BLE001
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
+
+
+# ---------------------------------------------------------------- 跨账号差分越权自动沉淀 + Trace/前端不变量抽取
+
+
+_DEFECT_SEV_RANK = {"critical": 4, "major": 3, "minor": 2, "trivial": 1}
+
+
+def _upsert_case_defect(
+    db: Session,
+    *,
+    project_id: str,
+    version_id: str,
+    requirement_id: str | None,
+    test_case_id: str,
+    title: str,
+    severity: str,
+    defect_type: str,
+    auto_confirm: bool,
+    steps: list[Any],
+    expected: str,
+    actual: str,
+    root_cause: str,
+    evidence: list[str],
+    repro_count: int,
+    repro_total: int,
+    source_kind: str,
+    created_by: dict[str, Any],
+    source_run_id: str | None = None,
+) -> tuple[DefectRow, bool]:
+    """按 (project_id, version_id, test_case_id) 对跨阶段活跃缺陷去重合并，避免阶段 5/6 重复建单。"""
+    existing = db.scalar(
+        select(DefectRow)
+        .where(
+            DefectRow.project_id == project_id,
+            DefectRow.version_id == version_id,
+            DefectRow.test_case_id == test_case_id,
+            DefectRow.status.notin_(("closed", "rejected_fp")),
+        )
+        .order_by(DefectRow.created_at.desc())
+    )
+    if existing is not None:
+        if source_run_id:
+            existing.source_run_id = source_run_id
+        if _DEFECT_SEV_RANK.get(severity, 0) > _DEFECT_SEV_RANK.get(existing.severity or "", 0):
+            existing.severity = severity
+        if (existing.defect_type or "") in ("", "其他", "功能/接口缺陷") and defect_type not in ("", "其他"):
+            existing.defect_type = defect_type[:64]
+        if root_cause and len(root_cause) > len(existing.root_cause or ""):
+            existing.root_cause = root_cause
+        if actual and not existing.actual:
+            existing.actual = actual[:1200]
+        merged_ev = list(existing.evidence or [])
+        for ev in evidence or []:
+            if ev and ev not in merged_ev:
+                merged_ev.append(ev)
+        existing.evidence = merged_ev
+        existing.repro_count = max(int(existing.repro_count or 0), int(repro_count or 0))
+        existing.repro_total = max(int(existing.repro_total or 0), int(repro_total or 0))
+        db.flush()
+        return existing, False
+
+    dcode = _next_code(db, DefectRow, project_id, "DEF")
+    row = DefectRow(
+        code=dcode,
+        project_id=project_id,
+        version_id=version_id,
+        requirement_id=requirement_id,
+        test_case_id=test_case_id,
+        source_run_id=source_run_id,
+        title=title[:300],
+        severity=severity,
+        defect_type=defect_type[:64],
+        status="open" if auto_confirm else "pending_confirm",
+        steps=steps,
+        expected=expected,
+        actual=actual[:1200],
+        root_cause=root_cause,
+        evidence=list(evidence or []),
+        repro_count=repro_count,
+        repro_total=repro_total,
+        source_kind=source_kind,
+        created_by=created_by,
+    )
+    db.add(row)
+    db.flush()
+    return row, True
+
+
+def _load_project_coverage_ledger(
+    project_id: str,
+    cfg: ProjectConfig,
+    repos_info: list[dict[str, Any]],
+    *,
+    visited_urls: list[str] | None = None,
+) -> dict[str, Any]:
+    """基于缓存的 code_map + 项目历史非驳回用例快速构建覆盖率账本（供分片设计与路由制导探索复用）。"""
+    with session_scope() as db:
+        tcs = db.scalars(
+            select(TestCaseRow).where(
+                TestCaseRow.project_id == project_id,
+                TestCaseRow.status.notin_(("deprecated", "rejected")),
+            )
+        ).all()
+        tc_dicts = [
+            {
+                "code": c.code,
+                "title": c.title,
+                "steps": list(c.steps or []),
+                "trace": dict(c.trace or {}),
+            }
+            for c in tcs
+        ]
+
+    with tempfile.TemporaryDirectory(prefix="aqa-cov-") as tmp:
+        out_dir = Path(tmp) / "code_map"
+        collect_repo_code_map(
+            repos=repos_info,
+            out_dir=out_dir,
+            project_id=project_id,
+            base_urls=cfg.environment.base_urls,
+            allowed_hosts=cfg.environment.allowed_hosts,
+            force_refresh=False,
+        )
+        apis = json.loads((out_dir / "backend_apis.json").read_text(encoding="utf-8")) if (out_dir / "backend_apis.json").exists() else []
+        routes = json.loads((out_dir / "frontend_routes.json").read_text(encoding="utf-8")) if (out_dir / "frontend_routes.json").exists() else []
+        hints = json.loads((out_dir / "code_risk_hints.json").read_text(encoding="utf-8")) if (out_dir / "code_risk_hints.json").exists() else []
+
+    return build_coverage_ledger(apis, routes, hints, tc_dicts, visited_urls=visited_urls)
+
+
+async def _auto_record_auth_replay_defects(
+    *,
+    task_id: str,
+    project_id: str,
+    version_id: str,
+    cfg: ProjectConfig,
+    http_log_paths: list[Path],
+    auto_confirm: bool,
+    source_meta: dict[str, Any],
+    requirement_id: str | None = None,
+) -> list[tuple[str, str]]:
+    """复用实测 http.jsonl 执行零配置跨账号差分越权扫描并去重落库，返回 [(defect_id, defect_code)]。"""
+    valid_logs: list[Path] = []
+    for raw_p in http_log_paths:
+        p = Path(raw_p)
+        try:
+            if p.exists() and p.is_file() and p.stat().st_size > 0:
+                valid_logs.append(p)
+        except OSError:
+            continue
+    if not valid_logs:
+        return []
+
+    repro_times = max(0, int(getattr(RuntimeSettings(), "repro_times", 2)))
+    try:
+        res = await asyncio.to_thread(
+            run_cross_actor_replay,
+            cfg,
+            valid_logs,
+            max_endpoints=25,
+            repro_times=repro_times,
+        )
+    except Exception as exc:  # noqa: BLE001
+        emit_task_event(
+            task_id,
+            "auth_replay_warning",
+            f"跨账号越权自动扫描遇到非阻断异常（已跳过）：{type(exc).__name__}: {str(exc)[:200]}",
+            {"error": f"{type(exc).__name__}: {exc}"},
+        )
+        return []
+
+    findings = res.get("findings") or []
+    if not findings:
+        return []
+
+    created: list[tuple[str, str]] = []
+    events_to_emit: list[tuple[str, str]] = []
+    with session_scope() as db:
+        existing_rows = db.scalars(
+            select(DefectRow).where(
+                DefectRow.project_id == project_id,
+                DefectRow.status.in_(("open", "pending_confirm")),
+            )
+        ).all()
+        seen_titles = {(d.title or "").strip() for d in existing_rows}
+        auth_existing = [d for d in existing_rows if d.defect_type == "越权放行"]
+
+        def _is_duplicate(finding: dict[str, Any]) -> bool:
+            ftitle = str(finding.get("title") or "").strip()
+            if ftitle and ftitle in seen_titles:
+                return True
+            url_path = str(finding.get("url_path") or "").strip()
+            if not url_path:
+                return False
+            for d in auth_existing:
+                blob = " ".join(
+                    [
+                        str(d.title or ""),
+                        str(d.actual or ""),
+                        *(str(e) for e in (d.evidence or [])),
+                    ]
+                )
+                if url_path in blob:
+                    return True
+            return False
+
+        for finding in findings:
+            if not isinstance(finding, dict) or _is_duplicate(finding):
+                continue
+            dcode = _next_code(db, DefectRow, project_id, "DEF")
+            d = DefectRow(
+                code=dcode,
+                project_id=project_id,
+                version_id=version_id,
+                requirement_id=requirement_id,
+                title=finding["title"],
+                severity=finding["severity"],
+                defect_type="越权放行",
+                status="open" if auto_confirm else "pending_confirm",
+                steps=finding["steps"],
+                expected=finding["expected"],
+                actual=finding["actual"],
+                root_cause=(
+                    f"跨账号差分越权自动扫描发现（{finding['kind']}，"
+                    f"基线={finding['baseline_actor']}，挑战={finding['challenger_actor']}，"
+                    f"复现 {finding['repro_count']}/{finding['repro_total']}）"
+                ),
+                evidence=[finding["evidence_summary"], *(str(p) for p in valid_logs[:3])],
+                repro_count=finding["repro_count"],
+                repro_total=finding["repro_total"],
+                source_kind="auth_replay",
+                created_by=source_meta,
+            )
+            db.add(d)
+            db.flush()
+            created.append((d.id, d.code))
+            seen_titles.add(str(finding["title"]).strip())
+            auth_existing.append(d)
+            events_to_emit.append((dcode, finding["title"]))
+
+    for dcode, ftitle in events_to_emit:
+        emit_task_event(task_id, "defect_created", f"跨账号越权自动扫描发现缺陷 {dcode}：{ftitle}")
+    return created
+
+
+def _collect_failure_trace_and_invariants(
+    tc_code: str,
+    script_filename: str,
+    res_evidence: list[str] | None,
+    evidence_dirs: dict[str, Path] | None,
+) -> tuple[Path | None, list[dict[str, Any]]]:
+    """从失败用例证据与 outcomes.json 中定位首个 trace-*.zip 及前端隐性不变量记录。"""
+    trace_file: Path | None = None
+    invariants: list[dict[str, Any]] = []
+    seen_inv: set[str] = set()
+    dir_list = [Path(d) for d in (evidence_dirs or {}).values() if d]
+    script_stem = Path(script_filename).stem
+
+    def _add_inv(item: Any) -> None:
+        if not isinstance(item, dict) or len(invariants) >= 20:
+            return
+        sig = json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
+        if sig not in seen_inv:
+            seen_inv.add(sig)
+            invariants.append(item)
+
+    def _read_inv_jsonl(path: Path) -> None:
+        if not path.exists() or not path.is_file():
+            return
+        with contextlib.suppress(OSError):
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                with contextlib.suppress(json.JSONDecodeError):
+                    _add_inv(json.loads(line))
+
+    def _resolve_ev_path(raw: str) -> Path | None:
+        if not raw or raw.startswith(("run:", "exploration:", "console:", "http_error:", "business_error:")):
+            return None
+        cand = Path(raw)
+        if cand.is_absolute():
+            return cand if cand.exists() and cand.is_file() else None
+        for rd in dir_list:
+            joined = rd / cand
+            if joined.exists() and joined.is_file():
+                return joined
+        return None
+
+    # 1. 优先从 res_row.evidence 定位本用例直接关联的 trace-*.zip 与 frontend_invariants.jsonl
+    for ev_str in res_evidence or []:
+        s = str(ev_str or "").strip()
+        if not s:
+            continue
+        name = Path(s).name
+        if trace_file is None and name.startswith("trace-") and name.endswith(".zip"):
+            resolved = _resolve_ev_path(s)
+            if resolved is not None:
+                trace_file = resolved
+        elif name == "frontend_invariants.jsonl":
+            resolved = _resolve_ev_path(s)
+            if resolved is not None:
+                _read_inv_jsonl(resolved)
+
+    # 2. 检查各 run_dir 的 outcomes.json（含该用例的 frontend_invariants 与复现轮次 trace-*.zip）
+    for rd in dir_list:
+        outcomes_file = rd / "outcomes.json"
+        if outcomes_file.exists() and outcomes_file.is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError):
+                raw_outcomes = json.loads(outcomes_file.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw_outcomes, list):
+                    for o in raw_outcomes:
+                        if not isinstance(o, dict):
+                            continue
+                        tp_id = str(o.get("test_point_id") or "")
+                        nodeid = str(o.get("nodeid") or "")
+                        matched = (
+                            (tp_id and tp_id == tc_code)
+                            or (script_stem and script_stem in nodeid)
+                            or (len(raw_outcomes) == 1)
+                        )
+                        if not matched:
+                            continue
+                        for inv in o.get("frontend_invariants") or []:
+                            _add_inv(inv)
+                        for oev in o.get("evidence") or []:
+                            s = str(oev or "").strip()
+                            ename = Path(s).name
+                            if trace_file is None and ename.startswith("trace-") and ename.endswith(".zip"):
+                                cand = Path(s) if Path(s).is_absolute() else (rd / s)
+                                if cand.exists() and cand.is_file():
+                                    trace_file = cand
+                            elif ename == "frontend_invariants.jsonl":
+                                cand = Path(s) if Path(s).is_absolute() else (rd / s)
+                                _read_inv_jsonl(cand)
+
+    # 3. 目录兜底：按脚本文件名 stem 在 evidence/ 下匹配 trace-*.zip 或 frontend_invariants.jsonl
+    if trace_file is None or not invariants:
+        for rd in dir_list:
+            ev_root = rd / "evidence"
+            if not ev_root.exists():
+                continue
+            if trace_file is None:
+                for zp in sorted(ev_root.rglob("trace-*.zip")):
+                    if not script_stem or script_stem in str(zp.relative_to(ev_root)):
+                        trace_file = zp
+                        break
+            if not invariants:
+                for ip in sorted(ev_root.rglob("frontend_invariants.jsonl")):
+                    if not script_stem or script_stem in str(ip.relative_to(ev_root)):
+                        _read_inv_jsonl(ip)
+
+    return trace_file, invariants
 
 
 # ---------------------------------------------------------------- 测试执行 + 多次隔离复现 + 失败根因诊断与双跑自愈
@@ -2526,6 +2978,7 @@ async def run_test_execution(
 
         # 写入每条用例的执行详情（短事务提交后再派发进度事件，避免 SQLite 嵌套锁）
         failed_results: list[tuple[TestResultRow, TestCaseRow, TestScriptRow]] = []
+        seen_failed_case_ids: set[str] = set()
         result_events: list[str] = []
         with session_scope() as db:
             for o in exec_rec.outcomes:
@@ -2546,7 +2999,8 @@ async def run_test_execution(
                 db.add(res_row)
                 db.flush()
                 result_events.append(f"{res_row.test_case_code} -> {res_row.outcome} ({res_row.duration_s}s)")
-                if o.outcome != "passed" and tc and sc:
+                if o.outcome != "passed" and tc and sc and tc.id not in seen_failed_case_ids:
+                    seen_failed_case_ids.add(tc.id)
                     failed_results.append((res_row, tc, sc))
 
             run_row = db.get(TestRunRow, run_id)
@@ -2558,151 +3012,254 @@ async def run_test_execution(
         for msg in result_events:
             emit_task_event(task_id, "case_result", msg)
 
-        # 失败多次隔离重跑复现 + 根因诊断 + 缺陷自动沉淀
+        # 失败多次隔离重跑复现 + 根因诊断 + 缺陷自动沉淀（已验证产品缺陷免重审快通道 + 3 路并发归因）
         created_defects: list[str] = []
         diag_runs: list[tuple[str, AgentResult]] = []
         settings = RuntimeSettings()
         repro_times = max(0, int(getattr(settings, "repro_times", 2)))
         main_run_dir = Store(project_id).run_dir(exec_rec.id)
+        triage_sem = asyncio.Semaphore(3)
 
-        for res_row, tc, sc in failed_results:
-            repro_count = 1
-            repro_total = 1 + repro_times
-            evidence_dirs: dict[str, Path] = {exec_rec.id: main_run_dir}
+        async def _process_one_failed(
+            item: tuple[TestResultRow, TestCaseRow, TestScriptRow],
+        ) -> tuple[str | None, tuple[str, AgentResult] | None]:
+            res_row, tc, sc = item
             merged_evidence: list[str] = list(res_row.evidence or [])
-            repro_summaries: list[dict[str, Any]] = [
-                {
-                    "run_id": exec_rec.id,
-                    "attempt": 1,
-                    "outcome": res_row.outcome,
-                    "error_message": (res_row.error_message or "")[:1200],
-                }
-            ]
+            run_tag_main = f"run:{exec_rec.id}"
+            if run_tag_main not in merged_evidence:
+                merged_evidence.append(run_tag_main)
 
-            for attempt in range(2, repro_total + 1):
-                with tempfile.TemporaryDirectory(prefix="aqa-repro-") as rtmp:
-                    rf = Path(rtmp) / sc.filename
-                    rf.write_text(sc.source_code, encoding="utf-8")
-                    r_rec = await asyncio.to_thread(
-                        _run_pytest_locked,
-                        cfg,
-                        extra_env,
-                        project_id,
-                        [rf],
-                        "repro",
-                        actor=tc.actor,
-                        task_id=task_id,
+            # 快通道：阶段 5 双跑已验证为 product_defect 且本次属于干净的断言失败（非 error 异常崩溃），直接复用根因并关联已有缺陷单
+            if sc.verification_status == "product_defect" and res_row.outcome == "failed":
+                fast_defect_code: str | None = None
+                with session_scope() as db2:
+                    existing_def = db2.scalar(
+                        select(DefectRow)
+                        .where(
+                            DefectRow.project_id == project_id,
+                            DefectRow.version_id == version_id,
+                            DefectRow.test_case_id == tc.id,
+                            DefectRow.status.notin_(("closed", "rejected_fp")),
+                        )
+                        .order_by(DefectRow.created_at.desc())
                     )
-                evidence_dirs[r_rec.id] = Store(project_id).run_dir(r_rec.id)
-                r_out = next(
-                    (o for o in (r_rec.outcomes or []) if o.test_point_id == tc.code),
-                    r_rec.outcomes[0] if r_rec.outcomes else None,
-                )
-                r_outcome = r_out.outcome if r_out else ("passed" if r_rec.exit_code == 0 else "error")
-                if r_outcome != "passed":
-                    repro_count += 1
-                if r_out and r_out.evidence:
-                    for ev_p in r_out.evidence:
-                        if ev_p not in merged_evidence:
-                            merged_evidence.append(ev_p)
-                run_tag = f"run:{r_rec.id}"
-                if run_tag not in merged_evidence:
-                    merged_evidence.append(run_tag)
-                repro_summaries.append(
+                    if existing_def is not None or (sc.verification_note or "").strip():
+                        sev_fast = (
+                            existing_def.severity
+                            if existing_def is not None
+                            else ("critical" if tc.priority == "P0" else ("major" if tc.priority == "P1" else "minor"))
+                        )
+                        dtype_fast = existing_def.defect_type if existing_def is not None else "功能/接口缺陷"
+                        rc_fast = (
+                            (existing_def.root_cause or "") if existing_def is not None else ""
+                        ) or (sc.verification_note or f"命中已验证产品缺陷：{res_row.error_message[:600]}")
+                        def_row, _ = _upsert_case_defect(
+                            db2,
+                            project_id=project_id,
+                            version_id=version_id,
+                            requirement_id=tc.requirement_id,
+                            test_case_id=tc.id,
+                            source_run_id=run_id,
+                            title=f"[{tc.code}] {tc.title}",
+                            severity=sev_fast,
+                            defect_type=dtype_fast,
+                            auto_confirm=auto_confirm,
+                            steps=tc.steps or [],
+                            expected="; ".join(e.get("text", "") for e in (tc.expectations or [])),
+                            actual=res_row.error_message[:1200],
+                            root_cause=rc_fast,
+                            evidence=merged_evidence,
+                            repro_count=max(2, int(existing_def.repro_count or 0) if existing_def else 2),
+                            repro_total=max(2, int(existing_def.repro_total or 0) if existing_def else 2),
+                            source_kind="regression" if run_kind == "regression" else "executable",
+                            created_by={"task_id": task_id, "workflow": "test_execution", "model": model or ""},
+                        )
+                        r_db = db2.get(TestResultRow, res_row.id)
+                        if r_db:
+                            r_db.diagnosis_category = "product_defect"
+                            r_db.diagnosis_reasoning = def_row.root_cause
+                            r_db.evidence = merged_evidence
+                        fast_defect_code = def_row.code
+                if fast_defect_code:
+                    emit_task_event(
+                        task_id,
+                        "triage_reused",
+                        f"{tc.code} 命中阶段 5 已实证产品缺陷 {fast_defect_code}，免重审直接关联本次运行证据",
+                        {"case_code": tc.code, "defect_code": fast_defect_code},
+                    )
+                    return fast_defect_code, None
+
+            async with triage_sem:
+                repro_count = 1
+                repro_total = 1 + repro_times
+                evidence_dirs: dict[str, Path] = {exec_rec.id: main_run_dir}
+                repro_summaries: list[dict[str, Any]] = [
                     {
-                        "run_id": r_rec.id,
-                        "attempt": attempt,
-                        "outcome": r_outcome,
-                        "error_message": (r_out.message if r_out else "")[:1200],
+                        "run_id": exec_rec.id,
+                        "attempt": 1,
+                        "outcome": res_row.outcome,
+                        "error_message": (res_row.error_message or "")[:1200],
                     }
-                )
+                ]
 
-            if repro_times > 0:
-                emit_task_event(
-                    task_id,
-                    "repro_completed",
-                    f"{tc.code} 隔离重跑复现完成：失败 {repro_count}/{repro_total} 次",
-                    {"case_code": tc.code, "repro_count": repro_count, "repro_total": repro_total},
-                )
+                for attempt in range(2, repro_total + 1):
+                    with tempfile.TemporaryDirectory(prefix="aqa-repro-") as rtmp:
+                        rf = Path(rtmp) / sc.filename
+                        rf.write_text(sc.source_code, encoding="utf-8")
+                        r_rec = await asyncio.to_thread(
+                            _run_pytest_locked,
+                            cfg,
+                            extra_env,
+                            project_id,
+                            [rf],
+                            "repro",
+                            actor=tc.actor,
+                            task_id=task_id,
+                        )
+                    evidence_dirs[r_rec.id] = Store(project_id).run_dir(r_rec.id)
+                    r_out = next(
+                        (o for o in (r_rec.outcomes or []) if o.test_point_id == tc.code),
+                        r_rec.outcomes[0] if r_rec.outcomes else None,
+                    )
+                    r_outcome = r_out.outcome if r_out else ("passed" if r_rec.exit_code == 0 else "error")
+                    if r_outcome != "passed":
+                        repro_count += 1
+                    if r_out and r_out.evidence:
+                        for ev_p in r_out.evidence:
+                            if ev_p not in merged_evidence:
+                                merged_evidence.append(ev_p)
+                    run_tag = f"run:{r_rec.id}"
+                    if run_tag not in merged_evidence:
+                        merged_evidence.append(run_tag)
+                    repro_summaries.append(
+                        {
+                            "run_id": r_rec.id,
+                            "attempt": attempt,
+                            "outcome": r_outcome,
+                            "error_message": (r_out.message if r_out else "")[:1200],
+                        }
+                    )
 
-            category = "product_defect"
-            defect_type = "其他"
-            severity = "critical" if tc.priority == "P0" else ("major" if tc.priority == "P1" else "minor")
-            root_cause = f"断言未通过（复现 {repro_count}/{repro_total}）：{res_row.error_message[:600]}"
-            healed_ver: int | None = None
+                if repro_times > 0:
+                    emit_task_event(
+                        task_id,
+                        "repro_completed",
+                        f"{tc.code} 隔离重跑复现完成：失败 {repro_count}/{repro_total} 次",
+                        {"case_code": tc.code, "repro_count": repro_count, "repro_total": repro_total},
+                    )
 
-            if auto_diagnose and settings.task_token_secret:
-                emit_task_event(
-                    task_id,
-                    "triage_started",
-                    f"开始 AI 根因诊断：{tc.code}（{tc.title}，复现 {repro_count}/{repro_total}）",
-                    {"case_code": tc.code, "case_title": tc.title, "repro_count": repro_count, "repro_total": repro_total},
-                )
-                diag, diag_res = await _ai_diagnose_failure(
-                    task_id,
-                    project_id,
-                    tc,
-                    sc,
-                    res_row,
-                    model,
-                    version_id=version_id,
-                    cfg=cfg,
-                    extra_env=extra_env,
-                    repro_count=repro_count,
-                    repro_total=repro_total,
-                    repro_summaries=repro_summaries,
-                    evidence_dirs=evidence_dirs,
-                )
-                diag_runs.append((f"根因诊断 {tc.code}", diag_res))
-                category = diag.get("category") or category
-                defect_type = diag.get("defect_type") or defect_type
-                severity = diag.get("severity") or severity
-                root_cause = diag.get("root_cause") or root_cause
-                healed_ver = diag.get("healed_script_version")
+                category = "product_defect"
+                defect_type = "其他"
+                severity = "critical" if tc.priority == "P0" else ("major" if tc.priority == "P1" else "minor")
+                root_cause = f"断言未通过（复现 {repro_count}/{repro_total}）：{res_row.error_message[:600]}"
+                healed_ver: int | None = None
+                diag_entry: tuple[str, AgentResult] | None = None
 
-            created_defect_msg: str | None = None
-            with session_scope() as db2:
-                r_db = db2.get(TestResultRow, res_row.id)
-                if r_db:
-                    r_db.diagnosis_category = category
-                    r_db.diagnosis_reasoning = root_cause
-                    r_db.healed_script_version = healed_ver
-                    r_db.evidence = merged_evidence
-                if category == "expectation_outdated":
-                    tc_db = db2.get(TestCaseRow, tc.id)
-                    if tc_db:
-                        tc_db.status = "rule_changed"
-                elif category == "product_defect":
-                    dcode = _next_code(db2, DefectRow, project_id, "DEF")
-                    defect = DefectRow(
-                        code=dcode,
-                        project_id=project_id,
+                if auto_diagnose and settings.task_token_secret:
+                    emit_task_event(
+                        task_id,
+                        "triage_started",
+                        f"开始 AI 根因诊断：{tc.code}（{tc.title}，复现 {repro_count}/{repro_total}）",
+                        {"case_code": tc.code, "case_title": tc.title, "repro_count": repro_count, "repro_total": repro_total},
+                    )
+                    diag, diag_res = await _ai_diagnose_failure(
+                        task_id,
+                        project_id,
+                        tc,
+                        sc,
+                        res_row,
+                        model,
                         version_id=version_id,
-                        requirement_id=tc.requirement_id,
-                        test_case_id=tc.id,
-                        source_run_id=run_id,
-                        title=f"[{tc.code}] {tc.title}",
-                        severity=severity,
-                        defect_type=defect_type,
-                        status="open" if auto_confirm else "pending_confirm",
-                        steps=tc.steps,
-                        expected="; ".join(e.get("text", "") for e in (tc.expectations or [])),
-                        actual=res_row.error_message[:1200],
-                        root_cause=root_cause,
-                        evidence=merged_evidence,
+                        cfg=cfg,
+                        extra_env=extra_env,
                         repro_count=repro_count,
                         repro_total=repro_total,
-                        source_kind="regression" if run_kind == "regression" else "executable",
-                        created_by={"task_id": task_id, "workflow": "test_execution", "model": model or ""},
+                        repro_summaries=repro_summaries,
+                        evidence_dirs=evidence_dirs,
                     )
-                    db2.add(defect)
-                    db2.flush()
-                    created_defects.append(defect.code)
-                    created_defect_msg = f"已自动记录缺陷 {dcode}（{defect_type}，复现 {repro_count}/{repro_total}）"
-            if created_defect_msg:
-                emit_task_event(task_id, "defect_created", created_defect_msg)
+                    diag_entry = (f"根因诊断 {tc.code}", diag_res)
+                    category = diag.get("category") or category
+                    defect_type = diag.get("defect_type") or defect_type
+                    severity = diag.get("severity") or severity
+                    root_cause = diag.get("root_cause") or root_cause
+                    healed_ver = diag.get("healed_script_version")
 
-        finish_payload: dict[str, Any] = {"run_id": run_id, "failed": len(failed_results), "defects": created_defects}
+                created_defect_msg: str | None = None
+                defect_event_kind = "defect_created"
+                defect_code_out: str | None = None
+                with session_scope() as db2:
+                    r_db = db2.get(TestResultRow, res_row.id)
+                    if r_db:
+                        r_db.diagnosis_category = category
+                        r_db.diagnosis_reasoning = root_cause
+                        r_db.healed_script_version = healed_ver
+                        r_db.evidence = merged_evidence
+                    if category == "expectation_outdated":
+                        tc_db = db2.get(TestCaseRow, tc.id)
+                        if tc_db:
+                            tc_db.status = "rule_changed"
+                    elif category == "product_defect":
+                        defect, is_new = _upsert_case_defect(
+                            db2,
+                            project_id=project_id,
+                            version_id=version_id,
+                            requirement_id=tc.requirement_id,
+                            test_case_id=tc.id,
+                            source_run_id=run_id,
+                            title=f"[{tc.code}] {tc.title}",
+                            severity=severity,
+                            defect_type=defect_type,
+                            auto_confirm=auto_confirm,
+                            steps=tc.steps,
+                            expected="; ".join(e.get("text", "") for e in (tc.expectations or [])),
+                            actual=res_row.error_message[:1200],
+                            root_cause=root_cause,
+                            evidence=merged_evidence,
+                            repro_count=repro_count,
+                            repro_total=repro_total,
+                            source_kind="regression" if run_kind == "regression" else "executable",
+                            created_by={"task_id": task_id, "workflow": "test_execution", "model": model or ""},
+                        )
+                        defect_code_out = defect.code
+                        if is_new:
+                            created_defect_msg = f"已自动记录缺陷 {defect.code}（{defect_type}，复现 {repro_count}/{repro_total}）"
+                        else:
+                            defect_event_kind = "defect_updated"
+                            created_defect_msg = f"已归并更新缺陷 {defect.code}（{defect_type}，复现 {repro_count}/{repro_total}）"
+                if created_defect_msg:
+                    emit_task_event(task_id, defect_event_kind, created_defect_msg)
+                return defect_code_out, diag_entry
+
+        if failed_results:
+            triage_outputs = await asyncio.gather(*(_process_one_failed(it) for it in failed_results))
+            for dcode_out, diag_entry in triage_outputs:
+                if dcode_out and dcode_out not in created_defects:
+                    created_defects.append(dcode_out)
+                if diag_entry is not None:
+                    diag_runs.append(diag_entry)
+
+        # 零配置跨账号差分越权自动扫描（复用本次执行采集的 http.jsonl）
+        ev_root = main_run_dir / "evidence"
+        http_logs = sorted(ev_root.rglob("http.jsonl")) if ev_root.exists() else []
+        replay_created = await _auto_record_auth_replay_defects(
+            task_id=task_id,
+            project_id=project_id,
+            version_id=version_id,
+            cfg=cfg,
+            http_log_paths=http_logs,
+            auto_confirm=auto_confirm,
+            source_meta={"task_id": task_id, "workflow": "test_execution", "run_id": run_id, "model": model or ""},
+        )
+        for _did, dcode in replay_created:
+            if dcode not in created_defects:
+                created_defects.append(dcode)
+
+        finish_payload: dict[str, Any] = {
+            "run_id": run_id,
+            "failed": len(failed_results),
+            "defects": created_defects,
+            "auth_replay_defects": len(replay_created),
+        }
         if diag_runs:
             finish_payload["agent_telemetry"] = _build_agent_telemetry(diag_runs, ["triage", "pytest-script"])
         _finish_task(task_id, "completed", finish_payload)
@@ -2743,7 +3300,18 @@ async def _ai_diagnose_failure(
     diag_task_id = f"{task_id}-diag-{tc.code}"
     last_heal_run_by_hash: dict[str, Any] = {}
 
-    failure_ctx_payload = {
+    trace_file, frontend_invariants = _collect_failure_trace_and_invariants(
+        tc.code,
+        sc.filename,
+        res_row.evidence,
+        evidence_dirs,
+    )
+    trace_dissection: dict[str, Any] | None = None
+    if trace_file is not None:
+        with contextlib.suppress(Exception):
+            trace_dissection = await asyncio.to_thread(dissect_trace_zip, trace_file, max_actions=20)
+
+    failure_ctx_payload: dict[str, Any] = {
         "case_code": tc.code,
         "case_title": tc.title,
         "module": tc.module,
@@ -2761,6 +3329,10 @@ async def _ai_diagnose_failure(
         "script_filename": sc.filename,
         "script_version": sc.version,
     }
+    if trace_dissection is not None:
+        failure_ctx_payload["trace_dissection"] = trace_dissection
+    if frontend_invariants:
+        failure_ctx_payload["frontend_invariants"] = frontend_invariants
     ctx_state, prepare_hook, base_tools, extra_read_roots = _make_context_setup(
         project_id=project_id,
         cfg=cfg,
@@ -2958,8 +3530,8 @@ async def _ai_diagnose_failure(
 隔离复现率：**{repro_count}/{repro_total} 次失败**（`{repro_total}/{repro_total}` 倾向稳定必现；部分失败请排查竞态/环境/脏数据）
 
 ## 完整证据与上下文挂载
-- 失败明细与多次复现摘要：`.aqa-context/failure_context.json`；
-- 主运行及全部复现重跑的完整证据（`http.jsonl`、`db.jsonl`、`screenshot-*.png`、`dom-*.html`、`stdout.txt`、`outcomes.json`）：`.aqa-context/evidence/`；
+- 失败明细、多次复现摘要、以及预解析的 Playwright `trace_dissection`（若存在 `trace-*.zip`）与 `frontend_invariants`（前端隐性 DOM/控制台/网络异常）：`.aqa-context/failure_context.json`；
+- 主运行及全部复现重跑的完整证据（`http.jsonl`、`db.jsonl`、`trace-*.zip`、`screenshot-*.png`、`dom-*.html`、`stdout.txt`、`outcomes.json`）：`.aqa-context/evidence/`；
 - 本地源码、`code_map`、Git 历史/Diff、只读数据库与需求原型图：`.aqa-context/`（先读 `.aqa-context/INDEX.md`）；
 - 当前脚本源码：
 ```python
@@ -2967,7 +3539,7 @@ async def _ai_diagnose_failure(
 ```
 
 ## 诊断与自愈步骤
-1. 查看 `.aqa-context/evidence/` 证据（UI 截图可调 `mcp__aqa__inspect_image` 与需求原型图比对）；
+1. 先精读 `.aqa-context/failure_context.json` 中的 `trace_dissection` 与 `frontend_invariants`；如需解剖 `.aqa-context/evidence/` 中其他复现轮次的 `trace-*.zip` 或提取关键帧图片，直接调用 `mcp__aqa__dissect_playwright_trace`，再结合 `http.jsonl` / `db.jsonl` 与 `mcp__aqa__inspect_image` 核验；
 2. 调用 `mcp__aqa__git_inspect`（`log`/`diff`/`blame`）与 `query_readonly_db` 定位到具体代码行 `repo:file:line` 或引入 Commit；
 3. 若判定为 `script_issue`（如定位器变更、数据准备问题），修复脚本并先用 `mcp__aqa__run_tests` 验证通过，再调用 `mcp__aqa__submit_diagnosis` 提交 `healed_source_code`（不得修改任何断言，且平台将自动执行连续 2 次幂等双跑校验）；
 4. 若判定为 `product_defect` / `env_issue` / `expectation_outdated`，直接调用 `mcp__aqa__submit_diagnosis` 给出精准代码级根因。
@@ -3116,6 +3688,7 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
                     len(snap.get("console_errors") or [])
                     + len(snap.get("failed_requests") or [])
                     + len(snap.get("business_errors") or [])
+                    + len(snap.get("ui_anomalies") or [])
                 )
                 emit_task_event(
                     task_id,
@@ -3178,6 +3751,23 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
         async def t_click(args: dict[str, Any]) -> dict[str, Any]:
             assert browser_session is not None
             return await _call_browser(lambda: browser_session.click(args["target"]), f"点击 {args['target']}")
+
+        @tool(
+            "browser_click_xy",
+            "按视口坐标 (x, y) 点击页面元素（适用于 Canvas 图表、无文本图标、SVG 或 iframe 内控件；仍受危险按钮守卫保护）。",
+            {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer", "description": "视口 X 坐标（像素）"},
+                    "y": {"type": "integer", "description": "视口 Y 坐标（像素）"},
+                },
+                "required": ["x", "y"],
+            },
+        )
+        async def t_click_xy(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            xi, yi = int(args["x"]), int(args["y"])
+            return await _call_browser(lambda: browser_session.click_xy(xi, yi), f"坐标点击 ({xi},{yi})")
 
         @tool(
             "browser_fill",
@@ -3415,6 +4005,8 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
                     ev.append(f"http_error: {json.dumps(fr, ensure_ascii=False)[:240]}")
                 for be in (getattr(last_step, "business_errors", None) or [])[:5]:
                     ev.append(f"business_error: {json.dumps(be, ensure_ascii=False)[:240]}")
+                for ua in (getattr(last_step, "ui_anomalies", None) or [])[:5]:
+                    ev.append(f"ui_anomaly: {json.dumps(ua, ensure_ascii=False)[:240]}")
             for extra_ev in args.get("evidence") or []:
                 s_ev = str(extra_ev).strip()
                 if s_ev and s_ev not in ev:
@@ -3565,15 +4157,47 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
             return _text({"case_code": code, "script_version": script_saved_ver, "script_verification_status": script_status})
 
         persona_hint = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["security_auditor"])
+
+        # 路由地图制导：提取尚未巡检的前端路由（优先隐藏/管理/高敏路由），直接驱动浏览器覆盖盲区
+        route_guide_section = ""
+        with contextlib.suppress(Exception):
+            with session_scope() as db_rg:
+                prior_es = db_rg.scalars(
+                    select(ExplorationSessionRow).where(
+                        ExplorationSessionRow.project_id == project_id,
+                        ExplorationSessionRow.version_id == version_id,
+                    )
+                ).all()
+                visited_all = [u for row in prior_es for u in (row.pages_visited or []) if u]
+                repos_rg = collect_project_repos(db_rg, project_id)
+            ledger_rg = await asyncio.to_thread(
+                _load_project_coverage_ledger, project_id, cfg, repos_rg, visited_urls=visited_all
+            )
+            uncovered_fe = (ledger_rg.get("uncovered_frontend_routes") or [])[:15]
+            if uncovered_fe:
+                route_lines = [
+                    f"- {'[高优/隐藏]' if r.get('high_priority') else '[未访问]'} `{r['path']}`（组件：{r.get('component') or r.get('file') or '-'}）"
+                    for r in uncovered_fe
+                ]
+                route_guide_section = (
+                    "\n## 源码前端路由地图制导清单（优先使用 `browser_goto` 巡检未访问/隐藏路由）\n"
+                    "以下路由提取自项目前端源码且尚未充分巡检（`browser_goto` 会自动适配 `/#/` Hash 路由）；"
+                    "请优先跳转巡检：1) 普通/匿名账号直接访问管理/后台/敏感路由是否存在前端路由守卫缺失；"
+                    "2) 页面 `ui_anomalies` 与 XHR 是否返回未脱敏敏感字段或 5xx 报错；"
+                    "3) 表单/搜索框使用无害边界输入（空值、0、负数、`[AQA-TEST]`）验证校验与转义：\n"
+                    + "\n".join(route_lines)
+                    + "\n"
+                )
+
         prompt = f"""# AI 深度灰盒自主探索任务
 标题：{title}
 探索章程：{charter}
 {persona_hint}
 最大步数预算：{max_steps} 步（当前已在第 1 步）
-
+{route_guide_section}
 ## 先读图谱再狩猎（全量上下文位于 `.aqa-context/`）
-- 先阅读 `.aqa-context/INDEX.md`、`.aqa-context/code_map/`（全仓路由/受限接口/权限指令）、`.aqa-context/git/hotspots.md`、`.aqa-context/db/<db>/account_data_map.md`、`.aqa-context/rules/` 与 `.aqa-context/contracts/` 制定高价值灰盒狩猎清单；
-- 浏览器工具已全面升级：支持 `browser_select`、`browser_hover`、`browser_handle_dialog`、`browser_upload`、`browser_network_log`（审查 HTTP 200 `business_errors` 与敏感字段越权泄露），截图保存在 `{shot_dir}`，可随时调 `mcp__aqa__inspect_image` 结合原型图视觉走查；
+- 先阅读 `.aqa-context/INDEX.md`、`.aqa-context/code_map/coverage_ledger.md`、`.aqa-context/code_map/code_risk_hints.md`、`.aqa-context/code_map/`（全仓路由/受限接口/权限指令）、`.aqa-context/git/hotspots.md`、`.aqa-context/db/<db>/account_data_map.md`、`.aqa-context/rules/` 与 `.aqa-context/contracts/` 制定高价值灰盒狩猎清单；
+- 浏览器工具已全面升级：每次快照附带 `som_screenshot`（带 `[idx]` 编号框的视觉标注图 `step-NNN-som.jpg`）、`aria_snapshot`（无障碍语义树）与 `ui_anomalies`（破图、卡死 loading、H5 横向溢出、白屏、React/Vue hydration 告警、网络请求失败）；支持 `browser_click_xy`（Canvas/图标坐标点击兜底）、`browser_select`、`browser_hover`、`browser_handle_dialog`、`browser_upload`、`browser_network_log`（审查 HTTP 200 `business_errors` 与敏感字段越权泄露），以及 `mcp__aqa__scan_cross_actor_auth`（随时发起只读跨账号差分越权扫描，探索结束后平台也会自动复扫一次）；截图保存在 `{shot_dir}`，可随时调 `mcp__aqa__inspect_image` 结合原型图与 `som_screenshot` 视觉走查；
 - 发现高价值缺陷时，可当场调用 `probe_api` 或写最小复现脚本调 `run_tests` 实证，随后立即 `report_finding` 并用 `propose_test_case`（附 `trace` 与可选 `verified_script_code`）沉淀回归用例。
 
 ## 初始页面快照（第 1 步）
@@ -3595,6 +4219,7 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
                 t_snapshot,
                 t_goto,
                 t_click,
+                t_click_xy,
                 t_fill,
                 t_select,
                 t_hover,
@@ -3619,6 +4244,25 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
         res = await run_agent(task, settings)
 
         _sync_progress()
+
+        # 零配置跨账号差分越权自动扫描（复用本次探索采集的 http.jsonl）
+        exp_http_log = shot_dir / "http.jsonl"
+        replay_created: list[tuple[str, str]] = []
+        if exp_http_log.exists():
+            replay_created = await _auto_record_auth_replay_defects(
+                task_id=task_id,
+                project_id=project_id,
+                version_id=version_id,
+                cfg=cfg,
+                http_log_paths=[exp_http_log],
+                auto_confirm=auto_confirm,
+                source_meta={"task_id": task_id, "workflow": "exploration", "model": alias, "session_id": session_id},
+                requirement_id=req_id,
+            )
+            for did, _dcode in replay_created:
+                if did not in defect_ids:
+                    defect_ids.append(did)
+
         partial_ok = res.status == "max_turns" and (len(browser_session.steps) > 1 or bool(defect_ids) or bool(case_ids))
         final_status = "completed" if (res.status == "completed" or partial_ok) else "failed"
         err_text = "" if partial_ok else "; ".join(res.errors)
@@ -3627,6 +4271,7 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
             if row:
                 row.status = final_status
                 row.model = alias
+                row.defect_ids = list(defect_ids)
                 row.summary = res.result_text[:4000] or f"共执行 {len(browser_session.steps)} 步，访问 {len(browser_session.visited_urls)} 个页面。"
                 row.error = err_text
                 row.finished_at = datetime.now(UTC)
@@ -3638,6 +4283,7 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
                 "steps": len(browser_session.steps),
                 "pages": len(browser_session.visited_urls),
                 "defects": len(defect_ids),
+                "auth_replay_defects": len(replay_created),
                 "proposed_cases": len(case_ids),
                 "spec_conflicts": spec_conflicts,
                 "agent_telemetry": _build_agent_telemetry([("自主探索", res)], ["exploration"], context_manifest=ctx_state["manifest"]),
@@ -3698,9 +4344,23 @@ def _pick_autopilot_actor(accounts: list[ProjectAccountRow], persona: str) -> st
     if not accounts:
         return ""
     default_actor = accounts[0].alias
-    if persona != "security_auditor":
+    if persona not in ("flow_walker", "boundary_breaker", "security_auditor"):
         return default_actor
-    low_keywords = ("emp", "staff", "user", "pm", "viewer", "guest", "member", "normal", "low", "operator")
+    low_keywords = (
+        "customer",
+        "buyer",
+        "client",
+        "emp",
+        "staff",
+        "user",
+        "pm",
+        "viewer",
+        "guest",
+        "member",
+        "normal",
+        "low",
+        "operator",
+    )
     admin_keywords = ("admin", "super", "root", "owner")
     for acc in accounts:
         blob = f"{acc.alias} {acc.role} {acc.description}".lower()
@@ -4262,44 +4922,125 @@ async def run_full_auto_pipeline(
                     stage3_errors.append(f"{req_title}: {d_err or d_status}")
         else:
             auto_prompt = custom_prompt or _AUTOPILOT_DEFAULT_PROMPT
-            design_child_id = _create_child_task(
-                "case_design",
-                {
-                    "requirement_id": None,
-                    "dimensions": dimensions,
-                    "target": target_cases,
-                    "custom_prompt": auto_prompt,
-                },
-                created_by,
-            )
-            stage3_child_ids.append(design_child_id)
-            _update_stage(
-                2,
-                "running",
-                "未上传版本需求，已启用项目自主全量分析模式设计五维用例并执行红蓝对抗补漏…",
-                child_task_id=design_child_id,
-            )
-            d_status, d_res, d_err = await _run_child_stage(
-                task_id,
-                "case_design",
-                stages[2]["label"],
-                design_child_id,
-                run_case_design(
+            picked_shards: list[dict[str, Any]] = []
+            if not custom_prompt:
+                with contextlib.suppress(Exception):
+                    with session_scope() as db_sh:
+                        cfg_sh, _ = db_to_project_config(db_sh, project_id)
+                        repos_sh = collect_project_repos(db_sh, project_id)
+                    ledger_sh = await asyncio.to_thread(_load_project_coverage_ledger, project_id, cfg_sh, repos_sh)
+                    uncovered_shards = [
+                        s for s in (ledger_sh.get("shards") or []) if int(s.get("uncovered_count") or 0) > 0
+                    ]
+                    if int(ledger_sh.get("total_apis") or 0) >= 20 and len(uncovered_shards) >= 2:
+                        picked_shards = uncovered_shards[: min(3, len(uncovered_shards))]
+
+            if picked_shards:
+                per_shard_target = max(4, min(7, (target_cases + len(picked_shards) - 1) // len(picked_shards)))
+                shard_sem = asyncio.Semaphore(2)
+                shard_names = [s["module_key"] for s in picked_shards]
+                _update_stage(
+                    2,
+                    "running",
+                    f"未上传版本需求，已启用覆盖率驱动模块分片模式（{len(picked_shards)} 片并行：{', '.join(shard_names)}）…",
+                )
+
+                async def _run_one_shard(s_idx: int, shard: dict[str, Any]) -> tuple[list[str], str | None]:
+                    mk = shard["module_key"]
+                    ep_lines = [
+                        f"- `{e['method']} {e['path']}` (`{e.get('file') or '-'}:{e.get('line') or 0}`, auth={e.get('auth') or []})"
+                        for e in (shard.get("uncovered_endpoints") or [])[:18]
+                    ]
+                    hint_lines = [
+                        f"- [{h.get('severity')}/{h.get('kind')}] `{h.get('endpoint') or (str(h.get('file') or '') + ':' + str(h.get('line') or 0))}` -> {h.get('qa_goal')}"
+                        for h in (shard.get("uncovered_risk_hints") or [])[:10]
+                    ]
+                    shard_prompt = (
+                        f"【核心业务模块分片 {s_idx}/{len(picked_shards)}：`{mk}`】请严格聚焦本分片尚未覆盖的核心业务接口与主流程"
+                        f"（避免与其他分片重复，已存在用例见 `.aqa-context/assets/test_cases.md`），"
+                        f"为本模块设计 {per_shard_target} 条高价值、可执行、可防误报的五维测试用例——**优先覆盖核心业务主流程、状态流转、金额/库存/折扣/数据一致性对账与业务边界校验**（兼顾基础数据归属权限，不纠结生僻密码学或 CTF 攻击）：\n"
+                        + ("### 本分片未覆盖接口\n" + "\n".join(ep_lines) + "\n" if ep_lines else "")
+                        + ("### 本分片灰盒源码静态高危线索（需设计真实断言动态实证）\n" + "\n".join(hint_lines) + "\n" if hint_lines else "")
+                    )
+                    design_child_id = _create_child_task(
+                        "case_design",
+                        {
+                            "requirement_id": None,
+                            "module_shard": mk,
+                            "dimensions": dimensions,
+                            "target": per_shard_target,
+                            "custom_prompt": shard_prompt,
+                        },
+                        created_by,
+                    )
+                    stage3_child_ids.append(design_child_id)
+                    async with shard_sem:
+                        d_status, d_res, d_err = await _run_child_stage(
+                            task_id,
+                            "case_design",
+                            f"{stages[2]['label']}·分片[{mk}]",
+                            design_child_id,
+                            run_case_design(
+                                design_child_id,
+                                project_id,
+                                resolved_version_id,
+                                None,
+                                dimensions,
+                                per_shard_target,
+                                model,
+                                custom_prompt=shard_prompt,
+                            ),
+                        )
+                    return list(d_res.get("created_case_ids") or []), (None if d_status == "completed" else f"{mk}: {d_err or d_status}")
+
+                shard_results = await asyncio.gather(
+                    *(_run_one_shard(i, sh) for i, sh in enumerate(picked_shards, start=1))
+                )
+                for cids, serr in shard_results:
+                    for cid in cids:
+                        if cid not in stage3_created_ids:
+                            stage3_created_ids.append(cid)
+                    if serr:
+                        stage3_errors.append(serr)
+            else:
+                design_child_id = _create_child_task(
+                    "case_design",
+                    {
+                        "requirement_id": None,
+                        "dimensions": dimensions,
+                        "target": target_cases,
+                        "custom_prompt": auto_prompt,
+                    },
+                    created_by,
+                )
+                stage3_child_ids.append(design_child_id)
+                _update_stage(
+                    2,
+                    "running",
+                    "未上传版本需求，已启用项目自主全量分析模式设计五维用例并执行红蓝对抗补漏…",
+                    child_task_id=design_child_id,
+                )
+                d_status, d_res, d_err = await _run_child_stage(
+                    task_id,
+                    "case_design",
+                    stages[2]["label"],
                     design_child_id,
-                    project_id,
-                    resolved_version_id,
-                    None,
-                    dimensions,
-                    target_cases,
-                    model,
-                    custom_prompt=auto_prompt,
-                ),
-            )
-            for cid in d_res.get("created_case_ids") or []:
-                if cid not in stage3_created_ids:
-                    stage3_created_ids.append(cid)
-            if d_status != "completed":
-                stage3_errors.append(d_err or d_status)
+                    run_case_design(
+                        design_child_id,
+                        project_id,
+                        resolved_version_id,
+                        None,
+                        dimensions,
+                        target_cases,
+                        model,
+                        custom_prompt=auto_prompt,
+                    ),
+                )
+                for cid in d_res.get("created_case_ids") or []:
+                    if cid not in stage3_created_ids:
+                        stage3_created_ids.append(cid)
+                if d_status != "completed":
+                    stage3_errors.append(d_err or d_status)
 
         stage3_status = "completed" if not stage3_errors else ("warning" if stage3_created_ids else "failed")
         stage3_summary = (
@@ -4669,13 +5410,14 @@ async def run_full_auto_pipeline(
                 )
             else:
                 raw_personas = options.get("exploration_personas")
+                default_personas = ["flow_walker", "boundary_breaker", "ux_inspector"]
                 personas = [
                     p
-                    for p in (raw_personas if raw_personas is not None else ["security_auditor", "ux_inspector"])
+                    for p in (raw_personas if raw_personas is not None else default_personas)
                     if p in PERSONA_PROMPTS
                 ]
                 if not personas and raw_personas is None:
-                    personas = ["security_auditor", "ux_inspector"]
+                    personas = list(default_personas)
                 max_steps = max(5, min(200, int(options.get("exploration_max_steps") or 25)))
 
                 if not personas:

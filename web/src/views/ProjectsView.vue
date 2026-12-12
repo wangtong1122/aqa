@@ -1207,10 +1207,10 @@ const surfaceNameMap = computed(() => {
 
 // ---- 一键全自动 AI 测试（7 阶段全智能体串联）
 const AUTOPILOT_PERSONA_OPTIONS = [
-  { id: 'security_auditor', label: '越权与权限检查员' },
-  { id: 'ux_inspector', label: '全站报错巡检员' },
-  { id: 'boundary_breaker', label: '表单边界挑刺员' },
   { id: 'flow_walker', label: '主流程体验员' },
+  { id: 'boundary_breaker', label: '表单边界挑刺员' },
+  { id: 'ux_inspector', label: '全站报错巡检员' },
+  { id: 'security_auditor', label: '越权与权限检查员' },
   { id: 'cross_surface', label: '跨端联动测试员' },
 ] as const
 
@@ -1226,7 +1226,7 @@ const autopilotForm = reactive({
   run_case_review: true,
   run_script_and_execute: true,
   run_exploration: true,
-  exploration_personas: ['security_auditor', 'ux_inspector'] as string[],
+  exploration_personas: ['flow_walker', 'boundary_breaker', 'ux_inspector'] as string[],
   exploration_max_steps: 25,
   generate_report: true,
   model: '',
@@ -1272,7 +1272,7 @@ async function openAutopilotDialog() {
   autopilotForm.run_case_review = true
   autopilotForm.run_script_and_execute = true
   autopilotForm.run_exploration = true
-  autopilotForm.exploration_personas = ['security_auditor', 'ux_inspector']
+  autopilotForm.exploration_personas = ['flow_walker', 'boundary_breaker', 'ux_inspector']
   autopilotForm.exploration_max_steps = 25
   autopilotForm.generate_report = true
   autopilotForm.model = ''

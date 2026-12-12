@@ -51,7 +51,7 @@ const launchErrors = reactive({ title: '', charter: '' })
 const form = reactive({
   title: '',
   charter: '',
-  persona: 'security_auditor',
+  persona: 'flow_walker',
   surface_code: 'web',
   actor: '',
   requirement_id: '' as string,

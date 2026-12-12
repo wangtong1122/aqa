@@ -18,7 +18,12 @@ import pytest
 
 from aqa.runtime.auth import AuthManager
 from aqa.runtime.context import RunContext
-from aqa.runtime.db import ReadonlyDB
+from aqa.runtime.db import ReadonlyDB, actor_session_lock
+from aqa.runtime.ui_perception import (
+    PassivePageObserver,
+    attach_passive_observers,
+    collect_dom_anomalies,
+)
 
 _outcomes: dict[str, dict[str, Any]] = {}
 _open_pages: list[Any] = []
@@ -62,6 +67,12 @@ def _auth() -> AuthManager:
 
 
 @pytest.fixture
+def race_burst(aqa: RunContext) -> Callable[..., Any]:
+    """栅栏同步并发突发请求夹具，直接代理 aqa.race_burst。"""
+    return aqa.race_burst
+
+
+@pytest.fixture
 def api(_auth: AuthManager) -> Callable[..., httpx.Client]:
     """api("pm_lin") -> 已登录的 httpx.Client；api() -> 匿名客户端。base 取 environment.base_urls 的键。"""
     clients: list[httpx.Client] = []
@@ -72,42 +83,57 @@ def api(_auth: AuthManager) -> Callable[..., httpx.Client]:
             raise PermissionError(f"出口白名单拒绝访问 {request.url.host}")
         request.extensions["aqa_t0"] = time.monotonic()
 
-    def _on_response(response: httpx.Response) -> None:
-        response.read()
-        req = response.request
-        body_preview: Any
-        try:
-            body_preview = response.json()
-        except Exception:  # noqa: BLE001
-            body_preview = response.text[:4000]
-        req_body: Any = None
-        if req.content:
-            try:
-                req_body = json.loads(req.content)
-            except Exception:  # noqa: BLE001
-                req_body = req.content[:2000].decode("utf-8", "replace")
-        ctx.append_jsonl(
-            "http",
-            {
-                "method": req.method, "url": str(req.url), "request_headers": dict(req.headers),
-                "request_body": req_body, "status": response.status_code,
-                "response_headers": dict(response.headers), "response_body": body_preview,
-                "elapsed_ms": round((time.monotonic() - req.extensions.get("aqa_t0", time.monotonic())) * 1000),
-            },
-        )
-
     def factory(alias: str | None = None, base: str = "api") -> httpx.Client:
         env = ctx.project.environment
         if base not in env.base_urls:
-            raise KeyError(f"environment.base_urls 中没有 {base!r}，可用: {sorted(env.base_urls)}")
+            if base == "api" and env.base_urls:
+                base = "web" if "web" in env.base_urls else next(iter(env.base_urls))
+            else:
+                raise KeyError(f"environment.base_urls 中没有 {base!r}，可用: {sorted(env.base_urls)}")
+
+        def _on_response(response: httpx.Response) -> None:
+            response.read()
+            req = response.request
+            body_preview: Any
+            try:
+                body_preview = response.json()
+            except Exception:  # noqa: BLE001
+                body_preview = response.text[:4000]
+            req_body: Any = None
+            if req.content:
+                try:
+                    req_body = json.loads(req.content)
+                except Exception:  # noqa: BLE001
+                    req_body = req.content[:2000].decode("utf-8", "replace")
+            ctx.append_jsonl(
+                "http",
+                {
+                    "method": req.method,
+                    "url": str(req.url),
+                    "request_headers": dict(req.headers),
+                    "request_body": req_body,
+                    "status": response.status_code,
+                    "response_headers": dict(response.headers),
+                    "response_body": body_preview,
+                    "elapsed_ms": round((time.monotonic() - req.extensions.get("aqa_t0", time.monotonic())) * 1000),
+                    "actor": alias,
+                    "surface": base,
+                },
+            )
+
         headers = dict(env.default_headers)
         cookies: dict[str, str] = {}
         if alias:
-            session = _auth.api_session(alias)
+            with actor_session_lock(ctx.project.id, alias):
+                session = _auth.api_session(alias)
             headers.update(session.headers)
             cookies.update(session.cookies)
         client = httpx.Client(
-            base_url=env.base_urls[base], headers=headers, cookies=cookies, timeout=env.timeout_s,
+            base_url=env.base_urls[base].split("#", 1)[0],
+            headers=headers,
+            cookies=cookies,
+            timeout=env.timeout_s,
+            limits=httpx.Limits(max_connections=50, max_keepalive_connections=25),
             event_hooks={"request": [_on_request], "response": [_on_response]},
         )
         clients.append(client)
@@ -124,6 +150,7 @@ def page_as(request: pytest.FixtureRequest, _auth: AuthManager) -> Callable[...,
     browser = request.getfixturevalue("browser")
     ctx = _ctx()
     contexts: list[Any] = []
+    page_observers: list[tuple[Any, PassivePageObserver, str]] = []
 
     def _route(route: Any) -> None:
         url = route.request.url
@@ -134,22 +161,74 @@ def page_as(request: pytest.FixtureRequest, _auth: AuthManager) -> Callable[...,
 
     def factory(alias: str | None = None, base: str = "web", path: str = "") -> Any:
         env = ctx.project.environment
-        viewport = {"width": 390, "height": 844} if base == "h5" else {"width": 1440, "height": 900}
-        bctx = browser.new_context(base_url=env.base_urls.get(base), viewport=viewport,
-                                   is_mobile=(base == "h5"), locale="zh-CN", ignore_https_errors=True)
+        is_h5 = "h5" in base.lower()
+        viewport = {"width": 390, "height": 844} if is_h5 else {"width": 1440, "height": 900}
+        bctx = browser.new_context(
+            base_url=env.base_urls.get(base),
+            viewport=viewport,
+            is_mobile=is_h5,
+            locale="zh-CN",
+            ignore_https_errors=True,
+        )
         bctx.route("**/*", _route)
-        bctx.tracing.start(screenshots=True, snapshots=True, sources=False)
+        bctx.tracing.start(screenshots=True, snapshots=True, sources=True)
         contexts.append(bctx)
         page = bctx.new_page()
         page.set_default_timeout(15000)
+        obs = attach_passive_observers(
+            page,
+            host_allowed=_host_allowed,
+            actor=alias,
+            surface=base,
+            on_http_entry=lambda entry: ctx.append_jsonl("http", entry),
+        )
+        page_observers.append((page, obs, base))
         _open_pages.append(page)
         if alias:
-            _auth.ui_login(page, alias, base=base)
+            with actor_session_lock(ctx.project.id, alias):
+                _auth.ui_login(page, alias, base=base)
         if path:
             page.goto(path)
         return page
 
     yield factory
+
+    # 采集前端隐性不变量与被动观测异常（仅作证据/辅助诊断，绝不导致原本通过的用例失败）
+    for page, obs, base in page_observers:
+        try:
+            anomalies = collect_dom_anomalies(page, is_h5=("h5" in base.lower()))
+            events = obs.drain_events()
+            has_any = bool(
+                anomalies
+                or events["page_errors"]
+                or events["console_errors"]
+                or events["console_warnings"]
+                or events["failed_requests"]
+                or events["business_errors"]
+            )
+            if has_any:
+                try:
+                    page_url = str(page.url or "")[:300]
+                except Exception:  # noqa: BLE001
+                    page_url = ""
+                inv_entry = {
+                    "actor": obs.actor,
+                    "surface": obs.surface,
+                    "url": page_url,
+                    "dom_anomalies": anomalies,
+                    "page_errors": events["page_errors"],
+                    "console_errors": events["console_errors"],
+                    "console_warnings": events["console_warnings"],
+                    "failed_requests": events["failed_requests"],
+                    "business_errors": events["business_errors"],
+                }
+                ctx.append_jsonl("frontend_invariants", inv_entry)
+                ctx.record_frontend_invariant(inv_entry)
+                if ctx.current is not None and ctx.current.nodeid in _outcomes:
+                    _outcomes[ctx.current.nodeid]["frontend_invariants"] = list(ctx.current.frontend_invariants)
+        except Exception as exc:  # noqa: BLE001
+            ctx.append_jsonl("plugin_errors", {"stage": "frontend_invariants", "error": str(exc)})
+
     for bctx in contexts:
         try:
             trace = ctx.evidence_path("trace", ".zip")
@@ -226,6 +305,8 @@ def pytest_runtest_logfinish(nodeid: str, location: Any) -> None:
         _outcomes[nodeid]["expectation_results"] = rec.expectation_results
         _outcomes[nodeid]["cleanup_results"] = rec.cleanup_results
         _outcomes[nodeid]["evidence"] = rec.evidence
+        if rec.frontend_invariants:
+            _outcomes[nodeid]["frontend_invariants"] = rec.frontend_invariants
     ctx.end_test()
 
 

@@ -13,7 +13,10 @@ from typing import Any
 
 from aqa.config import ProjectConfig, load_project
 
-SENSITIVE_KEYS = re.compile(r"(authorization|cookie|set-cookie|password|passwd|secret|token|api[-_]?key|x-api-key|code)$", re.IGNORECASE)
+SENSITIVE_KEYS = re.compile(
+    r"(authorization|cookie|set-cookie|password|passwd|secret|token|api[-_]?key|x-api-key)$",
+    re.IGNORECASE,
+)
 
 
 def redact(value: Any, depth: int = 0) -> Any:
@@ -36,6 +39,7 @@ class TestRecord:
     expectation_results: list[dict[str, Any]] = field(default_factory=list)
     cleanup_results: list[dict[str, Any]] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
+    frontend_invariants: list[dict[str, Any]] = field(default_factory=list)
     _cleanups: list[tuple[str, Any]] = field(default_factory=list, repr=False)
 
 
@@ -51,6 +55,8 @@ class RunContext:
         self.current: TestRecord | None = None
         self.records: dict[str, TestRecord] = {}
         self.run_tag = uuid.uuid4().hex[:6]
+        self._io_lock = threading.RLock()
+        self._evidence_counters: dict[tuple[str, str], int] = {}
 
     @classmethod
     def get(cls) -> RunContext:
@@ -79,50 +85,73 @@ class RunContext:
 
     def register_cleanup(self, fn: Any, label: str = "") -> None:
         """登记数据清理回调；用例结束时（无论成功失败）按后进先出顺序执行。"""
-        if self.current is not None:
-            self.current._cleanups.append((label or getattr(fn, "__name__", "cleanup"), fn))
+        with self._io_lock:
+            if self.current is not None:
+                self.current._cleanups.append((label or getattr(fn, "__name__", "cleanup"), fn))
 
     def run_cleanups(self) -> list[dict[str, Any]]:
         if self.current is None:
             return []
         results: list[dict[str, Any]] = []
-        while self.current._cleanups:
-            label, fn = self.current._cleanups.pop()
+        while True:
+            with self._io_lock:
+                if not self.current._cleanups:
+                    break
+                label, fn = self.current._cleanups.pop()
             try:
                 fn()
                 results.append({"label": label, "ok": True})
             except Exception as exc:  # noqa: BLE001
                 results.append({"label": label, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
-        self.current.cleanup_results.extend(results)
+        with self._io_lock:
+            self.current.cleanup_results.extend(results)
         if results:
             self.append_jsonl("cleanup", {"items": results})
         return results
 
     def record_expectation(self, result: dict[str, Any]) -> None:
-        if self.current is not None:
-            self.current.expectation_results.append(result)
+        with self._io_lock:
+            if self.current is not None:
+                self.current.expectation_results.append(result)
+
+    def record_frontend_invariant(self, entry: dict[str, Any]) -> None:
+        with self._io_lock:
+            if self.current is not None:
+                self.current.frontend_invariants.append(entry)
 
     def evidence_path(self, kind: str, suffix: str) -> Path:
-        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.current.nodeid if self.current else "session")[-120:]
-        d = self.evidence_dir / safe
-        d.mkdir(parents=True, exist_ok=True)
-        idx = len(list(d.glob(f"{kind}-*"))) + 1
-        return d / f"{kind}-{idx:03d}{suffix}"
+        with self._io_lock:
+            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.current.nodeid if self.current else "session")[-120:]
+            d = self.evidence_dir / safe
+            d.mkdir(parents=True, exist_ok=True)
+            disk_idx = len(list(d.glob(f"{kind}-*")))
+            mem_key = (safe, kind)
+            idx = max(disk_idx, self._evidence_counters.get(mem_key, 0)) + 1
+            self._evidence_counters[mem_key] = idx
+            return d / f"{kind}-{idx:03d}{suffix}"
 
     def add_evidence(self, path: Path) -> None:
-        if self.current is not None:
-            self.current.evidence.append(str(path.relative_to(self.run_dir)))
+        with self._io_lock:
+            if self.current is not None:
+                rel = str(path.relative_to(self.run_dir))
+                if rel not in self.current.evidence:
+                    self.current.evidence.append(rel)
 
     def append_jsonl(self, kind: str, entry: dict[str, Any]) -> None:
-        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.current.nodeid if self.current else "session")[-120:]
-        d = self.evidence_dir / safe
-        d.mkdir(parents=True, exist_ok=True)
-        path = d / f"{kind}.jsonl"
-        is_new = not path.exists()
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(redact(entry), ensure_ascii=False, default=str) + "\n")
-        if is_new:
+        with self._io_lock:
+            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.current.nodeid if self.current else "session")[-120:]
+            d = self.evidence_dir / safe
+            d.mkdir(parents=True, exist_ok=True)
+            path = d / f"{kind}.jsonl"
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(redact(entry), ensure_ascii=False, default=str) + "\n")
             self.add_evidence(path)
+
+    def race_burst(self, target: Any, *, count: int = 10, timeout_s: float | None = None) -> Any:
+        """栅栏同步并发突发请求原语（便捷转发至 aqa.runtime.race.race_burst）。"""
+        from aqa.runtime.race import race_burst as _race_burst
+
+        return _race_burst(target, count=count, timeout_s=timeout_s, ctx=self)
 
     def unique(self, label: str = "") -> str:
         """生成带统一前缀的测试数据名，便于巡检和清理。"""

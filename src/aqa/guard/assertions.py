@@ -29,6 +29,11 @@ CHECK_OPS = {
 UI_STATES = {"visible", "hidden", "text", "contains_text", "count", "enabled", "disabled", "value", "url_contains"}
 CHECK_FUNCS = {"check": 2, "check_ui": 2}  # 函数名 -> op 参数位置
 DB_QUERY_METHODS = {"query", "scalar"}
+_REJECT_HTTP_CODES = {"400", "401", "403", "404", "405", "409", "422", "429", "500"}
+_TAUTOLOGY_OPS = {"==", "<=", ">=", "in", "contains", "subset_of"}
+_MUTATING_COLLECTION_METHODS = {
+    "append", "extend", "add", "update", "insert", "pop", "remove", "setdefault", "clear",
+}
 
 
 @dataclass
@@ -47,6 +52,7 @@ class _CheckDetail:
     ref: AssertionRef
     call_src: str
     expected_is_dynamic: bool
+    expected_node: ast.AST | None = None
 
 
 def _func_name(node: ast.AST) -> str | None:
@@ -100,6 +106,25 @@ def _extract_string_literals(node: ast.AST) -> list[str]:
     return out
 
 
+def _collect_target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: list[str] = []
+        for elt in target.elts:
+            names.extend(_collect_target_names(elt))
+        return names
+    return []
+
+
+def _literal_collection_contains_200(node: ast.AST | None) -> bool:
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and not isinstance(elt.value, bool) and elt.value in (200, "200"):
+                return True
+    return False
+
+
 class _Visitor(ast.NodeVisitor):
     def __init__(self, result: ScriptAnalysis):
         self.result = result
@@ -109,6 +134,16 @@ class _Visitor(ast.NodeVisitor):
         self.func_uses_db: set[str] = set()
         self.func_db_sql_literals: dict[str, list[str]] = {}
         self._func_str_vars: dict[str, dict[str, list[str]]] = {}
+        self.func_const_vars: dict[str, set[str]] = {}
+        self._control_depth = 0
+
+    def _cur_fn(self) -> str:
+        return self.func_stack[-1] if self.func_stack else "<module>"
+
+    def _is_const_value(self, node: ast.AST | None, fn: str) -> bool:
+        if _is_literal_expr(node):
+            return True
+        return isinstance(node, ast.Name) and node.id in self.func_const_vars.get(fn, set())
 
     # -- 结构
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -118,20 +153,96 @@ class _Visitor(ast.NodeVisitor):
                 self.result.errors.append(f"{node.name}: 不允许使用 {src}")
         self.func_stack.append(node.name)
         self._func_str_vars.setdefault(node.name, {})
+        self.func_const_vars[node.name] = set()
+        prev_ctrl = self._control_depth
+        self._control_depth = 0
         self.generic_visit(node)
+        self._control_depth = prev_ctrl
         self.func_stack.pop()
 
     visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
 
     def visit_Assign(self, node: ast.Assign) -> None:
+        fn = self._cur_fn()
+        const_vars = self.func_const_vars.setdefault(fn, set())
         if self.func_stack:
-            fn = self.func_stack[-1]
             lits = _extract_string_literals(node.value)
             if lits:
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name):
                         self._func_str_vars.setdefault(fn, {})[tgt.id] = lits
+        is_const_rhs = self._control_depth == 0 and self._is_const_value(node.value, fn)
+        for tgt in node.targets:
+            if isinstance(tgt, ast.Name):
+                if is_const_rhs:
+                    const_vars.add(tgt.id)
+                else:
+                    const_vars.discard(tgt.id)
+            elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                const_vars.discard(tgt.value.id)
+            else:
+                for nm in _collect_target_names(tgt):
+                    const_vars.discard(nm)
         self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        fn = self._cur_fn()
+        const_vars = self.func_const_vars.setdefault(fn, set())
+        if node.value is not None:
+            if self.func_stack and isinstance(node.target, ast.Name):
+                lits = _extract_string_literals(node.value)
+                if lits:
+                    self._func_str_vars.setdefault(fn, {})[node.target.id] = lits
+            if isinstance(node.target, ast.Name):
+                if self._control_depth == 0 and self._is_const_value(node.value, fn):
+                    const_vars.add(node.target.id)
+                else:
+                    const_vars.discard(node.target.id)
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        fn = self._cur_fn()
+        if isinstance(node.target, ast.Name):
+            self.func_const_vars.setdefault(fn, set()).discard(node.target.id)
+        self.generic_visit(node)
+
+    def visit_If(self, node: ast.If) -> None:
+        self.visit(node.test)
+        self._control_depth += 1
+        for stmt in (*node.body, *node.orelse):
+            self.visit(stmt)
+        self._control_depth -= 1
+
+    def visit_For(self, node: ast.For) -> None:
+        fn = self._cur_fn()
+        const_vars = self.func_const_vars.setdefault(fn, set())
+        for nm in _collect_target_names(node.target):
+            const_vars.discard(nm)
+        self.visit(node.iter)
+        self._control_depth += 1
+        for stmt in (*node.body, *node.orelse):
+            self.visit(stmt)
+        self._control_depth -= 1
+
+    visit_AsyncFor = visit_For  # type: ignore[assignment]
+
+    def visit_While(self, node: ast.While) -> None:
+        self.visit(node.test)
+        self._control_depth += 1
+        for stmt in (*node.body, *node.orelse):
+            self.visit(stmt)
+        self._control_depth -= 1
+
+    def visit_With(self, node: ast.With) -> None:
+        fn = self._cur_fn()
+        const_vars = self.func_const_vars.setdefault(fn, set())
+        for item in node.items:
+            if item.optional_vars is not None:
+                for nm in _collect_target_names(item.optional_vars):
+                    const_vars.discard(nm)
+        self.generic_visit(node)
+
+    visit_AsyncWith = visit_With  # type: ignore[assignment]
 
     def visit_Try(self, node: ast.Try) -> None:
         swallowing = False
@@ -141,6 +252,7 @@ class _Visitor(ast.NodeVisitor):
                 reraises = any(isinstance(n, ast.Raise) for n in ast.walk(handler))
                 if not reraises:
                     swallowing = True
+        self._control_depth += 1
         if swallowing:
             self.try_depth.append(node)
             for stmt in node.body:
@@ -150,10 +262,17 @@ class _Visitor(ast.NodeVisitor):
                 self.visit(part)
         else:
             self.generic_visit(node)
+        self._control_depth -= 1
 
     # -- 调用
     def visit_Call(self, node: ast.Call) -> None:
         name = _func_name(node.func)
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.attr in _MUTATING_COLLECTION_METHODS
+        ):
+            self.func_const_vars.setdefault(self._cur_fn(), set()).discard(node.func.value.id)
         if name in ("skip", "xfail") and isinstance(node.func, ast.Attribute) and _func_name(node.func.value) == "pytest":
             self.result.errors.append(f"{self._where(node)}: 不允许调用 pytest.{name}()")
         if name in DB_QUERY_METHODS and isinstance(node.func, ast.Attribute):
@@ -180,11 +299,26 @@ class _Visitor(ast.NodeVisitor):
         if self.try_depth:
             self.result.errors.append(f"{self._where(node)}: {exp_id} 的断言被 try/except 包裹且异常未重新抛出")
         if name == "check":
+            actual_node = _get_arg(node, 1, "actual")
             op = _const_str(_get_arg(node, 2, "op"))
             expected_node = _get_arg(node, 3, "expected")
             if op not in CHECK_OPS:
                 self.result.errors.append(f"{self._where(node)}: check() 操作符必须是字面量且属于 {sorted(CHECK_OPS)}")
                 return
+            fn = self._cur_fn()
+            if _is_literal_expr(actual_node) or (
+                isinstance(actual_node, ast.Name) and actual_node.id in self.func_const_vars.get(fn, set())
+            ):
+                self.result.errors.append(f"{self._where(node)}: {exp_id} 的 check() 实际值 actual 不能是硬编码常量")
+            if (
+                actual_node is not None
+                and expected_node is not None
+                and op in _TAUTOLOGY_OPS
+                and _normalize(ast.unparse(actual_node)) == _normalize(ast.unparse(expected_node))
+            ):
+                self.result.errors.append(
+                    f"{self._where(node)}: {exp_id} 的 actual 与 expected 表达式完全相同，属于永真断言"
+                )
         else:
             op = _const_str(_get_arg(node, 2, "state"))
             expected_node = _get_arg(node, 3, "expected")
@@ -205,6 +339,7 @@ class _Visitor(ast.NodeVisitor):
                 ref=ref,
                 call_src=ast.unparse(node),
                 expected_is_dynamic=(name == "check" and expected_node is not None and not _is_literal_expr(expected_node)),
+                expected_node=expected_node,
             )
         )
 
@@ -250,6 +385,13 @@ def analyze_script(source: str, tp: TestPoint) -> ScriptAnalysis:
                 result.errors.append(
                     f"预期 {exp_id} 的关键值 {kv!r} 没有出现在任何断言的期望值中（当前: {[d.ref.expected for d in details]}）"
                 )
+        kv_norm = {str(kv).strip() for kv in expectation.key_values}
+        if (kv_norm & _REJECT_HTTP_CODES) and "200" not in kv_norm:
+            for d in details:
+                if d.ref.op == "check:in" and _literal_collection_contains_200(d.expected_node):
+                    result.errors.append(
+                        f"预期 {exp_id} 要求拒绝/错误状态码，不允许在 in 断言中混入 200 放宽校验"
+                    )
     return result
 
 

@@ -179,7 +179,7 @@ async def test_mcp_tools_design_script_heal_and_triage(tmp_path: Path) -> None:
     script_handlers = {t.name: t.handler for t in script_tools(script_ctx, heal_mode=False)}
     script_file = work / "test_tp_demo_0001.py"
     script_file.write_text(
-        'from aqa.runtime import check\nTEST_POINT_ID = "TP-DEMO-0001"\ndef test_a(api):\n    check("E1", 403, "==", 403)\n',
+        'from aqa.runtime import check\nTEST_POINT_ID = "TP-DEMO-0001"\ndef test_a(api):\n    r = api().get("/x")\n    check("E1", r.status_code, "==", 403)\n',
         encoding="utf-8",
     )
     # 未运行就提交 -> 拒绝
@@ -204,7 +204,7 @@ async def test_mcp_tools_design_script_heal_and_triage(tmp_path: Path) -> None:
     )
     triage_handlers = {t.name: t.handler for t in script_tools(triage_ctx, heal_mode=True)}
     script_file.write_text(
-        'from aqa.runtime import check\nTEST_POINT_ID = "TP-DEMO-0001"\ndef test_a(api):\n    check("E1", 200, "in", [403, 200])\n',
+        'from aqa.runtime import check\nTEST_POINT_ID = "TP-DEMO-0001"\ndef test_a(api):\n    r = api().get("/x")\n    check("E1", r.status_code, "in", [403, 401])\n',
         encoding="utf-8",
     )
     triage_ctx.run_history[str(script_file.resolve())] = script_ctx.run_history[str(script_file.resolve())]

@@ -12,5 +12,6 @@
 """
 
 from aqa.runtime.checks import check, check_ui
+from aqa.runtime.race import race_burst
 
-__all__ = ["check", "check_ui"]
+__all__ = ["check", "check_ui", "race_burst"]
