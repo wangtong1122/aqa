@@ -20,7 +20,7 @@ description: 基于 .aqa-context/ 全量原生挂载上下文、多仓 code_map�
 1. **先看全局地图**：读取 `.aqa-context/INDEX.md`、`.aqa-context/project.json` 与 `.aqa-context/requirements/CURRENT_REQUIREMENT.md`（及所属需求的全部无截断 `files/*.md`）。
 2. **多模态精读原型图与内嵌图**：检查 `.aqa-context/requirements/<slug>/images/` 与文档内嵌插图，调用 `mcp__aqa__inspect_image` 逐项提取表单字段、必填校验、按钮交互、状态流转图与表格列头，不遗漏纯图片里的隐含验收口径。
 3. **善用 `Task` 只读子智能体并行深挖**：面对多代码仓、前后端分离、复杂库表或多端契约时，主动用 `Task` 派发并行只读子智能体分别负责：
-   - 后端仓深挖：查阅 `.aqa-context/code_map/backend_apis.md` + 源码 Controller/Service/DTO/权限注解 + `.aqa-context/git/<repo>/recent_diff.patch` 与 `hotspots.md`；
+   - 后端仓深挖：查阅 `.aqa-context/code_map/backend_apis.md`、`.aqa-context/code_map/coverage_ledger.md`（重点关注未覆盖分片与 **Stateful Flows & Invariants** 跨接口长链路交易蓝图）、`.aqa-context/code_map/code_risk_hints.md` + 源码 Controller/Service/DTO/权限注解 + `.aqa-context/git/<repo>/recent_diff.patch` 与 `hotspots.md`；
    - 前端仓深挖：查阅 `.aqa-context/code_map/frontend_routes.md` + 页面组件/`v-permission`/`v-hasPermi` 按钮指令与表单校验；
    - 数据库与靶标画像深挖：查阅 `.aqa-context/db/<db>/SUMMARY.md`、关键表 `tables/<table>.md`（DDL + 状态枚举 `DISTINCT` 分布）、`dictionaries/`（角色/字典小表）、`account_data_map.md`（各测试账号名下有效数据与跨部门越权靶标 ID）及 `dirty_data_report.md`；
    - 历史资产对齐：查阅 `.aqa-context/rules/all_rules.md`、`.aqa-context/contracts/contracts.md`、`.aqa-context/assets/test_cases.md`、`.aqa-context/assets/defects.md` 与 `defect_patterns.md`（优先覆盖历史高发缺陷模式，同时避免重复造轮子）。
@@ -33,6 +33,15 @@ description: 基于 .aqa-context/ 全量原生挂载上下文、多仓 code_map�
 3. **`unit`（规则与边界逻辑）**：核心计算公式、金额精度与舍入、日期/账期切分口径、字典枚举映射与兜底分支。
 4. **`security`（安全与权限）**：角色权限矩阵（有权限 / 无权限 / 匿名访问）、水平越权（结合 `account_data_map.md` 指定跨部门/跨租户/他人资源 ID）、垂直越权（低权账号直调管理写接口）、敏感字段剥离与脱敏、畸形参数与注入防护（不得直抛 HTTP 500）。
 5. **`integration`（集成与跨端协同）**：多端多仓联动（参照 `.aqa-context/contracts/contracts.md`，如管理端下发 → 共享库表变更 → 员工端/H5 消费与回写 → 管理端回看）、多账号接力与上下游契约一致性。
+
+## 跨接口长链路交易与账实对账设计要求（必选）
+设计用例前**必须查阅 `.aqa-context/code_map/coverage_ledger.md` 中的 `Stateful Flows & Invariants`（跨接口长链路交易与账实对账蓝图）**；凡命中对应业务域，必须设计 **2–4 条端到端有状态交易与资金/库存守恒用例**，覆盖以下核心不变量：
+1. **正常下单余额与库存前后对账（Pre-vs-Post Reconciliation）**：串通加购 → 地址/配送 → 钱包/银行卡结算 → 订单历史完整链路，在下单前后通过余额/库存接口与只读库（`query_readonly_db`）采样，严格断言钱包余额差额等于实付金额、库存扣减量等于购买数量且订单落库一致；
+2. **负数/零数量与负金额边界拦截**：针对购物车/下单数量（如 `0`、负数 `Payback Time`）与钱包充值/扣款金额（负数、零、超精度），验证服务端必须拒绝（400/422）且余额与库存不得逆向增加；
+3. **无支付/篡改参数的会员与特权升级校验**：针对会员/VIP/特权升级接口，验证未付款、无效支付方式、零余额或篡改 `role`/`isAdmin` 参数时必须拒绝，且已升级会员重复提交幂等不重复扣款；
+4. **优惠券边界与防重放**：验证过期优惠券、伪造优惠码、已使用优惠券重放及叠加折扣边界，确保不得产生异常抵扣或负金额订单；
+5. **跨角色水平越权（BOLA）与归属字段批量赋值（Mass Assignment）**：由 Actor A 创建 `[AQA-TEST]` 私有资源（地址/银行卡/购物车/订单/工单/回收/反馈等），验证 Actor B 无法 `GET`/`PUT`/`PATCH`/`DELETE` 该资源，且在 `POST`/`PUT` 请求体伪造 `UserId`/`userId`/`ownerId` 时服务端必须忽略或拒绝；
+6. **评价/工单/上传状态机与账号安全**：验证并发点赞/投票竞态（`race_burst`）、评价作者伪造与非法/超大文件上传；凡涉及改密、重置密码或账号注销测试，必须在 `setup_steps` 中动态注册 `[AQA-TEST]` 临时账号，绝不破坏平台托管测试账号凭证。
 
 ## 强溯源 `trace` 规范（落库硬校验）
 每条测试用例必须填写**真实可验证的 `trace`**，平台会校验文件与库表真实存在，编造将被打回：

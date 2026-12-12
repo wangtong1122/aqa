@@ -44,10 +44,10 @@ DICT_TABLE_RE = re.compile(
 TEXT_COL_TYPE_RE = re.compile(r"(char|text|clob|string|varchar|nvarchar)", re.IGNORECASE)
 TEXT_COL_NAME_RE = re.compile(r"(name|title|code|remark|desc|note|memo|summary|subject|label|content)", re.IGNORECASE)
 
-DICT_MAX_ROWS = 500
-SAMPLE_ROWS_LIMIT = 5
-ENUM_DISTINCT_LIMIT = 30
-MAX_TABLES_FOR_DEEP_SCAN = 200
+DICT_MAX_ROWS = 1000
+SAMPLE_ROWS_LIMIT = 10
+ENUM_DISTINCT_LIMIT = 50
+MAX_TABLES_FOR_DEEP_SCAN = 500
 
 
 def _cache_ttl_s() -> int:
@@ -81,7 +81,7 @@ def mask_sensitive_row(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _fmt_cell(val: Any, max_len: int = 120) -> str:
+def _fmt_cell(val: Any, max_len: int = 200) -> str:
     if val is None:
         return "NULL"
     s = str(val).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
@@ -138,10 +138,10 @@ class _BaseDBAdapter:
     def dump_table_rows(self, table: str, limit: int = DICT_MAX_ROWS) -> list[dict[str, Any]]:
         return self.sample_rows(table, limit=limit)
 
-    def group_counts(self, table: str, column: str, limit: int = 50) -> list[tuple[Any, int]]:
+    def group_counts(self, table: str, column: str, limit: int = 100) -> list[tuple[Any, int]]:
         return self.distinct_distribution(table, column, limit=limit)
 
-    def sample_pks_for_value(self, table: str, column: str, pk_col: str, val: Any, limit: int = 3) -> list[Any]:
+    def sample_pks_for_value(self, table: str, column: str, pk_col: str, val: Any, limit: int = 5) -> list[Any]:
         raise NotImplementedError
 
     def count_prefix_matches(
@@ -257,7 +257,7 @@ class _SQLiteAdapter(_BaseDBAdapter):
         )
         return [(r["val"], int(r["cnt"])) for r in rows]
 
-    def sample_pks_for_value(self, table: str, column: str, pk_col: str, val: Any, limit: int = 3) -> list[Any]:
+    def sample_pks_for_value(self, table: str, column: str, pk_col: str, val: Any, limit: int = 5) -> list[Any]:
         q_tbl, q_col, q_pk = self.quote(table), self.quote(column), self.quote(pk_col)
         rows = self._query(
             f"SELECT {q_pk} AS pk FROM {q_tbl} WHERE CAST({q_col} AS TEXT) = ? LIMIT {int(limit)}",
@@ -275,7 +275,7 @@ class _SQLiteAdapter(_BaseDBAdapter):
         samples: list[dict[str, Any]] = []
         if cnt > 0:
             sel = f"{self.quote(pk_col)}, {q_col}" if pk_col and pk_col != column else q_col
-            samples = self._query(f"SELECT {sel} FROM {q_tbl} WHERE {q_col} LIKE ? LIMIT 5", (pattern,))
+            samples = self._query(f"SELECT {sel} FROM {q_tbl} WHERE {q_col} LIKE ? LIMIT 10", (pattern,))
         return cnt, samples
 
 
@@ -299,7 +299,7 @@ class _MySQLAdapter(_BaseDBAdapter):
             "SELECT TABLE_NAME, TABLE_TYPE, COALESCE(TABLE_ROWS, 0) AS TABLE_ROWS, "
             "COALESCE(TABLE_COMMENT, '') AS TABLE_COMMENT "
             "FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
-            "ORDER BY TABLE_TYPE, TABLE_NAME LIMIT 500"
+            "ORDER BY TABLE_TYPE, TABLE_NAME LIMIT 1000"
         )
         return [
             {
@@ -319,7 +319,7 @@ class _MySQLAdapter(_BaseDBAdapter):
             "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, "
             "COALESCE(COLUMN_COMMENT, '') AS COLUMN_COMMENT "
             "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
-            "ORDER BY TABLE_NAME, ORDINAL_POSITION LIMIT 10000"
+            "ORDER BY TABLE_NAME, ORDINAL_POSITION LIMIT 25000"
         )
         by_tbl: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
@@ -345,7 +345,7 @@ class _MySQLAdapter(_BaseDBAdapter):
             rows = self._query(
                 "SELECT TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME "
                 "FROM information_schema.KEY_COLUMN_USAGE "
-                "WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL LIMIT 2000"
+                "WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL LIMIT 5000"
             )
             by_tbl: dict[str, list[dict[str, str]]] = {}
             for r in rows:
@@ -388,7 +388,7 @@ class _MySQLAdapter(_BaseDBAdapter):
         s = str(value).replace("\\", "\\\\").replace("'", "''").replace("\x00", "").replace(";", "")
         return f"'{s}'"
 
-    def sample_pks_for_value(self, table: str, column: str, pk_col: str, val: Any, limit: int = 3) -> list[Any]:
+    def sample_pks_for_value(self, table: str, column: str, pk_col: str, val: Any, limit: int = 5) -> list[Any]:
         q_tbl, q_col, q_pk = self.quote(table), self.quote(column), self.quote(pk_col)
         rows = self._query(
             f"SELECT {q_pk} AS pk FROM {q_tbl} WHERE CAST({q_col} AS CHAR) = {self._lit(val)} LIMIT {int(limit)}"
@@ -405,7 +405,7 @@ class _MySQLAdapter(_BaseDBAdapter):
         samples: list[dict[str, Any]] = []
         if cnt > 0:
             sel = f"{self.quote(pk_col)}, {q_col}" if pk_col and pk_col != column else q_col
-            samples = self._query(f"SELECT {sel} FROM {q_tbl} WHERE {q_col} LIKE {lit_pat} LIMIT 5")
+            samples = self._query(f"SELECT {sel} FROM {q_tbl} WHERE {q_col} LIKE {lit_pat} LIMIT 10")
         return cnt, samples
 
 
@@ -431,7 +431,7 @@ class _PostgresAdapter(_BaseDBAdapter):
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
             "LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid "
             "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm') "
-            "ORDER BY table_kind, c.relname LIMIT 500"
+            "ORDER BY table_kind, c.relname LIMIT 1000"
         )
         return [
             {
@@ -452,7 +452,7 @@ class _PostgresAdapter(_BaseDBAdapter):
             "FROM information_schema.table_constraints tc "
             "JOIN information_schema.key_column_usage kcu "
             "  ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema "
-            "WHERE tc.table_schema = current_schema() AND tc.constraint_type = 'PRIMARY KEY' LIMIT 5000"
+            "WHERE tc.table_schema = current_schema() AND tc.constraint_type = 'PRIMARY KEY' LIMIT 10000"
         )
         pks: set[tuple[str, str]] = {(str(r["table_name"]), str(r["column_name"])) for r in pk_rows}
 
@@ -468,7 +468,7 @@ class _PostgresAdapter(_BaseDBAdapter):
             "LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum "
             "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm') "
             "AND a.attnum > 0 AND NOT a.attisdropped "
-            "ORDER BY c.relname, a.attnum LIMIT 10000"
+            "ORDER BY c.relname, a.attnum LIMIT 25000"
         )
         by_tbl: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
@@ -500,7 +500,7 @@ class _PostgresAdapter(_BaseDBAdapter):
                 "  ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema "
                 "JOIN information_schema.constraint_column_usage ccu "
                 "  ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema "
-                "WHERE tc.table_schema = current_schema() AND tc.constraint_type = 'FOREIGN KEY' LIMIT 2000"
+                "WHERE tc.table_schema = current_schema() AND tc.constraint_type = 'FOREIGN KEY' LIMIT 5000"
             )
             by_tbl: dict[str, list[dict[str, str]]] = {}
             for r in rows:
@@ -538,7 +538,7 @@ class _PostgresAdapter(_BaseDBAdapter):
         )
         return [(r["val"], int(r["cnt"])) for r in rows]
 
-    def sample_pks_for_value(self, table: str, column: str, pk_col: str, val: Any, limit: int = 3) -> list[Any]:
+    def sample_pks_for_value(self, table: str, column: str, pk_col: str, val: Any, limit: int = 5) -> list[Any]:
         q_tbl, q_col, q_pk = self.quote(table), self.quote(column), self.quote(pk_col)
         rows = self._query(
             f"SELECT {q_pk} AS pk FROM {q_tbl} WHERE CAST({q_col} AS TEXT) = %s LIMIT {int(limit)}",
@@ -556,7 +556,7 @@ class _PostgresAdapter(_BaseDBAdapter):
         samples: list[dict[str, Any]] = []
         if cnt > 0:
             sel = f"{self.quote(pk_col)}, {q_col}" if pk_col and pk_col != column else q_col
-            samples = self._query(f"SELECT {sel} FROM {q_tbl} WHERE {q_col} LIKE %s LIMIT 5", (pattern,))
+            samples = self._query(f"SELECT {sel} FROM {q_tbl} WHERE {q_col} LIKE %s LIMIT 10", (pattern,))
         return cnt, samples
 
 
@@ -639,6 +639,8 @@ def _write_error_artifacts(target_dir: Path, db_name: str, description: str, err
         "dictionaries_count": 0,
         "dirty_rows_total": 0,
         "tables": [],
+        "foreign_keys_count": 0,
+        "foreign_keys": [],
         "dictionary_tables": [],
         "dirty_tables": [],
         "account_matches_count": 0,
@@ -716,6 +718,7 @@ def collect_database_schema(
 
         summary_rows: list[str] = []
         fk_topology: list[str] = []
+        fk_edges: list[dict[str, str]] = []
         dictionary_tables: list[str] = []
         dirty_tables: list[dict[str, Any]] = []
         dirty_total = 0
@@ -745,10 +748,18 @@ def collect_database_schema(
             fk_str = ", ".join(f"{fk['column']}→{fk['ref_table']}.{fk['ref_column']}" for fk in fks) or "-"
             for fk in fks:
                 fk_topology.append(f"- `{tname}.{fk['column']}` → `{fk['ref_table']}.{fk['ref_column']}`")
+                fk_edges.append(
+                    {
+                        "table": tname,
+                        "column": fk["column"],
+                        "ref_table": fk["ref_table"],
+                        "ref_column": fk["ref_column"],
+                    }
+                )
 
             summary_rows.append(
                 f"| `{tname}` | {kind} | {approx_rows} | {', '.join(pks) or '-'} | "
-                f"{_fmt_cell(fk_str, 100)} | {_fmt_cell(comment or '-', 80)} |"
+                f"{_fmt_cell(fk_str, 240)} | {_fmt_cell(comment or '-', 120)} |"
             )
 
             # 表详情页 tables/<table_name>.md
@@ -804,7 +815,7 @@ def collect_database_schema(
                 ]
                 if enum_cols:
                     dist_sections: list[str] = []
-                    for ec in enum_cols[:12]:
+                    for ec in enum_cols[:24]:
                         try:
                             dist = adapter.distinct_distribution(tname, ec["name"], limit=ENUM_DISTINCT_LIMIT)
                         except Exception as exc:  # noqa: BLE001
@@ -853,7 +864,7 @@ def collect_database_schema(
                         continue
                     matched_accounts = account_attr_index[cname_low]
                     try:
-                        grp = adapter.group_counts(tname, c["name"], limit=50)
+                        grp = adapter.group_counts(tname, c["name"], limit=100)
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("group_counts failed for %s.%s: %s", tname, c["name"], exc)
                         continue
@@ -867,7 +878,7 @@ def collect_database_schema(
                         sample_ids: list[Any] = []
                         if cnt > 0 and pk_col:
                             try:
-                                sample_ids = adapter.sample_pks_for_value(tname, c["name"], pk_col, aval, limit=3)
+                                sample_ids = adapter.sample_pks_for_value(tname, c["name"], pk_col, aval, limit=5)
                             except Exception:  # noqa: BLE001
                                 sample_ids = []
                         account_ownership_rows.append(
@@ -890,11 +901,11 @@ def collect_database_schema(
                                 if ov == aval:
                                     continue
                                 try:
-                                    oids = adapter.sample_pks_for_value(tname, c["name"], pk_col, ov, limit=2)
+                                    oids = adapter.sample_pks_for_value(tname, c["name"], pk_col, ov, limit=3)
                                 except Exception:  # noqa: BLE001
                                     oids = []
                                 other_targets.append(f"{c['name']}={ov} (count={ocnt}, {pk_col}={oids})")
-                                if len(other_targets) >= 3:
+                                if len(other_targets) >= 5:
                                     break
                             if other_targets:
                                 cross_target_rows.append(
@@ -914,7 +925,7 @@ def collect_database_schema(
                     if not is_sensitive_column(c["name"])
                     and (TEXT_COL_TYPE_RE.search(c.get("type") or "") or TEXT_COL_NAME_RE.search(c["name"]))
                 ]
-                for tc in text_cols[:10]:
+                for tc in text_cols[:20]:
                     try:
                         mcnt, msamples = adapter.count_prefix_matches(tname, tc["name"], pk_col, data_prefix)
                     except Exception as exc:  # noqa: BLE001
@@ -927,7 +938,7 @@ def collect_database_schema(
                                 "table": tname,
                                 "column": tc["name"],
                                 "dirty_rows": mcnt,
-                                "samples": [mask_sensitive_row(s) for s in msamples[:5]],
+                                "samples": [mask_sensitive_row(s) for s in msamples[:10]],
                             }
                         )
 
@@ -974,7 +985,7 @@ def collect_database_schema(
             adm_lines.append("| --- | --- | --- | --- |")
             for r in cross_target_rows:
                 adm_lines.append(
-                    f"| `{r['account']}` | `{r['own_scope']}` | `{r['table']}` | {_fmt_cell(r['cross_targets'], 220)} |"
+                    f"| `{r['account']}` | `{r['own_scope']}` | `{r['table']}` | {_fmt_cell(r['cross_targets'], 400)} |"
                 )
         (cache_dir / "account_data_map.md").write_text("\n".join(adm_lines) + "\n", encoding="utf-8")
         (cache_dir / "account_data_map.json").write_text(
@@ -1003,9 +1014,9 @@ def collect_database_schema(
             dirty_lines.append("| 表名 | 命中列 | 残留行数 | 样例记录（脱敏） |")
             dirty_lines.append("| --- | --- | --- | --- |")
             for dt in dirty_tables:
-                sample_preview = json.dumps(dt["samples"][:3], ensure_ascii=False)
+                sample_preview = json.dumps(dt["samples"][:5], ensure_ascii=False)
                 dirty_lines.append(
-                    f"| `{dt['table']}` | `{dt['column']}` | {dt['dirty_rows']} | `{_fmt_cell(sample_preview, 180)}` |"
+                    f"| `{dt['table']}` | `{dt['column']}` | {dt['dirty_rows']} | `{_fmt_cell(sample_preview, 320)}` |"
                 )
         else:
             dirty_lines.append("未检测到带测试前缀的历史残留数据，库表状态洁净。\n")
@@ -1024,6 +1035,8 @@ def collect_database_schema(
             "dictionaries_count": len(dictionary_tables),
             "dirty_rows_total": dirty_total,
             "tables": [r["name"] for r in relations],
+            "foreign_keys_count": len(fk_edges),
+            "foreign_keys": fk_edges,
             "dictionary_tables": dictionary_tables,
             "dirty_tables": [{"table": d["table"], "column": d["column"], "dirty_rows": d["dirty_rows"]} for d in dirty_tables],
             "account_matches_count": len(account_ownership_rows),
@@ -1040,8 +1053,8 @@ def collect_database_schema(
             f"- `[AQA-TEST]` 残留测试数据：**{dirty_total}** 行\n",
             "## 文件导航",
             "- `SUMMARY.md`：全库表/视图清单与外键关系拓扑",
-            "- `tables/<table_name>.md`：单表 DDL、字段注释、3~5 行脱敏样例与状态/枚举列 DISTINCT 分布",
-            "- `dictionaries/<table_name>.md`：字典/角色/权限/配置小表（≤500 行）全量脱敏快照",
+            f"- `tables/<table_name>.md`：单表 DDL、字段注释、最多 {SAMPLE_ROWS_LIMIT} 行脱敏样例与状态/枚举列 DISTINCT 分布",
+            f"- `dictionaries/<table_name>.md`：字典/角色/权限/配置小表（≤{DICT_MAX_ROWS} 行）全量脱敏快照",
             "- `account_data_map.md`：测试账号数据归属统计与跨部门/跨角色越权靶标",
             "- `dirty_data_report.md`：历史残留测试数据告警\n",
         ]
@@ -1107,6 +1120,8 @@ def get_db_cache_status(project_id: str, db_names: list[str]) -> list[dict[str, 
                     "dictionaries_count": 0,
                     "dirty_rows_total": 0,
                     "tables": [],
+                    "foreign_keys_count": 0,
+                    "foreign_keys": [],
                     "error": "",
                 }
             )
@@ -1130,6 +1145,8 @@ def get_db_cache_status(project_id: str, db_names: list[str]) -> list[dict[str, 
                     "dictionaries_count": int(meta.get("dictionaries_count") or 0),
                     "dirty_rows_total": int(meta.get("dirty_rows_total") or 0),
                     "tables": list(meta.get("tables") or []),
+                    "foreign_keys_count": int(meta.get("foreign_keys_count") or len(meta.get("foreign_keys") or [])),
+                    "foreign_keys": list(meta.get("foreign_keys") or []),
                     "dirty_tables": list(meta.get("dirty_tables") or []),
                     "account_matches_count": int(meta.get("account_matches_count") or 0),
                     "error": str(meta.get("error") or ""),
@@ -1150,6 +1167,8 @@ def get_db_cache_status(project_id: str, db_names: list[str]) -> list[dict[str, 
                     "dictionaries_count": 0,
                     "dirty_rows_total": 0,
                     "tables": [],
+                    "foreign_keys_count": 0,
+                    "foreign_keys": [],
                     "error": f"读取缓存元数据失败: {exc}",
                 }
             )

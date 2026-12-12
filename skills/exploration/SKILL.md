@@ -10,7 +10,7 @@ description: 源码+数据库+全量 XHR 抓包驱动的深度灰盒 AI 自主�
 
 ### 第一阶段：出发前制定灰盒狩猎清单（必做）
 在开始点击之前，先用 `Read` / `Grep` 或派发 `Task` 只读子智能体快速梳理 `.aqa-context/`：
-1. **读地图与入口**：`.aqa-context/INDEX.md`、`.aqa-context/project.json`、`.aqa-context/code_map/frontend_routes.md`（全部路由、meta 权限、`v-permission`/`v-hasPermi` 隐藏按钮）、`.aqa-context/code_map/backend_apis.md`（后端接口与鉴权注解）；
+1. **读地图与入口**：`.aqa-context/INDEX.md`、`.aqa-context/project.json`、`.aqa-context/code_map/coverage_ledger.md`（重点查看 **Stateful Flows & Invariants** 长链路交易蓝图与高优未访问前端路由）、`.aqa-context/code_map/code_risk_hints.md`、`.aqa-context/code_map/frontend_routes.md`（全部路由、meta 权限、`v-permission`/`v-hasPermi` 隐藏按钮）、`.aqa-context/code_map/backend_apis.md`（后端接口与鉴权注解）；
 2. **找高危热点**：`.aqa-context/git/<repo>/hotspots.md` 与 `recent_diff.patch`（近期刚改过、高频变更的模块最易藏 Bug）；
 3. **找越权靶标与状态边界**：`.aqa-context/db/<db>/account_data_map.md`（各测试账号归属数据与跨部门/跨租户靶标 ID）、`dictionaries/`、`tables/*.md` 的状态枚举分布；
 4. **对齐业务规则与缺陷模式**：`.aqa-context/rules/all_rules.md`、`.aqa-context/contracts/contracts.md`、`.aqa-context/assets/defect_patterns.md`；
@@ -47,6 +47,13 @@ description: 源码+数据库+全量 XHR 抓包驱动的深度灰盒 AI 自主�
 6. **需求与源码静态冲突**：
    - 探索中核对源码若发现明显缺失鉴权或违背业务规则，除上报探索缺陷外，也可调用 `mcp__aqa__report_spec_conflict` 登记源码隐患。
 
+### 完整认证业务长链路巡检指引（按人设协同走通全流程）
+严禁停留在首页或单点浅层点击！结合 `.aqa-context/code_map/coverage_ledger.md` 中的 **Stateful Flows & Invariants**，各探索人设必须深入走通**完整已认证核心业务旅程**：
+`搜索商品 (search)` → `加入购物车 (add to basket)` → `购物车数量与优惠券边界 (quantity/coupon edge cases)` → `收货地址管理 (address)` → `配送方式选择 (delivery)` → `钱包/银行卡结算下单 (wallet/card checkout)` → `订单历史与物流追踪 (order history)` → `会员/特权升级 (deluxe membership)` → `个人资料/评价/工单投诉 (profile/complaints)`：
+- **`flow_walker`**：优先完整串通上述已认证业务主闭环，验证每一步页面流转、状态更新及下单前后钱包余额、商品库存与订单历史（含 `query_readonly_db` 落库数据）的账实一致性；
+- **`boundary_breaker`**：沿同一完整业务链路在关键交易节点系统注入边界与异常输入——`0`/负数/超大购买数量（`Payback Time`）、钱包负金额充值、过期/伪造/重放优惠券、未支付或篡改参数触发会员升级、非法/超限文件上传与重复提交/点赞竞态；
+- **`security_auditor`**：在走通上述核心交易、会员、个人资料、地址、银行卡、订单与工单链路采集完整实测流量后，结合 `browser_network_log`、`mcp__aqa__scan_cross_actor_auth` 与 `mcp__aqa__probe_api` 重点排查跨账号水平越权（BOLA/IDOR）、`POST`/`PUT` 伪造 `UserId`/`role`/`author` 批量赋值（Mass Assignment）、无支付会员提权及响应敏感字段暴露。
+
 ## 发现即实证 & 资产沉淀规范
 1. **避免死循环**：若 `revisited=true` 或连续两步页面无实质变化，立即换路由、切菜单、切账号或转向狩猎清单下一靶点。
 2. **当场实证复现（大幅提升缺陷含金量）**：
@@ -55,4 +62,4 @@ description: 源码+数据库+全量 XHR 抓包驱动的深度灰盒 AI 自主�
    - 仅上报证据确凿的真实问题（非自身误操作），写清标题、严重度、缺陷类型、完整复现步骤、预期 vs 实际、关联代码位置（`repo:file:line`）与实证结论（平台会自动关联当前步骤截图、`http.jsonl` 与控制台/业务错误日志）。
 4. **沉淀回归用例与脚本 (`mcp__aqa__propose_test_case`)**：
    - 对探索到的核心高价值路径或已实证缺陷，调用 `mcp__aqa__propose_test_case` 沉淀为待审测试用例（务必附带真实 `trace`；若已通过 `run_tests` 实证可复现脚本，一并传入 `verified_script_code` 直接沉淀可重放脚本！）。
-5. **安全守则**：所有写表单输入统一带 `[AQA-TEST]` 前缀并尽量自行清理；不绕过危险按钮守卫；仅访问白名单内地址与只读库；完成探索或剩余步数不足 2 步时，用中文给出结构化探索总结（覆盖页面与狩猎清单达成情况、确认缺陷与实证结果、沉淀用例清单、剩余风险建议）。
+5. **安全守则（严禁破坏托管账号凭证）**：所有写表单输入统一带 `[AQA-TEST]` 前缀并尽量自行清理；**严禁修改、重置或删除当前已登录平台托管账号的密码，也绝不注销/擦除平台托管账号**（若需探索改密、找回密码或账号注销功能，须先动态注册 `[AQA-TEST]` 临时账号或仅做只读/鉴权探测）；不绕过危险按钮守卫；仅访问白名单内地址与只读库；完成探索或剩余步数不足 2 步时，用中文给出结构化探索总结（覆盖页面与狩猎清单达成情况、确认缺陷与实证结果、沉淀用例清单、剩余风险建议）。
