@@ -68,6 +68,331 @@ def test_extract_defect_root_signature_anchors_and_buckets() -> None:
     assert b_ui == "ui_ux"
     assert b_gen == "general"
 
+    # 泛型入口/引导源码文件、1 段路径前缀、文档/依赖路径均不得进入根因锚点
+    noisy_anchors, _ = _extract_defect_root_signature(
+        title="数据导出接口验证码绕过",
+        defect_type="需求/源码冲突",
+        steps=["POST /rest/user/data-export", "GET /rest/user", "访问 /login 和 /basket"],
+        actual="at /juice-shop/server.ts:450:12 & node_modules/express/lib/router/layer.js:95:5",
+        root_cause="routes/dataExport.ts 未校验验证码，入口注册于 server.ts / app.ts / routes/index.ts / main.py / routes.ts",
+        evidence=[
+            "juice-shop:server.ts:450",
+            "juice-shop:routes/dataExport.ts:18",
+            "doc:requirements/juice-shop.md",
+            "/docs/security-baseline.md",
+        ],
+        trace={"doc_refs": ["/requirements/spec.md"], "api_endpoints": ["/rest/user/data-export"]},
+    )
+    assert "/rest/user/data-export" in noisy_anchors
+    assert "routes/dataexport.ts" in noisy_anchors
+    for forbidden in (
+        "server.ts",
+        "app.ts",
+        "routes/index.ts",
+        "main.py",
+        "routes.ts",
+        "/rest/user",
+        "/login",
+        "/basket",
+        "/docs/security-baseline.md",
+        "/requirements/spec.md",
+        "/juice-shop/server.ts:450:12",
+        "node_modules/express/lib/router/layer.js",
+    ):
+        assert forbidden not in noisy_anchors
+
+
+def test_unrelated_spec_conflicts_never_merge_while_same_endpoint_unifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回归：共享 server.ts / lib/insecurity.ts / 登录前置步骤的 4 条无关 spec_conflict 绝不误归并，
+    同端点不同根因桶也不误归并，而同端点同根因的 3-in-1 跨阶段链路仍可正常归并。
+    """
+    from aqa.db.tables import TestCaseRow, TestRunRow
+
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'spec_conflict_iso.db'}")
+    reset_engine()
+    init_db()
+    try:
+        with session_scope() as db:
+            db.add(ProjectRow(id="p-iso", code="ISO", name="Juice Shop", auto_confirm_repro_defect=True))
+            db.flush()
+            db.add(VersionRow(id="v-iso", project_id="p-iso", name="v1.3.0", status="active"))
+            db.flush()
+            db.add(
+                TestRunRow(
+                    id="run-iso-s6",
+                    project_id="p-iso",
+                    version_id="v-iso",
+                    kind="requirement",
+                    status="completed",
+                )
+            )
+            db.add(
+                AgentTaskRow(
+                    id="task-iso-s3",
+                    project_id="p-iso",
+                    version_id="v-iso",
+                    workflow="case_design",
+                    status="running",
+                )
+            )
+            db.add(
+                TestCaseRow(
+                    id="tc-iso-checkout-neg",
+                    code="TP-ISO-0001",
+                    project_id="p-iso",
+                    version_id="v-iso",
+                    title="购物车负数量结算绕过校验",
+                    module="basket",
+                    dimension="security",
+                    priority="P0",
+                    actor="alice",
+                    steps=[
+                        "POST /rest/user/login 登录普通用户",
+                        "POST /rest/basket/6/checkout 提交负数 quantity=-5",
+                    ],
+                    expectations=[],
+                    trace={
+                        "api_endpoints": ["POST /rest/basket/:id/checkout"],
+                        "code_refs": ["server.ts:620", "routes/order.ts:42"],
+                    },
+                    status="approved",
+                )
+            )
+
+        # 1) user 分片：数据导出验证码绕过（引用 server.ts / routes/dataExport.ts / lib/insecurity.ts）
+        r_captcha = _record_spec_conflict(
+            task_id="task-iso-s3",
+            project_id="p-iso",
+            version_id="v-iso",
+            workflow="case_design",
+            model="glm-5.2",
+            args={
+                "title": "数据导出接口验证码绕过 — 未请求验证码时 verifyImageCaptcha 直接放行",
+                "severity": "major",
+                "conflict_type": "缺失权限校验",
+                "expected_behavior": "POST /rest/user/data-export 必须强制校验有效图片验证码",
+                "actual_code_behavior": "POST /rest/user/data-export 在未请求验证码时 verifyImageCaptcha 直接放行",
+                "recommendation": "在 routes/dataExport.ts 强制要求 captchaId 非空且命中服务端记录",
+                "code_refs": [
+                    "juice-shop:server.ts:450",
+                    "juice-shop:routes/dataExport.ts:18",
+                    "juice-shop:routes/captcha.ts:42",
+                    "juice-shop:lib/insecurity.ts:88",
+                ],
+                "doc_refs": ["doc:requirements/juice-shop.md"],
+                "steps": ["POST /rest/user/login 登录", "POST /rest/user/data-export 跳过验证码"],
+            },
+        )
+        assert r_captcha.get("deduplicated") is not True
+
+        # 2) wallet 分片：checkout 钱包跨用户扣款（同样引用 server.ts / lib/insecurity.ts / 登录步骤）
+        r_wallet = _record_spec_conflict(
+            task_id="task-iso-s3",
+            project_id="p-iso",
+            version_id="v-iso",
+            workflow="case_design",
+            model="glm-5.2",
+            args={
+                "title": "POST /rest/basket/:id/checkout 钱包支付使用客户端可控 req.body.UserId，跨用户钱包扣款风险",
+                "severity": "critical",
+                "conflict_type": "缺失权限校验",
+                "expected_behavior": "钱包支付必须从服务端登录态提取当前用户 ID 扣款",
+                "actual_code_behavior": "POST /rest/basket/:id/checkout 直接使用客户端提交的 req.body.UserId 扣除他人钱包余额",
+                "recommendation": "在 routes/order.ts 中改用 security.authenticatedUsers 获取当前登录用户 ID，严禁信任 req.body.UserId，避免跨用户钱包扣款",
+                "code_refs": [
+                    "juice-shop:server.ts:620",
+                    "juice-shop:routes/order.ts:85",
+                    "juice-shop:lib/insecurity.ts:95",
+                ],
+                "doc_refs": ["doc:requirements/juice-shop.md"],
+                "steps": ["POST /rest/user/login 登录", "POST /rest/basket/6/checkout 篡改 UserId"],
+            },
+        )
+        assert r_wallet.get("deduplicated") is not True
+        assert r_wallet["defect_id"] != r_captcha["defect_id"]
+
+        # 3) order-history 分片：GET /rest/order-history 匿名访问 500 + 堆栈泄露
+        r_oh_500 = _record_spec_conflict(
+            task_id="task-iso-s3",
+            project_id="p-iso",
+            version_id="v-iso",
+            workflow="case_design",
+            model="glm-5.2",
+            args={
+                "title": "GET /rest/order-history 匿名访问 500 + 堆栈泄露路径",
+                "severity": "major",
+                "conflict_type": "异常处理缺陷",
+                "expected_behavior": "匿名请求 GET /rest/order-history 应返回 401 且不泄露源码路径",
+                "actual_code_behavior": "GET /rest/order-history 未判空导致 HTTP 500 并输出 /juice-shop/routes/orderHistory.ts:15:10 堆栈",
+                "recommendation": "为 /rest/order-history 补充鉴权中间件并屏蔽生产环境堆栈信息",
+                "code_refs": [
+                    "juice-shop:server.ts:710",
+                    "juice-shop:routes/orderHistory.ts:15",
+                    "juice-shop:lib/insecurity.ts:99",
+                ],
+                "doc_refs": ["doc:requirements/juice-shop.md"],
+            },
+        )
+        assert r_oh_500.get("deduplicated") is not True
+        assert r_oh_500["defect_id"] not in {r_captcha["defect_id"], r_wallet["defect_id"]}
+
+        # 4) order-history 分片同文件不同端点：PUT /rest/order-history/:id/delivery-status 缺少订单存在性校验
+        r_oh_deliv = _record_spec_conflict(
+            task_id="task-iso-s3",
+            project_id="p-iso",
+            version_id="v-iso",
+            workflow="case_design",
+            model="glm-5.2",
+            args={
+                "title": "PUT /rest/order-history/:id/delivery-status 缺少订单存在性校验，不存在 ID 返回 200",
+                "severity": "minor",
+                "conflict_type": "需求与源码不一致",
+                "expected_behavior": "更新不存在订单的配送状态时应返回 404",
+                "actual_code_behavior": "PUT /rest/order-history/:id/delivery-status 对不存在 ID 直接返回 200",
+                "recommendation": "在 routes/orderHistory.ts 更新前检查订单记录是否存在",
+                "code_refs": [
+                    "juice-shop:server.ts:712",
+                    "juice-shop:routes/orderHistory.ts:42",
+                    "juice-shop:lib/insecurity.ts:99",
+                ],
+                "doc_refs": ["doc:requirements/juice-shop.md"],
+            },
+        )
+        assert r_oh_deliv.get("deduplicated") is not True
+        assert len({r_captcha["defect_id"], r_wallet["defect_id"], r_oh_500["defect_id"], r_oh_deliv["defect_id"]}) == 4
+
+        # 5) 与 #2 同端点 (POST /rest/basket/:id/checkout) 但不同根因桶 (amount_balance vs auth_idor) 的负数数量缺陷：必须独立建单
+        r_checkout_neg = _record_spec_conflict(
+            task_id="task-iso-s3",
+            project_id="p-iso",
+            version_id="v-iso",
+            workflow="case_design",
+            model="glm-5.2",
+            args={
+                "title": "结算接口未校验购物车负数数量可能导致负金额退款",
+                "severity": "major",
+                "defect_type": "需求/源码冲突",
+                "expected": "数量 <= 0 时拒绝结算并返回 400",
+                "actual": "源码未对 POST /rest/basket/:id/checkout 的 quantity 做正数检查",
+                "root_cause": "routes/order.ts#L42 缺少数量正数下限校验",
+                "code_refs": ["juice-shop:server.ts:620", "juice-shop:routes/order.ts:42"],
+            },
+        )
+        assert r_checkout_neg.get("deduplicated") is not True
+        assert r_checkout_neg["defect_id"] != r_wallet["defect_id"]
+
+        # 5b) 同端点 + 同根因桶的重复 spec_conflict 合并时不得覆盖已有非空 root_cause
+        r_checkout_neg_dup = _record_spec_conflict(
+            task_id="task-iso-s3",
+            project_id="p-iso",
+            version_id="v-iso",
+            workflow="case_design",
+            model="glm-5.2",
+            args={
+                "title": "购物车 checkout 提交负数数量导致负金额异常退款",
+                "severity": "major",
+                "defect_type": "需求/源码冲突",
+                "expected": "拒绝负数数量",
+                "actual": "POST /rest/basket/:id/checkout 允许负数 quantity",
+                "root_cause": "这是一段更长的重复静态分析建议，不应在 spec_conflict+spec_conflict 合并时直接覆盖原有根因说明",
+                "code_refs": ["juice-shop:routes/order.ts:44"],
+            },
+        )
+        assert r_checkout_neg_dup.get("deduplicated") is True
+        assert r_checkout_neg_dup["defect_id"] == r_checkout_neg["defect_id"]
+
+        # 校验前 4 条缺陷各自独立且字段未被串改，第 5 条保留原 root_cause
+        with session_scope() as db:
+            d_cap = db.get(DefectRow, r_captcha["defect_id"])
+            d_wal = db.get(DefectRow, r_wallet["defect_id"])
+            d_neg = db.get(DefectRow, r_checkout_neg["defect_id"])
+            assert d_cap is not None and d_wal is not None and d_neg is not None
+            assert d_cap.severity == "major"
+            assert "dataExport.ts" in (d_cap.root_cause or "")
+            assert "req.body.UserId" not in (d_cap.root_cause or "")
+            assert d_wal.severity == "critical"
+            assert "req.body.UserId" in (d_wal.root_cause or "")
+            assert d_neg.root_cause == "routes/order.ts#L42 缺少数量正数下限校验"
+            assert db.query(DefectRow).filter_by(project_id="p-iso").count() == 5
+
+            # 6) 真跨阶段 3-in-1：POST /rest/basket/{id}/checkout 负数数量 spec_conflict -> executable -> exploration 仍统一合并为 1 条
+            d_exec, is_new_exec = _upsert_case_defect(
+                db,
+                project_id="p-iso",
+                version_id="v-iso",
+                requirement_id=None,
+                test_case_id="tc-iso-checkout-neg",
+                source_run_id="run-iso-s6",
+                title="[TP-ISO-0001] 购物车负数量结算绕过校验",
+                severity="critical",
+                defect_type="金额/账实对账漏洞",
+                auto_confirm=True,
+                steps=[
+                    "POST /rest/user/login 登录普通用户",
+                    "调用 POST http://127.0.0.1:13000/rest/basket/6/checkout 结算负数数量",
+                ],
+                expected="返回 400 拒绝结算",
+                actual="HTTP 200 结算成功，钱包余额反向增加 99.50 元",
+                root_cause="routes/order.ts 结算逻辑直接乘以负数 quantity 导致 Payback Time 退款漏洞（已 3/3 实证复现）",
+                evidence=["run:run-iso-s6", "evidence/run-iso-s6/http.jsonl"],
+                repro_count=3,
+                repro_total=3,
+                source_kind="executable",
+                created_by={"workflow": "script_generation", "model": "glm-5.2"},
+            )
+            assert is_new_exec is False
+            assert d_exec.id == r_checkout_neg["defect_id"]
+
+            exp_ev = ["exploration:sess-iso/step-004.png", "exploration:sess-iso/http.jsonl"]
+            exp_anchors, exp_bucket = _extract_defect_root_signature(
+                "探索发现购物车提交负数量结账后余额异常增加",
+                "业务缺陷",
+                ["访问 /#/basket 修改数量为 -2 并点击 Checkout"],
+                "POST /rest/basket/99/checkout 返回 200",
+                "负数数量未被拦截",
+                exp_ev,
+            )
+            dup_exp = _find_cross_stage_duplicate_defect(
+                db,
+                "p-iso",
+                "v-iso",
+                exp_anchors,
+                exp_bucket,
+                "探索发现购物车提交负数量结账后余额异常增加",
+                incoming_source_kind="exploration",
+            )
+            assert dup_exp is not None
+            assert dup_exp.id == r_checkout_neg["defect_id"]
+            _merge_into_existing_defect(
+                dup_exp,
+                severity="major",
+                defect_type="业务缺陷",
+                auto_confirm=True,
+                steps=["访问 /#/basket 提交负数数量"],
+                expected="拦截负数",
+                actual="POST /rest/basket/99/checkout 返回 200",
+                root_cause="short",
+                evidence=exp_ev,
+                repro_count=1,
+                repro_total=1,
+                source_kind="exploration",
+                created_by={"workflow": "exploration", "session_id": "sess-iso"},
+            )
+            db.flush()
+
+        with session_scope() as db:
+            unified_neg = db.get(DefectRow, r_checkout_neg["defect_id"])
+            assert unified_neg is not None
+            assert unified_neg.source_kind == "executable"
+            assert unified_neg.status == "open"
+            assert unified_neg.severity == "critical"
+            assert unified_neg.created_by.get("merged_sources") == ["spec_conflict", "executable", "exploration"]
+            assert db.query(DefectRow).filter_by(project_id="p-iso").count() == 5
+    finally:
+        reset_engine()
+
 
 def test_cross_stage_three_in_one_defect_unification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from aqa.db.tables import TestCaseRow, TestRunRow

@@ -676,9 +676,122 @@ _DEFECT_GENERIC_ANCHORS = {
     "/rest",
     "/v1",
     "/v2",
+    "/v3",
     "/api/v1",
     "/api/v2",
+    "/api/v3",
+    "/rest/v1",
+    "/rest/v2",
+    "/rest/v3",
+    "/rest/user",
+    "/rest/admin",
+    "/api/auth",
+    "/api/v1/auth",
 }
+
+_DEFECT_NON_API_PATH_PREFIXES = (
+    "/docs/",
+    "/requirements/",
+    "/rules/",
+    "/specs/",
+    "/tests/",
+    "/static/",
+    "/assets/",
+    "/public/",
+    "/dist/",
+    "/build/",
+)
+
+_DEFECT_AUTH_SETUP_ENDPOINTS = {
+    "/rest/user/login",
+    "/api/login",
+    "/auth/login",
+    "/api/auth/login",
+    "/api/users/login",
+    "/oauth/token",
+    "/api/token",
+}
+
+_DEFECT_GENERIC_SOURCE_FILE_STEMS = {
+    "server",
+    "app",
+    "application",
+    "index",
+    "main",
+    "routes",
+    "router",
+    "urls",
+    "wsgi",
+    "asgi",
+    "manage",
+    "bootstrap",
+    "startup",
+    "program",
+    "init",
+    "__init__",
+    "config",
+    "settings",
+    "constants",
+    "types",
+    "interfaces",
+    "schemas",
+    "utils",
+    "util",
+    "helpers",
+    "helper",
+    "common",
+    "shared",
+    "base",
+    "middleware",
+    "middlewares",
+    "logger",
+    "logging",
+    "db",
+    "database",
+    "client",
+}
+
+_DEFECT_HANDLER_DIRS = {
+    "routes",
+    "routers",
+    "controllers",
+    "handlers",
+    "endpoints",
+    "views",
+    "pages",
+    "resources",
+}
+
+_DEFECT_SHARED_INFRA_DIRS = {
+    "lib",
+    "libs",
+    "models",
+    "model",
+    "entities",
+    "entity",
+    "middleware",
+    "middlewares",
+    "utils",
+    "util",
+    "helpers",
+    "helper",
+    "common",
+    "shared",
+    "core",
+    "config",
+    "configs",
+    "data",
+    "db",
+}
+
+_DEFECT_VENDOR_PATH_SEGMENTS = (
+    "node_modules/",
+    "site-packages/",
+    "dist-packages/",
+    ".venv/",
+    "venv/",
+    "vendor/",
+)
 
 _DEFECT_OS_PATH_PREFIXES = (
     "/users/",
@@ -766,6 +879,8 @@ _DEFECT_BUCKET_RULES: list[tuple[str, tuple[str, ...]]] = [
             "鉴权",
             "水平越权",
             "垂直越权",
+            "跨用户",
+            "他人",
             "unauthorized",
             "unauthenticated",
             "privilege",
@@ -863,9 +978,14 @@ def _normalize_api_or_route_anchor(raw: str) -> str | None:
     low = s.lower()
     if any(low.startswith(pref) for pref in _DEFECT_OS_PATH_PREFIXES):
         return None
-    if any(low.endswith(ext) for ext in _DEFECT_STATIC_ASSET_EXTS):
+    if any(low.startswith(pref) for pref in _DEFECT_NON_API_PATH_PREFIXES):
         return None
-    if any(low.endswith(ext) for ext in _DEFECT_SOURCE_FILE_EXTS):
+    if any(seg in low for seg in _DEFECT_VENDOR_PATH_SEGMENTS):
+        return None
+    low_no_line = re.sub(r"(?::\d+(?:[-:]\d+)?|#l\d+(?:-l?\d+)?)$", "", low)
+    if any(low_no_line.endswith(ext) for ext in _DEFECT_STATIC_ASSET_EXTS):
+        return None
+    if any(low_no_line.endswith(ext) for ext in _DEFECT_SOURCE_FILE_EXTS):
         return None
     parts: list[str] = []
     for seg in low.split("/"):
@@ -875,7 +995,9 @@ def _normalize_api_or_route_anchor(raw: str) -> str | None:
             parts.append("{id}")
         else:
             parts.append(seg)
-    if not parts:
+    if len(parts) < 2:
+        return None
+    if not any(p not in ("api", "rest", "v1", "v2", "v3", "{id}") for p in parts):
         return None
     norm = "/" + "/".join(parts)
     if len(norm) < 6 or norm in _DEFECT_GENERIC_ANCHORS:
@@ -887,7 +1009,7 @@ def _normalize_source_file_anchor(raw: str) -> str | None:
     s = (raw or "").strip().strip("\"'`.,;:()[]{}<>，。；：（）【】")
     if not s:
         return None
-    s = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?::\d+(?:[-:]\d+)?|#L\d+(?:-L?\d+)?)$", "", s, flags=re.IGNORECASE)
     s = s.split("?", 1)[0].split("#", 1)[0].strip()
     s = s.removeprefix("./")
     low = s.lower().lstrip("/")
@@ -895,14 +1017,134 @@ def _normalize_source_file_anchor(raw: str) -> str | None:
         return None
     if any(low.startswith(pref.lstrip("/")) for pref in _DEFECT_OS_PATH_PREFIXES):
         return None
+    if any(seg in low for seg in _DEFECT_VENDOR_PATH_SEGMENTS):
+        return None
     if low.startswith(("evidence/", "tests/")):
         return None
     base = low.rsplit("/", 1)[-1]
-    if base.startswith("test_") or base == "conftest.py":
+    if (
+        base.startswith("test_")
+        or base == "conftest.py"
+        or ".test." in base
+        or ".spec." in base
+        or base.endswith(("_test.py", "_test.go", "_test.ts", "_test.js"))
+    ):
         return None
     if not any(low.endswith(ext) for ext in _DEFECT_SOURCE_FILE_EXTS):
         return None
+    stem = base.split(".", 1)[0]
+    if stem in _DEFECT_GENERIC_SOURCE_FILE_STEMS:
+        return None
     return low
+
+
+def _is_shared_infra_file(anchor: str) -> bool:
+    parts = [p for p in (anchor or "").lower().split("/") if p]
+    if len(parts) <= 1:
+        return False
+    dir_parts = parts[:-1]
+    if any(seg in _DEFECT_HANDLER_DIRS for seg in dir_parts):
+        return False
+    return any(seg in _DEFECT_SHARED_INFRA_DIRS for seg in dir_parts)
+
+
+def _effective_endpoint_anchors(anchors: set[str]) -> set[str]:
+    eps = {a for a in anchors if a.startswith("/")}
+    non_setup = eps - _DEFECT_AUTH_SETUP_ENDPOINTS
+    return non_setup if non_setup else eps
+
+
+_DEFECT_SEMANTIC_STOPWORDS = {
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "not",
+    "api",
+    "rest",
+    "http",
+    "https",
+    "get",
+    "post",
+    "put",
+    "delete",
+    "patch",
+    "error",
+    "bug",
+    "issue",
+    "spec",
+    "conflict",
+    "req",
+    "res",
+    "body",
+    "status",
+    "code",
+    "return",
+    "returns",
+    "server",
+    "client",
+    "user",
+    "users",
+    "data",
+    "route",
+    "routes",
+    "endpoint",
+    "file",
+    "line",
+    "check",
+    "missing",
+    "接口",
+    "源码",
+    "需求",
+    "冲突",
+    "校验",
+    "缺失",
+    "未校",
+    "返回",
+    "缺陷",
+    "风险",
+    "异常",
+    "漏洞",
+    "问题",
+    "实现",
+    "逻辑",
+    "导致",
+    "可能",
+    "直接",
+    "进行",
+    "没有",
+    "存在",
+    "行为",
+    "预期",
+    "实际",
+    "使用",
+    "缺少",
+    "发现",
+    "探索",
+}
+
+
+def _defect_semantic_tokens(text: str) -> set[str]:
+    low = (text or "").lower()
+    tokens: set[str] = set()
+    for w in re.findall(r"[a-z][a-z0-9_]{2,}", low):
+        if w not in _DEFECT_SEMANTIC_STOPWORDS:
+            tokens.add(w)
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", low):
+        for i in range(len(seg) - 1):
+            bg = seg[i : i + 2]
+            if bg not in _DEFECT_SEMANTIC_STOPWORDS:
+                tokens.add(bg)
+    return tokens
+
+
+def _semantic_token_overlap_count(text_a: str, text_b: str) -> int:
+    ta = _defect_semantic_tokens(text_a)
+    tb = _defect_semantic_tokens(text_b)
+    if not ta or not tb:
+        return 0
+    return len(ta & tb)
 
 
 def _keyword_matches_text(kw: str, text: str) -> bool:
@@ -943,11 +1185,14 @@ def _extract_defect_root_signature(
     chunks: list[str] = [title or "", defect_type or "", actual or "", root_cause or ""]
     steps_parts = [str(s) for s in (steps or []) if s]
     ev_parts = [str(e) for e in (evidence or []) if e]
+    anchor_ev_parts = [
+        e for e in ev_parts if not e.strip().lower().startswith(("doc:", "rule:", "req:", "requirement:"))
+    ]
     chunks.extend(steps_parts)
-    chunks.extend(ev_parts)
+    chunks.extend(anchor_ev_parts)
 
     if isinstance(trace, dict):
-        for key in ("api_endpoints", "code_refs", "doc_refs"):
+        for key in ("api_endpoints", "code_refs"):
             vals = trace.get(key)
             if isinstance(vals, list):
                 chunks.extend(str(v) for v in vals if v)
@@ -1010,7 +1255,7 @@ def _find_cross_stage_duplicate_defect(
     *,
     incoming_source_kind: str = "",
 ) -> DefectRow | None:
-    """跨阶段根因去重检索：支持规范化标题精确命中，或同根因锚点 + 同桶 / 任一侧为 spec_conflict 命中。"""
+    """跨阶段根因去重检索：规范化标题精确命中，或同具体端点/业务模块锚点 + 兼容根因桶命中（严禁不同端点/泛型文件误归并）。"""
     stmt = (
         select(DefectRow)
         .where(
@@ -1041,6 +1286,11 @@ def _find_cross_stage_duplicate_defect(
             if isinstance(tc.trace, dict):
                 tc_traces[tc.id] = tc.trace
 
+    in_eff_ep = _effective_endpoint_anchors(anchors)
+    in_files = {a for a in anchors if not a.startswith("/")}
+    in_spec_files = {f for f in in_files if not _is_shared_infra_file(f)}
+    in_infra_files = in_files - in_spec_files
+
     best_spec_fallback: DefectRow | None = None
     for row in existing_rows:
         ex_anchors, ex_bucket = _extract_defect_root_signature(
@@ -1052,11 +1302,63 @@ def _find_cross_stage_duplicate_defect(
             list(row.evidence or []),
             trace=tc_traces.get(row.test_case_id or ""),
         )
-        if not (anchors & ex_anchors):
+        ex_eff_ep = _effective_endpoint_anchors(ex_anchors)
+        ex_files = {a for a in ex_anchors if not a.startswith("/")}
+        ex_spec_files = {f for f in ex_files if not _is_shared_infra_file(f)}
+        ex_infra_files = ex_files - ex_spec_files
+
+        # Hard veto 1: both defects name concrete API endpoints and they are completely disjoint.
+        if in_eff_ep and ex_eff_ep and not (in_eff_ep & ex_eff_ep):
             continue
+
+        shared_ep = in_eff_ep & ex_eff_ep
+        shared_spec_files = in_spec_files & ex_spec_files
+        shared_infra_files = in_infra_files & ex_infra_files
+
+        # Hard veto 2: require a shared specific endpoint or module/route file; shared infra files
+        # (e.g. lib/insecurity.ts, models/user.ts) only qualify when neither defect has any endpoint
+        # or specific route file AND both share bucket + meaningful title overlap.
+        if not (shared_ep or shared_spec_files):
+            if not shared_infra_files or in_eff_ep or ex_eff_ep or in_spec_files or ex_spec_files:
+                continue
+            if bucket != ex_bucket:
+                continue
+            if _semantic_token_overlap_count(norm_title, row.title or "") < 2:
+                continue
+
+        row_is_spec = (row.source_kind or "") == "spec_conflict"
+        inc_is_spec = (incoming_source_kind or "") == "spec_conflict"
+        both_spec = row_is_spec and inc_is_spec
+        is_spec_vs_dynamic = row_is_spec != inc_is_spec
+
         if bucket == ex_bucket:
+            if both_spec:
+                if bucket == "general":
+                    if _semantic_token_overlap_count(norm_title, row.title or "") >= 2:
+                        return row
+                    continue
+                if shared_ep or _semantic_token_overlap_count(norm_title, row.title or "") >= 1:
+                    return row
+                continue
+            if (
+                bucket == "general"
+                and not shared_ep
+                and _semantic_token_overlap_count(norm_title, f"{row.title or ''} {row.actual or ''}") < 2
+            ):
+                continue
             return row
-        if (row.source_kind == "spec_conflict" or incoming_source_kind == "spec_conflict") and best_spec_fallback is None:
+
+        # Cross-stage upgrade fallback ONLY between static spec_conflict and dynamic verification,
+        # NEVER between two spec_conflicts or two conflicting concrete buckets.
+        if (
+            is_spec_vs_dynamic
+            and (bucket == "general" or ex_bucket == "general")
+            and best_spec_fallback is None
+            and (
+                shared_ep
+                or _semantic_token_overlap_count(norm_title, f"{row.title or ''} {row.actual or ''}") >= 2
+            )
+        ):
             best_spec_fallback = row
 
     return best_spec_fallback
@@ -1097,7 +1399,11 @@ def _merge_into_existing_defect(
         "需求/源码冲突",
     ):
         existing.defect_type = defect_type[:64]
-    if root_cause and len(root_cause) > len(existing.root_cause or ""):
+    is_same_static_merge = prev_source_kind == "spec_conflict" and source_kind == "spec_conflict"
+    if root_cause and (
+        not (existing.root_cause or "").strip()
+        or (not is_same_static_merge and len(root_cause) > len(existing.root_cause or ""))
+    ):
         existing.root_cause = root_cause
     if actual and (not existing.actual or (prev_source_kind == "spec_conflict" and source_kind != "spec_conflict")):
         existing.actual = actual[:1200]
