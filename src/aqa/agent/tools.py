@@ -42,7 +42,7 @@ from aqa.models import (
     TriageCategory,
     TriageRecord,
 )
-from aqa.runtime.auth import AuthManager
+from aqa.runtime.auth import AuthManager, check_managed_account_mutation
 from aqa.runtime.context import redact
 from aqa.runtime.db import ReadonlyDB
 from aqa.runtime.trace_dissector import dissect_trace_zip
@@ -515,6 +515,11 @@ def unified_context_tools(
         json_body = args.get("json_body") if args.get("json_body") is not None else args.get("body")
         extra_headers = args.get("headers") if isinstance(args.get("headers"), dict) else {}
 
+        check_url = str(httpx.URL(target_url).copy_merge_params(params)) if params else target_url
+        guard_reason = check_managed_account_mutation(project, actor, method, check_url, json_body)
+        if guard_reason:
+            return _text(guard_reason, is_error=True)
+
         def _do_probe() -> dict[str, Any]:
             with _acquire_actor_lock(project.id, actor):
                 req_headers = dict(project.environment.default_headers)
@@ -788,7 +793,7 @@ def unified_context_tools(
 
         def _call_proxy_vision() -> dict[str, Any]:
             models_cfg = load_models()
-            vision_alias = models_cfg.routes.get("vision")
+            vision_alias = (models_cfg.routes.get("vision") or "").strip() or None
             if vision_alias and vision_alias not in models_cfg.models:
                 vision_alias = None
             if not vision_alias:

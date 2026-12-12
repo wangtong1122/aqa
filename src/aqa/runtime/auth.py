@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 from cryptography.hazmat.primitives import padding as sym_padding
@@ -97,6 +97,221 @@ _LOGIN_SNAPSHOT_JS = """
 _TOKEN_KEY_RE = re.compile(r"(?:^|_|-)(access_?token|token|auth_?token|jwt|satoken|authorization|bearer)(?:$|_|-)", re.IGNORECASE)
 _AUTH_HEADER_KEYS = ("authorization", "x-access-token", "x-token", "token", "satoken")
 
+MANAGED_ACCOUNT_MUTATION_REASON = (
+    "AQA 托管账号防污染护栏：禁止修改、重置或注销平台共享托管测试账号凭证；"
+    "请在脚本 setup 中动态注册 [AQA-TEST] 临时账号测试改密/重置/注销逻辑。"
+)
+
+_ACCOUNT_IDENT_KEYS = frozenset({"email", "username", "user", "phone", "mobile", "tel", "account", "login"})
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_GET_PASSWORD_PATH_RE = re.compile(
+    r"(?:change[-_]?password|reset[-_]?password|update[-_]?password|new[-_]?password|set[-_]?password|password/change|password/reset)",
+    re.IGNORECASE,
+)
+_GET_PASSWORD_QUERY_KEYS = frozenset(
+    {
+        "current",
+        "new",
+        "repeat",
+        "password",
+        "newpassword",
+        "new_password",
+        "oldpassword",
+        "old_password",
+        "confirmpassword",
+        "confirm_password",
+        "passwd",
+        "pwd",
+    }
+)
+_DESTRUCTIVE_CRED_PATH_RE = re.compile(
+    r"(?:change[-_]?password|reset[-_]?password|update[-_]?password|new[-_]?password|set[-_]?password|"
+    r"forgot[-_]?password|delete[-_]?account|close[-_]?account|deactivate[-_]?account|cancel[-_]?account|"
+    r"unregister|data[-_]?erasure|(?:/|[-_])erase(?:/|$|[-_])|/password(?:/|$)|/passwd(?:/|$)|/pwd(?:/|$))",
+    re.IGNORECASE,
+)
+_USER_RESOURCE_PATH_RE = re.compile(
+    r"/(?:api(?:/v\d+)?/users/[^/]+|rest/user(?:/.*)?)(?:/|$)",
+    re.IGNORECASE,
+)
+_SENSITIVE_USER_FIELD_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "newpassword",
+        "new_password",
+        "repeat",
+        "deluxetoken",
+        "deluxe_token",
+        "deletedat",
+        "deleted_at",
+        "deleted",
+        "isactive",
+        "is_active",
+        "disabled",
+        "email",
+        "totpsecret",
+        "totp_secret",
+    }
+)
+
+
+def _collect_managed_account_targets(project: ProjectConfig) -> tuple[set[str], set[str]]:
+    """收集项目托管账号别名及其已知 email/username/phone 标识（仅作内存比对，绝不外泄）。"""
+    aliases: set[str] = set()
+    identifiers: set[str] = set()
+    for acc in project.accounts:
+        alias = (acc.alias or "").strip()
+        if alias:
+            aliases.add(alias)
+            identifiers.add(alias.lower())
+        for k, v in (acc.attributes or {}).items():
+            if not isinstance(v, str):
+                continue
+            val = v.strip()
+            if not val:
+                continue
+            kl = str(k).strip().lower()
+            if kl in _ACCOUNT_IDENT_KEYS or any(tok in kl for tok in ("email", "user", "phone", "mobile")) or "@" in val:
+                identifiers.add(val.lower())
+        for k, raw_val in (acc.credentials or {}).items():
+            kl = str(k).strip().lower()
+            if kl not in _ACCOUNT_IDENT_KEYS and not any(tok in kl for tok in ("email", "user", "phone", "mobile")):
+                continue
+            with contextlib.suppress(Exception):
+                plain = decrypt_value(str(raw_val)).strip()
+                if plain:
+                    identifiers.add(plain.lower())
+    return aliases, identifiers
+
+
+def _walk_payload_structure(obj: Any, keys_out: set[str], vals_out: set[str], depth: int = 0) -> None:
+    if depth > 8:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            ks = str(k).strip().lower()
+            if ks:
+                keys_out.add(ks)
+            _walk_payload_structure(v, keys_out, vals_out, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj[:100]:
+            _walk_payload_structure(item, keys_out, vals_out, depth + 1)
+    elif isinstance(obj, str):
+        s = obj.strip().lower()
+        if s:
+            vals_out.add(s)
+
+
+def _parse_request_payload(body: Any) -> tuple[set[str], set[str], str]:
+    keys_out: set[str] = set()
+    vals_out: set[str] = set()
+    if body is None:
+        return keys_out, vals_out, ""
+    if isinstance(body, (dict, list)):
+        _walk_payload_structure(body, keys_out, vals_out)
+        return keys_out, vals_out, ""
+    if isinstance(body, (bytes, bytearray)):
+        text = bytes(body).decode("utf-8", "replace").strip()
+    elif isinstance(body, str):
+        text = body.strip()
+    else:
+        text = str(body).strip()
+    if not text:
+        return keys_out, vals_out, ""
+    with contextlib.suppress(Exception):
+        parsed = json.loads(text)
+        if isinstance(parsed, (dict, list)):
+            _walk_payload_structure(parsed, keys_out, vals_out)
+            return keys_out, vals_out, ""
+    if "=" in text:
+        qs = parse_qs(text, keep_blank_values=True)
+        if qs:
+            for k, vs in qs.items():
+                ks = k.strip().lower()
+                if ks:
+                    keys_out.add(ks)
+                for v in vs:
+                    vs_clean = v.strip().lower()
+                    if vs_clean:
+                        vals_out.add(vs_clean)
+            return keys_out, vals_out, ""
+    return keys_out, vals_out, text.lower()
+
+
+def _detect_managed_account_mutation(
+    project: ProjectConfig,
+    actor_alias: str | None,
+    method: str,
+    url: str,
+    body: Any = None,
+) -> str | None:
+    method_u = (method or "GET").strip().upper()
+    parsed = urlparse(str(url or ""))
+    path = unquote(parsed.path or "").lower()
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    query_keys = {k.strip().lower() for k in qs if k.strip()}
+    query_vals = {v.strip().lower() for vs in qs.values() for v in vs if v.strip()}
+    body_keys, body_vals, raw_body = _parse_request_payload(body)
+
+    is_destructive = False
+    if method_u == "GET":
+        if _GET_PASSWORD_PATH_RE.search(path) and (
+            bool(query_keys & _GET_PASSWORD_QUERY_KEYS)
+            or any("pass" in k or "pwd" in k for k in query_keys)
+        ):
+            is_destructive = True
+    elif method_u in _MUTATING_METHODS:
+        if _DESTRUCTIVE_CRED_PATH_RE.search(path):
+            is_destructive = True
+        elif _USER_RESOURCE_PATH_RE.search(path):
+            if method_u == "DELETE":
+                is_destructive = True
+            elif method_u in ("PUT", "PATCH"):
+                all_keys = body_keys | query_keys
+                if all_keys & _SENSITIVE_USER_FIELD_KEYS or (
+                    raw_body
+                    and any(
+                        re.search(rf"\b{re.escape(k)}\b", raw_body)
+                        for k in ("password", "passwd", "deluxetoken", "deluxe_token", "deletedat", "deleted_at")
+                    )
+                ):
+                    is_destructive = True
+
+    if not is_destructive:
+        return None
+
+    managed_aliases, managed_identifiers = _collect_managed_account_targets(project)
+    alias_clean = (actor_alias or "").strip()
+    if alias_clean and alias_clean in managed_aliases:
+        return MANAGED_ACCOUNT_MUTATION_REASON
+
+    path_segments = {seg.strip().lower() for seg in path.split("/") if seg.strip()}
+    candidate_vals = query_vals | body_vals | path_segments
+    if candidate_vals & managed_identifiers:
+        return MANAGED_ACCOUNT_MUTATION_REASON
+
+    if raw_body:
+        for ident in managed_identifiers:
+            if len(ident) >= 3 and re.search(rf"(?<![a-z0-9_.+-]){re.escape(ident)}(?![a-z0-9_.+-])", raw_body):
+                return MANAGED_ACCOUNT_MUTATION_REASON
+
+    return None
+
+
+def check_managed_account_mutation(
+    project: ProjectConfig,
+    actor_alias: str | None,
+    method: str,
+    url: str,
+    body: Any = None,
+) -> str | None:
+    """托管账号防污染护栏：禁止对平台共享托管账号执行改密、重置密码、注销/擦除或敏感账户字段变更。"""
+    if os.environ.get("AQA_ALLOW_MANAGED_CRED_MUTATION") == "1":
+        return None
+    return _detect_managed_account_mutation(project, actor_alias, method, url, body)
+
 
 def _extract_token_from_obj(obj: Any, depth: int = 0) -> str:
     if depth > 5:
@@ -160,13 +375,14 @@ def _plan_login_with_llm(
         r = httpx.post(
             f"{proxy_url.rstrip('/')}/v1/messages",
             headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01", "Authorization": f"Bearer {tok}"},
-            json={"model": alias, "max_tokens": 600, "messages": [{"role": "user", "content": prompt}]},
-            timeout=15.0,
+            json={"model": alias, "max_tokens": 2048, "messages": [{"role": "user", "content": prompt}]},
+            timeout=35.0,
         )
         if r.status_code != 200:
             return None
         blocks = r.json().get("content") or []
         txt = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+        txt = re.sub(r"<think>[\s\S]*?</think>", "", txt, flags=re.IGNORECASE).strip()
         m = re.search(r"\[[\s\S]*\]", txt)
         if not m:
             return None
@@ -791,6 +1007,27 @@ class AuthManager:
             else:
                 self._sessions[alias] = _json_login(ctx, account, creds)
         return self._sessions[alias]
+
+    def verify_actor_health(self, alias: str) -> dict[str, Any]:
+        """预检托管账号登录健康度：确认能获取非空鉴权 Header 或 Cookie，异常时安全收敛为结构化状态。"""
+        try:
+            sess = self.api_session(alias)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "alias": alias,
+                "ok": False,
+                "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+            }
+        has_header = any(str(v or "").strip() for v in (sess.headers or {}).values())
+        has_cookie = any(str(v or "").strip() for v in (sess.cookies or {}).values())
+        if has_header or has_cookie:
+            return {"alias": alias, "ok": True, "error": ""}
+        self._sessions.pop(alias, None)
+        return {
+            "alias": alias,
+            "ok": False,
+            "error": f"账号 {alias} 登录后未获取到有效的认证 Header 或 Cookie",
+        }
 
     def ui_login(self, page: Any, alias: str, base: str = "web") -> None:
         account = self.project.account(alias)

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -16,7 +17,7 @@ from urllib.parse import urlparse
 import httpx
 import pytest
 
-from aqa.runtime.auth import AuthManager
+from aqa.runtime.auth import AuthManager, check_managed_account_mutation
 from aqa.runtime.context import RunContext
 from aqa.runtime.db import ReadonlyDB, actor_session_lock
 from aqa.runtime.ui_perception import (
@@ -78,11 +79,6 @@ def api(_auth: AuthManager) -> Callable[..., httpx.Client]:
     clients: list[httpx.Client] = []
     ctx = _ctx()
 
-    def _on_request(request: httpx.Request) -> None:
-        if not _host_allowed(str(request.url)):
-            raise PermissionError(f"出口白名单拒绝访问 {request.url.host}")
-        request.extensions["aqa_t0"] = time.monotonic()
-
     def factory(alias: str | None = None, base: str = "api") -> httpx.Client:
         env = ctx.project.environment
         if base not in env.base_urls:
@@ -90,6 +86,17 @@ def api(_auth: AuthManager) -> Callable[..., httpx.Client]:
                 base = "web" if "web" in env.base_urls else next(iter(env.base_urls))
             else:
                 raise KeyError(f"environment.base_urls 中没有 {base!r}，可用: {sorted(env.base_urls)}")
+
+        def _on_request(request: httpx.Request) -> None:
+            if not _host_allowed(str(request.url)):
+                raise PermissionError(f"出口白名单拒绝访问 {request.url.host}")
+            req_body: Any = None
+            with contextlib.suppress(Exception):
+                req_body = request.content
+            reason = check_managed_account_mutation(ctx.project, alias, request.method, str(request.url), req_body)
+            if reason:
+                raise PermissionError(reason)
+            request.extensions["aqa_t0"] = time.monotonic()
 
         def _on_response(response: httpx.Response) -> None:
             response.read()
@@ -152,13 +159,6 @@ def page_as(request: pytest.FixtureRequest, _auth: AuthManager) -> Callable[...,
     contexts: list[Any] = []
     page_observers: list[tuple[Any, PassivePageObserver, str]] = []
 
-    def _route(route: Any) -> None:
-        url = route.request.url
-        if url.startswith(("data:", "blob:", "about:")) or _host_allowed(url):
-            route.continue_()
-        else:
-            route.abort()
-
     def factory(alias: str | None = None, base: str = "web", path: str = "") -> Any:
         env = ctx.project.environment
         is_h5 = "h5" in base.lower()
@@ -170,6 +170,26 @@ def page_as(request: pytest.FixtureRequest, _auth: AuthManager) -> Callable[...,
             locale="zh-CN",
             ignore_https_errors=True,
         )
+
+        def _route(route: Any) -> None:
+            req = route.request
+            url = req.url
+            if not (url.startswith(("data:", "blob:", "about:")) or _host_allowed(url)):
+                route.abort()
+                return
+            post_data: Any = None
+            with contextlib.suppress(Exception):
+                post_data = req.post_data
+            reason = check_managed_account_mutation(ctx.project, alias, req.method, url, post_data)
+            if reason:
+                route.fulfill(
+                    status=403,
+                    content_type="application/json",
+                    body=json.dumps({"error": reason}, ensure_ascii=False),
+                )
+                return
+            route.continue_()
+
         bctx.route("**/*", _route)
         bctx.tracing.start(screenshots=True, snapshots=True, sources=True)
         contexts.append(bctx)

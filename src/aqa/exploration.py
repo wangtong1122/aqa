@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 
 from aqa.config import ProjectConfig
 from aqa.guard.hooks import PROTECTED_PATH_PATTERNS
-from aqa.runtime.auth import AuthManager
+from aqa.runtime.auth import AuthManager, _detect_managed_account_mutation, check_managed_account_mutation
 from aqa.runtime.ui_perception import (
     ENHANCED_SNAPSHOT_JS,
     PassivePageObserver,
@@ -123,7 +123,7 @@ class BrowserExplorerSession:
         surface_code: str,
         screenshot_dir: Path,
         *,
-        max_steps: int = 20,
+        max_steps: int = 50,
         allow_destructive: bool = False,
     ) -> None:
         self.project = project
@@ -162,8 +162,8 @@ class BrowserExplorerSession:
 
     def _append_http_log(self, entry: dict[str, Any]) -> None:
         self.network_logs.append(entry)
-        if len(self.network_logs) > 500:
-            self.network_logs = self.network_logs[-500:]
+        if len(self.network_logs) > 2000:
+            self.network_logs = self.network_logs[-2000:]
         with suppress(Exception):
             http_log = self.screenshot_dir / "http.jsonl"
             with http_log.open("a", encoding="utf-8") as fh:
@@ -201,7 +201,35 @@ class BrowserExplorerSession:
         self._context = self._browser.new_context(
             base_url=clean_base, viewport=viewport, is_mobile=is_h5, locale="zh-CN", ignore_https_errors=True
         )
-        self._context.route("**/*", lambda route: route.continue_() if self._host_allowed(route.request.url) else route.abort())
+        def _on_route(route: Any) -> None:
+            req = route.request
+            if not self._host_allowed(req.url):
+                route.abort()
+                return
+            allow_managed_mut = (
+                self.allow_destructive and os.environ.get("AQA_ALLOW_MANAGED_CRED_MUTATION") == "1"
+            )
+            if not allow_managed_mut:
+                post_data: Any = None
+                with suppress(Exception):
+                    post_data = req.post_data
+                reason = check_managed_account_mutation(
+                    self.project, self._current_actor, req.method, req.url, post_data
+                )
+                if not reason and os.environ.get("AQA_ALLOW_MANAGED_CRED_MUTATION") == "1":
+                    reason = _detect_managed_account_mutation(
+                        self.project, self._current_actor, req.method, req.url, post_data
+                    )
+                if reason:
+                    route.fulfill(
+                        status=403,
+                        content_type="application/json",
+                        body=json.dumps({"error": reason}, ensure_ascii=False),
+                    )
+                    return
+            route.continue_()
+
+        self._context.route("**/*", _on_route)
         self._page = self._context.new_page()
         self._page.set_default_timeout(12000)
 
@@ -265,10 +293,10 @@ class BrowserExplorerSession:
         if len(self.steps) >= self.max_steps:
             raise RuntimeError(f"已达到本次探索最大步数上限（{self.max_steps} 步），请汇总发现并结束探索")
 
-    def get_network_logs(self, url_filter: str = "", include_body: bool = True, limit: int = 20) -> list[dict[str, Any]]:
+    def get_network_logs(self, url_filter: str = "", include_body: bool = True, limit: int = 60) -> list[dict[str, Any]]:
         """检索本次探索期间记录的脱敏 XHR/Fetch/JSON 网络日志。"""
         flt = (url_filter or "").strip().lower()
-        cap = max(1, min(int(limit or 20), 200))
+        cap = max(1, min(int(limit or 60), 500))
         items = [
             e for e in self.network_logs
             if not flt or flt in str(e.get("url") or "").lower() or flt in str(e.get("method") or "").lower()
@@ -293,7 +321,7 @@ class BrowserExplorerSession:
         note: str = "",
         scope_selector: str = "",
         element_offset: int = 0,
-        element_limit: int = 200,
+        element_limit: int = 400,
     ) -> dict[str, Any]:
         assert self._page is not None
         if action in ("click", "click_xy", "press", "fill", "select_option", "hover", "upload_file"):
@@ -396,7 +424,7 @@ class BrowserExplorerSession:
         self.steps.append(ev)
 
         offset = max(0, int(element_offset or 0))
-        limit = max(1, min(int(element_limit or 200), 350))
+        limit = max(1, min(int(element_limit or 400), 600))
         elem_lines = []
         for e in self._last_elements[offset : offset + limit]:
             label = e.get("text") or e.get("placeholder") or e.get("aria_label") or e.get("href") or ""

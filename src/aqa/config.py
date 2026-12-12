@@ -278,25 +278,25 @@ class RuntimeSettings(BaseModel):
     task_token_secret: str = Field(default_factory=lambda: os.environ.get("AQA_TASK_TOKEN_SECRET", ""))
     claude_cli_path: str | None = Field(default_factory=lambda: os.environ.get("AQA_CLAUDE_CLI_PATH") or None)
     max_turns_rule_extraction: int = Field(
-        default_factory=lambda: _env_int("AQA_MAX_TURNS_RULE_EXTRACTION", "AQA_MAX_TURNS_W0", 120)
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_RULE_EXTRACTION", "AQA_MAX_TURNS_W0", 240)
     )
     max_turns_case_design: int = Field(
-        default_factory=lambda: _env_int("AQA_MAX_TURNS_CASE_DESIGN", "AQA_MAX_TURNS_W1", 140)
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_CASE_DESIGN", "AQA_MAX_TURNS_W1", 260)
     )
     max_turns_case_review: int = Field(
-        default_factory=lambda: _env_int("AQA_MAX_TURNS_CASE_REVIEW", "AQA_MAX_TURNS_W15", 100)
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_CASE_REVIEW", "AQA_MAX_TURNS_W15", 200)
     )
     max_turns_script_generation: int = Field(
-        default_factory=lambda: _env_int("AQA_MAX_TURNS_SCRIPT_GENERATION", "AQA_MAX_TURNS_W2", 120)
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_SCRIPT_GENERATION", "AQA_MAX_TURNS_W2", 220)
     )
     max_turns_failure_triage: int = Field(
-        default_factory=lambda: _env_int("AQA_MAX_TURNS_FAILURE_TRIAGE", "AQA_MAX_TURNS_W3", 100)
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_FAILURE_TRIAGE", "AQA_MAX_TURNS_W3", 180)
     )
     max_turns_exploration: int = Field(
-        default_factory=lambda: _env_int("AQA_MAX_TURNS_EXPLORATION", "AQA_MAX_TURNS_W4", 160)
+        default_factory=lambda: _env_int("AQA_MAX_TURNS_EXPLORATION", "AQA_MAX_TURNS_W4", 320)
     )
     script_max_rounds: int = Field(
-        default_factory=lambda: _env_int("AQA_SCRIPT_MAX_ROUNDS", "AQA_W2_MAX_ROUNDS", 5)
+        default_factory=lambda: _env_int("AQA_SCRIPT_MAX_ROUNDS", "AQA_W2_MAX_ROUNDS", 8)
     )
     script_idempotency_runs: int = Field(
         default_factory=lambda: _env_int("AQA_SCRIPT_IDEMPOTENCY_RUNS", "", 2)
