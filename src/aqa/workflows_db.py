@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -26,6 +27,7 @@ from claude_agent_sdk import tool
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from aqa.agent import prompts as _agent_prompts
 from aqa.agent.runner import AgentResult, AgentTask, _extract_usage_counts, run_agent
 from aqa.agent.tools import unified_context_tools
 from aqa.config import (
@@ -83,6 +85,18 @@ from aqa.security.diff_replay import run_cross_actor_replay
 from aqa.store import Store
 
 ALL_BUILTIN_TOOLS = ["Read", "Grep", "Glob", "Bash", "Write", "Edit", "Task"]
+
+
+def _compose_workflow_system_append(base_system: str, *, preferred_attr: str = "") -> str:
+    """将工作流系统提示与 aqa.agent.prompts 中的全栈质量猎手准则（及专属系统提示）动态融合。"""
+    if preferred_attr:
+        preferred = str(getattr(_agent_prompts, preferred_attr, "") or "").strip()
+        if preferred:
+            return preferred
+    phil = str(getattr(_agent_prompts, "FULLSTACK_QA_PHILOSOPHY", "") or "").strip()
+    if not phil or phil in base_system:
+        return base_system
+    return f"{base_system.rstrip()}\n\n{phil}"
 
 _TRACE_GENERIC_ENDPOINT_SEGMENTS = {
     "api",
@@ -2531,7 +2545,7 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
                 task_id=task_id,
                 label="业务规则与契约提炼智能体",
                 prompt=prompt,
-                system_append=(
+                system_append=_compose_workflow_system_append(
                     "你是资深业务架构与质量保障专家。请充分利用 .aqa-context/ 全量挂载资料与 Task 子智能体，"
                     "建立全面、精准、可溯源且无重复的项目业务规则与多端契约。"
                 ),
@@ -2783,7 +2797,9 @@ async def run_case_design(
             task_id=task_id,
             prompt=prompt,
             label="多维度测试设计智能体",
-            system_append="你是资深多维度测试设计专家。先阅读 test-design 技能，充分利用 .aqa-context/ 全量资产与 Task 子智能体设计高捕获率测试用例。",
+            system_append=_compose_workflow_system_append(
+                "你是资深多维度测试设计专家。先阅读 test-design 技能，充分利用 .aqa-context/ 全量资产与 Task 子智能体设计高捕获率测试用例。"
+            ),
             builtin_tools=ALL_BUILTIN_TOOLS,
             mcp_tools=[*base_tools1, save_test_cases_tool],
             skills=["test-design"],
@@ -2900,7 +2916,10 @@ async def run_case_design(
                 task_id=stage2_task_id,
                 prompt=critic_prompt,
                 label="红蓝对抗评审与补漏智能体",
-                system_append="你是苛刻的独立红蓝对抗测试评审专家，遵循 case-review 技能，对照需求/规则/源码/库表逐条挑刺、修订并补齐漏测场景。",
+                system_append=_compose_workflow_system_append(
+                    "你是苛刻的独立红蓝对抗测试评审专家，遵循 case-review 技能，对照需求/规则/源码/库表逐条挑刺、修订并补齐漏测场景。",
+                    preferred_attr="CASE_REVIEW_SYSTEM",
+                ),
                 builtin_tools=ALL_BUILTIN_TOOLS,
                 mcp_tools=[*base_tools2, critic_submit_tool],
                 skills=["case-review"],
@@ -3130,7 +3149,10 @@ async def run_case_review(
             task_id=task_id,
             prompt=prompt,
             label="用例评审智能体",
-            system_append="你是资深测试评审专家，请遵循 case-review 技能，结合全量 .aqa-context/ 资产对照检查清单严格评审。",
+            system_append=_compose_workflow_system_append(
+                "你是资深测试评审专家，请遵循 case-review 技能，结合全量 .aqa-context/ 资产对照检查清单严格评审。",
+                preferred_attr="CASE_REVIEW_SYSTEM",
+            ),
             builtin_tools=ALL_BUILTIN_TOOLS,
             mcp_tools=[*base_tools, submit_review_tool],
             skills=["case-review"],
@@ -3650,7 +3672,9 @@ async def run_script_generation(
                 task_id=sub_task_id,
                 prompt=prompt,
                 label=f"[{idx}/{len(cases)}] {tc.code}",
-                system_append="你是资深测试开发工程师，请遵循 pytest-script 技能，基于 .aqa-context/ 与真实试跑编写高稳定、幂等、可清理的自动化脚本。",
+                system_append=_compose_workflow_system_append(
+                    "你是资深测试开发工程师，请遵循 pytest-script 技能，基于 .aqa-context/ 与真实试跑编写高稳定、幂等、可清理的自动化脚本。"
+                ),
                 builtin_tools=ALL_BUILTIN_TOOLS,
                 mcp_tools=[*base_tools, run_tests_tool, save_script_tool],
                 skills=["pytest-script"],
@@ -4824,7 +4848,9 @@ async def _ai_diagnose_failure(
         task_id=diag_task_id,
         prompt=prompt,
         label=f"根因诊断 {tc.code}",
-        system_append="你是资深测试失败根因诊断与自愈专家，遵循 triage 与 pytest-script 技能，善用 .aqa-context/ 证据、inspect_image 与 git_inspect 精准归因。",
+        system_append=_compose_workflow_system_append(
+            "你是资深测试失败根因诊断与自愈专家，遵循 triage 与 pytest-script 技能，善用 .aqa-context/ 证据、inspect_image 与 git_inspect 精准归因。"
+        ),
         builtin_tools=ALL_BUILTIN_TOOLS,
         mcp_tools=[*base_tools, heal_run_tests_tool, submit_diag],
         skills=["triage", "pytest-script"],
@@ -4854,13 +4880,30 @@ def _finish_task(task_id: str, status: str, result: dict[str, Any], error: str =
 # ---------------------------------------------------------------- AI 深度灰盒自主探索
 
 
-PERSONA_PROMPTS = {
+_FALLBACK_PERSONA_PROMPTS: dict[str, str] = {
     "security_auditor": "角色人设【权限与越权审计员】：先读 .aqa-context/code_map/ 权限注解与 db/account_data_map.md，尝试直访受限路由、低权限按钮、跨部门/跨租户靶标 ID，并用 browser_network_log 审查 HTTP 200 JSON 响应体是否泄露前端隐藏的敏感字段，切换高低权限账号对比。",
     "boundary_breaker": "角色人设【边界与异常破坏者】：专挑表单留空、超长字符串、负数/零/极大数、特殊字符、下拉边界、文件上传、快速重复提交、未保存关闭弹窗等异常场景试探，所有写入带 [AQA-TEST] 前缀。",
     "flow_walker": "角色人设【核心业务流程巡检员】：按真实用户习惯走通主流程、列表分页筛选排序、详情跳转、状态流转与返回，结合 query_readonly_db 核查页面展示与数据库落库是否一致。",
     "ux_inspector": "角色人设【交互体验与控制台巡检员】：系统逛完可见菜单、子标签与弹窗，重点捕获白屏、JS 控制台报错、HTTP 4xx/5xx、HTTP 200 业务异常码（business_errors）、Toast/表单校验异常及交互卡死。",
     "cross_surface": "角色人设【多端协同巡检员】：按 .aqa-context/contracts/contracts.md 在发起端执行操作后，用 browser_switch_actor 切换到接收端（如企管端 → 员工端 / PC → H5）验证数据与状态是否实时同步。",
 }
+
+try:
+    from aqa.exploration import PERSONA_PROMPTS as _EXPLORATION_PERSONA_PROMPTS
+
+    PERSONA_PROMPTS: dict[str, str] = {**_FALLBACK_PERSONA_PROMPTS, **dict(_EXPLORATION_PERSONA_PROMPTS)}
+except ImportError:
+    PERSONA_PROMPTS = dict(_FALLBACK_PERSONA_PROMPTS)
+
+
+def _get_persona_prompt_text(persona: str, default_key: str = "flow_walker") -> str:
+    with contextlib.suppress(ImportError):
+        import aqa.exploration as _exp_mod
+
+        ext_map = getattr(_exp_mod, "PERSONA_PROMPTS", None)
+        if isinstance(ext_map, dict) and ext_map:
+            return str(ext_map.get(persona) or ext_map.get(default_key) or PERSONA_PROMPTS.get(persona, ""))
+    return str(PERSONA_PROMPTS.get(persona) or PERSONA_PROMPTS.get(default_key, ""))
 
 
 async def run_exploration(task_id: str, session_id: str, model: str | None) -> None:
@@ -4895,8 +4938,15 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
             auto_confirm = proj.auto_confirm_repro_defect
 
         shot_dir = storage_root() / project_id / version_id / "explorations" / session_id
+        session_kwargs: dict[str, Any] = {
+            "max_steps": max_steps,
+            "allow_destructive": allow_destructive,
+        }
+        with contextlib.suppress(TypeError, ValueError):
+            if "persona" in inspect.signature(BrowserExplorerSession).parameters:
+                session_kwargs["persona"] = persona
         browser_session = BrowserExplorerSession(
-            cfg, surface_code, shot_dir, max_steps=max_steps, allow_destructive=allow_destructive
+            cfg, surface_code, shot_dir, **session_kwargs
         )
 
         # 1. 启动浏览器并登录起始页面（按测试账号加会话互斥锁防 SSO 互踢）
@@ -5177,6 +5227,31 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
                     return browser_session.switch_actor(args["alias"], args.get("surface_code"), args.get("path", "/"))
 
             return await _call_browser(_do_switch, f"切换账号 {args['alias']}")
+
+        @tool(
+            "browser_check_responsive_layout",
+            "临时切换至移动端视口（默认 390x844）检测当前页面是否存在横向滚动溢出、同排控件碰撞重叠或文字溢出遮挡，并在检测后无条件恢复原桌面视口。",
+            {
+                "type": "object",
+                "properties": {
+                    "width": {"type": "integer", "description": "检测视口宽度（像素），默认 390"},
+                    "height": {"type": "integer", "description": "检测视口高度（像素），默认 844"},
+                },
+            },
+        )
+        async def t_check_responsive_layout(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            w = max(240, min(2560, int(args.get("width") or 390)))
+            h = max(320, min(2560, int(args.get("height") or 844)))
+            if hasattr(browser_session, "check_responsive_layout"):
+                return await _call_browser(
+                    lambda: browser_session.check_responsive_layout(width=w, height=h),
+                    f"响应式布局检测 ({w}x{h})",
+                )
+            return await _call_browser(
+                lambda: browser_session.snapshot(action="snapshot"),
+                f"响应式布局快照 ({w}x{h})",
+            )
 
         @tool(
             "run_tests",
@@ -5496,7 +5571,7 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
             emit_task_event(task_id, "case_proposed", f"沉淀测试用例草稿 {code}: {args['title']}")
             return _text({"case_code": code, "script_version": script_saved_ver, "script_verification_status": script_status})
 
-        persona_hint = PERSONA_PROMPTS.get(persona, PERSONA_PROMPTS["security_auditor"])
+        persona_hint = _get_persona_prompt_text(persona, default_key="security_auditor")
 
         # 路由地图制导：提取尚未巡检的前端路由（优先隐藏/管理/高敏路由），直接驱动浏览器覆盖盲区
         route_guide_section = ""
@@ -5547,7 +5622,7 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
 {route_guide_section}
 ## 探索执行纪律与上下文速览（`.aqa-context/`）
 - **交互优先铁律**：严禁把轮数浪费在翻阅 `.aqa-context/repos/` 后端源码文件上（前期阶段已完成源码静态审计）；如需速览路由/规则/账号画像，仅花 1 轮查阅 `.aqa-context/code_map/frontend_routes.md` 或 `.aqa-context/db/<db>/account_data_map.md`，将 **75%+ 步数预算投入真实浏览器交互**（`browser_click` / `browser_fill` / `browser_select` / `browser_upload` / `browser_press`），且严禁退回首页 `/` 泛泛观光！
-- 浏览器工具已全面升级：每次快照附带 `som_screenshot`（带 `[idx]` 编号框的视觉标注图 `step-NNN-som.jpg`）、`aria_snapshot`（无障碍语义树）与 `ui_anomalies`（破图、卡死 loading、H5 横向溢出、白屏、React/Vue hydration 告警、网络请求失败）；支持 `browser_click_xy`（Canvas/图标坐标点击兜底）、`browser_select`、`browser_hover`、`browser_handle_dialog`、`browser_upload`、`browser_network_log`（审查 HTTP 200 `business_errors` 与敏感字段越权泄露），以及 `mcp__aqa__scan_cross_actor_auth`（随时发起只读跨账号差分越权扫描，探索结束后平台也会自动复扫一次）；截图保存在 `{shot_dir}`，可随时调 `mcp__aqa__inspect_image` 结合原型图与 `som_screenshot` 视觉走查；
+- 浏览器工具已全面升级：每次快照附带 `som_screenshot`（带 `[idx]` 编号框的视觉标注图 `step-NNN-som.jpg`）、`aria_snapshot`（无障碍语义树）与 `ui_anomalies` / `[DOM/A11y/Layout Sentinel]`（破图、空按钮、卡死 loading、脏占位符、无障碍缺失、React/Vue hydration 告警、网络请求失败）；支持 `browser_check_responsive_layout`（一键执行 `390x844` 移动端溢出与同排控件重叠检测并自动恢复视口）、`browser_click_xy`（Canvas/图标坐标点击兜底）、`browser_select`、`browser_hover`、`browser_handle_dialog`、`browser_upload`、`browser_network_log`（审查 HTTP 200 `business_errors` 与敏感字段越权泄露），以及 `mcp__aqa__scan_cross_actor_auth`（随时发起只读跨账号差分越权扫描，探索结束后平台也会自动复扫一次）；截图保存在 `{shot_dir}`，可随时调 `mcp__aqa__inspect_image` 结合原型图与 `som_screenshot` 视觉走查；
 - 发现高价值缺陷时，可当场调用 `probe_api` 或写最小复现脚本调 `run_tests` 实证，随后立即 `report_finding` 并用 `propose_test_case`（附 `trace` 与可选 `verified_script_code`）沉淀回归用例。
 
 ## 初始页面快照（第 1 步）
@@ -5562,7 +5637,10 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
             task_id=task_id,
             prompt=prompt,
             label=f"自主探索智能体 ({persona})",
-            system_append="你是资深灰盒探索式测试与安全审计专家，遵循 exploration 技能，先读 .aqa-context/ 图谱再系统操作真实浏览器与 XHR 日志狩猎真实缺陷。",
+            system_append=_compose_workflow_system_append(
+                "你是资深全栈灰盒探索式测试与用户体验/安全审计专家，遵循 exploration 技能，将 75%+ 步数投入真实浏览器交互，结合 [DOM/A11y/Layout Sentinel]、browser_check_responsive_layout 与 XHR 日志狩猎真实缺陷。",
+                preferred_attr="EXPLORATION_SYSTEM",
+            ),
             builtin_tools=ALL_BUILTIN_TOOLS,
             mcp_tools=[
                 *base_tools,
@@ -5580,6 +5658,7 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
                 t_scroll,
                 t_back,
                 t_switch,
+                t_check_responsive_layout,
                 t_run_tests,
                 t_report_finding,
                 t_propose_case,
@@ -6452,7 +6531,7 @@ def _plan_exploration_missions(
             p_title = f"[全自动] {_AUTOPILOT_PERSONA_TITLES.get(persona, persona)}"
             p_charter = (
                 f"全自动 AI 测试流水线自主探索（项目：{project_id}，人设：{persona}，端：{surface_code}，"
-                f"账号：{actor_alias or '匿名'}）。{PERSONA_PROMPTS.get(persona, '')} "
+                f"账号：{actor_alias or '匿名'}）。{_get_persona_prompt_text(persona)} "
                 f"{peer_note} {anti_drift_common}"
             ).strip()
             baseline_missions.append(
@@ -6559,7 +6638,7 @@ def _plan_exploration_missions(
             f"【功能域专属深度探索任务 {i + 1}/{target_sessions}】目标功能域：「{area['area_name']}」（标识：`{area['area_key']}`，"
             f"属性：{role_note}，端：`{surface_code}`，绑定账号：`{actor_alias or '匿名'}`，直达起始路由：`{start_path}`）{param_entry_note}。"
             f"{siblings_txt}{scope_txt}"
-            f"{PERSONA_PROMPTS.get(persona, '')} "
+            f"{_get_persona_prompt_text(persona)} "
             f"{peer_note} "
             f"【分区专注与反空转铁律】本会话仅负责深挖「{area['area_name']}」功能域及其子路由表单（表单写入→保存→刷新逐字段回读、筛选排序状态保持、"
             f"DOM/排版/无障碍异常与只读库三角对账）：严禁退回首页 `/` 泛泛漫游观光（Do NOT drift back to generic `/` tourism），"
@@ -6597,7 +6676,7 @@ def _plan_exploration_missions(
         m_title = f"[全自动·分区探索 {len(missions) + 1}/{target_sessions}] {anchor_area['area_name']} · {_AUTOPILOT_PERSONA_TITLES.get(extra_p, extra_p)}"
         m_charter = (
             f"【跨角色深度对抗探索】聚焦功能域「{anchor_area['area_name']}」（起始路由：`{start_path}`，账号：`{actor_alias or '匿名'}`）。"
-            f"{PERSONA_PROMPTS.get(extra_p, '')} {peer_note} {anti_drift_common} 严禁退回首页 `/` 泛泛观光！"
+            f"{_get_persona_prompt_text(extra_p)} {peer_note} {anti_drift_common} 严禁退回首页 `/` 泛泛观光！"
         ).strip()
         missions.append(
             {
@@ -8037,7 +8116,7 @@ async def run_full_auto_pipeline(
                         actor_alias = str(mission.get("actor") or "")
                         m_start_path = str(mission.get("start_path") or "/")
                         p_title = str(mission.get("title") or f"[全自动] {_AUTOPILOT_PERSONA_TITLES.get(persona, persona)}")
-                        p_charter = str(mission.get("charter") or PERSONA_PROMPTS.get(persona, ""))
+                        p_charter = str(mission.get("charter") or _get_persona_prompt_text(persona))
                         area_label = str(mission.get("area_name") or persona)
                         exp_child_id = _create_child_task(
                             "exploration",

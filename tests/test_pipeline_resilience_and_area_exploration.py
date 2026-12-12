@@ -942,3 +942,137 @@ async def test_autopilot_stage4_lock_fault_isolation_and_stage7_area_sessions(
     finally:
         _teardown_test_env()
 
+
+async def test_cross_module_prompts_persona_and_responsive_layout_tool_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_test_env(tmp_path, monkeypatch)
+    try:
+        import aqa.agent.prompts as agent_prompts
+        import aqa.exploration as exp_mod
+
+        # (c) 模拟合并后 prompts.py 导出的全栈质量猎手准则与专属系统提示词
+        monkeypatch.setattr(
+            agent_prompts,
+            "FULLSTACK_QA_PHILOSOPHY",
+            "## Triangle Oracle Mandate: UI <-> API <-> DB",
+            raising=False,
+        )
+        monkeypatch.setattr(
+            agent_prompts,
+            "EXPLORATION_SYSTEM",
+            "EXPLORATION_SYSTEM_UPGRADED_SENTINEL",
+            raising=False,
+        )
+        assert "Triangle Oracle Mandate" in workflows_db._compose_workflow_system_append("基础设计提示")
+        assert (
+            workflows_db._compose_workflow_system_append("兜底探索提示", preferred_attr="EXPLORATION_SYSTEM")
+            == "EXPLORATION_SYSTEM_UPGRADED_SENTINEL"
+        )
+
+        # (b) 模拟合并后 exploration.py 导出的增强 PERSONA_PROMPTS 与带 persona/check_responsive_layout 的会话类
+        monkeypatch.setattr(
+            exp_mod,
+            "PERSONA_PROMPTS",
+            {
+                **workflows_db.PERSONA_PROMPTS,
+                "ux_inspector": "UPGRADED_UX_PERSONA_ORACLE_PROMPT",
+            },
+            raising=False,
+        )
+        assert workflows_db._get_persona_prompt_text("ux_inspector") == "UPGRADED_UX_PERSONA_ORACLE_PROMPT"
+
+        captured_session_init: dict[str, Any] = {}
+        responsive_calls: list[tuple[int, int]] = []
+
+        class _FakeBrowserExplorerSession:
+            def __init__(
+                self,
+                project: ProjectConfig,
+                surface_code: str,
+                screenshot_dir: Path,
+                *,
+                max_steps: int = 50,
+                allow_destructive: bool = False,
+                persona: str | None = None,
+            ) -> None:
+                captured_session_init["persona"] = persona
+                captured_session_init["surface_code"] = surface_code
+                self.surface_code = surface_code
+                self._current_actor = "tester_u"
+                self.steps: list[Any] = []
+                self.visited_urls: list[str] = ["http://127.0.0.1:18080/dashboard"]
+
+            def start(self, actor: str | None = None, start_path: str = "/") -> dict[str, Any]:
+                return {"step": 1, "url": f"http://127.0.0.1:18080{start_path}", "interactive_elements": ["[0] button"]}
+
+            def check_responsive_layout(self, width: int = 390, height: int = 844) -> dict[str, Any]:
+                responsive_calls.append((width, height))
+                return {
+                    "step": 2,
+                    "url": "http://127.0.0.1:18080/dashboard",
+                    "ui_anomalies": [{"kind": "responsive_overlap"}],
+                    "responsive_layout": {"viewport_tested": f"{width}x{height}", "anomalies_count": 1},
+                }
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(exp_mod, "BrowserExplorerSession", _FakeBrowserExplorerSession)
+
+        with session_scope() as db:
+            db.add(ProjectRow(id="xmodproj", code="XMOD", name="Cross Module App", allowed_hosts=["127.0.0.1"]))
+            db.flush()
+            ver = VersionRow(project_id="xmodproj", name="v1.0.0", status="active")
+            db.add(ver)
+            db.flush()
+            db.add(
+                AppSurfaceRow(
+                    project_id="xmodproj",
+                    code="web",
+                    name="Web",
+                    kind="web",
+                    base_url="http://127.0.0.1:18080",
+                )
+            )
+            db.add(ProjectAccountRow(project_id="xmodproj", alias="tester_u", role="USER"))
+            es = ExplorationSessionRow(
+                project_id="xmodproj",
+                version_id=ver.id,
+                title="响应式与跨模块联动测试",
+                charter="验证 browser_check_responsive_layout MCP 工具注册",
+                persona="ux_inspector",
+                surface_code="web",
+                actor="tester_u",
+                start_path="/dashboard",
+                max_steps=15,
+                status="running",
+            )
+            t_exp = AgentTaskRow(project_id="xmodproj", version_id=ver.id, workflow="exploration", status="running")
+            db.add_all([es, t_exp])
+            db.flush()
+            es_id, t_exp_id = es.id, t_exp.id
+
+        observed_exp_task: dict[str, Any] = {}
+
+        async def _fake_exp_agent(task: AgentTask, settings: RuntimeSettings) -> AgentResult:
+            observed_exp_task["system_append"] = task.system_append
+            observed_exp_task["prompt"] = task.prompt
+            tools = {t.name: t.handler for t in task.mcp_tools}
+            observed_exp_task["tool_names"] = sorted(tools)
+            # (a) 直接调用注册的 browser_check_responsive_layout 工具验证参数透传
+            resp = await tools["browser_check_responsive_layout"]({"width": 390, "height": 844})
+            assert not resp.get("is_error"), resp
+            return AgentResult(task_id=task.task_id, status="completed", model="glm-5.1", num_turns=2)
+
+        monkeypatch.setattr(workflows_db, "run_agent", _fake_exp_agent)
+        await workflows_db.run_exploration(t_exp_id, es_id, None)
+
+        assert "browser_check_responsive_layout" in observed_exp_task["tool_names"]
+        assert responsive_calls == [(390, 844)]
+        assert captured_session_init["persona"] == "ux_inspector"
+        assert observed_exp_task["system_append"] == "EXPLORATION_SYSTEM_UPGRADED_SENTINEL"
+        assert "UPGRADED_UX_PERSONA_ORACLE_PROMPT" in observed_exp_task["prompt"]
+    finally:
+        _teardown_test_env()
+
