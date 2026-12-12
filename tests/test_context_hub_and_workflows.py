@@ -1962,9 +1962,9 @@ def test_apis_select_by_diff_models_vision_context_and_explorations(
         headers=headers,
         json={
             "title": "超限探索",
-            "charter": "超过 200 步上限应返回 422",
+            "charter": "超过 500 步上限应返回 422",
             "persona": "security_auditor",
-            "max_steps": 201,
+            "max_steps": 501,
         },
     )
     assert exp_over.status_code == 422
