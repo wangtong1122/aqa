@@ -151,6 +151,9 @@ class AutopilotTriggerReq(BaseModel):
         default_factory=lambda: ["flow_walker", "boundary_breaker", "security_auditor", "ux_inspector"]
     )
     exploration_max_steps: int = Field(default=45, ge=5, le=500)
+    exploration_max_sessions: int = Field(default=10, ge=1, le=30)
+    enable_area_exploration: bool = True
+    exploration_concurrency: int | None = Field(default=None, ge=1, le=4)
     generate_report: bool = True
     model: str | None = None
     force: bool = False
