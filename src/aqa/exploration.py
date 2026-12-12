@@ -31,7 +31,10 @@ from aqa.runtime.ui_perception import (
     PassivePageObserver,
     attach_passive_observers,
     capture_aria_excerpt,
+    check_responsive_layout,
     collect_dom_anomalies,
+    format_sentinel_block,
+    normalize_ui_route,
     render_som_overlay,
 )
 
@@ -39,6 +42,93 @@ DANGEROUS_CLICK_RE = re.compile(
     r"(删除|清空|销毁|注销账号|全部删除|彻底删除|批量删除|重置数据库|格式化|下线全部|delete\s+all|truncate|drop\s+table|destroy)",
     re.IGNORECASE,
 )
+
+INTERACTIVE_ACTIONS = frozenset({"click", "click_xy", "fill", "select_option", "press", "upload_file"})
+
+_ACTIONABLE_CONTROL_TAGS = frozenset({"input", "select", "textarea", "button"})
+_ACTIONABLE_CONTROL_ROLES = frozenset(
+    {"button", "combobox", "checkbox", "radio", "switch", "slider", "tab", "spinbutton", "searchbox"}
+)
+
+CORE_QA_ORACLES_GUIDE = (
+    "General QA Bug-Hunting Oracles (apply continuously during live browser interaction):\n"
+    "1. Control State-Delta Oracle: Click `+`/`-`/quantity steppers, sort toggles (ASC vs DESC), price/range sliders, "
+    "remove/clear buttons, and pagination — verify rendered DOM order/count AND outgoing XHR query parameters (`browser_network_log`) "
+    "actually change in the expected direction (e.g. sort isn't reversed/ignored, max/min slider param isn't dropped, `+` actually increments).\n"
+    "2. Write-Readback Field Mapping Oracle: When submitting registration, profile, billing/shipping address, checkout, or settings forms, "
+    "use distinct identifiable values for EVERY field (`first_name != last_name`, `city != state != country != postcode`, distinct street/phone), "
+    "save, reload/re-open, and verify no fields were swapped, dropped, or rendered as `undefined` / `* not found`.\n"
+    "3. Feedback vs Side-Effect Consistency Oracle: Cross-check UI toasts/alerts against XHR responses and DB/reload state — catch error toasts "
+    "shown when an item WAS added/saved, HTTP 500 crashes after non-atomic DB writes leaving dirty cart/state, and file upload mismatches "
+    "(valid PDF/JPG/TXT wrongly rejected vs 0KB empty file wrongly accepted).\n"
+    "4. Compound Filter & Copy/Sentinel Inspection: Combine 2+ filters/tabs/search simultaneously to verify active filters aren't silently dropped; "
+    "verify navigation links land on the intended route (e.g. does Home actually go home?); inspect headings, placeholders, `<select>` options, "
+    "button labels, and `[DOM/A11y/Layout Sentinel]` alerts for natural-language typos, broken images, empty controls, leaked `undefined`/`NaN`/"
+    "`Error NNN`/`* not found` placeholders, WCAG A11y violations (missing `<label>`/`alt`, ungrouped filter checkboxes, contrast < 4.5), and "
+    "`390x844` mobile layout collisions/overflows — report EACH distinct confirmed bug separately via `report_finding`!"
+)
+
+PERSONA_PROMPTS: dict[str, str] = {
+    "flow_walker": (
+        "角色人设【核心业务流程与状态闭环巡检员（Flow Walker）】：\n"
+        "- 执行纪律：严禁把轮次消耗在后台源码大规模 Grep/Read 扫描上！将 90%+ 的轮次用于真实浏览器交互（`click`/`fill`/`select_option`/`press`）+ "
+        "`browser_network_log` 与 `query_readonly_db` 状态闭环核验，杜绝只调 `browser_goto` 不点控件的走马观花式巡游。\n"
+        "- Control State-Delta Oracle（控件状态增量预言机）：逐一操作数量 `+`/`-` 步进器、列表排序切换（ASC vs DESC）、价格/范围滑块（slider）、"
+        "删除/移除按钮与分页控件，核对 DOM 列表顺序/数量/总价及发出的 XHR 查询参数是否按正确方向变化（排查排序方向反置、滑块极值参数丢失、`+` 点击无效或总额计算错误）。\n"
+        "- Write-Readback Field Mapping Oracle（写入-回读字段映射预言机）：提交注册、个人资料、账单/收货地址或设置表单时，每个字段必须填写彼此不同且可辨识的值"
+        "（`first_name != last_name`、`city != state != country != postcode`，必要时带 `[AQA-TEST]` 前缀），保存后刷新或重进页面逐字段回读，"
+        "严查字段张冠李戴（互换）、静默丢失或回显为 `undefined` / `* not found`。\n"
+        "- Feedback vs Side-Effect Consistency Oracle（反馈与副作用一致性预言机）：交叉核对页面 Toast/提示与 XHR/数据库真实副作用，"
+        "捕获「弹出报错 Toast 但商品/数据实际已写入」「返回 HTTP 500 却已脏写购物车/业务表」等非原子状态不一致缺陷。\n"
+        "- Compound Filter & Copy/Sentinel Inspection（复合筛选与文案/哨兵巡检）：叠加 2 个以上筛选条件/状态标签/搜索词验证已选筛选不会被静默丢弃；"
+        "核查导航链接跳转目标是否正确（如 Home/导航项是否跳错页面），关注标题/按钮/占位符拼写错误及 `[DOM/A11y/Layout Sentinel]` 告警，每个独立真实缺陷分别调用 `report_finding` 上报。"
+    ),
+    "boundary_breaker": (
+        "角色人设【边界输入与异常状态破坏者（Boundary Breaker）】：\n"
+        "- 执行纪律：严禁在后台源码做宽泛 Grep/Read 扫盘！保持 90%+ 轮次在真实浏览器表单、上传框、筛选器与多步向导上做交互式边界爆破（写入数据带 `[AQA-TEST]` 前缀）。\n"
+        "- Write-Readback Field Mapping Oracle（多字段独立标识回读）：对所有多字段表单填入互异的边界值/特殊字符/变音符号（`first_name != last_name`、"
+        "`city != state != country != postcode`）、日期/年龄临界值（off-by-one 校验）、零/负数/极大值与超长文本，提交并刷新验证后端校验、转义与字段映射无互换或 `undefined` 泄漏。\n"
+        "- Feedback vs Side-Effect Consistency Oracle（上传与异常事务一致性）：在文件上传控件对比测试合规文档/图片（有效 PDF/JPG/TXT 是否被误拒）与 0KB 空文件/非法后缀（是否被放行）；"
+        "观察表单报错或 HTTP 4xx/5xx 时是否产生半截入库、重复扣减或错误 Toast 与实际落库结果相悖。\n"
+        "- Control State-Delta & Select Option Oracle（控件极值与下拉异常）：测试数量步进器下限（0/1/`-`）、滑块两端极值、空搜索与复合筛选组合；"
+        "展开所有 `<select>` 下拉框排查泄漏的 `Error NNN` 异常选项或非提示文案却绑定空 `value=\"\"` 的坏选项。\n"
+        "- Copy/Sentinel Inspection：结合 `[DOM/A11y/Layout Sentinel]` 报告的运行时占位符泄漏（`undefined`/`NaN`/`[object Object]`/`* not found`）、"
+        "破图、空按钮与移动端溢出，逐一确认并独立调用 `report_finding`。"
+    ),
+    "ux_inspector": (
+        "角色人设【交互体验、无障碍与响应式视觉巡检员（UX / A11y / Responsive Inspector）】：\n"
+        "- 执行纪律：严禁把轮次浪费在读取后端仓库代码上！将 90%+ 轮次投入真实页面交互、导航走查、无障碍审计与 `390x844` 移动端响应式布局检测。\n"
+        "- Zero-Token Sentinel & Copy Audit（哨兵告警与自然语言文案深查）：逐页核查 `[DOM/A11y/Layout Sentinel]` 自动检出的破图（`naturalWidth === 0`）、"
+        "无文本且无 `aria-label`/`title` 的空按钮或空链接、泄漏的运行时占位符（`undefined`/`NaN`/`[object Object]`/`Error NNN`/`Missing value`/`* not found`），"
+        "同时仔细审视顶部导航、按钮文案、表单标签、表头与占位符中的自然语言拼写错误（typos）、重复粘贴表头及跳错目标的导航链接（如点击首页/栏目却跳往错误路由）。\n"
+        "- WCAG A11y & Contrast Audit（无障碍与对比度预言机）：核实可见 `<input>`/`<select>`/`<textarea>` 是否缺失关联 `<label>`/`aria-label`/`aria-labelledby`、"
+        "`<img>` 是否缺失 `alt`、筛选复选框/单选组是否缺失 `<fieldset>`/`role=\"group\"`、链接与表单标签前景色/背景色对比度是否低于 WCAG AA `4.5:1`。\n"
+        "- Responsive `390x844` Collision & Overflow Check（移动端视口碰撞与截断）：在关键路由检查 `390x844` 视口下的横向溢出（`scrollWidth > innerWidth + 4`）"
+        "以及同行按钮/徽标/图标的矩形重叠（overlap > 20%）或文本溢出遮挡相邻控件。\n"
+        "- Control State-Delta & Compound Filter Check：点击排序切换、筛选复选框组合、分页与弹窗，验证 UI 渲染与 API 返回数据一致（排查 API 返回非空数据但页面/图表空白），"
+        "对每个独立 UI / 文案 / A11y / 响应式缺陷分别调用 `report_finding`（一洞一单，切勿把不同缺陷混为一谈）。"
+    ),
+    "security_auditor": (
+        "角色人设【权限隔离、越权与跨账号状态审计员（Security Auditor）】：\n"
+        "- 先快速查阅 `.aqa-context/code_map/` 权限风险提示与 `account_data_map.md`，随后在真实浏览器与 API 上执行跨角色操作、受限路由直访与网络响应审查。\n"
+        "- Public-Read vs Private BOLA/Unauth Oracle（公开只读与私有越权甄别）：审查跨账号读取（BOLA/IDOR）前，务必区分故意公开的目录/搜索/公开仓库只读接口"
+        "（匿名无 Cookie/Token 访问同样返回 200 且不含任何私有账户/订单/账单/管理字段）与真正的私有资源（账单/订单/用户资料/收藏夹/私信/管理后台），杜绝公开目录误报。\n"
+        "- Write-Readback & BOPLA Field Audit：通过 `browser_network_log` 检查 HTTP 200 JSON 是否过度暴露密码哈希、密钥、他人邮箱/手机/财务薪资字段；"
+        "编辑个人/地址表单时使用互异字段值验证不会跨字段污染或越权覆盖他人记录（严禁修改托管测试账号密码/邮箱/用户名，改密测试请自注册 `[AQA-TEST]` 临时账号）。\n"
+        "- Stale-State & Feedback Consistency Oracle（跨账号陈旧状态与副作用一致性）：测试账号 A 打开详情/表单后账号 B 锁定/归档/删除目标对象，验证账号 A 提交时优雅报错而非爆出 HTTP 500 或原始 JSON 异常；"
+        "同时留意 `[DOM/A11y/Layout Sentinel]` 暴露的敏感错误码或异常占位符，确认后逐一 `report_finding`。"
+    ),
+    "cross_surface": (
+        "角色人设【多端协同与跨视角一致性巡检员（Cross-Surface Inspector）】：\n"
+        "- 按 `.aqa-context/contracts/` 与业务流在发起端真实操作表单/状态变更（遵循 Write-Readback 各字段互异原则与 Control State-Delta 校验），"
+        "再用 `browser_switch_actor` 切换到接收端或移动端视角验证数据、筛选计数、状态流转与 `390x844` 响应式渲染完全同步，不一致处逐一 `report_finding`。"
+    ),
+}
+
+
+def get_persona_prompt(persona: str) -> str:
+    """获取指定探索人设的深度交互与预言机提示词（未知人设回退至 `flow_walker`）。"""
+    return PERSONA_PROMPTS.get((persona or "").strip(), PERSONA_PROMPTS["flow_walker"])
 
 
 @contextmanager
@@ -125,6 +215,8 @@ class BrowserExplorerSession:
         *,
         max_steps: int = 50,
         allow_destructive: bool = False,
+        persona: str | None = None,
+        auto_responsive_probe: bool = True,
     ) -> None:
         self.project = project
         self.surface_code = surface_code
@@ -132,14 +224,19 @@ class BrowserExplorerSession:
         self.screenshot_dir.mkdir(parents=True, exist_ok=True)
         self.max_steps = max_steps
         self.allow_destructive = allow_destructive
+        self.persona = persona
+        self.auto_responsive_probe = auto_responsive_probe
 
         self._pw: Any = None
         self._browser: Any = None
         self._context: Any = None
         self._page: Any = None
-        self._passive_observer: PassivePageObserver | None = None
+        self._passive_observer: PassivePageObserver = PassivePageObserver(surface=surface_code)
         self._auth = AuthManager(project)
         self._current_actor: str | None = None
+        self._default_viewport: dict[str, int] = (
+            {"width": 390, "height": 844} if "h5" in surface_code.lower() else {"width": 1440, "height": 900}
+        )
 
         self.steps: list[StepEvent] = []
         self.visited_states: dict[str, str] = {}  # state_hash -> url
@@ -152,6 +249,16 @@ class BrowserExplorerSession:
         self._pending_dialogs: list[dict[str, Any]] = []
         self._next_dialog_action: dict[str, Any] = {"accept": True, "prompt_text": ""}
         self._last_elements: list[dict[str, Any]] = []
+
+        # Sentinel & Interaction Coach state tracking
+        self._responsive_probed_routes: set[str] = set()
+        self.consecutive_gotos: int = 0
+        self.goto_action_count: int = 0
+        self.interactive_action_count: int = 0
+        self.interacted_routes: set[str] = set()
+        self.route_interaction_counts: dict[str, int] = {}
+        self.discovered_control_routes: dict[str, int] = {}
+        self._last_norm_route: str = "/"
 
     def _host_allowed(self, url: str) -> bool:
         if url.startswith(("data:", "blob:", "about:")):
@@ -198,6 +305,7 @@ class BrowserExplorerSession:
         clean_base = base_url.split("#", 1)[0].rstrip("/") or base_url
         is_h5 = "h5" in surface_code.lower()
         viewport = {"width": 390, "height": 844} if is_h5 else {"width": 1440, "height": 900}
+        self._default_viewport = dict(viewport)
         self._context = self._browser.new_context(
             base_url=clean_base, viewport=viewport, is_mobile=is_h5, locale="zh-CN", ignore_https_errors=True
         )
@@ -278,6 +386,8 @@ class BrowserExplorerSession:
                     }
                 )
 
+        prev_seen_keys = set(self._passive_observer.seen_anomaly_keys) if self._passive_observer is not None else set()
+        prev_history = list(self._passive_observer.anomaly_history) if self._passive_observer is not None else []
         self._passive_observer = attach_passive_observers(
             self._page,
             host_allowed=self._host_allowed,
@@ -285,6 +395,8 @@ class BrowserExplorerSession:
             surface=surface_code,
             on_http_entry=_on_http_entry,
         )
+        self._passive_observer.seen_anomaly_keys.update(prev_seen_keys)
+        self._passive_observer.anomaly_history.extend(prev_history)
         if actor:
             with _acquire_actor_lock(self.project.id, actor):
                 self._auth.ui_login(self._page, actor, base=surface_code)
@@ -313,6 +425,125 @@ class BrowserExplorerSession:
         self._next_dialog_action = {"accept": bool(accept), "prompt_text": str(prompt_text or "")}
         return {"configured": True, **self._next_dialog_action}
 
+    @staticmethod
+    def _count_actionable_page_controls(elements: list[dict[str, Any]]) -> int:
+        count = 0
+        for el in elements or []:
+            if not isinstance(el, dict) or el.get("disabled"):
+                continue
+            tag = str(el.get("tag") or "").lower()
+            role = str(el.get("role") or "").lower()
+            if tag in _ACTIONABLE_CONTROL_TAGS or role in _ACTIONABLE_CONTROL_ROLES:
+                count += 1
+        return count
+
+    def _update_action_coaching(self, *, action: str, norm_route: str, step_no: int, control_count: int) -> str:
+        if action in INTERACTIVE_ACTIONS:
+            self.consecutive_gotos = 0
+            self.interactive_action_count += 1
+            self.interacted_routes.add(self._last_norm_route)
+            self.interacted_routes.add(norm_route)
+            self.route_interaction_counts[self._last_norm_route] = (
+                self.route_interaction_counts.get(self._last_norm_route, 0) + 1
+            )
+            if norm_route != self._last_norm_route:
+                self.route_interaction_counts[norm_route] = self.route_interaction_counts.get(norm_route, 0) + 1
+        elif action == "goto":
+            self.consecutive_gotos += 1
+            self.goto_action_count += 1
+
+        self._last_norm_route = norm_route
+        if control_count > 0:
+            self.discovered_control_routes[norm_route] = max(
+                self.discovered_control_routes.get(norm_route, 0), control_count
+            )
+
+        nudges: list[str] = []
+        if self.consecutive_gotos >= 3 and control_count > 0:
+            nudges.append(
+                f"Stop passive `goto` tourism: you executed {self.consecutive_gotos} consecutive `goto` navigations "
+                f"without interacting with any page controls, and `{norm_route}` has {control_count} actionable "
+                "controls (forms/buttons/inputs/filters). Test the controls on THIS page right now (`click`, `fill` "
+                "with distinct field values, `select_option`, `press`) and verify DOM + XHR state deltas before jumping away!"
+            )
+
+        remaining_steps = max(0, self.max_steps - step_no)
+        remaining_ratio = remaining_steps / max(1, self.max_steps)
+        unexplored_routes = [
+            r for r, cnt in self.discovered_control_routes.items() if cnt > 0 and r not in self.interacted_routes
+        ]
+        under_explored_current = control_count > 0 and self.route_interaction_counts.get(norm_route, 0) == 0
+        if (
+            step_no >= 2
+            and remaining_ratio > 0.35
+            and (unexplored_routes or under_explored_current)
+            and (
+                self.consecutive_gotos >= 2
+                or action in ("snapshot", "back", "goto")
+                or len(unexplored_routes) >= 2
+            )
+        ):
+            pending_list = ", ".join(unexplored_routes[:5]) if unexplored_routes else norm_route
+            nudges.append(
+                f"Do NOT wrap up prematurely: {remaining_steps}/{self.max_steps} steps ({round(remaining_ratio * 100)}%) "
+                f"remain (>35% budget left) while interactive controls/routes remain unexplored ({pending_list}). "
+                "Continue exercising forms, filters, sort/stepper controls, and verifying sentinel findings!"
+            )
+
+        if not nudges:
+            return ""
+        return "[Interaction Coach]\n" + "\n".join(f"- {msg}" for msg in nudges)
+
+    def check_responsive_layout(
+        self,
+        width: int = 390,
+        height: int = 844,
+        *,
+        record_step: bool = True,
+    ) -> dict[str, Any]:
+        """临时切换至 `390x844` 移动视口检测横向溢出与同排控件碰撞重叠，在 `try/finally` 中无条件恢复原桌面视口。"""
+        if record_step:
+            self._check_budget()
+        assert self._page is not None
+        res = check_responsive_layout(
+            self._page,
+            width=width,
+            height=height,
+            default_desktop_viewport=self._default_viewport,
+        )
+        cur_url = str(getattr(self._page, "url", "") or "")
+        norm_route = normalize_ui_route(cur_url)
+        self._responsive_probed_routes.add(norm_route)
+        anomalies = list(res.get("anomalies") or [])
+        if self._passive_observer is not None:
+            self._passive_observer.record_dom_anomalies(cur_url, anomalies)
+        sentinel_text = format_sentinel_block(cur_url, anomalies)
+        if not record_step:
+            return {**res, "route": norm_route, "sentinel_alerts": sentinel_text}
+        snap = self.snapshot(
+            action="check_responsive_layout",
+            target=f"{width}x{height}",
+            extra_sentinel_anomalies=anomalies,
+            force_surface_anomalies=True,
+        )
+        snap["responsive_layout"] = {
+            "viewport_tested": res["viewport_tested"],
+            "restored_viewport": res["restored_viewport"],
+            "anomalies_count": len(anomalies),
+            "anomalies": anomalies,
+        }
+        return snap
+
+    def browser_check_responsive_layout(
+        self,
+        width: int = 390,
+        height: int = 844,
+        *,
+        record_step: bool = True,
+    ) -> dict[str, Any]:
+        """`check_responsive_layout` 的工具同名入口。"""
+        return self.check_responsive_layout(width=width, height=height, record_step=record_step)
+
     def snapshot(
         self,
         *,
@@ -322,15 +553,40 @@ class BrowserExplorerSession:
         scope_selector: str = "",
         element_offset: int = 0,
         element_limit: int = 400,
+        extra_sentinel_anomalies: list[dict[str, Any]] | None = None,
+        force_surface_anomalies: bool = False,
     ) -> dict[str, Any]:
         assert self._page is not None
         if action in ("click", "click_xy", "press", "fill", "select_option", "hover", "upload_file"):
             self._page.wait_for_timeout(250)
         with suppress(Exception):
             self._page.wait_for_load_state("networkidle", timeout=3500)
+
+        is_h5 = "h5" in self.surface_code.lower()
+        pre_url = str(getattr(self._page, "url", "") or "")
+        pre_norm_route = normalize_ui_route(pre_url)
+        auto_resp_anomalies: list[dict[str, Any]] = []
+        if (
+            self.auto_responsive_probe
+            and not is_h5
+            and action != "check_responsive_layout"
+            and pre_url.startswith(("http://", "https://"))
+            and pre_norm_route not in self._responsive_probed_routes
+        ):
+            self._responsive_probed_routes.add(pre_norm_route)
+            with suppress(Exception):
+                resp_probe = check_responsive_layout(
+                    self._page,
+                    width=390,
+                    height=844,
+                    default_desktop_viewport=self._default_viewport,
+                )
+                auto_resp_anomalies = list(resp_probe.get("anomalies") or [])
+
         data = self._page.evaluate(ENHANCED_SNAPSHOT_JS, scope_selector or "")
         self._last_elements = data.get("elements") or []
         url = str(data.get("url") or self._page.url)
+        norm_route = normalize_ui_route(url)
         title = str(data.get("title") or "")
         total_elems = int(data.get("total_interactive_elements") or len(self._last_elements))
         aria_excerpt = capture_aria_excerpt(self._page, scope_selector or "")
@@ -360,7 +616,9 @@ class BrowserExplorerSession:
             ):
                 som_name = som_candidate
 
-        ui_anomalies = collect_dom_anomalies(self._page, is_h5=("h5" in self.surface_code.lower()))
+        raw_dom_anomalies = collect_dom_anomalies(self._page, is_h5=is_h5)
+        combined_sentinel = [*raw_dom_anomalies, *auto_resp_anomalies, *(extra_sentinel_anomalies or [])]
+
         c_errs = self._pending_console_errors[:]
         f_reqs = self._pending_failed_requests[:]
         b_errs = self._pending_business_errors[:]
@@ -372,38 +630,54 @@ class BrowserExplorerSession:
         self._pending_api_responses.clear()
         self._pending_dialogs.clear()
 
-        if self._passive_observer is not None:
-            drained = self._passive_observer.drain_events()
-            for pe in drained.get("page_errors") or []:
-                c_errs.append(f"pageerror: {str(pe.get('message') or '')[:300]}")
-            for ce in drained.get("console_errors") or []:
-                c_errs.append(f"console.error: {str(ce.get('text') or '')[:300]}")
-            for cw in drained.get("console_warnings") or []:
-                w_text = str(cw.get("text") or "")[:300]
-                c_errs.append(f"console.warn: {w_text}")
+        if self._passive_observer is None:
+            self._passive_observer = PassivePageObserver(actor=self._current_actor, surface=self.surface_code)
+
+        drained = self._passive_observer.drain_events()
+        fresh_sentinel = self._passive_observer.record_dom_anomalies(url, combined_sentinel)
+        surfaced_sentinel = combined_sentinel if force_surface_anomalies else fresh_sentinel
+        ui_anomalies: list[dict[str, Any]] = list(surfaced_sentinel)
+
+        for pe in drained.get("page_errors") or []:
+            c_errs.append(f"pageerror: {str(pe.get('message') or '')[:300]}")
+        for ce in drained.get("console_errors") or []:
+            c_errs.append(f"console.error: {str(ce.get('text') or '')[:300]}")
+        for cw in drained.get("console_warnings") or []:
+            w_text = str(cw.get("text") or "")[:300]
+            c_errs.append(f"console.warn: {w_text}")
+            ui_anomalies.append(
+                {
+                    "kind": "console_warning",
+                    "text": w_text,
+                    "url": str(cw.get("url") or ""),
+                    "detail": f"前端框架告警: {w_text}",
+                }
+            )
+        for fr in drained.get("failed_requests") or []:
+            if fr.get("kind") == "requestfailed":
                 ui_anomalies.append(
                     {
-                        "kind": "console_warning",
-                        "text": w_text,
-                        "url": str(cw.get("url") or ""),
-                        "detail": f"前端框架告警: {w_text}",
+                        "kind": "requestfailed",
+                        "method": fr.get("method", "GET"),
+                        "url": fr.get("url", ""),
+                        "failure": fr.get("failure", ""),
+                        "detail": f"网络请求失败({fr.get('method', 'GET')} {fr.get('url', '')}): {fr.get('failure', '')}",
                     }
                 )
-            for fr in drained.get("failed_requests") or []:
-                if fr.get("kind") == "requestfailed":
-                    ui_anomalies.append(
-                        {
-                            "kind": "requestfailed",
-                            "method": fr.get("method", "GET"),
-                            "url": fr.get("url", ""),
-                            "failure": fr.get("failure", ""),
-                            "detail": f"网络请求失败({fr.get('method', 'GET')} {fr.get('url', '')}): {fr.get('failure', '')}",
-                        }
-                    )
-                else:
-                    f_reqs.append(fr)
-            for be in drained.get("business_errors") or []:
-                b_errs.append(be)
+            else:
+                f_reqs.append(fr)
+        for be in drained.get("business_errors") or []:
+            b_errs.append(be)
+
+        sentinel_block = format_sentinel_block(url, surfaced_sentinel)
+        control_count = self._count_actionable_page_controls(self._last_elements)
+        coach_block = self._update_action_coaching(
+            action=action,
+            norm_route=norm_route,
+            step_no=step_no,
+            control_count=control_count,
+        )
+        effective_note = "\n".join(part for part in (note, sentinel_block, coach_block) if part)
 
         ev = StepEvent(
             step=step_no,
@@ -419,7 +693,7 @@ class BrowserExplorerSession:
             failed_requests=f_reqs[:20],
             business_errors=b_errs[:20],
             ui_anomalies=ui_anomalies[:30],
-            note=note,
+            note=effective_note,
         )
         self.steps.append(ev)
 
@@ -438,36 +712,55 @@ class BrowserExplorerSession:
             dis = " [disabled]" if e.get("disabled") else ""
             elem_lines.append(f"[{e['idx']}] {modal_tag}<{e['tag']}{extra}> {label}{dis}")
 
-        return {
+        out: dict[str, Any] = {
             "step": step_no,
             "remaining_steps": max(0, self.max_steps - step_no),
             "actor": self._current_actor,
             "surface": self.surface_code,
             "url": url,
+            "normalized_route": norm_route,
             "title": title,
             "state_hash": state_hash,
             "revisited": revisited,
             "visited_pages_count": len(self.visited_urls),
-            "has_active_modal": bool(data.get("has_active_modal")),
-            "total_interactive_elements": total_elems,
-            "element_offset": offset,
-            "element_limit": limit,
-            "headings": data.get("headings") or [],
-            "toasts_and_alerts": data.get("toasts_and_alerts") or [],
-            "form_errors": data.get("form_errors") or [],
-            "tables_summary": data.get("tables_summary") or [],
-            "console_errors": c_errs[:20],
-            "failed_requests": f_reqs[:20],
-            "business_errors": b_errs[:20],
-            "ui_anomalies": ui_anomalies[:30],
-            "recent_api_responses": api_resps[-20:],
-            "dialogs": dialogs[:10],
-            "interactive_elements": elem_lines,
-            "aria_snapshot": aria_excerpt,
-            "body_excerpt": data.get("bodyText", "")[:4500],
-            "screenshot": shot_name,
-            "som_screenshot": som_name,
+            "action_stats": {
+                "interactive_actions": self.interactive_action_count,
+                "goto_actions": self.goto_action_count,
+                "consecutive_gotos": self.consecutive_gotos,
+            },
         }
+        if sentinel_block:
+            out["sentinel_alerts"] = sentinel_block
+        if coach_block:
+            out["interaction_coach"] = coach_block
+        if action == "start":
+            out["qa_oracles_guide"] = (
+                get_persona_prompt(self.persona) if self.persona else CORE_QA_ORACLES_GUIDE
+            )
+        out.update(
+            {
+                "has_active_modal": bool(data.get("has_active_modal")),
+                "total_interactive_elements": total_elems,
+                "element_offset": offset,
+                "element_limit": limit,
+                "headings": data.get("headings") or [],
+                "toasts_and_alerts": data.get("toasts_and_alerts") or [],
+                "form_errors": data.get("form_errors") or [],
+                "tables_summary": data.get("tables_summary") or [],
+                "console_errors": c_errs[:20],
+                "failed_requests": f_reqs[:20],
+                "business_errors": b_errs[:20],
+                "ui_anomalies": ui_anomalies[:30],
+                "recent_api_responses": api_resps[-20:],
+                "dialogs": dialogs[:10],
+                "interactive_elements": elem_lines,
+                "aria_snapshot": aria_excerpt,
+                "body_excerpt": data.get("bodyText", "")[:4500],
+                "screenshot": shot_name,
+                "som_screenshot": som_name,
+            }
+        )
+        return out
 
     def _normalize_goto_target(self, path_or_url: str) -> str:
         target = (path_or_url or "").strip()
@@ -669,3 +962,14 @@ class BrowserExplorerSession:
                 self._browser.close()
             if self._pw is not None:
                 self._pw.stop()
+
+
+def browser_check_responsive_layout(
+    session: BrowserExplorerSession,
+    width: int = 390,
+    height: int = 844,
+    *,
+    record_step: bool = True,
+) -> dict[str, Any]:
+    """模块级快捷入口：对当前探索浏览器会话执行 `390x844` 响应式布局碰撞与溢出探测并恢复桌面视口。"""
+    return session.check_responsive_layout(width=width, height=height, record_step=record_step)

@@ -7,11 +7,77 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+
+def normalize_expectation_id(raw: Any) -> str:
+    """将大模型常见的预期编号（如 EXP-01 / EXP_1 / exp-2 / E03 / 1）归一化为标准 E1、E2 格式。"""
+    if raw is None or isinstance(raw, bool):
+        raise ValueError("预期编号不能为空")
+    s = str(raw).strip()
+    if not s:
+        raise ValueError("预期编号不能为空")
+    digit_groups = re.findall(r"\d+", s)
+    if digit_groups:
+        return f"E{int(digit_groups[-1])}"
+    alpha_only = re.sub(r"[^A-Za-z\u4e00-\u9fff]", "", s)
+    if not alpha_only:
+        raise ValueError(f"无效的预期编号: {raw!r}")
+    m_letter = re.fullmatch(r"(?:exp(?:ectation)?|e)?[-_:\s]*([A-Za-z])", s, flags=re.IGNORECASE)
+    if m_letter:
+        return f"E{ord(m_letter.group(1).upper()) - ord('A') + 1}"
+    digest_val = (int(hashlib.sha256(s.lower().encode("utf-8")).hexdigest()[:6], 16) % 900) + 100
+    return f"E{digest_val}"
+
+
+def normalize_test_point_id(raw: Any) -> str:
+    """容忍测试点/用例编号的轻微前缀、分隔符或位数差异（如 TC-PROJ-01 / tp_proj_1 -> TP-PROJ-0001）。"""
+    if raw is None or isinstance(raw, bool):
+        raise ValueError("测试点编号不能为空")
+    s = str(raw).strip()
+    if not s:
+        raise ValueError("测试点编号不能为空")
+    if re.fullmatch(r"^TP-[A-Z0-9]+-\d{4,}$", s):
+        return s
+    m = re.fullmatch(r"^(?:TP|TC|CASE|TEST)[-_:\s]+([A-Za-z0-9_-]+?)[-_:\s]+(\d+)$", s, flags=re.IGNORECASE)
+    if m:
+        proj_tok = re.sub(r"[^A-Z0-9]", "", m.group(1).upper()) or "CASE"
+        num_raw = m.group(2)
+        num_padded = num_raw if len(num_raw) >= 4 else f"{int(num_raw):04d}"
+        return f"TP-{proj_tok}-{num_padded}"
+    m2 = re.fullmatch(r"^(?:TP|TC|CASE|TEST)[-_:\s]*(\d+)$", s, flags=re.IGNORECASE)
+    if m2:
+        num_raw = m2.group(1)
+        num_padded = num_raw if len(num_raw) >= 4 else f"{int(num_raw):04d}"
+        return f"TP-CASE-{num_padded}"
+    m3 = re.fullmatch(r"^([A-Za-z][A-Za-z0-9_]{1,24})[-_](\d+)$", s)
+    if m3:
+        proj_tok = re.sub(r"[^A-Z0-9]", "", m3.group(1).upper()) or "CASE"
+        num_raw = m3.group(2)
+        num_padded = num_raw if len(num_raw) >= 4 else f"{int(num_raw):04d}"
+        return f"TP-{proj_tok}-{num_padded}"
+    return s
+
+
+def normalize_business_rule_code(raw: Any) -> str:
+    """将业务规则编号（如 BR-1 / br_01 / RULE-02）归一化为标准 BR-0001 格式。"""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    if re.fullmatch(r"^BR-\d{4,}$", s):
+        return s
+    m = re.fullmatch(r"^(?:BR|RULE|R)[-_:\s]*(\d+)$", s, flags=re.IGNORECASE)
+    if m:
+        num = int(m.group(1))
+        return f"BR-{num:04d}"
+    return s.upper()
 
 
 def utcnow() -> datetime:
@@ -50,6 +116,11 @@ class Expectation(BaseModel):
         description="断言中必须出现的关键值（如 403、2020）。守护层据此校验脚本断言没有被放宽。",
     )
 
+    @field_validator("id", mode="before")
+    @classmethod
+    def _normalize_id(cls, v: Any) -> str:
+        return normalize_expectation_id(v)
+
 
 class Trace(BaseModel):
     docs: list[str] = Field(default_factory=list, description="文档出处，如 docs/xx.md#3.2")
@@ -80,6 +151,11 @@ class TestPoint(BaseModel):
     reviewed_at: datetime | None = None
     review_note: str | None = None
     locked_hash: str | None = Field(default=None, description="审核通过时对预期计算的 SHA-256")
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _normalize_tp_id(cls, v: Any) -> str:
+        return normalize_test_point_id(v)
 
     @field_validator("expectations")
     @classmethod

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -40,6 +41,49 @@ _ALLOWLISTED_CONSOLE_WARN_RE = re.compile(
 )
 
 _IGNORED_REQUEST_FAIL_RE = re.compile(r"(ERR_ABORTED|ERR_BLOCKED_BY_CLIENT)", re.IGNORECASE)
+
+_ROUTE_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+_ROUTE_HEX_RE = re.compile(r"^[0-9a-f]{24,64}$", re.IGNORECASE)
+_ROUTE_ULID_RE = re.compile(r"^(?=.*[0-9])[0-9a-hjkmnp-tv-z]{26}$", re.IGNORECASE)
+
+
+def _normalize_route_segments(raw_path: str) -> str:
+    path_only = (raw_path or "/").split("?", 1)[0].strip() or "/"
+    parts = path_only.split("/")
+    out: list[str] = []
+    for seg in parts:
+        if not seg:
+            out.append(seg)
+        elif seg.isdigit() or _ROUTE_UUID_RE.match(seg) or _ROUTE_HEX_RE.match(seg) or _ROUTE_ULID_RE.match(seg):
+            out.append("{id}")
+        else:
+            out.append(seg)
+    norm = "/".join(out)
+    if len(norm) > 1:
+        norm = norm.rstrip("/")
+    return norm or "/"
+
+
+def normalize_ui_route(url: str) -> str:
+    """将页面 URL（含 `/#/...` Hash 路由及动态 ID 段）归一化为稳定路由键，用于异常去重。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return "/"
+    if raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        base_path = _normalize_route_segments(parsed.path or "/")
+        frag = (parsed.fragment or "").strip()
+    else:
+        path_part, _, frag_part = raw.partition("#")
+        base_path = _normalize_route_segments(path_part or "/")
+        frag = frag_part.strip()
+    if frag.startswith("/"):
+        norm_frag = _normalize_route_segments(frag)
+        return f"{'' if base_path == '/' else base_path}/#{norm_frag}"
+    return base_path
 
 
 def _redact_ui_net(value: Any, depth: int = 0) -> Any:
@@ -460,35 +504,496 @@ _DOM_ANOMALIES_JS = r"""
 
   const isVisible = (el) => {
     try {
+      if (!el || !el.getBoundingClientRect) return false;
       const st = window.getComputedStyle(el);
-      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
       const r = el.getBoundingClientRect();
-      return r.width > 0 || r.height > 0;
+      return r.width > 1 && r.height > 1;
     } catch (_) {
       return false;
     }
   };
 
-  // 1. broken_image
+  const buildSelector = (el) => {
+    try {
+      if (!el || !el.tagName) return 'unknown';
+      const tag = el.tagName.toLowerCase();
+      if (el.id) return `${tag}#${String(el.id).trim().slice(0, 40)}`;
+      const testId = el.getAttribute && (el.getAttribute('data-testid') || el.getAttribute('data-test'));
+      if (testId) return `${tag}[data-testid="${String(testId).trim().slice(0, 40)}"]`;
+      const name = el.getAttribute && el.getAttribute('name');
+      if (name) return `${tag}[name="${String(name).trim().slice(0, 40)}"]`;
+      const cls = (typeof el.className === 'string' ? el.className : '')
+        .trim()
+        .split(/\s+/)
+        .filter((c) => c && !c.startsWith('ng-') && !c.startsWith('svelte-'))
+        .slice(0, 2);
+      if (cls.length) return `${tag}.${cls.join('.')}`.slice(0, 72);
+      return tag;
+    } catch (_) {
+      return 'unknown';
+    }
+  };
+
+  // 1a. broken_image (broken_asset) & missing img alt (a11y)
   try {
     const imgs = Array.from(document.querySelectorAll('img'));
     let brokenCount = 0;
+    let missingAltCount = 0;
     for (const img of imgs) {
-      if (brokenCount >= 5) break;
+      const st = window.getComputedStyle(img);
+      const styleVis = st && st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0;
+      if (!styleVis) continue;
       const src = (img.getAttribute('src') || '').trim();
-      if (!src || src.startsWith('data:')) continue;
-      if (img.complete && img.naturalWidth === 0) {
-        const st = window.getComputedStyle(img);
-        if (st && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0') {
+      if (brokenCount < 6 && src && !src.startsWith('data:image/gif;base64,R0lGOD')) {
+        if (img.complete && img.naturalWidth === 0) {
           brokenCount += 1;
+          const sel = buildSelector(img);
           anomalies.push({
             kind: 'broken_image',
+            category: 'broken_asset',
+            selector: sel,
             src: src.slice(0, 300),
             alt: (img.getAttribute('alt') || '').slice(0, 80),
-            detail: `图片加载失败（naturalWidth=0）: ${src.slice(0, 200)}`,
+            signature: `broken_image:${src.slice(0, 160)}`,
+            detail: `Broken image (naturalWidth=0) on ${sel}: src="${src.slice(0, 180)}"`,
           });
         }
       }
+      if (missingAltCount < 6 && isVisible(img)) {
+        const role = (img.getAttribute('role') || '').toLowerCase();
+        const ariaHidden = img.getAttribute('aria-hidden') === 'true';
+        if (!img.hasAttribute('alt') && role !== 'presentation' && role !== 'none' && !ariaHidden) {
+          missingAltCount += 1;
+          const sel = buildSelector(img);
+          const sigSrc = src ? src.slice(0, 120) : sel;
+          anomalies.push({
+            kind: 'a11y_missing_img_alt',
+            category: 'a11y',
+            selector: sel,
+            src: src.slice(0, 200),
+            signature: `a11y_missing_img_alt:${sigSrc}`,
+            detail: `Visible <img> lacks alt attribute (${sel}, src="${src.slice(0, 120)}")`,
+          });
+        }
+      }
+    }
+  } catch (_) {}
+
+  // 1b. empty_interactive_control (empty_control)
+  try {
+    const resolveLabelledBy = (el) => {
+      const ids = (el.getAttribute && el.getAttribute('aria-labelledby') || '').trim();
+      if (!ids) return '';
+      return ids.split(/\s+/).map((id) => {
+        const ref = document.getElementById(id);
+        return ref ? (ref.innerText || ref.textContent || '').trim() : '';
+      }).filter(Boolean).join(' ').trim();
+    };
+
+    const controls = Array.from(
+      document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]')
+    );
+    let emptyCtrlCount = 0;
+    for (const el of controls) {
+      if (emptyCtrlCount >= 6) break;
+      if (!isVisible(el)) continue;
+      if (el.getAttribute('aria-hidden') === 'true') continue;
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'a' && !el.hasAttribute('href') && !el.hasAttribute('onclick') && (el.getAttribute('role') || '') !== 'button') {
+        continue;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4) continue;
+
+      const visText = (
+        (tag === 'input' ? (el.getAttribute('value') || el.value || '') : (el.innerText || el.textContent || ''))
+      ).replace(/\s+/g, ' ').trim();
+      if (visText) continue;
+
+      const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+      const labelledBy = resolveLabelledBy(el);
+      const titleAttr = (el.getAttribute('title') || '').trim();
+      const altAttr = (el.getAttribute('alt') || '').trim();
+      if (ariaLabel || labelledBy || titleAttr || altAttr) continue;
+
+      let childAltOrAria = false;
+      const subNodes = el.querySelectorAll('img[alt], svg[aria-label], svg title, [aria-label], [title]');
+      for (const sub of subNodes) {
+        const sAlt = (sub.getAttribute && (sub.getAttribute('alt') || sub.getAttribute('aria-label') || sub.getAttribute('title')) || '').trim();
+        const sTxt = sub.tagName && sub.tagName.toLowerCase() === 'title' ? (sub.textContent || '').trim() : '';
+        if (sAlt || sTxt) {
+          childAltOrAria = true;
+          break;
+        }
+      }
+      if (childAltOrAria) continue;
+
+      emptyCtrlCount += 1;
+      const sel = buildSelector(el);
+      const hrefAttr = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 80) : '';
+      const sig = `empty_ctrl:${sel}:${hrefAttr}`;
+      anomalies.push({
+        kind: 'empty_interactive_control',
+        category: 'empty_control',
+        selector: sel,
+        href: hrefAttr,
+        signature: sig,
+        detail: `Empty interactive <${tag}> (${sel}${hrefAttr ? ' href="' + hrefAttr + '"' : ''}) has no visible text, aria-label, title, or icon alt`,
+      });
+    }
+  } catch (_) {}
+
+  // 1c. dirty rendered runtime/template placeholders & <select><option> leaks
+  try {
+    const titleStr = (document.title || '').trim();
+    const h1El = document.querySelector('h1');
+    const h1Str = h1El ? (h1El.innerText || h1El.textContent || '').trim() : '';
+    const is404Page = /\b404\b|page\s+not\s+found/i.test(`${titleStr} ${h1Str}`) || /^not\s+found$/i.test(h1Str);
+
+    const LEAK_PATTERNS = [
+      { name: 'undefined', re: /\bundefined\b/ },
+      { name: 'NaN', re: /\bNaN\b/ },
+      { name: '[object Object]', re: /\[object\s+Object\]/ },
+      { name: 'Error code', re: /\bErr+or\s+\d{2,4}\b/i },
+      { name: 'Missing value', re: /\bMissing\s+value\b/i },
+    ];
+    const NOT_FOUND_CELL_RE = /\b[A-Z][a-z]+(?:\s+[A-Za-z]+){0,2}\s+not\s+found\b/;
+    const SKIP_TEXT_PARENTS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'CODE', 'PRE', 'OPTION']);
+
+    const seenLeakSigs = new Set();
+    let leakCount = 0;
+
+    if (document.body && typeof document.createTreeWalker === 'function') {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let node;
+      let visitedText = 0;
+      while ((node = walker.nextNode()) && visitedText < 1200 && leakCount < 8) {
+        const raw = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (!raw || raw.length > 400) continue;
+        const parent = node.parentElement;
+        if (!parent || SKIP_TEXT_PARENTS.has(parent.tagName)) continue;
+        if (parent.closest && parent.closest('script, style, noscript, template, code, pre')) continue;
+        visitedText += 1;
+        if (!isVisible(parent)) continue;
+
+        let matchedRule = null;
+        let matchedToken = '';
+        for (const pat of LEAK_PATTERNS) {
+          const m = raw.match(pat.re);
+          if (m) {
+            matchedRule = pat.name;
+            matchedToken = m[0];
+            break;
+          }
+        }
+        if (!matchedRule && !is404Page && raw.length <= 90) {
+          const mNf = raw.match(NOT_FOUND_CELL_RE);
+          if (mNf && !/^page\s+not\s+found$/i.test(mNf[0]) && !/^results?\s+not\s+found$/i.test(mNf[0])) {
+            matchedRule = 'entity_not_found_value';
+            matchedToken = mNf[0];
+          }
+        }
+        if (matchedRule) {
+          const sel = buildSelector(parent);
+          const sig = `dirty_placeholder:${matchedRule}:${sel}:${matchedToken.slice(0, 40)}`;
+          if (!seenLeakSigs.has(sig)) {
+            seenLeakSigs.add(sig);
+            leakCount += 1;
+            anomalies.push({
+              kind: 'dirty_placeholder',
+              category: 'runtime_placeholder',
+              pattern: matchedRule,
+              selector: sel,
+              snippet: raw.slice(0, 120),
+              signature: sig,
+              detail: `Rendered runtime/error placeholder "${matchedToken}" in ${sel}: "${raw.slice(0, 100)}"`,
+            });
+          }
+        }
+      }
+    }
+
+    // Check visible <input>/<textarea> rendered .value for leaked placeholders
+    const valInputs = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="password"]), textarea'));
+    for (const inp of valInputs) {
+      if (leakCount >= 8) break;
+      if (!isVisible(inp)) continue;
+      const val = String(inp.value || '').replace(/\s+/g, ' ').trim();
+      if (!val) continue;
+      let matchedToken = '';
+      for (const pat of LEAK_PATTERNS) {
+        const m = val.match(pat.re);
+        if (m) { matchedToken = m[0]; break; }
+      }
+      if (!matchedToken && !is404Page && val.length <= 90) {
+        const mNf = val.match(NOT_FOUND_CELL_RE);
+        if (mNf) matchedToken = mNf[0];
+      }
+      if (matchedToken) {
+        const sel = buildSelector(inp);
+        const sig = `dirty_input_value:${sel}:${matchedToken.slice(0, 40)}`;
+        if (!seenLeakSigs.has(sig)) {
+          seenLeakSigs.add(sig);
+          leakCount += 1;
+          anomalies.push({
+            kind: 'dirty_placeholder',
+            category: 'runtime_placeholder',
+            pattern: 'input_value_leak',
+            selector: sel,
+            snippet: val.slice(0, 120),
+            signature: sig,
+            detail: `Form field ${sel} contains leaked placeholder value "${val.slice(0, 80)}"`,
+          });
+        }
+      }
+    }
+
+    // Check visible <select> <option> elements for error labels or empty value="" paired with non-prompt text
+    const PROMPT_OPT_RE = /^(?:--+|—+|\.\.\.|all\b|any\b|none\b|default\b|select\b|choose\b|pick\b|please\s+select|filter\b|sort\b|no\s+filter|请选择|全部|不限|无)/i;
+    const OPT_ERR_RE = /\b(?:undefined|NaN|Err+or(?:\s+\d{2,4})?|Missing\s+value)\b|\[object\s+Object\]/i;
+    const selects = Array.from(document.querySelectorAll('select'));
+    let optIssueCount = 0;
+    for (const selEl of selects) {
+      if (optIssueCount >= 6) break;
+      if (!isVisible(selEl)) continue;
+      const selDesc = buildSelector(selEl);
+      const opts = Array.from(selEl.options || []);
+      const siblingsWithValue = opts.filter((o) => ((o.getAttribute('value') ?? o.value) || '').trim() !== '').length;
+      for (let idx = 0; idx < opts.length; idx += 1) {
+        if (optIssueCount >= 6) break;
+        const opt = opts[idx];
+        const label = (opt.text || opt.textContent || '').replace(/\s+/g, ' ').trim();
+        const hasValAttr = opt.hasAttribute('value');
+        const rawVal = hasValAttr ? (opt.getAttribute('value') || '').trim() : label;
+
+        const errMatch = label.match(OPT_ERR_RE) || (!is404Page ? label.match(NOT_FOUND_CELL_RE) : null);
+        if (errMatch) {
+          optIssueCount += 1;
+          const sig = `dirty_option_err:${selDesc}:${label.slice(0, 50)}`;
+          anomalies.push({
+            kind: 'dirty_select_option',
+            category: 'runtime_placeholder',
+            selector: selDesc,
+            option_text: label.slice(0, 100),
+            option_value: rawVal.slice(0, 60),
+            signature: sig,
+            detail: `<select> (${selDesc}) contains error/placeholder <option value="${rawVal.slice(0, 40)}">${label.slice(0, 80)}</option>`,
+          });
+          continue;
+        }
+
+        if (
+          hasValAttr &&
+          rawVal === '' &&
+          !opt.disabled &&
+          label.length > 0 &&
+          !PROMPT_OPT_RE.test(label) &&
+          siblingsWithValue >= 1 &&
+          (idx > 0 || selEl.required)
+        ) {
+          optIssueCount += 1;
+          const sig = `dirty_option_empty_val:${selDesc}:${label.slice(0, 50)}`;
+          anomalies.push({
+            kind: 'dirty_select_option',
+            category: 'runtime_placeholder',
+            selector: selDesc,
+            option_text: label.slice(0, 100),
+            option_value: '',
+            signature: sig,
+            detail: `<select> (${selDesc}) <option> "${label.slice(0, 80)}" has empty value="" despite non-prompt label`,
+          });
+        }
+      }
+    }
+  } catch (_) {}
+
+  // 1d. Lightweight WCAG / A11y audit: missing form labels, ungrouped checkbox/radio filters, contrast < 4.5
+  try {
+    const hasAccessibleLabel = (el) => {
+      const ariaL = (el.getAttribute('aria-label') || '').trim();
+      if (ariaL) return true;
+      const ariaLb = (el.getAttribute('aria-labelledby') || '').trim();
+      if (ariaLb) {
+        const txt = ariaLb.split(/\s+/).map((id) => {
+          const n = document.getElementById(id);
+          return n ? (n.innerText || n.textContent || '').trim() : '';
+        }).filter(Boolean).join(' ');
+        if (txt) return true;
+      }
+      if (el.labels && el.labels.length > 0) {
+        for (const lb of Array.from(el.labels)) {
+          if ((lb.innerText || lb.textContent || '').trim()) return true;
+        }
+      }
+      if (el.id && typeof CSS !== 'undefined' && CSS.escape) {
+        const lb = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (lb && (lb.innerText || lb.textContent || '').trim()) return true;
+      }
+      const wrapLb = el.closest && el.closest('label');
+      if (wrapLb && (wrapLb.innerText || wrapLb.textContent || '').trim()) return true;
+      return false;
+    };
+
+    const formFields = Array.from(document.querySelectorAll('input, select, textarea'));
+    let unlabeledCount = 0;
+    const SKIP_INPUT_TYPES = new Set(['hidden', 'submit', 'button', 'reset', 'image']);
+    for (const el of formFields) {
+      if (unlabeledCount >= 6) break;
+      if (!isVisible(el)) continue;
+      if (el.getAttribute('aria-hidden') === 'true') continue;
+      const tag = el.tagName.toLowerCase();
+      const itype = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+      if (tag === 'input' && SKIP_INPUT_TYPES.has(itype)) continue;
+      if (!hasAccessibleLabel(el)) {
+        unlabeledCount += 1;
+        const sel = buildSelector(el);
+        const ph = (el.getAttribute('placeholder') || '').trim().slice(0, 40);
+        anomalies.push({
+          kind: 'a11y_missing_form_label',
+          category: 'a11y',
+          selector: sel,
+          placeholder: ph,
+          signature: `a11y_missing_form_label:${sel}:${ph}`,
+          detail: `Form control ${sel}${ph ? ' (placeholder="' + ph + '")' : ''} lacks associated <label>, aria-label, or aria-labelledby`,
+        });
+      }
+    }
+
+    // Filter/form checkbox or radio groups lacking <fieldset> or role="group"/"radiogroup"
+    const checkRadios = Array.from(document.querySelectorAll('input[type="checkbox"], input[type="radio"]')).filter(isVisible);
+    const ungroupedBuckets = new Map();
+    for (const cr of checkRadios) {
+      if (cr.closest('fieldset, [role="group"], [role="radiogroup"]')) continue;
+      const groupContainer = cr.closest('ul, ol, section, form, [class*="filter"], [class*="facet"], [class*="group"]')
+        || (cr.parentElement && cr.parentElement.parentElement)
+        || cr.parentElement;
+      if (!groupContainer) continue;
+      const key = groupContainer;
+      if (!ungroupedBuckets.has(key)) ungroupedBuckets.set(key, []);
+      ungroupedBuckets.get(key).push(cr);
+    }
+    let ungroupedReported = 0;
+    for (const [containerEl, items] of ungroupedBuckets.entries()) {
+      if (ungroupedReported >= 3) break;
+      if (items.length < 2) continue;
+      ungroupedReported += 1;
+      const cSel = buildSelector(containerEl);
+      const itype = (items[0].getAttribute('type') || 'checkbox').toLowerCase();
+      anomalies.push({
+        kind: 'a11y_ungrouped_check_radio',
+        category: 'a11y',
+        selector: cSel,
+        count: items.length,
+        signature: `a11y_ungrouped:${itype}:${cSel}`,
+        detail: `${items.length} ${itype} controls inside ${cSel} lack semantic <fieldset>/<legend> or role="group" grouping`,
+      });
+    }
+
+    // WCAG 2.1 sRGB relative luminance contrast < 4.5 on visible links & form labels (capped at top 5 worst)
+    const parseColor = (raw) => {
+      if (!raw) return null;
+      const m = raw.match(/rgba?\(\s*([\d.]+)\s*[, ]\s*([\d.]+)\s*[, ]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)/i);
+      if (!m) return null;
+      return {
+        r: Math.min(255, Math.max(0, Number(m[1]))),
+        g: Math.min(255, Math.max(0, Number(m[2]))),
+        b: Math.min(255, Math.max(0, Number(m[3]))),
+        a: m[4] === undefined ? 1 : Math.min(1, Math.max(0, Number(m[4]))),
+      };
+    };
+    const compositeOver = (fg, bg) => {
+      const a = fg.a;
+      return {
+        r: fg.r * a + bg.r * (1 - a),
+        g: fg.g * a + bg.g * (1 - a),
+        b: fg.b * a + bg.b * (1 - a),
+        a: 1,
+      };
+    };
+    const toHex = (c) => '#' + [c.r, c.g, c.b].map((v) => Math.round(v).toString(16).padStart(2, '0')).join('');
+    const srgbChan = (c255) => {
+      const s = c255 / 255;
+      return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    const relLum = (rgb) => 0.2126 * srgbChan(rgb.r) + 0.7152 * srgbChan(rgb.g) + 0.0722 * srgbChan(rgb.b);
+    const contrastRatio = (c1, c2) => {
+      const l1 = relLum(c1);
+      const l2 = relLum(c2);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    const resolveEffectiveBg = (el) => {
+      const layers = [];
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        const st = window.getComputedStyle(cur);
+        if (st) {
+          if (st.backgroundImage && st.backgroundImage !== 'none') {
+            const bgcCheck = parseColor(st.backgroundColor);
+            if (!bgcCheck || bgcCheck.a < 0.85) return null; // skip ambiguous gradient/photo background
+          }
+          const parsed = parseColor(st.backgroundColor);
+          if (parsed && parsed.a > 0.01) {
+            layers.push(parsed);
+            if (parsed.a >= 0.99) break;
+          }
+        }
+        cur = cur.parentElement;
+      }
+      let base = { r: 255, g: 255, b: 255, a: 1 };
+      for (let i = layers.length - 1; i >= 0; i -= 1) {
+        base = compositeOver(layers[i], base);
+      }
+      return base;
+    };
+
+    const contrastTargets = Array.from(document.querySelectorAll('a, label')).slice(0, 180);
+    const lowContrastHits = [];
+    const seenContrastSigs = new Set();
+    for (const el of contrastTargets) {
+      if (!isVisible(el)) continue;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!txt) continue;
+      const st = window.getComputedStyle(el);
+      if (!st) continue;
+      const fgRaw = parseColor(st.color);
+      if (!fgRaw || fgRaw.a === 0) continue;
+      const effBg = resolveEffectiveBg(el);
+      if (!effBg) continue;
+      const elOpacity = Math.min(1, Math.max(0, parseFloat(st.opacity || '1')));
+      const effFg = compositeOver({ ...fgRaw, a: fgRaw.a * elOpacity }, effBg);
+      const ratio = contrastRatio(effFg, effBg);
+      if (ratio < 4.5) {
+        const sel = buildSelector(el);
+        const fgHex = toHex(effFg);
+        const bgHex = toHex(effBg);
+        const dedupPattern = `${sel}:${fgHex}:${bgHex}`;
+        if (seenContrastSigs.has(dedupPattern)) continue;
+        seenContrastSigs.add(dedupPattern);
+        lowContrastHits.push({
+          ratio: Number(ratio.toFixed(2)),
+          selector: sel,
+          text: txt.slice(0, 50),
+          fg: fgHex,
+          bg: bgHex,
+          sig: `a11y_low_contrast:${dedupPattern}`,
+        });
+      }
+    }
+    lowContrastHits.sort((a, b) => a.ratio - b.ratio);
+    for (const hit of lowContrastHits.slice(0, 5)) {
+      anomalies.push({
+        kind: 'a11y_low_contrast',
+        category: 'a11y',
+        selector: hit.selector,
+        contrast_ratio: hit.ratio,
+        fg_color: hit.fg,
+        bg_color: hit.bg,
+        signature: hit.sig,
+        detail: `WCAG contrast ratio ${hit.ratio}:1 (< 4.5:1) on ${hit.selector} "${hit.text}" (fg=${hit.fg} vs bg=${hit.bg})`,
+      });
     }
   } catch (_) {}
 
@@ -504,11 +1009,14 @@ _DOM_ANOMALIES_JS = r"""
         if (!sinceRaw) continue;
         const since = Number(sinceRaw);
         if (Number.isFinite(since) && now - since > 10000) {
+          const sel = sp.className ? String(sp.className).slice(0, 120) : sp.tagName.toLowerCase();
           anomalies.push({
             kind: 'stuck_loading',
-            selector: sp.className ? String(sp.className).slice(0, 120) : sp.tagName.toLowerCase(),
+            category: 'runtime_ui',
+            selector: sel,
             duration_ms: now - since,
             in_flight: inFlight,
+            signature: `stuck_loading:${sel}`,
             detail: `加载遮罩持续 ${Math.round((now - since) / 1000)}s 且当前无在途请求`,
           });
           break;
@@ -522,12 +1030,14 @@ _DOM_ANOMALIES_JS = r"""
     if (isH5 && document.documentElement) {
       const scrollW = document.documentElement.scrollWidth || 0;
       const innerW = window.innerWidth || 0;
-      if (innerW > 0 && scrollW - innerW > 24) {
+      if (innerW > 0 && scrollW > innerW + 4) {
         anomalies.push({
           kind: 'h5_horizontal_overflow',
+          category: 'responsive',
           scroll_width: scrollW,
           inner_width: innerW,
           overflow_px: scrollW - innerW,
+          signature: 'h5_horizontal_overflow',
           detail: `H5 页面横向溢出 ${scrollW - innerW}px（scrollWidth=${scrollW}, innerWidth=${innerW}）`,
         });
       }
@@ -545,14 +1055,196 @@ _DOM_ANOMALIES_JS = r"""
         if (mediaOrInteractive.length === 0) {
           anomalies.push({
             kind: 'blank_screen',
+            category: 'runtime_ui',
             url: href.slice(0, 300),
             title: (document.title || '').slice(0, 120),
+            signature: 'blank_screen',
             detail: `页面加载完成但正文为空且无任何可见交互/媒体元素（白屏）: ${href.slice(0, 200)}`,
           });
         }
       }
     }
   } catch (_) {}
+
+  return anomalies;
+}
+"""
+
+
+_RESPONSIVE_LAYOUT_JS = r"""
+() => {
+  const anomalies = [];
+  const innerW = window.innerWidth || 390;
+  const scrollW = (document.documentElement && document.documentElement.scrollWidth) || 0;
+
+  const isVisible = (el) => {
+    try {
+      if (!el || !el.getBoundingClientRect) return false;
+      const st = window.getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 2 && r.height > 2;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const buildSelector = (el) => {
+    try {
+      const tag = (el.tagName || 'div').toLowerCase();
+      if (el.id) return `${tag}#${String(el.id).trim().slice(0, 40)}`;
+      const testId = el.getAttribute && (el.getAttribute('data-testid') || el.getAttribute('data-test'));
+      if (testId) return `${tag}[data-testid="${String(testId).trim().slice(0, 40)}"]`;
+      const cls = (typeof el.className === 'string' ? el.className : '')
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2);
+      if (cls.length) return `${tag}.${cls.join('.')}`.slice(0, 72);
+      return tag;
+    } catch (_) {
+      return 'unknown';
+    }
+  };
+
+  // 1. Horizontal overflow check (scrollWidth > innerWidth + 4)
+  if (innerW > 0 && scrollW > innerW + 4) {
+    const culprits = [];
+    const checkNodes = Array.from(
+      document.querySelectorAll('header, nav, main, section, table, form, button, a, input, select, img, [class*="card"], [class*="row"], [class*="bar"]')
+    ).slice(0, 200);
+    for (const el of checkNodes) {
+      if (culprits.length >= 3 || !isVisible(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.right > innerW + 6) {
+        const sel = buildSelector(el);
+        if (!culprits.includes(sel)) culprits.push(sel);
+      }
+    }
+    anomalies.push({
+      kind: 'responsive_horizontal_overflow',
+      category: 'responsive',
+      viewport: `${innerW}x${window.innerHeight || 844}`,
+      scroll_width: scrollW,
+      inner_width: innerW,
+      overflow_px: Math.round(scrollW - innerW),
+      culprits,
+      signature: `responsive_overflow:${culprits.join(',') || 'document'}`,
+      detail: `Mobile viewport (${innerW}px) horizontal overflow by ${Math.round(scrollW - innerW)}px (scrollWidth=${scrollW}${culprits.length ? ', overflowing: ' + culprits.join(', ') : ''})`,
+    });
+  }
+
+  // 2. Sibling / same-container BoundingClientRect collision (>20% overlap of smaller element) & text truncation obscuring siblings
+  const CANDIDATE_SEL = [
+    'button', 'a[href]', 'input:not([type="hidden"])', 'select', 'textarea',
+    '[role="button"]', '[role="tab"]', 'label',
+    '.badge', '[class*="badge"]', '[class*="tag"]', '[class*="chip"]', '[class*="pill"]', '[class*="count"]',
+    'img', 'svg'
+  ].join(', ');
+
+  const rawItems = Array.from(document.querySelectorAll(CANDIDATE_SEL));
+  const candidates = [];
+  for (const el of rawItems) {
+    if (candidates.length >= 140) break;
+    if (!isVisible(el)) continue;
+    const tag = el.tagName.toLowerCase();
+    // Skip icon children already inside an interactive button/link so we test the control itself against peers
+    if ((tag === 'svg' || tag === 'img') && el.closest('button, a[href], [role="button"]')) continue;
+    const st = window.getComputedStyle(el);
+    if (st.position === 'fixed') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.right < 0) continue;
+    candidates.push({
+      el,
+      rect: r,
+      sel: buildSelector(el),
+      text: (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 40),
+      style: st,
+    });
+  }
+
+  const shareRowContainer = (a, b) => {
+    let cur = a.parentElement;
+    let depth = 0;
+    while (cur && cur !== document.body && depth < 5) {
+      if (cur.contains(b)) return true;
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return false;
+  };
+
+  let overlapCount = 0;
+  const seenPairs = new Set();
+  for (let i = 0; i < candidates.length && overlapCount < 5; i += 1) {
+    const a = candidates[i];
+    for (let j = i + 1; j < candidates.length && overlapCount < 5; j += 1) {
+      const b = candidates[j];
+      if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      if (Math.abs(a.rect.top - b.rect.top) > Math.max(a.rect.height, b.rect.height) + 8) continue;
+      if (!shareRowContainer(a.el, b.el)) continue;
+
+      const ix = Math.max(0, Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left));
+      const iy = Math.max(0, Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top));
+      const interArea = ix * iy;
+      const minArea = Math.min(a.rect.width * a.rect.height, b.rect.width * b.rect.height);
+      if (minArea > 16 && interArea / minArea > 0.20) {
+        const pairKey = [a.sel, b.sel].sort().join('::');
+        if (seenPairs.has(pairKey)) continue;
+        seenPairs.add(pairKey);
+        overlapCount += 1;
+        const pct = Math.round((interArea / minArea) * 100);
+        anomalies.push({
+          kind: 'responsive_element_overlap',
+          category: 'responsive',
+          viewport: `${innerW}x${window.innerHeight || 844}`,
+          element_a: `${a.sel}${a.text ? ' ("' + a.text + '")' : ''}`,
+          element_b: `${b.sel}${b.text ? ' ("' + b.text + '")' : ''}`,
+          overlap_pct: pct,
+          signature: `responsive_overlap:${pairKey}`,
+          detail: `At ${innerW}px mobile viewport, ${a.sel}${a.text ? ' ("' + a.text + '")' : ''} overlaps ${b.sel}${b.text ? ' ("' + b.text + '")' : ''} (${pct}% area collision)`,
+        });
+      }
+    }
+  }
+
+  // 3. Text overflow / truncation obscuring sibling controls or squished interactive controls
+  let truncCount = 0;
+  for (let i = 0; i < candidates.length && truncCount < 4; i += 1) {
+    const item = candidates[i];
+    const el = item.el;
+    const sw = el.scrollWidth || 0;
+    const cw = el.clientWidth || 0;
+    if (cw > 0 && sw > cw + 8 && item.text.length >= 4) {
+      const ovX = item.style.overflowX || item.style.overflow || 'visible';
+      if (ovX === 'visible') {
+        const spillRight = item.rect.left + sw;
+        for (let j = 0; j < candidates.length; j += 1) {
+          if (i === j) continue;
+          const peer = candidates[j];
+          if (el.contains(peer.el) || peer.el.contains(el)) continue;
+          if (Math.abs(item.rect.top - peer.rect.top) > Math.max(item.rect.height, peer.rect.height)) continue;
+          if (item.rect.left < peer.rect.left && spillRight > peer.rect.left + peer.rect.width * 0.25) {
+            const sig = `responsive_text_spill:${item.sel}->${peer.sel}`;
+            if (!seenPairs.has(sig)) {
+              seenPairs.add(sig);
+              truncCount += 1;
+              anomalies.push({
+                kind: 'responsive_text_truncation',
+                category: 'responsive',
+                viewport: `${innerW}x${window.innerHeight || 844}`,
+                selector: item.sel,
+                obscured_sibling: peer.sel,
+                signature: sig,
+                detail: `At ${innerW}px mobile viewport, overflowing text of ${item.sel} ("${item.text}") obscures sibling control ${peer.sel}`,
+              });
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
 
   return anomalies;
 }
@@ -669,7 +1361,7 @@ def _safe_page_url(page: Any) -> str:
 
 @dataclass
 class PassivePageObserver:
-    """页面被动事件采集器：收集 console/pageerror/requestfailed/HTTP 业务异常。"""
+    """页面被动事件采集器：收集 console/pageerror/requestfailed/HTTP 业务异常与去重 DOM/A11y/响应式哨兵告警。"""
 
     actor: str | None = None
     surface: str = "web"
@@ -678,26 +1370,60 @@ class PassivePageObserver:
     console_warnings: list[dict[str, Any]] = field(default_factory=list)
     failed_requests: list[dict[str, Any]] = field(default_factory=list)
     business_errors: list[dict[str, Any]] = field(default_factory=list)
+    dom_anomalies: list[dict[str, Any]] = field(default_factory=list)
+    seen_anomaly_keys: set[tuple[str, str, str]] = field(default_factory=set)
+    anomaly_history: list[dict[str, Any]] = field(default_factory=list)
     max_items: int = 200
 
     def _append(self, bucket: list[dict[str, Any]], item: dict[str, Any]) -> None:
         if len(bucket) < self.max_items:
             bucket.append(item)
 
+    def record_dom_anomalies(self, url: str, anomalies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """按 `(normalized_route, category, signature)` 去重记录页面哨兵异常，仅返回本页首次检出的新异常。"""
+        norm_route = normalize_ui_route(url)
+        fresh: list[dict[str, Any]] = []
+        for raw in anomalies or []:
+            if not isinstance(raw, dict):
+                continue
+            kind = str(raw.get("kind") or "ui_anomaly").strip()
+            category = str(raw.get("category") or kind).strip()
+            sig = str(
+                raw.get("signature")
+                or f"{kind}:{raw.get('selector') or raw.get('src') or raw.get('detail') or ''}"
+            ).strip()[:240]
+            dedup_key = (norm_route, category, sig)
+            if dedup_key in self.seen_anomaly_keys:
+                continue
+            self.seen_anomaly_keys.add(dedup_key)
+            enriched = {
+                **raw,
+                "kind": kind,
+                "category": category,
+                "signature": sig,
+                "route": norm_route,
+            }
+            self._append(self.dom_anomalies, enriched)
+            self._append(self.anomaly_history, enriched)
+            fresh.append(enriched)
+        return fresh
+
     def drain_events(self) -> dict[str, list[Any]]:
-        """取出并清空当前累计的被动观测事件。"""
+        """取出并清空当前累计的被动观测事件（保留 `seen_anomaly_keys` 跨步去重记忆）。"""
         out = {
             "page_errors": list(self.page_errors),
             "console_errors": list(self.console_errors),
             "console_warnings": list(self.console_warnings),
             "failed_requests": list(self.failed_requests),
             "business_errors": list(self.business_errors),
+            "dom_anomalies": list(self.dom_anomalies),
         }
         self.page_errors.clear()
         self.console_errors.clear()
         self.console_warnings.clear()
         self.failed_requests.clear()
         self.business_errors.clear()
+        self.dom_anomalies.clear()
         return out
 
 
@@ -875,7 +1601,7 @@ def attach_passive_observers(
 
 
 def collect_dom_anomalies(page: Any, *, is_h5: bool = False) -> list[dict[str, Any]]:
-    """一次性只读检测页面隐性 DOM 异常：broken_image / stuck_loading / h5_horizontal_overflow / blank_screen。"""
+    """一次性只读检测页面 DOM / 模板占位符泄漏 / WCAG 无障碍 / 加载卡死 / 白屏异常（<30ms）。"""
     with suppress(Exception):
         if hasattr(page, "is_closed") and page.is_closed():
             return []
@@ -883,3 +1609,75 @@ def collect_dom_anomalies(page: Any, *, is_h5: bool = False) -> list[dict[str, A
         if isinstance(res, list):
             return [item for item in res if isinstance(item, dict)]
     return []
+
+
+def check_responsive_layout(
+    page: Any,
+    *,
+    width: int = 390,
+    height: int = 844,
+    default_desktop_viewport: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """临时将视口缩放至移动端尺寸（默认 `390x844`）检测横向溢出与控件重叠/截断，并在 `finally` 中无条件恢复原视口。"""
+    target_vp = {"width": max(240, int(width)), "height": max(320, int(height))}
+    fallback_vp = dict(default_desktop_viewport or {"width": 1440, "height": 900})
+
+    if hasattr(page, "is_closed") and callable(page.is_closed) and page.is_closed():
+        return {"viewport_tested": f"{target_vp['width']}x{target_vp['height']}", "restored_viewport": fallback_vp, "anomalies": []}
+
+    orig_vp_raw = getattr(page, "viewport_size", None)
+    if isinstance(orig_vp_raw, dict) and orig_vp_raw.get("width") and orig_vp_raw.get("height"):
+        restore_vp = {"width": int(orig_vp_raw["width"]), "height": int(orig_vp_raw["height"])}
+    else:
+        restore_vp = fallback_vp
+
+    set_vp = getattr(page, "set_viewport_size", None)
+    if not callable(set_vp):
+        return {"viewport_tested": f"{target_vp['width']}x{target_vp['height']}", "restored_viewport": restore_vp, "anomalies": []}
+
+    saved_scroll: list[int] | None = None
+    with suppress(Exception):
+        sc = page.evaluate("() => [Math.round(window.scrollX || 0), Math.round(window.scrollY || 0)]")
+        if isinstance(sc, list) and len(sc) == 2:
+            saved_scroll = [int(sc[0]), int(sc[1])]
+
+    anomalies: list[dict[str, Any]] = []
+    try:
+        set_vp(target_vp)
+        raw_res = page.evaluate(_RESPONSIVE_LAYOUT_JS)
+        if isinstance(raw_res, list):
+            anomalies = [item for item in raw_res if isinstance(item, dict)]
+    finally:
+        set_vp(restore_vp)
+        if saved_scroll is not None:
+            with suppress(Exception):
+                page.evaluate("([sx, sy]) => window.scrollTo(sx, sy)", saved_scroll)
+
+    return {
+        "viewport_tested": f"{target_vp['width']}x{target_vp['height']}",
+        "restored_viewport": restore_vp,
+        "anomalies": anomalies,
+    }
+
+
+def format_sentinel_block(route: str, anomalies: list[dict[str, Any]], *, max_lines: int = 15) -> str:
+    """将本页首次发现的 DOM / A11y / 响应式异常格式化为紧凑的 `[DOM/A11y/Layout Sentinel]` 提示块。"""
+    items = [a for a in (anomalies or []) if isinstance(a, dict)]
+    if not items:
+        return ""
+    norm_route = normalize_ui_route(route)
+    lines = [
+        (
+            f"[DOM/A11y/Layout Sentinel] {len(items)} newly detected anomaly(ies) on route `{norm_route}` "
+            "(verify each genuine distinct defect and report via `report_finding`):"
+        )
+    ]
+    cap = max(1, int(max_lines))
+    for item in items[:cap]:
+        cat = item.get("category") or "ui"
+        kind = item.get("kind") or "anomaly"
+        detail = str(item.get("detail") or "").strip()
+        lines.append(f"- [{cat}/{kind}] {detail}")
+    if len(items) > cap:
+        lines.append(f"- ... (+{len(items) - cap} more sentinel anomalies in `ui_anomalies`)")
+    return "\n".join(lines)
