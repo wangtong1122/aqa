@@ -1220,14 +1220,14 @@ const availableModels = ref<string[]>([])
 const autopilotForm = reactive({
   version_id: '' as string,
   dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
-  target_cases: 15,
+  target_cases: 30,
   script_kind: 'executable' as 'executable' | 'regression_api',
   run_rule_extraction: true,
   run_case_review: true,
   run_script_and_execute: true,
   run_exploration: true,
-  exploration_personas: ['flow_walker', 'boundary_breaker', 'ux_inspector'] as string[],
-  exploration_max_steps: 25,
+  exploration_personas: ['flow_walker', 'boundary_breaker', 'security_auditor', 'ux_inspector'] as string[],
+  exploration_max_steps: 45,
   generate_report: true,
   model: '',
   custom_prompt: '',
@@ -1266,14 +1266,14 @@ async function openAutopilotDialog() {
   const matchActive = versions.some((v) => v.id === store.activeVersionId)
   autopilotForm.version_id = matchActive ? store.activeVersionId : ''
   autopilotForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
-  autopilotForm.target_cases = 15
+  autopilotForm.target_cases = 30
   autopilotForm.script_kind = 'executable'
   autopilotForm.run_rule_extraction = true
   autopilotForm.run_case_review = true
   autopilotForm.run_script_and_execute = true
   autopilotForm.run_exploration = true
-  autopilotForm.exploration_personas = ['flow_walker', 'boundary_breaker', 'ux_inspector']
-  autopilotForm.exploration_max_steps = 25
+  autopilotForm.exploration_personas = ['flow_walker', 'boundary_breaker', 'security_auditor', 'ux_inspector']
+  autopilotForm.exploration_max_steps = 45
   autopilotForm.generate_report = true
   autopilotForm.model = ''
   autopilotForm.custom_prompt = ''
@@ -1303,10 +1303,10 @@ async function triggerAutopilotRequest(force = false) {
     run_exploration: autopilotForm.run_exploration,
     exploration_personas: autopilotForm.exploration_personas.length
       ? [...autopilotForm.exploration_personas]
-      : ['security_auditor', 'ux_inspector'],
+      : ['flow_walker', 'boundary_breaker', 'security_auditor', 'ux_inspector'],
     exploration_max_steps: autopilotForm.exploration_max_steps,
     generate_report: autopilotForm.generate_report,
-    model: autopilotForm.model || null,
+    model: autopilotForm.model.trim() || null,
     force,
   }
   const projectId = detail.value.id
@@ -2180,7 +2180,7 @@ watch(
                 </div>
                 <div class="autopilot-inline-ctrl">
                   <span class="autopilot-inline-label">目标条数</span>
-                  <el-input-number v-model="autopilotForm.target_cases" :min="3" :max="60" size="small" style="width: 104px" />
+                  <el-input-number v-model="autopilotForm.target_cases" :min="3" :max="300" size="small" style="width: 104px" />
                 </div>
               </div>
               <el-checkbox-group v-model="autopilotForm.dimensions" class="autopilot-dim-group">
@@ -2247,7 +2247,7 @@ watch(
                 </el-checkbox-group>
                 <div class="autopilot-inline-ctrl">
                   <span class="autopilot-inline-label">单人设最大步数</span>
-                  <el-input-number v-model="autopilotForm.exploration_max_steps" :min="5" :max="200" size="small" style="width: 100px" />
+                  <el-input-number v-model="autopilotForm.exploration_max_steps" :min="5" :max="500" size="small" style="width: 100px" />
                 </div>
               </div>
             </div>

@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -139,7 +139,8 @@ class AutopilotTriggerReq(BaseModel):
     version_id: str | None = None
     requirement_ids: list[str] = Field(default_factory=list)
     dimensions: list[str] = Field(default_factory=lambda: ["functional", "ux", "unit", "security", "integration"])
-    target_cases: int = Field(default=15, ge=3, le=60)
+    target_cases: int = Field(default=30, ge=3, le=300)
+    max_shards: int = Field(default=6, ge=1, le=20)
     custom_prompt: str = ""
     script_kind: str = Field(default="executable", pattern="^(executable|regression_api)$")
     run_rule_extraction: bool = True
@@ -147,12 +148,20 @@ class AutopilotTriggerReq(BaseModel):
     run_script_and_execute: bool = True
     run_exploration: bool = True
     exploration_personas: list[str] = Field(
-        default_factory=lambda: ["flow_walker", "boundary_breaker", "ux_inspector"]
+        default_factory=lambda: ["flow_walker", "boundary_breaker", "security_auditor", "ux_inspector"]
     )
-    exploration_max_steps: int = Field(default=25, ge=5, le=200)
+    exploration_max_steps: int = Field(default=45, ge=5, le=500)
     generate_report: bool = True
     model: str | None = None
     force: bool = False
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _normalize_model(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned or None
 
 
 def _project_summary(db: Session, p: ProjectRow) -> dict[str, Any]:
@@ -379,13 +388,14 @@ def start_project_autopilot(
                 detail=f"当前项目已有正在运行的全自动 AI 测试流水线（任务 {running_task.id}），请等待完成或勾选强制启动。",
             )
 
+    norm_model = (req.model or "").strip() or None
     task = AgentTaskRow(
         project_id=project_id,
         version_id=ver.id,
         workflow="full_auto",
         status="running",
-        model=req.model or "",
-        payload={**req.model_dump(), "version_id": ver.id, "created_by": user.username},
+        model=norm_model or "",
+        payload={**req.model_dump(), "model": norm_model, "version_id": ver.id, "created_by": user.username},
         created_by=user.username,
     )
     db.add(task)

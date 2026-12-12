@@ -56,7 +56,7 @@ const form = reactive({
   actor: '',
   requirement_id: '' as string,
   start_path: '/',
-  max_steps: 30,
+  max_steps: 45,
   allow_destructive: false,
   model: '',
 })
@@ -155,7 +155,7 @@ async function openLaunchDialog() {
   form.actor = accounts.value[0]?.alias || ''
   form.requirement_id = ''
   form.start_path = '/'
-  form.max_steps = 30
+  form.max_steps = 45
   form.allow_destructive = false
   form.model = ''
   launchErrors.title = ''
@@ -188,7 +188,7 @@ function applySuggestion(s: ExplorationCharterSuggestion) {
   form.actor = s.actor || form.actor
   form.requirement_id = s.requirement_id || ''
   form.start_path = s.start_path || '/'
-  form.max_steps = s.max_steps || 30
+  form.max_steps = s.max_steps || 45
   launchErrors.title = ''
   launchErrors.charter = ''
 }
@@ -218,7 +218,7 @@ async function submitLaunch() {
       start_path: form.start_path.trim() || '/',
       max_steps: form.max_steps,
       allow_destructive: form.allow_destructive,
-      model: form.model || null,
+      model: form.model.trim() || null,
     })
     launchOpen.value = false
     ElMessage.success('已发起 AI 自主探索，正在实时追踪大模型决策与浏览器操作')
@@ -604,10 +604,10 @@ watch(
               <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
             </el-select>
           </el-form-item>
-          <el-form-item label="最多点击操作步数（3~200）">
+          <el-form-item label="最多点击操作步数（3~500）">
             <div style="width: 100%">
-              <el-input-number v-model="form.max_steps" :min="3" :max="200" style="width: 100%" />
-              <el-slider v-model="form.max_steps" :min="3" :max="200" size="small" style="margin-top: 2px" />
+              <el-input-number v-model="form.max_steps" :min="3" :max="500" style="width: 100%" />
+              <el-slider v-model="form.max_steps" :min="3" :max="500" size="small" style="margin-top: 2px" />
             </div>
           </el-form-item>
         </div>
