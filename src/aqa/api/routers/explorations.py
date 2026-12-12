@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -48,9 +48,17 @@ class ExplorationCreateReq(BaseModel):
     actor: str = ""
     requirement_id: str | None = None
     start_path: str = "/"
-    max_steps: int = Field(default=30, ge=3, le=200)
+    max_steps: int = Field(default=45, ge=3, le=500)
     allow_destructive: bool = False
     model: str | None = None
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _normalize_model(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned or None
 
 
 def _session_view(db: Session, row: ExplorationSessionRow, include_detail: bool = False) -> dict[str, Any]:
