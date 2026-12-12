@@ -126,10 +126,43 @@ _UNAUTH_PRIV_OR_PRIVATE_PATH_RE = re.compile(
     r"(?:^|/)(?:admin|manage|system|finance|hr|audit|rate|salary|salaries|export|"
     r"order|orders|dept|tenant|user|users|account|accounts|profile|wallet|wallets|"
     r"card|cards|address|addresses|basket|baskets|cart|invoice|invoices|payment|payments|"
+    r"favorite|favorites|wishlist|wishlists|message|messages|inbox|notification|notifications|"
+    r"billing|checkout|setting|settings|"
     r"secret|private|internal|config|configuration|metrics|actuator|debug|backup|log|logs|"
     r"complaint|complaints|recycle|recycles|memory|memories|erasure|data-export)"
     r"(?:s|[-_][a-z0-9]+)?(?:/|$)",
     re.IGNORECASE,
+)
+
+_ANON_AUTH_HEADER_RE = re.compile(
+    r"(auth|token|cookie|api[-_]?key|access[-_]?key|secret|session|credential)",
+    re.IGNORECASE,
+)
+
+_PRIVATE_PAYLOAD_NORM_KEYS = frozenset(
+    {
+        "invoicenumber",
+        "invoiceno",
+        "invoiceid",
+        "billingaddress",
+        "shippingaddress",
+        "paymentmethod",
+        "creditcard",
+        "cardnumber",
+        "iban",
+        "swift",
+        "ssn",
+        "taxid",
+        "totpsecret",
+        "twofactor",
+        "isadmin",
+        "issuperuser",
+        "orderitems",
+        "cartitems",
+        "basketitems",
+        "accountbalance",
+        "walletbalance",
+    }
 )
 
 _UNAUTH_SECRET_KEY_RE = re.compile(
@@ -1157,6 +1190,83 @@ def _has_unauth_sensitive_signal(
     return False, {}
 
 
+def _has_private_payload_signal(obj: Any, depth: int = 0) -> bool:
+    """检查响应载荷是否包含私有可见性标记或账户/订单/账单/管理专属私有字段。"""
+    if depth > 6:
+        return False
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kn = _norm_key(str(k))
+            if kn in ("private", "isprivate", "confidential", "isconfidential") and v is True:
+                return True
+            if kn == "visibility" and isinstance(v, str) and v.strip().lower() in ("private", "internal", "restricted"):
+                return True
+            if kn in _PRIVATE_PAYLOAD_NORM_KEYS and not _is_empty_payload_value(v):
+                return True
+            if isinstance(v, (dict, list)) and _has_private_payload_signal(v, depth + 1):
+                return True
+    elif isinstance(obj, list):
+        for item in obj[:30]:
+            if _has_private_payload_signal(item, depth + 1):
+                return True
+    return False
+
+
+def _is_public_read_endpoint_response(
+    candidate: _BaselineCandidate,
+    baseline_acc: Account | None,
+    chal_raw_json: Any,
+    anon_status: int,
+    anon_raw_json: Any,
+) -> bool:
+    """判定 GET/HEAD 端点是否为公开只读端点（匿名无凭证请求同样返回 HTTP 200 实质匹配数据且不含任何私有/敏感信号）。"""
+    if candidate.method not in ("GET", "HEAD"):
+        return False
+    if not (200 <= anon_status < 300):
+        return False
+    if not isinstance(anon_raw_json, (dict, list)):
+        return False
+    if _is_business_error(anon_raw_json, allow_redacted_code=False):
+        return False
+
+    anon_clean, anon_empty = _extract_payload(anon_raw_json)
+    if anon_empty:
+        return False
+
+    has_unauth_sig, _ = _has_unauth_sensitive_signal(
+        candidate.url_path, anon_clean, _account_scope_attrs(baseline_acc)
+    )
+    if has_unauth_sig:
+        return False
+    if _has_private_payload_signal(anon_clean):
+        return False
+
+    base_clean = candidate.baseline_payload
+    chal_clean, chal_empty = _extract_payload(chal_raw_json)
+    if chal_empty:
+        return False
+    if not _matches_baseline_structure(base_clean, anon_clean):
+        return False
+    if not _matches_baseline_structure(chal_clean, anon_clean):
+        return False
+
+    if anon_clean in (chal_clean, base_clean):
+        return True
+
+    base_fps = _extract_nontrivial_record_fingerprints(base_clean)
+    chal_fps = _extract_nontrivial_record_fingerprints(chal_clean)
+    anon_fps = _extract_nontrivial_record_fingerprints(anon_clean)
+    shared_bc_fps = base_fps & chal_fps
+    if shared_bc_fps and (len(shared_bc_fps & anon_fps) / len(shared_bc_fps)) >= 0.5:
+        return True
+
+    base_ids = _extract_entity_ids(base_clean)
+    chal_ids = _extract_entity_ids(chal_clean)
+    anon_ids = _extract_entity_ids(anon_clean)
+    shared_bc_ids = base_ids & chal_ids
+    return bool(shared_bc_ids and (len(shared_bc_ids & anon_ids) / len(shared_bc_ids)) >= 0.5)
+
+
 def _judge_response(
     candidate: _BaselineCandidate,
     challenger_acc: Account | None,
@@ -1481,9 +1591,10 @@ def _build_replay_headers(
                 headers.pop(old_k, None)
             headers[k] = v
     else:
-        # 匿名重放强制剥离一切认证头
+        # 匿名重放强制剥离一切认证头与 API-Key / Cookie / Session 头
         for k in list(headers):
-            if k.lower() in _STRIP_REQUEST_HEADERS:
+            kl = k.lower()
+            if kl in _STRIP_REQUEST_HEADERS or _ANON_AUTH_HEADER_RE.search(kl):
                 headers.pop(k, None)
     return headers
 
@@ -1672,7 +1783,10 @@ def run_cross_actor_replay(
     secret_literals = _collect_secret_literals(sessions)
     timeout_s = project.environment.timeout_s
     replays_executed = 0
+    public_endpoints_skipped = 0
     findings: list[dict[str, Any]] = []
+    anon_probe_by_url: dict[tuple[str, str], tuple[int, Any] | None] = {}
+    public_norm_path_cache: dict[tuple[str, str], bool] = {}
 
     clients: dict[str | None, httpx.Client] = {
         None: httpx.Client(timeout=timeout_s, follow_redirects=False, verify=False),
@@ -1685,32 +1799,80 @@ def run_cross_actor_replay(
             verify=False,
         )
 
+    def _get_or_send_anon_probe(cand_item: _BaselineCandidate) -> tuple[int, Any] | None:
+        nonlocal replays_executed
+        url_key = (cand_item.method, cand_item.url)
+        if url_key in anon_probe_by_url:
+            return anon_probe_by_url[url_key]
+        replays_executed += 1
+        anon_res = _execute_replay_once(clients[None], project, cand_item, None)
+        anon_probe_by_url[url_key] = anon_res
+        return anon_res
+
     try:
         for cand, chal_list in zip(candidates, challengers_per_candidate, strict=True):
             base_acc = accounts_by_alias.get(cand.baseline_actor)
+            norm_cache_key = (cand.method, cand.normalized_path)
             for chal_acc in chal_list:
                 chal_key = None if chal_acc is None else chal_acc.alias
                 if chal_key is not None and chal_key not in sessions:
                     continue
 
-                client = clients[chal_key]
-                sess = None if chal_key is None else sessions[chal_key]
+                if chal_acc is None:
+                    res = _get_or_send_anon_probe(cand)
+                else:
+                    if (
+                        cand.method in ("GET", "HEAD")
+                        and public_norm_path_cache.get(norm_cache_key) is True
+                        and not _UNAUTH_PRIV_OR_PRIVATE_PATH_RE.search(cand.url_path)
+                    ):
+                        # Pre-warmed normalized path known to be public; still verify exact URL if already probed
+                        cached_anon = anon_probe_by_url.get((cand.method, cand.url))
+                        if cached_anon is not None and _is_public_read_endpoint_response(
+                            cand, base_acc, cand.baseline_body, cached_anon[0], cached_anon[1]
+                        ):
+                            public_endpoints_skipped += 1
+                            continue
+                    client = clients[chal_key]
+                    sess = sessions[chal_key]
+                    replays_executed += 1
+                    res = _execute_replay_once(client, project, cand, sess)
 
-                # 首次重放
-                replays_executed += 1
-                res = _execute_replay_once(client, project, cand, sess)
                 if res is None:
                     continue
                 status, resp_json = res
                 verdict = _judge_response(cand, chal_acc, base_acc, status, resp_json)
                 if verdict is None:
+                    if (
+                        chal_acc is None
+                        and cand.method in ("GET", "HEAD")
+                        and _is_public_read_endpoint_response(cand, base_acc, cand.baseline_body, status, resp_json)
+                        and norm_cache_key not in public_norm_path_cache
+                    ):
+                        public_norm_path_cache[norm_cache_key] = True
                     continue
 
+                if chal_acc is None and verdict.kind == "unauthenticated_access":
+                    public_norm_path_cache[norm_cache_key] = False
+
+                # Suppress false-positive BOLA/IDOR on public GET/HEAD read endpoints
+                if chal_acc is not None and verdict.kind == "bola_idor" and cand.method in ("GET", "HEAD"):
+                    anon_res = _get_or_send_anon_probe(cand)
+                    if anon_res is not None and _is_public_read_endpoint_response(
+                        cand, base_acc, resp_json, anon_res[0], anon_res[1]
+                    ):
+                        public_norm_path_cache.setdefault(norm_cache_key, True)
+                        public_endpoints_skipped += 1
+                        continue
+                    public_norm_path_cache[norm_cache_key] = False
+
                 # Layer 5: 额外 repro_times 次复现确认（全部一致才上报）
+                repro_client = clients[None] if chal_key is None else clients[chal_key]
+                repro_sess = None if chal_key is None else sessions[chal_key]
                 repro_count = 1
                 for _ in range(extra_repro):
                     replays_executed += 1
-                    r_res = _execute_replay_once(client, project, cand, sess)
+                    r_res = _execute_replay_once(repro_client, project, cand, repro_sess)
                     if r_res is None:
                         break
                     r_status, r_json = r_res
@@ -1739,6 +1901,7 @@ def run_cross_actor_replay(
     return {
         "scanned_endpoints": len(candidates),
         "replays_executed": replays_executed,
+        "public_endpoints_skipped": public_endpoints_skipped,
         "skipped_challengers": skipped_challengers,
         "findings": findings,
     }
