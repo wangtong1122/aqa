@@ -32,6 +32,7 @@ from aqa.runtime.ui_perception import (
     attach_passive_observers,
     capture_aria_excerpt,
     check_responsive_layout,
+    classify_anomaly_tier,
     collect_dom_anomalies,
     format_sentinel_block,
     normalize_ui_route,
@@ -57,15 +58,15 @@ CORE_QA_ORACLES_GUIDE = (
     "actually change in the expected direction (e.g. sort isn't reversed/ignored, max/min slider param isn't dropped, `+` actually increments).\n"
     "2. Write-Readback Field Mapping Oracle: When submitting registration, profile, billing/shipping address, checkout, or settings forms, "
     "use distinct identifiable values for EVERY field (`first_name != last_name`, `city != state != country != postcode`, distinct street/phone), "
-    "save, reload/re-open, and verify no fields were swapped, dropped, or rendered as `undefined` / `* not found`.\n"
-    "3. Feedback vs Side-Effect Consistency Oracle: Cross-check UI toasts/alerts against XHR responses and DB/reload state — catch error toasts "
-    "shown when an item WAS added/saved, HTTP 500 crashes after non-atomic DB writes leaving dirty cart/state, and file upload mismatches "
-    "(valid PDF/JPG/TXT wrongly rejected vs 0KB empty file wrongly accepted).\n"
-    "4. Compound Filter & Copy/Sentinel Inspection: Combine 2+ filters/tabs/search simultaneously to verify active filters aren't silently dropped; "
-    "verify navigation links land on the intended route (e.g. does Home actually go home?); inspect headings, placeholders, `<select>` options, "
-    "button labels, and `[DOM/A11y/Layout Sentinel]` alerts for natural-language typos, broken images, empty controls, leaked `undefined`/`NaN`/"
-    "`Error NNN`/`* not found` placeholders, WCAG A11y violations (missing `<label>`/`alt`, ungrouped filter checkboxes, contrast < 4.5), and "
-    "`390x844` mobile layout collisions/overflows — report EACH distinct confirmed bug separately via `report_finding`!"
+    "save, reload/re-open, and verify no fields were swapped, dropped, silently truncated (e.g. 300 chars cut to 255), or rendered as `undefined` / `* not found`.\n"
+    "3. Feedback vs Side-Effect Consistency & Stale-Tab Concurrency Oracle: Cross-check UI toasts/alerts against XHR responses and DB/reload state; "
+    "use `browser_open_second_tab` + `browser_switch_tab` to mutate/delete/lock/close/disable an entity in Tab 1 while leaving an unsaved form/dialog/timer "
+    "open in Tab 0, then submit on stale Tab 0 to catch raw JSON SyntaxErrors, HTTP 500s, blank 405 pages, or misleading success states.\n"
+    "4. Compound Filter, Count Pluralization & Copy/Sentinel Inspection: Combine 2+ filters/tabs/search (including `%`/`_` wildcard probes) to verify "
+    "active filters aren't silently dropped and status labels don't contradict; check singular vs plural count copy when count == 1 (`1 Followers`, `1 Commits`); "
+    "verify navigation links land on the intended route; inspect headings, placeholders, `<select>` options, button labels, and `[DOM/A11y/Layout Sentinel]` "
+    "alerts for typos, broken/hidden card images, empty controls, leaked `undefined`/`NaN`/`Error NNN`/`* not found`/raw i18n keys, and `390x844` mobile collisions "
+    "— report EACH distinct confirmed bug separately via `report_finding`!"
 )
 
 PERSONA_PROMPTS: dict[str, str] = {
@@ -77,23 +78,30 @@ PERSONA_PROMPTS: dict[str, str] = {
         "删除/移除按钮与分页控件，核对 DOM 列表顺序/数量/总价及发出的 XHR 查询参数是否按正确方向变化（排查排序方向反置、滑块极值参数丢失、`+` 点击无效或总额计算错误）。\n"
         "- Write-Readback Field Mapping Oracle（写入-回读字段映射预言机）：提交注册、个人资料、账单/收货地址或设置表单时，每个字段必须填写彼此不同且可辨识的值"
         "（`first_name != last_name`、`city != state != country != postcode`，必要时带 `[AQA-TEST]` 前缀），保存后刷新或重进页面逐字段回读，"
-        "严查字段张冠李戴（互换）、静默丢失或回显为 `undefined` / `* not found`。\n"
+        "严查字段张冠李戴（互换）、超长输入静默截断、静默丢失或回显为 `undefined` / `* not found`。\n"
         "- Feedback vs Side-Effect Consistency Oracle（反馈与副作用一致性预言机）：交叉核对页面 Toast/提示与 XHR/数据库真实副作用，"
-        "捕获「弹出报错 Toast 但商品/数据实际已写入」「返回 HTTP 500 却已脏写购物车/业务表」等非原子状态不一致缺陷。\n"
-        "- Compound Filter & Copy/Sentinel Inspection（复合筛选与文案/哨兵巡检）：叠加 2 个以上筛选条件/状态标签/搜索词验证已选筛选不会被静默丢弃；"
-        "核查导航链接跳转目标是否正确（如 Home/导航项是否跳错页面），关注标题/按钮/占位符拼写错误及 `[DOM/A11y/Layout Sentinel]` 告警，每个独立真实缺陷分别调用 `report_finding` 上报。"
+        "捕获「弹出报错 Toast 但商品/数据实际已写入」「返回 HTTP 500 却已脏写购物车/业务表」等非原子状态不一致缺陷；若上游步骤 UI Bug 阻塞后续漏斗（如附件上传），先报阻塞缺陷再用 API 搭桥继续深测后续步骤。\n"
+        "- Stale-Tab Concurrency Attack（双标签页陈旧状态并发攻击）：在 Tab 0 打开表单/弹窗/评论框/合并框或启动计时器保持未提交，调用 `browser_open_second_tab`（同账号或高权限账号）"
+        "在 Tab 1 关闭/锁定/删除目标对象或在设置中禁用该功能模块，再调用 `browser_switch_tab(tab_index=0)` 回到未刷新的陈旧 Tab 0 点击保存/合并/取消/停止，"
+        "捕获原始 `JSON SyntaxError`、HTTP `500`、空白 `405`/`Not Found` 页或假成功提示（测完可用 `browser_close_tab` 清理副标签页）。\n"
+        "- Compound Filter, Pluralization & Copy/Sentinel Inspection（复合筛选保持、单复数计数与哨兵巡检）：叠加筛选条件 A（负责人/标签/分类）+ 关键词搜索（含 `%`/`_` 通配符）或状态 Tab 切换（Open/Closed/All），"
+        "验证已选筛选条件不会被静默丢弃、列表状态文案不自相矛盾、汇总计数与实际行数一致；重点核查计数等于 `1` 时的单复数语法错误（如 `1 Followers`、`1 Commits`、`1 Participants`），"
+        "核查导航链接跳转目标及 `[DOM/A11y/Layout Sentinel]` 告警，每个独立真实缺陷分别调用 `report_finding` 上报。"
     ),
     "boundary_breaker": (
         "角色人设【边界输入与异常状态破坏者（Boundary Breaker）】：\n"
         "- 执行纪律：严禁在后台源码做宽泛 Grep/Read 扫盘！保持 90%+ 轮次在真实浏览器表单、上传框、筛选器与多步向导上做交互式边界爆破（写入数据带 `[AQA-TEST]` 前缀）。\n"
-        "- Write-Readback Field Mapping Oracle（多字段独立标识回读）：对所有多字段表单填入互异的边界值/特殊字符/变音符号（`first_name != last_name`、"
-        "`city != state != country != postcode`）、日期/年龄临界值（off-by-one 校验）、零/负数/极大值与超长文本，提交并刷新验证后端校验、转义与字段映射无互换或 `undefined` 泄漏。\n"
-        "- Feedback vs Side-Effect Consistency Oracle（上传与异常事务一致性）：在文件上传控件对比测试合规文档/图片（有效 PDF/JPG/TXT 是否被误拒）与 0KB 空文件/非法后缀（是否被放行）；"
+        "- Write-Readback Field Mapping Oracle（多字段独立标识回读）：对所有多字段表单填入互异的边界值/特殊字符/变音符号/带斜杠作用域名称（`first_name != last_name`、"
+        "`city != state != country != postcode`）、日期/年龄临界值（off-by-one 校验）、零/负数/极大值与 50~300+ 字符超长文本，提交并刷新验证后端校验、转义、是否静默截断（如 300 字符被静默截为 255 却弹成功提示）及字段映射无互换。\n"
+        "- Stale-Tab Concurrency Attack（`browser_open_second_tab` + `browser_switch_tab` 双标签页陈旧状态爆破）：在 Tab 0 打开编辑框/弹窗/合并表单/进行中计时器不刷新，"
+        "用 `browser_open_second_tab(path=..., actor=...)` 在 Tab 1 删除/锁定/归档该记录、撤销权限或关闭对应功能开关，随后 `browser_switch_tab(tab_index=0)` 在陈旧 DOM 上提交/取消，"
+        "专门引爆 HTTP 500、未捕获 `JSON SyntaxError`、空白 405 页、卡死 loading 或幽灵写入！\n"
+        "- Feedback vs Side-Effect Consistency Oracle（上传与异常事务一致性）：在文件上传控件对比测试合规文档/图片（有效 PDF/JPG/TXT 是否被误拒）与 0KB 空文件/超大文件/非法后缀（是否被放行）；"
         "观察表单报错或 HTTP 4xx/5xx 时是否产生半截入库、重复扣减或错误 Toast 与实际落库结果相悖。\n"
-        "- Control State-Delta & Select Option Oracle（控件极值与下拉异常）：测试数量步进器下限（0/1/`-`）、滑块两端极值、空搜索与复合筛选组合；"
-        "展开所有 `<select>` 下拉框排查泄漏的 `Error NNN` 异常选项或非提示文案却绑定空 `value=\"\"` 的坏选项。\n"
-        "- Copy/Sentinel Inspection：结合 `[DOM/A11y/Layout Sentinel]` 报告的运行时占位符泄漏（`undefined`/`NaN`/`[object Object]`/`* not found`）、"
-        "破图、空按钮与移动端溢出，逐一确认并独立调用 `report_finding`。"
+        "- Compound Filter, Pluralization & Select Option Oracle（复合筛选保持、单复数与下拉异常）：测试数量步进器下限（0/1/`-`）、滑块两端极值、含 `%`/`_` 通配符的复合筛选组合（验证切换 Tab 或搜索后原筛选条件不丢失）"
+        "以及计数为 `1` 时的单复数文案（如 `1 Followers`、`1 Commits`）；展开所有 `<select>` 下拉框排查泄漏的 `Error NNN` 异常选项或非提示文案却绑定空 `value=\"\"` 的坏选项。\n"
+        "- Copy/Sentinel Inspection：结合 `[DOM/A11y/Layout Sentinel]` 报告的运行时占位符/未翻译 i18n 键泄漏（`undefined`/`NaN`/`[object Object]`/`* not found`/`form.*`）、"
+        "破图/卡片隐藏图片、含 `&nbsp;` 空按钮与移动端溢出，逐一确认并独立调用 `report_finding`。"
     ),
     "ux_inspector": (
         "角色人设【交互体验、无障碍与响应式视觉巡检员（UX / A11y / Responsive Inspector）】：\n"
@@ -148,14 +156,20 @@ def _acquire_actor_lock(project_id: str, actor: str | None):
 SNAPSHOT_JS = ENHANCED_SNAPSHOT_JS
 
 
-def _find_chromium_executable() -> str | None:
+def _find_chromium_executable(pw: Any | None = None) -> str | None:
     """优先使用当前 Playwright 版本内置浏览器；若本地仅缓存了其他 revision 则自动复用。"""
-    from playwright.sync_api import sync_playwright
+    if pw is not None:
+        with suppress(Exception):
+            default_exe = pw.chromium.executable_path
+            if default_exe and Path(default_exe).exists():
+                return None
+    else:
+        from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as pw:
-        default_exe = pw.chromium.executable_path
-        if default_exe and Path(default_exe).exists():
-            return None
+        with suppress(Exception), sync_playwright() as tmp_pw:
+            default_exe = tmp_pw.chromium.executable_path
+            if default_exe and Path(default_exe).exists():
+                return None
     for pat in (
         "Library/Caches/ms-playwright/chromium-*/chrome-mac-*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
         ".cache/ms-playwright/chromium-*/chrome-linux/chrome",
@@ -217,6 +231,7 @@ class BrowserExplorerSession:
         allow_destructive: bool = False,
         persona: str | None = None,
         auto_responsive_probe: bool = True,
+        include_a11y: bool = False,
     ) -> None:
         self.project = project
         self.surface_code = surface_code
@@ -226,11 +241,14 @@ class BrowserExplorerSession:
         self.allow_destructive = allow_destructive
         self.persona = persona
         self.auto_responsive_probe = auto_responsive_probe
+        self.include_a11y = bool(include_a11y)
 
         self._pw: Any = None
         self._browser: Any = None
         self._context: Any = None
         self._page: Any = None
+        self._tabs: list[dict[str, Any]] = []
+        self._active_tab_index: int = 0
         self._passive_observer: PassivePageObserver = PassivePageObserver(surface=surface_code)
         self._auth = AuthManager(project)
         self._current_actor: str | None = None
@@ -279,9 +297,9 @@ class BrowserExplorerSession:
     def start(self, actor: str | None = None, start_path: str = "/") -> dict[str, Any]:
         from playwright.sync_api import sync_playwright
 
-        exe = _find_chromium_executable()
         launch_args = ["--no-sandbox", "--disable-dev-shm-usage"] if (os.path.exists("/.dockerenv") or os.environ.get("AQA_SANDBOX") == "1") else []
         self._pw = sync_playwright().start()
+        exe = _find_chromium_executable(self._pw)
         self._browser = self._pw.chromium.launch(headless=True, executable_path=exe, args=launch_args)
         self._open_context(actor=actor, surface_code=self.surface_code)
         base_url = self.project.environment.base_urls.get(self.surface_code) or next(
@@ -295,20 +313,39 @@ class BrowserExplorerSession:
             self.goto(base_url, record_step=False)
         return self.snapshot(action="start", target=f"{actor or 'anonymous'}@{self.surface_code}{start_path}")
 
-    def _open_context(self, *, actor: str | None, surface_code: str) -> None:
-        if self._context is not None:
-            self._context.close()
-        self.surface_code = surface_code
-        self._current_actor = actor
-        base_url = self.project.environment.base_urls.get(surface_code) or next(iter(self.project.environment.base_urls.values()))
+    def _close_all_tabs_and_contexts(self) -> None:
+        seen_ctxs: list[Any] = []
+        for entry in list(self._tabs):
+            pg = entry.get("page")
+            if pg is not None:
+                with suppress(Exception):
+                    pg.close()
+            ctx = entry.get("context")
+            if ctx is not None and ctx not in seen_ctxs:
+                seen_ctxs.append(ctx)
+        if self._context is not None and self._context not in seen_ctxs:
+            seen_ctxs.append(self._context)
+        for ctx in seen_ctxs:
+            with suppress(Exception):
+                ctx.close()
+        self._tabs.clear()
+        self._active_tab_index = 0
+        self._context = None
+        self._page = None
+
+    def _create_browser_context(self, *, actor: str | None, surface_code: str) -> Any:
+        base_url = self.project.environment.base_urls.get(surface_code) or next(
+            iter(self.project.environment.base_urls.values())
+        )
         self._uses_hash_routing = "/#/" in base_url
         clean_base = base_url.split("#", 1)[0].rstrip("/") or base_url
         is_h5 = "h5" in surface_code.lower()
         viewport = {"width": 390, "height": 844} if is_h5 else {"width": 1440, "height": 900}
         self._default_viewport = dict(viewport)
-        self._context = self._browser.new_context(
+        ctx = self._browser.new_context(
             base_url=clean_base, viewport=viewport, is_mobile=is_h5, locale="zh-CN", ignore_https_errors=True
         )
+
         def _on_route(route: Any) -> None:
             req = route.request
             if not self._host_allowed(req.url):
@@ -322,11 +359,11 @@ class BrowserExplorerSession:
                 with suppress(Exception):
                     post_data = req.post_data
                 reason = check_managed_account_mutation(
-                    self.project, self._current_actor, req.method, req.url, post_data
+                    self.project, actor, req.method, req.url, post_data
                 )
                 if not reason and os.environ.get("AQA_ALLOW_MANAGED_CRED_MUTATION") == "1":
                     reason = _detect_managed_account_mutation(
-                        self.project, self._current_actor, req.method, req.url, post_data
+                        self.project, actor, req.method, req.url, post_data
                     )
                 if reason:
                     route.fulfill(
@@ -337,9 +374,11 @@ class BrowserExplorerSession:
                     return
             route.continue_()
 
-        self._context.route("**/*", _on_route)
-        self._page = self._context.new_page()
-        self._page.set_default_timeout(12000)
+        ctx.route("**/*", _on_route)
+        return ctx
+
+    def _attach_page_listeners(self, page: Any, *, tab_actor: str | None) -> None:
+        page.set_default_timeout(12000)
 
         def _on_dialog(dialog: Any) -> None:
             cfg = self._next_dialog_action
@@ -357,12 +396,12 @@ class BrowserExplorerSession:
                 else:
                     dialog.dismiss()
 
-        self._page.on("dialog", _on_dialog)
+        page.on("dialog", _on_dialog)
 
         def _on_http_entry(entry: dict[str, Any]) -> None:
             enriched = {
                 **entry,
-                "actor": self._current_actor,
+                "actor": tab_actor,
                 "surface": self.surface_code,
                 "step": len(self.steps) + 1,
             }
@@ -386,17 +425,40 @@ class BrowserExplorerSession:
                     }
                 )
 
+        if self._passive_observer is None:
+            self._passive_observer = PassivePageObserver(actor=tab_actor, surface=self.surface_code)
+        attach_passive_observers(
+            page,
+            host_allowed=self._host_allowed,
+            actor=tab_actor,
+            surface=self.surface_code,
+            on_http_entry=_on_http_entry,
+            observer=self._passive_observer,
+        )
+
+    def _open_context(self, *, actor: str | None, surface_code: str) -> None:
+        self._close_all_tabs_and_contexts()
+        self.surface_code = surface_code
+        self._current_actor = actor
+
         prev_seen_keys = set(self._passive_observer.seen_anomaly_keys) if self._passive_observer is not None else set()
         prev_history = list(self._passive_observer.anomaly_history) if self._passive_observer is not None else []
-        self._passive_observer = attach_passive_observers(
-            self._page,
-            host_allowed=self._host_allowed,
-            actor=actor,
-            surface=surface_code,
-            on_http_entry=_on_http_entry,
-        )
+        self._passive_observer = PassivePageObserver(actor=actor, surface=surface_code)
         self._passive_observer.seen_anomaly_keys.update(prev_seen_keys)
         self._passive_observer.anomaly_history.extend(prev_history)
+
+        self._context = self._create_browser_context(actor=actor, surface_code=surface_code)
+        self._page = self._context.new_page()
+        self._attach_page_listeners(self._page, tab_actor=actor)
+        self._tabs = [
+            {
+                "page": self._page,
+                "context": self._context,
+                "owns_context": False,
+                "actor": actor,
+            }
+        ]
+        self._active_tab_index = 0
         if actor:
             with _acquire_actor_lock(self.project.id, actor):
                 self._auth.ui_login(self._page, actor, base=surface_code)
@@ -517,7 +579,7 @@ class BrowserExplorerSession:
         anomalies = list(res.get("anomalies") or [])
         if self._passive_observer is not None:
             self._passive_observer.record_dom_anomalies(cur_url, anomalies)
-        sentinel_text = format_sentinel_block(cur_url, anomalies)
+        sentinel_text = format_sentinel_block(cur_url, anomalies, include_a11y=self.include_a11y)
         if not record_step:
             return {**res, "route": norm_route, "sentinel_alerts": sentinel_text}
         snap = self.snapshot(
@@ -569,7 +631,7 @@ class BrowserExplorerSession:
         if (
             self.auto_responsive_probe
             and not is_h5
-            and action != "check_responsive_layout"
+            and action not in ("check_responsive_layout", "switch_tab", "close_tab")
             and pre_url.startswith(("http://", "https://"))
             and pre_norm_route not in self._responsive_probed_routes
         ):
@@ -616,7 +678,7 @@ class BrowserExplorerSession:
             ):
                 som_name = som_candidate
 
-        raw_dom_anomalies = collect_dom_anomalies(self._page, is_h5=is_h5)
+        raw_dom_anomalies = collect_dom_anomalies(self._page, is_h5=is_h5, include_a11y=True)
         combined_sentinel = [*raw_dom_anomalies, *auto_resp_anomalies, *(extra_sentinel_anomalies or [])]
 
         c_errs = self._pending_console_errors[:]
@@ -635,7 +697,8 @@ class BrowserExplorerSession:
 
         drained = self._passive_observer.drain_events()
         fresh_sentinel = self._passive_observer.record_dom_anomalies(url, combined_sentinel)
-        surfaced_sentinel = combined_sentinel if force_surface_anomalies else fresh_sentinel
+        surfaced_sentinel = list(combined_sentinel if force_surface_anomalies else fresh_sentinel)
+        surfaced_sentinel.sort(key=lambda a: 0 if classify_anomaly_tier(a) == "functional" else 1)
         ui_anomalies: list[dict[str, Any]] = list(surfaced_sentinel)
 
         for pe in drained.get("page_errors") or []:
@@ -669,7 +732,7 @@ class BrowserExplorerSession:
         for be in drained.get("business_errors") or []:
             b_errs.append(be)
 
-        sentinel_block = format_sentinel_block(url, surfaced_sentinel)
+        sentinel_block = format_sentinel_block(url, surfaced_sentinel, include_a11y=self.include_a11y)
         control_count = self._count_actionable_page_controls(self._last_elements)
         coach_block = self._update_action_coaching(
             action=action,
@@ -716,6 +779,9 @@ class BrowserExplorerSession:
             "step": step_no,
             "remaining_steps": max(0, self.max_steps - step_no),
             "actor": self._current_actor,
+            "tab_actor": self._current_actor,
+            "active_tab": self._active_tab_index,
+            "total_tabs": max(1, len(self._tabs)),
             "surface": self.surface_code,
             "url": url,
             "normalized_route": norm_route,
@@ -954,14 +1020,627 @@ class BrowserExplorerSession:
             self.goto(path, record_step=False)
         return self.snapshot(action="switch_actor", target=f"{alias}@{self.surface_code}{path}")
 
+    def open_second_tab(self, path: str = "", actor: str = "") -> dict[str, Any]:
+        """打开第二个（或第三个，上限 3 个）浏览器标签页用于陈旧状态并发测试：
+        - 若未指定 `actor` 或与当前/主标签页相同：在当前 `BrowserContext` 新建 `Page`（共享 Cookie 与登录态）；
+        - 若指定了不同于主标签页的 `actor`：创建独立隔离 `BrowserContext` 并以该 `actor` 登录。
+        """
+        self._check_budget()
+        assert self._browser is not None and self._context is not None and self._page is not None
+        if not self._tabs:
+            self._tabs = [
+                {
+                    "page": self._page,
+                    "context": self._context,
+                    "owns_context": False,
+                    "actor": self._current_actor,
+                }
+            ]
+            self._active_tab_index = 0
+        if len(self._tabs) >= 3:
+            raise RuntimeError("最多同时支持打开 3 个标签页（Tab 0..2），请先调用 close_tab 关闭辅助标签页或使用 switch_tab 切换")
+
+        req_actor = (actor or "").strip() or None
+        primary_actor = self._tabs[0].get("actor")
+        cur_actor = self._current_actor
+        base_url = self.project.environment.base_urls.get(self.surface_code) or next(
+            iter(self.project.environment.base_urls.values()), "/"
+        )
+
+        if req_actor is None or req_actor == cur_actor:
+            target_ctx = self._tabs[self._active_tab_index]["context"]
+            effective_actor = cur_actor
+            owns_context = False
+            new_page = target_ctx.new_page()
+            self._attach_page_listeners(new_page, tab_actor=effective_actor)
+        elif req_actor == primary_actor:
+            target_ctx = self._tabs[0]["context"]
+            effective_actor = primary_actor
+            owns_context = False
+            new_page = target_ctx.new_page()
+            self._attach_page_listeners(new_page, tab_actor=effective_actor)
+        else:
+            target_ctx = self._create_browser_context(actor=req_actor, surface_code=self.surface_code)
+            effective_actor = req_actor
+            owns_context = True
+            try:
+                new_page = target_ctx.new_page()
+                self._attach_page_listeners(new_page, tab_actor=effective_actor)
+                with _acquire_actor_lock(self.project.id, req_actor):
+                    self._auth.ui_login(new_page, req_actor, base=self.surface_code)
+            except Exception:
+                with suppress(Exception):
+                    target_ctx.close()
+                raise
+
+        idx = len(self._tabs)
+        self._tabs.append(
+            {
+                "page": new_page,
+                "context": target_ctx,
+                "owns_context": owns_context,
+                "actor": effective_actor,
+            }
+        )
+        self._active_tab_index = idx
+        self._page = new_page
+        self._current_actor = effective_actor
+
+        clean_path = (path or "").strip()
+        if clean_path:
+            self.goto(clean_path, record_step=False)
+        else:
+            cur_new_url = str(getattr(new_page, "url", "") or "")
+            if not cur_new_url.startswith(("http://", "https://")):
+                self.goto(base_url, record_step=False)
+
+        snap = self.snapshot(
+            action="open_second_tab",
+            target=f"tab:{idx}:{effective_actor or 'anonymous'}:{clean_path or '/'}",
+        )
+        snap["active_tab"] = idx
+        snap["total_tabs"] = len(self._tabs)
+        snap["tab_actor"] = effective_actor
+        return snap
+
+    def switch_tab(self, tab_index: int) -> dict[str, Any]:
+        """切换到指定索引的标签页（绝不自动刷新页面，完整保留 Tab 0 上的未保存表单草稿、打开弹窗与陈旧 DOM 状态）。"""
+        self._check_budget()
+        if not self._tabs and self._page is not None:
+            self._tabs = [
+                {
+                    "page": self._page,
+                    "context": self._context,
+                    "owns_context": False,
+                    "actor": self._current_actor,
+                }
+            ]
+        idx = int(tab_index)
+        if idx < 0 or idx >= len(self._tabs):
+            raise IndexError(f"无效的 tab_index={idx}，当前共有 {len(self._tabs)} 个标签页（有效索引 0..{len(self._tabs) - 1}）")
+        entry = self._tabs[idx]
+        self._active_tab_index = idx
+        self._page = entry["page"]
+        self._current_actor = entry.get("actor")
+        with suppress(Exception):
+            self._page.bring_to_front()
+        snap = self.snapshot(action="switch_tab", target=f"tab:{idx}")
+        snap["active_tab"] = idx
+        snap["total_tabs"] = len(self._tabs)
+        snap["tab_actor"] = self._current_actor
+        return snap
+
+    def close_tab(self, tab_index: int = -1) -> dict[str, Any]:
+        """关闭非零辅助标签页（绝不关闭主标签页 Tab 0），并自动切回主标签页 Tab 0。"""
+        self._check_budget()
+        if not self._tabs and self._page is not None:
+            self._tabs = [
+                {
+                    "page": self._page,
+                    "context": self._context,
+                    "owns_context": False,
+                    "actor": self._current_actor,
+                }
+            ]
+        raw_idx = int(tab_index)
+        if raw_idx == 0 or len(self._tabs) <= 1:
+            # Never close primary tab 0; switch back to tab 0 cleanly
+            self._active_tab_index = 0
+            if self._tabs:
+                self._page = self._tabs[0]["page"]
+                self._current_actor = self._tabs[0].get("actor")
+                with suppress(Exception):
+                    self._page.bring_to_front()
+            snap = self.snapshot(action="close_tab", target="tab:0 (primary_tab_protected)")
+            snap["active_tab"] = 0
+            snap["total_tabs"] = max(1, len(self._tabs))
+            snap["tab_actor"] = self._current_actor
+            return snap
+
+        if raw_idx < 0:
+            target_idx = self._active_tab_index if self._active_tab_index > 0 else (len(self._tabs) - 1)
+        else:
+            if raw_idx >= len(self._tabs):
+                raise IndexError(
+                    f"无效的 tab_index={raw_idx}，当前共有 {len(self._tabs)} 个标签页（可关闭副标签索引 1..{len(self._tabs) - 1}）"
+                )
+            target_idx = raw_idx
+
+        removed = self._tabs.pop(target_idx)
+        with suppress(Exception):
+            removed["page"].close()
+        removed_ctx = removed.get("context")
+        if removed.get("owns_context") and removed_ctx is not None:
+            still_used = any(t.get("context") is removed_ctx for t in self._tabs)
+            if not still_used:
+                with suppress(Exception):
+                    removed_ctx.close()
+
+        self._active_tab_index = 0
+        self._page = self._tabs[0]["page"]
+        self._current_actor = self._tabs[0].get("actor")
+        with suppress(Exception):
+            self._page.bring_to_front()
+        snap = self.snapshot(action="close_tab", target=f"closed_tab:{target_idx}->tab:0")
+        snap["active_tab"] = 0
+        snap["total_tabs"] = len(self._tabs)
+        snap["tab_actor"] = self._current_actor
+        return snap
+
     def close(self) -> None:
         with suppress(Exception):
-            if self._context is not None:
-                self._context.close()
+            self._close_all_tabs_and_contexts()
             if self._browser is not None:
                 self._browser.close()
             if self._pw is not None:
                 self._pw.stop()
+
+
+_LIVE_ROUTE_HARVEST_JS = r"""
+() => {
+  const isVisible = (el) => {
+    try {
+      const st = window.getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 1 && r.height > 1;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const title = (document.title || '').replace(/\s+/g, ' ').trim();
+  const visibleH1s = Array.from(document.querySelectorAll('h1'))
+    .filter(isVisible)
+    .map((h) => (h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  // Harvest ALL <a href> nodes in DOM, including inside collapsed/un-hovered dropdowns, sidebars, and navbars
+  const anchors = Array.from(document.querySelectorAll('a[href]')).slice(0, 800);
+  const links = [];
+  for (const a of anchors) {
+    const rawHref = (a.getAttribute('href') || '').trim();
+    if (!rawHref) continue;
+    let absHref = '';
+    try {
+      absHref = a.href || '';
+    } catch (_) {
+      absHref = '';
+    }
+    const label = (
+      a.innerText ||
+      a.textContent ||
+      a.getAttribute('aria-label') ||
+      a.getAttribute('title') ||
+      ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    const inNav = Boolean(
+      a.closest &&
+        a.closest(
+          'nav, header, aside, [role="navigation"], [role="menubar"], [role="tablist"], [class*="nav"], [class*="menu"], [class*="dropdown"], [class*="sidebar"], [class*="tab"]'
+        )
+    );
+    links.push({
+      raw_href: rawHref.slice(0, 300),
+      abs_href: String(absHref || '').slice(0, 500),
+      label,
+      in_nav: inNav,
+    });
+  }
+  return {
+    url: String(location.href || ''),
+    title,
+    visible_h1s: visibleH1s,
+    links,
+  };
+}
+"""
+
+_CRAWL_SKIP_SCHEME_RE = re.compile(r"^(?:javascript|mailto|tel|data|blob|about):", re.IGNORECASE)
+_CRAWL_LOGOUT_RE = re.compile(r"(?:^|/)(?:logout|sign[-_]?out|log[-_]?off)(?:/|$|\?)", re.IGNORECASE)
+_CRAWL_STATIC_EXT_RE = re.compile(
+    r"\.(?:png|jpe?g|gif|svg|webp|ico|bmp|avif|js|mjs|cjs|css|map|pdf|zip|tar|gz|tgz|bz2|xz|rar|7z|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|json|xml|rss|atom|txt|csv|log|patch|diff)$",
+    re.IGNORECASE,
+)
+_CRAWL_EXCLUDED_SEG_RE = re.compile(
+    r"(?:^|/)(?:logs|api|rest|metrics|favicon\.ico|swagger|openapi|socket\.io)(?:/|$)",
+    re.IGNORECASE,
+)
+_CRAWL_NON_SEED_LEAF_RE = re.compile(
+    r"^/(?:#/)?(?:login|signin|sign-in|register|signup|sign-up|forgot[-_]?password|reset[-_]?password|privacy|terms|tos|license|healthz?|ping)(?:/|$)",
+    re.IGNORECASE,
+)
+_CRAWL_404_TITLE_OR_H1_RE = re.compile(
+    r"^(?:404|error\s*404|404\s*[-:]?\s*(?:page\s+)?not\s+found|page\s+not\s+found|not\s+found)$|\b404\s+not\s+found\b|\bpage\s+not\s+found\b",
+    re.IGNORECASE,
+)
+
+
+def _is_crawled_page_404(status_code: int | None, page_info: dict[str, Any]) -> bool:
+    if status_code is not None and int(status_code) >= 400:
+        return True
+    title = str(page_info.get("title") or "").strip()
+    if title and _CRAWL_404_TITLE_OR_H1_RE.search(title):
+        return True
+    for h1 in page_info.get("visible_h1s") or []:
+        h1_clean = str(h1 or "").strip()
+        if h1_clean and _CRAWL_404_TITLE_OR_H1_RE.search(h1_clean):
+            return True
+    return False
+
+
+def _canonicalize_crawled_link(
+    raw_href: str,
+    abs_href: str,
+    *,
+    base_netloc: str,
+    allowed_hosts: list[str],
+) -> tuple[str, bool] | None:
+    """将页面中提取的 `<a href>` 归一化为同源 UI 路由 `(path, is_hash)`，过滤登出、静态资源与外链。"""
+    raw = (raw_href or "").strip()
+    if not raw or _CRAWL_SKIP_SCHEME_RE.match(raw):
+        return None
+    # Pure in-page anchor (e.g. "#section-2" or "#") that is NOT a hash route ("#/..." or "#!/...")
+    if raw.startswith("#") and not raw.startswith(("#/", "#!/")):
+        return None
+
+    full = (abs_href or "").strip()
+    if not full.startswith(("http://", "https://")):
+        return None
+    parsed = urlparse(full)
+    if parsed.netloc.lower() != base_netloc.lower():
+        return None
+    host = parsed.hostname or ""
+    if allowed_hosts and not (host in allowed_hosts or any(host.endswith("." + h) for h in allowed_hosts)):
+        return None
+
+    frag = (parsed.fragment or "").strip()
+    if frag.startswith(("/", "!/")):
+        clean_frag = "/" + frag.lstrip("!").lstrip("/")
+        frag_path = clean_frag.split("?", 1)[0].strip() or "/"
+        if len(frag_path) > 1:
+            frag_path = frag_path.rstrip("/")
+        if _CRAWL_LOGOUT_RE.search(frag_path) or _CRAWL_STATIC_EXT_RE.search(frag_path) or _CRAWL_EXCLUDED_SEG_RE.search(frag_path):
+            return None
+        base_p = (parsed.path or "/").rstrip("/")
+        prefix = "" if base_p in ("", "/") else base_p
+        return f"{prefix}/#{frag_path}", True
+
+    # Reject links that only jump to an in-page `#fragment` on an existing path if raw started with `#`
+    clean_path = (parsed.path or "/").split("?", 1)[0].strip() or "/"
+    if len(clean_path) > 1:
+        clean_path = clean_path.rstrip("/")
+    if _CRAWL_LOGOUT_RE.search(clean_path) or _CRAWL_STATIC_EXT_RE.search(clean_path) or _CRAWL_EXCLUDED_SEG_RE.search(clean_path):
+        return None
+    return clean_path, False
+
+
+def _route_logical_segments(route_path: str) -> list[str]:
+    logical = route_path[2:] if route_path.startswith("/#/") else (route_path.split("#", 1)[-1] if "/#/" in route_path else route_path)
+    return [seg for seg in logical.strip("/").split("/") if seg]
+
+
+def _score_entity_seed_candidate(item: dict[str, Any]) -> tuple[int, str]:
+    """为候选种子链接打分，优先挑选具象实体页（如 `/{owner}/{repo}`、`/#/product/1`、`/#/category/...`）与管理/探索枢纽页。"""
+    path = str(item.get("path") or "")
+    if path in ("/", "/#/") or _CRAWL_NON_SEED_LEAF_RE.search(path):
+        return (-1, "")
+    segs = _route_logical_segments(path)
+    if not segs:
+        return (-1, "")
+    seg0 = segs[0].lower()
+
+    # High priority: 2-segment concrete entity roots (e.g. /{owner}/{repo}, /#/product/1, /#/category/tools, /projects/alpha)
+    if len(segs) == 2:
+        if seg0 in ("admin", "explore", "dashboard", "org", "orgs"):
+            return (85, f"hub:{seg0}")
+        if seg0 in ("product", "products", "category", "categories", "item", "items", "project", "projects", "repo", "repos", "catalog"):
+            return (95, f"entity:{seg0}")
+        if seg0 not in ("user", "users", "account", "auth", "help", "docs"):
+            return (100, f"entity_pair:{seg0}")
+        return (70, f"user:{seg0}")
+
+    # Single-segment hubs (e.g. /admin, /explore, /dashboard, /settings) that often expose entity links or sub-tabs
+    if len(segs) == 1:
+        if seg0 in ("admin", "explore", "dashboard", "repos", "projects", "catalog", "categories", "rentals"):
+            return (80, f"top_hub:{seg0}")
+        return (40, f"top:{seg0}")
+
+    # 3+ segment admin/settings/explore sub-hubs (e.g. /explore/repos, /admin/dashboard, /user/settings)
+    if len(segs) >= 3 and seg0 in ("admin", "explore", "user", "settings"):
+        return (78, f"deep_hub:{seg0}/{segs[1].lower()}")
+
+    return (30, f"other:{seg0}")
+
+
+def discover_live_ui_routes(
+    project: ProjectConfig,
+    surface_code: str,
+    actor: str | None = None,
+    max_entity_seeds: int = 3,
+    timeout_ms: int = 8000,
+) -> list[dict[str, Any]]:
+    """启动短生命周期无头 Chromium 抓取真实具象 UI 路由与 2/3 级实体子标签页（如 `/{owner}/{repo}/issues`、`/#/product/1`）。"""
+    raw_base = project.environment.base_urls.get(surface_code) or next(
+        iter(project.environment.base_urls.values()), ""
+    )
+    if not raw_base or not raw_base.startswith(("http://", "https://")):
+        return []
+
+    parsed_base = urlparse(raw_base)
+    base_netloc = parsed_base.netloc
+    if not base_netloc:
+        return []
+    base_uses_hash = "/#/" in raw_base or raw_base.rstrip("/").endswith("#")
+    clean_base = raw_base.split("#", 1)[0].rstrip("/") or f"{parsed_base.scheme}://{base_netloc}"
+    allowed_hosts = list(project.environment.allowed_hosts or [])
+    effective_timeout = max(1000, int(timeout_ms or 8000))
+    seed_budget = max(0, int(max_entity_seeds))
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:  # noqa: BLE001
+        return []
+
+    discovered_by_path: dict[str, dict[str, Any]] = {}
+    invalid_paths: set[str] = set()
+    visited_paths: set[str] = set()
+
+    def _record_route(path: str, *, label: str, is_hash: bool, parent_entity: str = "", in_nav: bool = False) -> None:
+        if path in invalid_paths:
+            return
+        existing = discovered_by_path.get(path)
+        if existing is None:
+            discovered_by_path[path] = {
+                "path": path,
+                "label": label,
+                "is_hash": bool(is_hash),
+                "parent_entity": parent_entity,
+                "_in_nav": bool(in_nav),
+            }
+        else:
+            if not existing["label"] and label:
+                existing["label"] = label
+            if not existing["parent_entity"] and parent_entity:
+                existing["parent_entity"] = parent_entity
+
+    def _visit_and_harvest(page: Any, target_path: str, *, parent_entity_ctx: str = "") -> bool:
+        visited_paths.add(target_path)
+        nav_url = f"{clean_base}{target_path}" if target_path.startswith("/") else f"{clean_base}/{target_path}"
+        status_code: int | None = None
+        try:
+            resp = page.goto(nav_url, wait_until="domcontentloaded", timeout=effective_timeout)
+            if resp is not None:
+                status_code = int(getattr(resp, "status", 200) or 200)
+        except Exception:  # noqa: BLE001
+            invalid_paths.add(target_path)
+            discovered_by_path.pop(target_path, None)
+            return False
+
+        with suppress(Exception):
+            page.wait_for_load_state("networkidle", timeout=min(1200, effective_timeout // 4))
+
+        try:
+            info = page.evaluate(_LIVE_ROUTE_HARVEST_JS)
+        except Exception:  # noqa: BLE001
+            return False
+        if not isinstance(info, dict):
+            return False
+
+        # Give client-hydrated SPAs a brief extra tick if DOM has zero anchors right at domcontentloaded
+        if not info.get("links"):
+            with suppress(Exception):
+                page.wait_for_timeout(250)
+                retry_info = page.evaluate(_LIVE_ROUTE_HARVEST_JS)
+                if isinstance(retry_info, dict):
+                    info = retry_info
+
+        if _is_crawled_page_404(status_code, info):
+            invalid_paths.add(target_path)
+            discovered_by_path.pop(target_path, None)
+            return False
+
+        # Ensure the visited valid page itself is recorded
+        cur_canon = _canonicalize_crawled_link(
+            target_path,
+            str(info.get("url") or nav_url),
+            base_netloc=base_netloc,
+            allowed_hosts=allowed_hosts,
+        )
+        if cur_canon is not None:
+            c_path, c_hash = cur_canon
+            visited_paths.add(c_path)
+            _record_route(
+                c_path,
+                label=str(info.get("title") or ("Home" if c_path in ("/", "/#/") else c_path)),
+                is_hash=c_hash,
+                parent_entity="",
+            )
+
+        seed_prefix = parent_entity_ctx.rstrip("/") if parent_entity_ctx and parent_entity_ctx not in ("/", "/#/") else ""
+        for raw_link in info.get("links") or []:
+            if not isinstance(raw_link, dict):
+                continue
+            canon = _canonicalize_crawled_link(
+                str(raw_link.get("raw_href") or ""),
+                str(raw_link.get("abs_href") or ""),
+                base_netloc=base_netloc,
+                allowed_hosts=allowed_hosts,
+            )
+            if canon is None:
+                continue
+            l_path, l_hash = canon
+            inferred_parent = ""
+            if seed_prefix and l_path != seed_prefix and l_path.startswith(seed_prefix + "/"):
+                inferred_parent = seed_prefix
+            _record_route(
+                l_path,
+                label=str(raw_link.get("label") or ""),
+                is_hash=l_hash,
+                parent_entity=inferred_parent,
+                in_nav=bool(raw_link.get("in_nav")),
+            )
+        return True
+
+    pw: Any = None
+    browser: Any = None
+    context: Any = None
+    try:
+        with suppress(Exception):
+            launch_args = (
+                ["--no-sandbox", "--disable-dev-shm-usage"]
+                if (os.path.exists("/.dockerenv") or os.environ.get("AQA_SANDBOX") == "1")
+                else []
+            )
+            pw = sync_playwright().start()
+            exe = _find_chromium_executable(pw)
+            browser = pw.chromium.launch(headless=True, executable_path=exe, args=launch_args)
+            context = browser.new_context(
+                base_url=clean_base,
+                viewport={"width": 1440, "height": 900},
+                locale="zh-CN",
+                ignore_https_errors=True,
+            )
+
+            def _crawl_route_guard(route: Any) -> None:
+                req_url = str(getattr(route.request, "url", "") or "")
+                if req_url.startswith(("data:", "blob:", "about:")):
+                    route.continue_()
+                    return
+                p_req = urlparse(req_url)
+                if p_req.netloc.lower() != base_netloc.lower():
+                    route.abort()
+                    return
+                r_host = p_req.hostname or ""
+                if allowed_hosts and not (r_host in allowed_hosts or any(r_host.endswith("." + h) for h in allowed_hosts)):
+                    route.abort()
+                    return
+                route.continue_()
+
+            context.route("**/*", _crawl_route_guard)
+            page = context.new_page()
+            page.set_default_timeout(effective_timeout)
+
+            # 1. Optional login as actor (gracefully fall back to anonymous crawl if login fails)
+            if actor:
+                with suppress(Exception):
+                    with _acquire_actor_lock(project.id, actor):
+                        AuthManager(project).ui_login(page, actor, base=surface_code)
+                    post_login_url = str(getattr(page, "url", "") or "")
+                    if post_login_url.startswith(("http://", "https://")):
+                        post_info = page.evaluate(_LIVE_ROUTE_HARVEST_JS)
+                        if isinstance(post_info, dict) and not _is_crawled_page_404(200, post_info):
+                            for raw_link in post_info.get("links") or []:
+                                if not isinstance(raw_link, dict):
+                                    continue
+                                canon = _canonicalize_crawled_link(
+                                    str(raw_link.get("raw_href") or ""),
+                                    str(raw_link.get("abs_href") or ""),
+                                    base_netloc=base_netloc,
+                                    allowed_hosts=allowed_hosts,
+                                )
+                                if canon is not None:
+                                    _record_route(
+                                        canon[0],
+                                        label=str(raw_link.get("label") or ""),
+                                        is_hash=canon[1],
+                                        in_nav=bool(raw_link.get("in_nav")),
+                                    )
+
+            # 2. Visit root `/` (and `/#/` if hash-routed)
+            _visit_and_harvest(page, "/")
+            has_hash_links = base_uses_hash or any(v["is_hash"] for v in discovered_by_path.values())
+            if has_hash_links and "/#/" not in visited_paths:
+                _visit_and_harvest(page, "/#/")
+
+            # 3. Dynamically select up to `max_entity_seeds` diverse primary content/entity links to harvest 2nd/3rd-level sub-tabs
+            seeds_visited = 0
+            seed_attempts = 0
+            max_attempts = seed_budget + 3 if seed_budget > 0 else 0
+            picked_buckets: set[str] = set()
+            while seeds_visited < seed_budget and seed_attempts < max_attempts:
+                best_item: dict[str, Any] | None = None
+                best_score = -1
+                best_bucket = ""
+                for cand in list(discovered_by_path.values()):
+                    c_path = cand["path"]
+                    if c_path in visited_paths or c_path in invalid_paths:
+                        continue
+                    score, bucket = _score_entity_seed_candidate(cand)
+                    if score < 0:
+                        continue
+                    eff_score = score + (20 if bucket not in picked_buckets else 0)
+                    if eff_score > best_score:
+                        best_score = eff_score
+                        best_item = cand
+                        best_bucket = bucket
+
+                if best_item is None:
+                    break
+                seed_attempts += 1
+                seed_path = best_item["path"]
+                if _visit_and_harvest(page, seed_path, parent_entity_ctx=seed_path):
+                    seeds_visited += 1
+                    picked_buckets.add(best_bucket)
+    finally:
+        with suppress(Exception):
+            if context is not None:
+                context.close()
+        with suppress(Exception):
+            if browser is not None:
+                browser.close()
+        with suppress(Exception):
+            if pw is not None:
+                pw.stop()
+
+    return [
+        {
+            "path": entry["path"],
+            "label": entry["label"],
+            "is_hash": entry["is_hash"],
+            "parent_entity": entry["parent_entity"],
+        }
+        for entry in discovered_by_path.values()
+        if entry["path"] not in invalid_paths
+    ]
+
+
+def browser_open_second_tab(session: BrowserExplorerSession, path: str = "", actor: str = "") -> dict[str, Any]:
+    """模块级快捷入口：打开辅助浏览器标签页用于陈旧状态并发测试。"""
+    return session.open_second_tab(path=path, actor=actor)
+
+
+def browser_switch_tab(session: BrowserExplorerSession, tab_index: int = 0) -> dict[str, Any]:
+    """模块级快捷入口：切换活动浏览器标签页（不刷新目标页，保留陈旧 DOM 与未提交输入）。"""
+    return session.switch_tab(tab_index=tab_index)
+
+
+def browser_close_tab(session: BrowserExplorerSession, tab_index: int = -1) -> dict[str, Any]:
+    """模块级快捷入口：关闭辅助标签页并切回主标签页 Tab 0。"""
+    return session.close_tab(tab_index=tab_index)
 
 
 def browser_check_responsive_layout(

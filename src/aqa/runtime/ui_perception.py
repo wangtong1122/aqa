@@ -49,6 +49,27 @@ _ROUTE_UUID_RE = re.compile(
 _ROUTE_HEX_RE = re.compile(r"^[0-9a-f]{24,64}$", re.IGNORECASE)
 _ROUTE_ULID_RE = re.compile(r"^(?=.*[0-9])[0-9a-hjkmnp-tv-z]{26}$", re.IGNORECASE)
 
+A11Y_ANOMALY_KINDS: frozenset[str] = frozenset(
+    {
+        "a11y_low_contrast",
+        "a11y_missing_form_label",
+        "a11y_missing_img_alt",
+        "a11y_ungrouped_check_radio",
+    }
+)
+
+
+def classify_anomaly_tier(item: dict[str, Any]) -> str:
+    """将 DOM / 布局 / 无障碍哨兵异常划分为 Tier-1 `functional` 与 Tier-2 `a11y` 两档。"""
+    explicit = str(item.get("tier") or "").strip().lower()
+    if explicit in ("functional", "a11y"):
+        return explicit
+    kind = str(item.get("kind") or "").strip().lower()
+    cat = str(item.get("category") or "").strip().lower()
+    if cat == "a11y" or kind.startswith("a11y_") or kind in A11Y_ANOMALY_KINDS:
+        return "a11y"
+    return "functional"
+
 
 def _normalize_route_segments(raw_path: str) -> str:
     path_only = (raw_path or "/").split("?", 1)[0].strip() or "/"
@@ -501,6 +522,40 @@ _DOM_ANOMALIES_JS = r"""
 (isH5) => {
   const anomalies = [];
   const href = String(location.href || '');
+  const stripAllWs = (s) => String(s || '').replace(/[\s\u00a0\u200b\u200c\u200d\ufeff]+/g, '');
+  const TRAP_CLASS_RE = /(?:^|\s)(?:ays-ignore|sr-only|visually-hidden|cdk-visually-hidden|screen-reader-only)(?:\s|$)/i;
+
+  const hasTrapClass = (el) => {
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (!cls) return false;
+    return (
+      TRAP_CLASS_RE.test(cls) ||
+      cls.includes('ays-ignore') ||
+      cls.includes('sr-only') ||
+      cls.includes('visually-hidden')
+    );
+  };
+
+  const isInvisibleOrTrap = (el) => {
+    try {
+      if (!el) return true;
+      if (el.matches && el.matches('input[tabindex="-1"]')) return true;
+      let cur = el;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && depth < 5) {
+        if (hasTrapClass(cur)) return true;
+        const st = window.getComputedStyle(cur);
+        if (!st || st.display === 'none' || st.visibility === 'hidden') return true;
+        if (st.opacity === '0' || parseFloat(st.opacity || '1') <= 0.01) return true;
+        if (depth === 0 && st.pointerEvents === 'none') return true;
+        cur = cur.parentElement;
+        depth += 1;
+      }
+      return false;
+    } catch (_) {
+      return true;
+    }
+  };
 
   const isVisible = (el) => {
     try {
@@ -509,6 +564,23 @@ _DOM_ANOMALIES_JS = r"""
       if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
       const r = el.getBoundingClientRect();
       return r.width > 1 && r.height > 1;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const isRenderedInChain = (el) => {
+    try {
+      if (!isVisible(el)) return false;
+      let cur = el.parentElement;
+      let depth = 0;
+      while (cur && cur !== document.body && cur.nodeType === 1 && depth < 8) {
+        const st = window.getComputedStyle(cur);
+        if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+        cur = cur.parentElement;
+        depth += 1;
+      }
+      return true;
     } catch (_) {
       return false;
     }
@@ -535,60 +607,149 @@ _DOM_ANOMALIES_JS = r"""
     }
   };
 
-  // 1a. broken_image (broken_asset) & missing img alt (a11y)
+  // 1a. broken_image (broken_asset, Tier-1 functional) & missing img alt (a11y, Tier-2)
   try {
+    const CARD_SEMANTIC_SEL = 'article, li, tr, a[href], [class*="card"], [class*="item"], [class*="product"], [class*="tile"], [class*="col"], [class*="cell"], [class*="entry"]';
+    const OVERLAY_SKIP_SEL = '[role="dialog"], .modal, .dropdown-menu, [class*="dropdown"], [class*="tooltip"], [class*="popover"], [class*="carousel"], [class*="offcanvas"]';
+    const STOP_ANCESTOR_TAGS = new Set(['BODY', 'HTML', 'MAIN', 'HEADER', 'FOOTER', 'NAV']);
+
+    const detectHiddenCardImgReason = (img, cardEl) => {
+      let cur = img;
+      while (cur && cur !== cardEl && cur.nodeType === 1) {
+        if (cur.classList && (cur.classList.contains('d-none') || cur.classList.contains('hidden') || cur.classList.contains('invisible'))) {
+          return 'class:d-none';
+        }
+        const st = window.getComputedStyle(cur);
+        if (st) {
+          if (st.display === 'none') return 'display:none';
+          if (st.visibility === 'hidden') return 'visibility:hidden';
+          if (parseFloat(st.opacity || '1') === 0) return 'opacity:0';
+        }
+        cur = cur.parentElement;
+      }
+      return '';
+    };
+
     const imgs = Array.from(document.querySelectorAll('img'));
     let brokenCount = 0;
     let missingAltCount = 0;
     for (const img of imgs) {
       const st = window.getComputedStyle(img);
       const styleVis = st && st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0;
-      if (!styleVis) continue;
       const src = (img.getAttribute('src') || '').trim();
-      if (brokenCount < 6 && src && !src.startsWith('data:image/gif;base64,R0lGOD')) {
-        if (img.complete && img.naturalWidth === 0) {
-          brokenCount += 1;
-          const sel = buildSelector(img);
-          anomalies.push({
-            kind: 'broken_image',
-            category: 'broken_asset',
-            selector: sel,
-            src: src.slice(0, 300),
-            alt: (img.getAttribute('alt') || '').slice(0, 80),
-            signature: `broken_image:${src.slice(0, 160)}`,
-            detail: `Broken image (naturalWidth=0) on ${sel}: src="${src.slice(0, 180)}"`,
-          });
+      const isSpacerGif = src.startsWith('data:image/gif;base64,R0lGOD');
+
+      if (styleVis && isRenderedInChain(img)) {
+        if (brokenCount < 6 && src && !isSpacerGif) {
+          if (img.complete && img.naturalWidth === 0) {
+            brokenCount += 1;
+            const sel = buildSelector(img);
+            anomalies.push({
+              kind: 'broken_image',
+              category: 'broken_asset',
+              tier: 'functional',
+              selector: sel,
+              src: src.slice(0, 300),
+              alt: (img.getAttribute('alt') || '').slice(0, 80),
+              signature: `broken_image:${src.slice(0, 160)}`,
+              detail: `Broken image (naturalWidth=0) on ${sel}: src="${src.slice(0, 180)}"`,
+            });
+          }
         }
-      }
-      if (missingAltCount < 6 && isVisible(img)) {
-        const role = (img.getAttribute('role') || '').toLowerCase();
-        const ariaHidden = img.getAttribute('aria-hidden') === 'true';
-        if (!img.hasAttribute('alt') && role !== 'presentation' && role !== 'none' && !ariaHidden) {
-          missingAltCount += 1;
-          const sel = buildSelector(img);
-          const sigSrc = src ? src.slice(0, 120) : sel;
-          anomalies.push({
-            kind: 'a11y_missing_img_alt',
-            category: 'a11y',
-            selector: sel,
-            src: src.slice(0, 200),
-            signature: `a11y_missing_img_alt:${sigSrc}`,
-            detail: `Visible <img> lacks alt attribute (${sel}, src="${src.slice(0, 120)}")`,
-          });
+        if (missingAltCount < 6 && isVisible(img)) {
+          const role = (img.getAttribute('role') || '').toLowerCase();
+          const ariaHidden = img.getAttribute('aria-hidden') === 'true';
+          if (!img.hasAttribute('alt') && role !== 'presentation' && role !== 'none' && !ariaHidden) {
+            missingAltCount += 1;
+            const sel = buildSelector(img);
+            const sigSrc = src ? src.slice(0, 120) : sel;
+            anomalies.push({
+              kind: 'a11y_missing_img_alt',
+              category: 'a11y',
+              tier: 'a11y',
+              selector: sel,
+              src: src.slice(0, 200),
+              signature: `a11y_missing_img_alt:${sigSrc}`,
+              detail: `Visible <img> lacks alt attribute (${sel}, src="${src.slice(0, 120)}")`,
+            });
+          }
+        }
+      } else if (
+        brokenCount < 6 &&
+        !isSpacerGif &&
+        img.getAttribute('aria-hidden') !== 'true' &&
+        img.getAttribute('width') !== '1' &&
+        img.getAttribute('height') !== '1'
+      ) {
+        // Detect <img> inside a visible card/item container unexpectedly hidden via CSS (display:none / visibility:hidden / d-none)
+        // when sibling cards in the same list/grid render visible <img>s.
+        const inOverlay = img.closest && img.closest(OVERLAY_SKIP_SEL);
+        if (inOverlay && !isRenderedInChain(inOverlay)) continue;
+
+        let cand = img.parentElement;
+        let depth = 0;
+        while (cand && cand.nodeType === 1 && !STOP_ANCESTOR_TAGS.has(cand.tagName) && depth < 5) {
+          if (isRenderedInChain(cand)) {
+            // If this card/item already displays another visible <img> (e.g. light/dark or responsive picture swap), stop.
+            const hasOwnVisImg = Array.from(cand.querySelectorAll('img')).some((o) => o !== img && isRenderedInChain(o));
+            if (hasOwnVisImg) break;
+
+            const listParent = cand.parentElement;
+            if (listParent && !STOP_ANCESTOR_TAGS.has(listParent.tagName === 'HTML' ? 'HTML' : '')) {
+              const sibs = Array.from(listParent.children).filter(
+                (c) => c !== cand && c.tagName === cand.tagName && isRenderedInChain(c)
+              );
+              if (sibs.length >= 1) {
+                const candClasses = (typeof cand.className === 'string' ? cand.className : '')
+                  .trim()
+                  .split(/\s+/)
+                  .filter(Boolean);
+                const sharesCardSemantics =
+                  (cand.matches && cand.matches(CARD_SEMANTIC_SEL)) ||
+                  Boolean(img.closest && img.closest(CARD_SEMANTIC_SEL) && cand.contains(img.closest(CARD_SEMANTIC_SEL))) ||
+                  (candClasses.length > 0 &&
+                    sibs.some((s) => candClasses.some((cls) => s.classList && s.classList.contains(cls))));
+                const sibRendersVisibleImg =
+                  sharesCardSemantics &&
+                  sibs.some((s) => Array.from(s.querySelectorAll('img')).some((si) => isRenderedInChain(si)));
+                if (sibRendersVisibleImg) {
+                  const reason = detectHiddenCardImgReason(img, cand) || 'css-hidden';
+                  brokenCount += 1;
+                  const sel = buildSelector(img);
+                  const sigKey = src ? src.slice(0, 140) : `${buildSelector(cand)}>${sel}`;
+                  anomalies.push({
+                    kind: 'broken_image',
+                    category: 'broken_asset',
+                    tier: 'functional',
+                    hidden_in_card: true,
+                    hidden_reason: reason,
+                    selector: sel,
+                    src: src.slice(0, 300),
+                    alt: (img.getAttribute('alt') || '').slice(0, 80),
+                    signature: `broken_image:hidden:${sigKey}`,
+                    detail: `Image inside visible card/item (${buildSelector(cand)}) is unexpectedly hidden via CSS (${reason}) on ${sel}${src ? ': src="' + src.slice(0, 150) + '"' : ''} while sibling cards render visible images`,
+                  });
+                  break;
+                }
+              }
+            }
+          }
+          cand = cand.parentElement;
+          depth += 1;
         }
       }
     }
   } catch (_) {}
 
-  // 1b. empty_interactive_control (empty_control)
+  // 1b. empty_interactive_control (empty_control, Tier-1 functional)
   try {
     const resolveLabelledBy = (el) => {
       const ids = (el.getAttribute && el.getAttribute('aria-labelledby') || '').trim();
       if (!ids) return '';
       return ids.split(/\s+/).map((id) => {
         const ref = document.getElementById(id);
-        return ref ? (ref.innerText || ref.textContent || '').trim() : '';
-      }).filter(Boolean).join(' ').trim();
+        return ref ? (ref.innerText || ref.textContent || '') : '';
+      }).filter((t) => stripAllWs(t) !== '').join(' ').trim();
     };
 
     const controls = Array.from(
@@ -597,7 +758,7 @@ _DOM_ANOMALIES_JS = r"""
     let emptyCtrlCount = 0;
     for (const el of controls) {
       if (emptyCtrlCount >= 6) break;
-      if (!isVisible(el)) continue;
+      if (!isVisible(el) || isInvisibleOrTrap(el)) continue;
       if (el.getAttribute('aria-hidden') === 'true') continue;
       const tag = el.tagName.toLowerCase();
       if (tag === 'a' && !el.hasAttribute('href') && !el.hasAttribute('onclick') && (el.getAttribute('role') || '') !== 'button') {
@@ -606,22 +767,24 @@ _DOM_ANOMALIES_JS = r"""
       const r = el.getBoundingClientRect();
       if (r.width < 4 || r.height < 4) continue;
 
-      const visText = (
-        (tag === 'input' ? (el.getAttribute('value') || el.value || '') : (el.innerText || el.textContent || ''))
-      ).replace(/\s+/g, ' ').trim();
-      if (visText) continue;
+      const rawText = tag === 'input'
+        ? (el.getAttribute('value') || el.value || '')
+        : (el.innerText || el.textContent || '');
+      if (stripAllWs(rawText) !== '') continue;
 
-      const ariaLabel = (el.getAttribute('aria-label') || '').trim();
-      const labelledBy = resolveLabelledBy(el);
-      const titleAttr = (el.getAttribute('title') || '').trim();
-      const altAttr = (el.getAttribute('alt') || '').trim();
+      const ariaLabel = stripAllWs(el.getAttribute('aria-label') || '');
+      const labelledBy = stripAllWs(resolveLabelledBy(el));
+      const titleAttr = stripAllWs(el.getAttribute('title') || '');
+      const altAttr = stripAllWs(el.getAttribute('alt') || '');
       if (ariaLabel || labelledBy || titleAttr || altAttr) continue;
 
       let childAltOrAria = false;
       const subNodes = el.querySelectorAll('img[alt], svg[aria-label], svg title, [aria-label], [title]');
       for (const sub of subNodes) {
-        const sAlt = (sub.getAttribute && (sub.getAttribute('alt') || sub.getAttribute('aria-label') || sub.getAttribute('title')) || '').trim();
-        const sTxt = sub.tagName && sub.tagName.toLowerCase() === 'title' ? (sub.textContent || '').trim() : '';
+        const sAlt = stripAllWs(
+          sub.getAttribute && (sub.getAttribute('alt') || sub.getAttribute('aria-label') || sub.getAttribute('title')) || ''
+        );
+        const sTxt = sub.tagName && sub.tagName.toLowerCase() === 'title' ? stripAllWs(sub.textContent || '') : '';
         if (sAlt || sTxt) {
           childAltOrAria = true;
           break;
@@ -636,6 +799,7 @@ _DOM_ANOMALIES_JS = r"""
       anomalies.push({
         kind: 'empty_interactive_control',
         category: 'empty_control',
+        tier: 'functional',
         selector: sel,
         href: hrefAttr,
         signature: sig,
@@ -644,22 +808,35 @@ _DOM_ANOMALIES_JS = r"""
     }
   } catch (_) {}
 
-  // 1c. dirty rendered runtime/template placeholders & <select><option> leaks
+  // 1c. dirty rendered runtime/template placeholders, raw i18n keys & <select><option> leaks (Tier-1 functional)
   try {
     const titleStr = (document.title || '').trim();
     const h1El = document.querySelector('h1');
     const h1Str = h1El ? (h1El.innerText || h1El.textContent || '').trim() : '';
     const is404Page = /\b404\b|page\s+not\s+found/i.test(`${titleStr} ${h1Str}`) || /^not\s+found$/i.test(h1Str);
 
+    const FILE_EXT_TAIL_RE = /\.(?:pdf|png|jpe?g|gif|svg|webp|ico|json|ya?ml|xml|csv|txt|md|html?|js|mjs|ts|css|py|go|java|zip|tar|gz|log)$/i;
+    const I18N_KEY_RE = /\b(?:form|locale|i18n|translation)\.[A-Za-z0-9_.-]{2,}\b/;
     const LEAK_PATTERNS = [
       { name: 'undefined', re: /\bundefined\b/ },
       { name: 'NaN', re: /\bNaN\b/ },
-      { name: '[object Object]', re: /\[object\s+Object\]/ },
-      { name: 'Error code', re: /\bErr+or\s+\d{2,4}\b/i },
+      { name: '[object Object]', re: /\[object\s+Object\]/i },
+      { name: 'Error code', re: /\bErr+or\s*\d{2,4}\b/i },
       { name: 'Missing value', re: /\bMissing\s+value\b/i },
+      { name: 'i18n_key_leak', re: I18N_KEY_RE, guard: (tok) => !FILE_EXT_TAIL_RE.test(tok) },
     ];
     const NOT_FOUND_CELL_RE = /\b[A-Z][a-z]+(?:\s+[A-Za-z]+){0,2}\s+not\s+found\b/;
     const SKIP_TEXT_PARENTS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'CODE', 'PRE', 'OPTION']);
+
+    const matchLeakPattern = (text) => {
+      for (const pat of LEAK_PATTERNS) {
+        const m = text.match(pat.re);
+        if (m && (!pat.guard || pat.guard(m[0]))) {
+          return { rule: pat.name, token: m[0] };
+        }
+      }
+      return null;
+    };
 
     const seenLeakSigs = new Set();
     let leakCount = 0;
@@ -679,13 +856,10 @@ _DOM_ANOMALIES_JS = r"""
 
         let matchedRule = null;
         let matchedToken = '';
-        for (const pat of LEAK_PATTERNS) {
-          const m = raw.match(pat.re);
-          if (m) {
-            matchedRule = pat.name;
-            matchedToken = m[0];
-            break;
-          }
+        const hit = matchLeakPattern(raw);
+        if (hit) {
+          matchedRule = hit.rule;
+          matchedToken = hit.token;
         }
         if (!matchedRule && !is404Page && raw.length <= 90) {
           const mNf = raw.match(NOT_FOUND_CELL_RE);
@@ -703,6 +877,7 @@ _DOM_ANOMALIES_JS = r"""
             anomalies.push({
               kind: 'dirty_placeholder',
               category: 'runtime_placeholder',
+              tier: 'functional',
               pattern: matchedRule,
               selector: sel,
               snippet: raw.slice(0, 120),
@@ -714,49 +889,52 @@ _DOM_ANOMALIES_JS = r"""
       }
     }
 
-    // Check visible <input>/<textarea> rendered .value for leaked placeholders
+    // Check visible <input>/<textarea> rendered .value & placeholder for leaked placeholders / raw i18n keys
     const valInputs = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="password"]), textarea'));
     for (const inp of valInputs) {
       if (leakCount >= 8) break;
-      if (!isVisible(inp)) continue;
+      if (!isVisible(inp) || isInvisibleOrTrap(inp)) continue;
       const val = String(inp.value || '').replace(/\s+/g, ' ').trim();
-      if (!val) continue;
-      let matchedToken = '';
-      for (const pat of LEAK_PATTERNS) {
-        const m = val.match(pat.re);
-        if (m) { matchedToken = m[0]; break; }
-      }
-      if (!matchedToken && !is404Page && val.length <= 90) {
-        const mNf = val.match(NOT_FOUND_CELL_RE);
-        if (mNf) matchedToken = mNf[0];
-      }
-      if (matchedToken) {
-        const sel = buildSelector(inp);
-        const sig = `dirty_input_value:${sel}:${matchedToken.slice(0, 40)}`;
-        if (!seenLeakSigs.has(sig)) {
-          seenLeakSigs.add(sig);
-          leakCount += 1;
-          anomalies.push({
-            kind: 'dirty_placeholder',
-            category: 'runtime_placeholder',
-            pattern: 'input_value_leak',
-            selector: sel,
-            snippet: val.slice(0, 120),
-            signature: sig,
-            detail: `Form field ${sel} contains leaked placeholder value "${val.slice(0, 80)}"`,
-          });
+      const phVal = String(inp.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim();
+      for (const [srcKind, candidateStr] of [['value', val], ['placeholder', phVal]]) {
+        if (!candidateStr || leakCount >= 8) continue;
+        let matchedToken = '';
+        const hit = matchLeakPattern(candidateStr);
+        if (hit) {
+          matchedToken = hit.token;
+        } else if (srcKind === 'value' && !is404Page && candidateStr.length <= 90) {
+          const mNf = candidateStr.match(NOT_FOUND_CELL_RE);
+          if (mNf) matchedToken = mNf[0];
+        }
+        if (matchedToken) {
+          const sel = buildSelector(inp);
+          const sig = `dirty_input_${srcKind}:${sel}:${matchedToken.slice(0, 40)}`;
+          if (!seenLeakSigs.has(sig)) {
+            seenLeakSigs.add(sig);
+            leakCount += 1;
+            anomalies.push({
+              kind: 'dirty_placeholder',
+              category: 'runtime_placeholder',
+              tier: 'functional',
+              pattern: srcKind === 'placeholder' ? 'placeholder_attr_leak' : 'input_value_leak',
+              selector: sel,
+              snippet: candidateStr.slice(0, 120),
+              signature: sig,
+              detail: `Form field ${sel} contains leaked ${srcKind} "${candidateStr.slice(0, 80)}"`,
+            });
+          }
         }
       }
     }
 
-    // Check visible <select> <option> elements for error labels or empty value="" paired with non-prompt text
+    // Check visible <select> <option> elements for error labels, leaked i18n keys, or empty value="" paired with non-prompt text
     const PROMPT_OPT_RE = /^(?:--+|—+|\.\.\.|all\b|any\b|none\b|default\b|select\b|choose\b|pick\b|please\s+select|filter\b|sort\b|no\s+filter|请选择|全部|不限|无)/i;
-    const OPT_ERR_RE = /\b(?:undefined|NaN|Err+or(?:\s+\d{2,4})?|Missing\s+value)\b|\[object\s+Object\]/i;
+    const OPT_ERR_RE = /\b(?:undefined|NaN|Err+or(?:\s*\d{2,4})?|Missing\s+value)\b|\[object\s+Object\]/i;
     const selects = Array.from(document.querySelectorAll('select'));
     let optIssueCount = 0;
     for (const selEl of selects) {
       if (optIssueCount >= 6) break;
-      if (!isVisible(selEl)) continue;
+      if (!isVisible(selEl) || isInvisibleOrTrap(selEl)) continue;
       const selDesc = buildSelector(selEl);
       const opts = Array.from(selEl.options || []);
       const siblingsWithValue = opts.filter((o) => ((o.getAttribute('value') ?? o.value) || '').trim() !== '').length;
@@ -767,13 +945,16 @@ _DOM_ANOMALIES_JS = r"""
         const hasValAttr = opt.hasAttribute('value');
         const rawVal = hasValAttr ? (opt.getAttribute('value') || '').trim() : label;
 
-        const errMatch = label.match(OPT_ERR_RE) || (!is404Page ? label.match(NOT_FOUND_CELL_RE) : null);
+        const i18nOptMatch = label.match(I18N_KEY_RE);
+        const validI18nOpt = i18nOptMatch && !FILE_EXT_TAIL_RE.test(i18nOptMatch[0]) ? i18nOptMatch : null;
+        const errMatch = label.match(OPT_ERR_RE) || validI18nOpt || (!is404Page ? label.match(NOT_FOUND_CELL_RE) : null);
         if (errMatch) {
           optIssueCount += 1;
           const sig = `dirty_option_err:${selDesc}:${label.slice(0, 50)}`;
           anomalies.push({
             kind: 'dirty_select_option',
             category: 'runtime_placeholder',
+            tier: 'functional',
             selector: selDesc,
             option_text: label.slice(0, 100),
             option_value: rawVal.slice(0, 60),
@@ -797,6 +978,7 @@ _DOM_ANOMALIES_JS = r"""
           anomalies.push({
             kind: 'dirty_select_option',
             category: 'runtime_placeholder',
+            tier: 'functional',
             selector: selDesc,
             option_text: label.slice(0, 100),
             option_value: '',
@@ -808,7 +990,7 @@ _DOM_ANOMALIES_JS = r"""
     }
   } catch (_) {}
 
-  // 1d. Lightweight WCAG / A11y audit: missing form labels, ungrouped checkbox/radio filters, contrast < 4.5
+  // 1d. Lightweight WCAG / A11y audit (Tier-2 a11y): missing form labels, ungrouped checkbox/radio filters, contrast < 4.5
   try {
     const hasAccessibleLabel = (el) => {
       const ariaL = (el.getAttribute('aria-label') || '').trim();
@@ -840,7 +1022,7 @@ _DOM_ANOMALIES_JS = r"""
     const SKIP_INPUT_TYPES = new Set(['hidden', 'submit', 'button', 'reset', 'image']);
     for (const el of formFields) {
       if (unlabeledCount >= 6) break;
-      if (!isVisible(el)) continue;
+      if (!isVisible(el) || isInvisibleOrTrap(el)) continue;
       if (el.getAttribute('aria-hidden') === 'true') continue;
       const tag = el.tagName.toLowerCase();
       const itype = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
@@ -852,6 +1034,7 @@ _DOM_ANOMALIES_JS = r"""
         anomalies.push({
           kind: 'a11y_missing_form_label',
           category: 'a11y',
+          tier: 'a11y',
           selector: sel,
           placeholder: ph,
           signature: `a11y_missing_form_label:${sel}:${ph}`,
@@ -861,7 +1044,9 @@ _DOM_ANOMALIES_JS = r"""
     }
 
     // Filter/form checkbox or radio groups lacking <fieldset> or role="group"/"radiogroup"
-    const checkRadios = Array.from(document.querySelectorAll('input[type="checkbox"], input[type="radio"]')).filter(isVisible);
+    const checkRadios = Array.from(document.querySelectorAll('input[type="checkbox"], input[type="radio"]')).filter(
+      (el) => isVisible(el) && !isInvisibleOrTrap(el)
+    );
     const ungroupedBuckets = new Map();
     for (const cr of checkRadios) {
       if (cr.closest('fieldset, [role="group"], [role="radiogroup"]')) continue;
@@ -883,6 +1068,7 @@ _DOM_ANOMALIES_JS = r"""
       anomalies.push({
         kind: 'a11y_ungrouped_check_radio',
         category: 'a11y',
+        tier: 'a11y',
         selector: cSel,
         count: items.length,
         signature: `a11y_ungrouped:${itype}:${cSel}`,
@@ -890,7 +1076,7 @@ _DOM_ANOMALIES_JS = r"""
       });
     }
 
-    // WCAG 2.1 sRGB relative luminance contrast < 4.5 on visible links & form labels (capped at top 5 worst)
+    // WCAG 2.1 sRGB relative luminance contrast < 4.5 on visible links, labels, buttons, tabs, step labels & table headers (capped at top 5 worst)
     const parseColor = (raw) => {
       if (!raw) return null;
       const m = raw.match(/rgba?\(\s*([\d.]+)\s*[, ]\s*([\d.]+)\s*[, ]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)/i);
@@ -948,11 +1134,13 @@ _DOM_ANOMALIES_JS = r"""
       return base;
     };
 
-    const contrastTargets = Array.from(document.querySelectorAll('a, label')).slice(0, 180);
+    const contrastTargets = Array.from(
+      document.querySelectorAll('a, label, button, [role="tab"], .steps-indicator li, .step-title, th')
+    ).slice(0, 240);
     const lowContrastHits = [];
     const seenContrastSigs = new Set();
     for (const el of contrastTargets) {
-      if (!isVisible(el)) continue;
+      if (!isVisible(el) || isInvisibleOrTrap(el)) continue;
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
       const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
       if (!txt) continue;
@@ -987,6 +1175,7 @@ _DOM_ANOMALIES_JS = r"""
       anomalies.push({
         kind: 'a11y_low_contrast',
         category: 'a11y',
+        tier: 'a11y',
         selector: hit.selector,
         contrast_ratio: hit.ratio,
         fg_color: hit.fg,
@@ -1013,6 +1202,7 @@ _DOM_ANOMALIES_JS = r"""
           anomalies.push({
             kind: 'stuck_loading',
             category: 'runtime_ui',
+            tier: 'functional',
             selector: sel,
             duration_ms: now - since,
             in_flight: inFlight,
@@ -1034,6 +1224,7 @@ _DOM_ANOMALIES_JS = r"""
         anomalies.push({
           kind: 'h5_horizontal_overflow',
           category: 'responsive',
+          tier: 'functional',
           scroll_width: scrollW,
           inner_width: innerW,
           overflow_px: scrollW - innerW,
@@ -1056,6 +1247,7 @@ _DOM_ANOMALIES_JS = r"""
           anomalies.push({
             kind: 'blank_screen',
             category: 'runtime_ui',
+            tier: 'functional',
             url: href.slice(0, 300),
             title: (document.title || '').slice(0, 120),
             signature: 'blank_screen',
@@ -1076,14 +1268,39 @@ _RESPONSIVE_LAYOUT_JS = r"""
   const anomalies = [];
   const innerW = window.innerWidth || 390;
   const scrollW = (document.documentElement && document.documentElement.scrollWidth) || 0;
+  const TRAP_CLASS_RE = /(?:^|\s)(?:ays-ignore|sr-only|visually-hidden|cdk-visually-hidden|screen-reader-only)(?:\s|$)/i;
+
+  const hasTrapClass = (el) => {
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (!cls) return false;
+    return (
+      TRAP_CLASS_RE.test(cls) ||
+      cls.includes('ays-ignore') ||
+      cls.includes('sr-only') ||
+      cls.includes('visually-hidden')
+    );
+  };
 
   const isVisible = (el) => {
     try {
       if (!el || !el.getBoundingClientRect) return false;
-      const st = window.getComputedStyle(el);
-      if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+      if (el.matches && el.matches('input[tabindex="-1"]')) return false;
       const r = el.getBoundingClientRect();
-      return r.width > 2 && r.height > 2;
+      if (r.width <= 2 || r.height <= 2) return false;
+      let cur = el;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && depth < 5) {
+        if (hasTrapClass(cur)) return false;
+        const st = window.getComputedStyle(cur);
+        if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+        if (st.opacity === '0' || parseFloat(st.opacity || '1') <= 0.01) return false;
+        if (depth === 0 && (st.pointerEvents === 'none' || st.clip === 'rect(0px, 0px, 0px, 0px)' || st.clipPath === 'inset(50%)')) {
+          return false;
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+      return true;
     } catch (_) {
       return false;
     }
@@ -1124,6 +1341,7 @@ _RESPONSIVE_LAYOUT_JS = r"""
     anomalies.push({
       kind: 'responsive_horizontal_overflow',
       category: 'responsive',
+      tier: 'functional',
       viewport: `${innerW}x${window.innerHeight || 844}`,
       scroll_width: scrollW,
       inner_width: innerW,
@@ -1197,6 +1415,7 @@ _RESPONSIVE_LAYOUT_JS = r"""
         anomalies.push({
           kind: 'responsive_element_overlap',
           category: 'responsive',
+          tier: 'functional',
           viewport: `${innerW}x${window.innerHeight || 844}`,
           element_a: `${a.sel}${a.text ? ' ("' + a.text + '")' : ''}`,
           element_b: `${b.sel}${b.text ? ' ("' + b.text + '")' : ''}`,
@@ -1232,6 +1451,7 @@ _RESPONSIVE_LAYOUT_JS = r"""
               anomalies.push({
                 kind: 'responsive_text_truncation',
                 category: 'responsive',
+                tier: 'functional',
                 viewport: `${innerW}x${window.innerHeight || 844}`,
                 selector: item.sel,
                 obscured_sibling: peer.sel,
@@ -1396,10 +1616,12 @@ class PassivePageObserver:
             if dedup_key in self.seen_anomaly_keys:
                 continue
             self.seen_anomaly_keys.add(dedup_key)
+            tier = classify_anomaly_tier(raw)
             enriched = {
                 **raw,
                 "kind": kind,
                 "category": category,
+                "tier": tier,
                 "signature": sig,
                 "route": norm_route,
             }
@@ -1434,9 +1656,10 @@ def attach_passive_observers(
     actor: str | None = None,
     surface: str = "web",
     on_http_entry: Callable[[dict[str, Any]], None] | None = None,
+    observer: PassivePageObserver | None = None,
 ) -> PassivePageObserver:
-    """为 Playwright Page 挂载被动异常监听与在途请求/loading 探针。"""
-    observer = PassivePageObserver(actor=actor, surface=surface)
+    """为 Playwright Page 挂载被动异常监听与在途请求/loading 探针（多标签页可共享同一个 observer）。"""
+    observer = observer if observer is not None else PassivePageObserver(actor=actor, surface=surface)
 
     with suppress(Exception):
         page.add_init_script(_PASSIVE_INIT_JS)
@@ -1600,14 +1823,28 @@ def attach_passive_observers(
     return observer
 
 
-def collect_dom_anomalies(page: Any, *, is_h5: bool = False) -> list[dict[str, Any]]:
+def collect_dom_anomalies(
+    page: Any,
+    *,
+    is_h5: bool = False,
+    include_a11y: bool = True,
+) -> list[dict[str, Any]]:
     """一次性只读检测页面 DOM / 模板占位符泄漏 / WCAG 无障碍 / 加载卡死 / 白屏异常（<30ms）。"""
     with suppress(Exception):
         if hasattr(page, "is_closed") and page.is_closed():
             return []
         res = page.evaluate(_DOM_ANOMALIES_JS, bool(is_h5))
         if isinstance(res, list):
-            return [item for item in res if isinstance(item, dict)]
+            out: list[dict[str, Any]] = []
+            for item in res:
+                if not isinstance(item, dict):
+                    continue
+                tier = classify_anomaly_tier(item)
+                enriched = {**item, "tier": tier}
+                if not include_a11y and tier == "a11y":
+                    continue
+                out.append(enriched)
+            return out
     return []
 
 
@@ -1646,7 +1883,7 @@ def check_responsive_layout(
         set_vp(target_vp)
         raw_res = page.evaluate(_RESPONSIVE_LAYOUT_JS)
         if isinstance(raw_res, list):
-            anomalies = [item for item in raw_res if isinstance(item, dict)]
+            anomalies = [{**item, "tier": classify_anomaly_tier(item)} for item in raw_res if isinstance(item, dict)]
     finally:
         set_vp(restore_vp)
         if saved_scroll is not None:
@@ -1660,9 +1897,19 @@ def check_responsive_layout(
     }
 
 
-def format_sentinel_block(route: str, anomalies: list[dict[str, Any]], *, max_lines: int = 15) -> str:
-    """将本页首次发现的 DOM / A11y / 响应式异常格式化为紧凑的 `[DOM/A11y/Layout Sentinel]` 提示块。"""
-    items = [a for a in (anomalies or []) if isinstance(a, dict)]
+def format_sentinel_block(
+    route: str,
+    anomalies: list[dict[str, Any]],
+    *,
+    max_lines: int = 15,
+    include_a11y: bool = True,
+) -> str:
+    """将本页首次发现的 DOM / 响应式（及可选 WCAG A11y）异常格式化为紧凑哨兵提示块。"""
+    items = [
+        a
+        for a in (anomalies or [])
+        if isinstance(a, dict) and (include_a11y or classify_anomaly_tier(a) != "a11y")
+    ]
     if not items:
         return ""
     norm_route = normalize_ui_route(route)
@@ -1681,3 +1928,411 @@ def format_sentinel_block(route: str, anomalies: list[dict[str, Any]], *, max_li
     if len(items) > cap:
         lines.append(f"- ... (+{len(items) - cap} more sentinel anomalies in `ui_anomalies`)")
     return "\n".join(lines)
+
+
+_CROSS_BROWSER_METRICS_JS = r"""
+() => {
+  const buildSelector = (el) => {
+    try {
+      const tag = (el.tagName || 'div').toLowerCase();
+      if (el.id) return `${tag}#${String(el.id).trim().slice(0, 40)}`;
+      const testId = el.getAttribute && (el.getAttribute('data-testid') || el.getAttribute('data-test'));
+      if (testId) return `${tag}[data-testid="${String(testId).trim().slice(0, 40)}"]`;
+      const name = el.getAttribute && el.getAttribute('name');
+      if (name) return `${tag}[name="${String(name).trim().slice(0, 40)}"]`;
+      const cls = (typeof el.className === 'string' ? el.className : '')
+        .trim()
+        .split(/\s+/)
+        .filter((c) => c && c !== 'd-none')
+        .slice(0, 2);
+      if (cls.length) return `${tag}.${cls.join('.')}`.slice(0, 72);
+      return tag;
+    } catch (_) {
+      return 'unknown';
+    }
+  };
+
+  const isVisible = (el) => {
+    try {
+      const st = window.getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 1 && r.height > 1;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  // 1. Images visibility & rendered dimensions
+  const images = Array.from(document.querySelectorAll('img')).slice(0, 120).map((img, idx) => {
+    const sel = buildSelector(img);
+    const src = (img.getAttribute('src') || '').trim().slice(0, 160);
+    const r = img.getBoundingClientRect();
+    const st = window.getComputedStyle(img);
+    const hiddenCss = !st || st.display === 'none' || st.visibility === 'hidden' || img.classList.contains('d-none');
+    return {
+      key: `${sel}|${src || idx}`,
+      selector: sel,
+      src,
+      visible: !hiddenCss && r.width > 0 && r.height > 0,
+      width: Math.round(r.width),
+      has_d_none: Boolean(img.classList && img.classList.contains('d-none')),
+    };
+  });
+
+  // 2. Explicit tabIndex controls & focus sequence
+  const tabControls = Array.from(
+    document.querySelectorAll('input:not([type="hidden"]), select, textarea, button, a[href], [tabindex]')
+  )
+    .filter(isVisible)
+    .slice(0, 150)
+    .map((el, domIdx) => {
+      const rawTab = el.getAttribute('tabindex');
+      const explicitTab = rawTab !== null && rawTab.trim() !== '' ? Number(rawTab) : null;
+      const r = el.getBoundingClientRect();
+      return {
+        key: `${buildSelector(el)}#${domIdx}`,
+        selector: buildSelector(el),
+        explicit_tabindex: Number.isFinite(explicitTab) ? explicitTab : null,
+        dom_index: domIdx,
+        top: Math.round(r.top),
+        left: Math.round(r.left),
+      };
+    });
+
+  // 3. Text alignment & font-family on key typography / form / table elements
+  const styleNodes = Array.from(
+    document.querySelectorAll('h1, h2, h3, p, label, button, th, td, nav a, [class*="title"], [class*="card"]')
+  )
+    .filter(isVisible)
+    .slice(0, 120)
+    .map((el, idx) => {
+      const st = window.getComputedStyle(el);
+      const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+      const rawAlign = String((st && st.textAlign) || 'left').toLowerCase();
+      const normAlign = rawAlign === 'start' ? 'left' : (rawAlign === 'end' ? 'right' : rawAlign);
+      const sel = buildSelector(el);
+      return {
+        key: `${sel}|${txt || idx}`,
+        selector: sel,
+        text: txt,
+        text_align: normAlign,
+        font_family: String((st && st.fontFamily) || '').trim().slice(0, 120),
+      };
+    });
+
+  // 4. Horizontal overflow at desktop viewport
+  const innerW = window.innerWidth || 1440;
+  const scrollW = (document.documentElement && document.documentElement.scrollWidth) || 0;
+  const overflowPx = innerW > 0 && scrollW > innerW + 4 ? Math.round(scrollW - innerW) : 0;
+
+  return {
+    images,
+    tab_controls: tabControls,
+    style_nodes: styleNodes,
+    overflow_px: overflowPx,
+    inner_width: innerW,
+    scroll_width: scrollW,
+  };
+}
+"""
+
+
+def _diff_cross_browser_metrics(
+    base_metrics: dict[str, Any],
+    alt_metrics: dict[str, Any],
+    *,
+    engine_name: str,
+    norm_route: str,
+    base_layout_anomalies: list[dict[str, Any]] | None = None,
+    alt_layout_anomalies: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """对比 Chromium 基准与 Firefox/WebKit 渲染指标，输出 Tier-1 `cross_browser_diff` 异常列表。"""
+    diffs: list[dict[str, Any]] = []
+
+    # 1. Image visible in one engine vs hidden (d-none / width===0) in another
+    base_imgs = {str(i.get("key")): i for i in (base_metrics.get("images") or []) if isinstance(i, dict)}
+    alt_imgs = {str(i.get("key")): i for i in (alt_metrics.get("images") or []) if isinstance(i, dict)}
+    for key, b_img in base_imgs.items():
+        a_img = alt_imgs.get(key)
+        if not a_img:
+            continue
+        b_vis = bool(b_img.get("visible")) and int(b_img.get("width") or 0) > 0
+        a_vis = bool(a_img.get("visible")) and int(a_img.get("width") or 0) > 0
+        if b_vis != a_vis:
+            sel = str(b_img.get("selector") or a_img.get("selector") or "img")
+            src = str(b_img.get("src") or a_img.get("src") or "")
+            state_desc = (
+                f"visible in Chromium but hidden/zero-width in {engine_name}"
+                if b_vis
+                else f"hidden in Chromium but visible in {engine_name}"
+            )
+            diffs.append(
+                {
+                    "kind": "cross_browser_image_visibility",
+                    "category": "cross_browser_diff",
+                    "tier": "functional",
+                    "engine": engine_name,
+                    "route": norm_route,
+                    "selector": sel,
+                    "src": src,
+                    "signature": f"xbrowser_img:{engine_name}:{sel}:{src[:80]}",
+                    "detail": f"Cross-browser image discrepancy on {sel} ({src[:80]}): {state_desc}",
+                }
+            )
+            if len(diffs) >= 4:
+                break
+
+    # 2. Abnormal explicit tabIndex order discrepancy
+    def _explicit_tab_seq(metrics: dict[str, Any]) -> list[tuple[str, int]]:
+        seq: list[tuple[str, int]] = []
+        for item in metrics.get("tab_controls") or []:
+            if not isinstance(item, dict):
+                continue
+            ti = item.get("explicit_tabindex")
+            if isinstance(ti, (int, float)) and int(ti) > 0:
+                seq.append((str(item.get("selector") or ""), int(ti)))
+        return seq
+
+    base_tabs = _explicit_tab_seq(base_metrics)
+    alt_tabs = _explicit_tab_seq(alt_metrics)
+    if base_tabs != alt_tabs:
+        diffs.append(
+            {
+                "kind": "cross_browser_tabindex_discrepancy",
+                "category": "cross_browser_diff",
+                "tier": "functional",
+                "engine": engine_name,
+                "route": norm_route,
+                "chromium_tabindex": base_tabs[:8],
+                "alt_tabindex": alt_tabs[:8],
+                "signature": f"xbrowser_tabindex:{engine_name}:{norm_route}",
+                "detail": (
+                    f"Explicit tabIndex order differs between Chromium ({base_tabs[:5]}) "
+                    f"and {engine_name} ({alt_tabs[:5]})"
+                ),
+            }
+        )
+
+    # 3. Text alignment or font-family divergence (including Comic Sans / cursive leaks)
+    base_styles = {str(s.get("key")): s for s in (base_metrics.get("style_nodes") or []) if isinstance(s, dict)}
+    alt_styles = {str(s.get("key")): s for s in (alt_metrics.get("style_nodes") or []) if isinstance(s, dict)}
+    style_diff_count = 0
+    for key, b_st in base_styles.items():
+        if style_diff_count >= 4:
+            break
+        a_st = alt_styles.get(key)
+        if not a_st:
+            continue
+        sel = str(b_st.get("selector") or "element")
+        b_font = str(b_st.get("font_family") or "")
+        a_font = str(a_st.get("font_family") or "")
+        b_comic = bool(re.search(r"comic\s*sans", b_font, re.IGNORECASE))
+        a_comic = bool(re.search(r"comic\s*sans", a_font, re.IGNORECASE))
+        b_align = str(b_st.get("text_align") or "left")
+        a_align = str(a_st.get("text_align") or "left")
+
+        if b_comic != a_comic or (a_comic and b_font.lower() != a_font.lower()):
+            style_diff_count += 1
+            diffs.append(
+                {
+                    "kind": "cross_browser_font_divergence",
+                    "category": "cross_browser_diff",
+                    "tier": "functional",
+                    "engine": engine_name,
+                    "route": norm_route,
+                    "selector": sel,
+                    "chromium_font": b_font,
+                    "alt_font": a_font,
+                    "signature": f"xbrowser_font:{engine_name}:{sel}",
+                    "detail": (
+                        f"Font-family divergence on {sel}: Chromium uses '{b_font}' "
+                        f"vs {engine_name} uses '{a_font}'"
+                    ),
+                }
+            )
+        elif b_align != a_align:
+            style_diff_count += 1
+            diffs.append(
+                {
+                    "kind": "cross_browser_text_align_divergence",
+                    "category": "cross_browser_diff",
+                    "tier": "functional",
+                    "engine": engine_name,
+                    "route": norm_route,
+                    "selector": sel,
+                    "chromium_align": b_align,
+                    "alt_align": a_align,
+                    "signature": f"xbrowser_align:{engine_name}:{sel}",
+                    "detail": (
+                        f"Text-align divergence on {sel}: Chromium '{b_align}' vs {engine_name} '{a_align}'"
+                    ),
+                }
+            )
+
+    # 4. Horizontal overflow or label/element overlap unique to Firefox / WebKit
+    base_ov = int(base_metrics.get("overflow_px") or 0)
+    alt_ov = int(alt_metrics.get("overflow_px") or 0)
+    if alt_ov > 4 and base_ov <= 4:
+        diffs.append(
+            {
+                "kind": "cross_browser_horizontal_overflow",
+                "category": "cross_browser_diff",
+                "tier": "functional",
+                "engine": engine_name,
+                "route": norm_route,
+                "overflow_px": alt_ov,
+                "signature": f"xbrowser_overflow:{engine_name}:{norm_route}",
+                "detail": f"Horizontal overflow ({alt_ov}px) occurs in {engine_name} but not in Chromium",
+            }
+        )
+
+    base_layout_sigs = {
+        str(a.get("signature") or "")
+        for a in (base_layout_anomalies or [])
+        if isinstance(a, dict)
+    }
+    for alt_anom in alt_layout_anomalies or []:
+        if not isinstance(alt_anom, dict):
+            continue
+        sig = str(alt_anom.get("signature") or "")
+        if sig and sig not in base_layout_sigs:
+            diffs.append(
+                {
+                    "kind": f"cross_browser_{alt_anom.get('kind') or 'layout_overlap'}",
+                    "category": "cross_browser_diff",
+                    "tier": "functional",
+                    "engine": engine_name,
+                    "route": norm_route,
+                    "signature": f"xbrowser_layout:{engine_name}:{sig}",
+                    "detail": f"Layout anomaly unique to {engine_name} (absent in Chromium): {alt_anom.get('detail') or sig}",
+                }
+            )
+            if len(diffs) >= 12:
+                break
+
+    return diffs
+
+
+def _find_cached_chromium_exe(pw: Any) -> str | None:
+    with suppress(Exception):
+        default_exe = pw.chromium.executable_path
+        if default_exe and Path(default_exe).exists():
+            return None
+    for pat in (
+        "Library/Caches/ms-playwright/chromium-*/chrome-mac-*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        ".cache/ms-playwright/chromium-*/chrome-linux/chrome",
+    ):
+        found = sorted(Path.home().glob(pat))
+        if found:
+            return str(found[-1])
+    return None
+
+
+def probe_cross_browser_anomalies(
+    url: str,
+    cookies: list[dict[str, Any]] | None = None,
+    engines: tuple[str, ...] = ("firefox", "webkit"),
+    timeout_ms: int = 8000,
+) -> list[dict[str, Any]]:
+    """对比 Chromium 与本地已安装的 Firefox / WebKit 引擎渲染差异（未安装的引擎静默跳过，绝不抛异常）。"""
+    target_url = str(url or "").strip()
+    if not target_url.startswith(("http://", "https://")):
+        return []
+    requested = tuple(
+        dict.fromkeys(
+            str(e).strip().lower()
+            for e in (engines or ())
+            if str(e).strip().lower() in ("firefox", "webkit")
+        )
+    )
+    if not requested:
+        return []
+
+    norm_route = normalize_ui_route(target_url)
+    effective_timeout = max(1000, int(timeout_ms or 8000))
+    results: list[dict[str, Any]] = []
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:  # noqa: BLE001
+        return []
+
+    def _collect_engine_snapshot(browser_obj: Any) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        ctx = None
+        try:
+            ctx = browser_obj.new_context(viewport={"width": 1440, "height": 900}, ignore_https_errors=True)
+            if cookies:
+                with suppress(Exception):
+                    ctx.add_cookies(list(cookies))
+            pg = ctx.new_page()
+            pg.goto(target_url, wait_until="domcontentloaded", timeout=effective_timeout)
+            with suppress(Exception):
+                pg.wait_for_load_state("networkidle", timeout=min(1500, effective_timeout // 3))
+            metrics = pg.evaluate(_CROSS_BROWSER_METRICS_JS)
+            layout_anoms = pg.evaluate(_RESPONSIVE_LAYOUT_JS)
+            if not isinstance(metrics, dict):
+                return None
+            clean_layout = [item for item in (layout_anoms or []) if isinstance(item, dict)] if isinstance(layout_anoms, list) else []
+            return metrics, clean_layout
+        except Exception:  # noqa: BLE001
+            return None
+        finally:
+            if ctx is not None:
+                with suppress(Exception):
+                    ctx.close()
+
+    try:
+        with sync_playwright() as pw:
+            launchable_engines: list[tuple[str, Any]] = []
+            for eng_name in requested:
+                launcher = getattr(pw, eng_name, None)
+                if launcher is None:
+                    continue
+                with suppress(Exception):
+                    eng_browser = launcher.launch(headless=True)
+                    launchable_engines.append((eng_name, eng_browser))
+
+            if not launchable_engines:
+                return []
+
+            base_snap: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
+            chromium_browser = None
+            try:
+                chromium_exe = _find_cached_chromium_exe(pw)
+                chromium_browser = pw.chromium.launch(headless=True, executable_path=chromium_exe)
+                base_snap = _collect_engine_snapshot(chromium_browser)
+            except Exception:  # noqa: BLE001
+                base_snap = None
+            finally:
+                if chromium_browser is not None:
+                    with suppress(Exception):
+                        chromium_browser.close()
+
+            try:
+                if base_snap is None:
+                    return []
+                base_metrics, base_layout = base_snap
+                for eng_name, eng_browser in launchable_engines:
+                    alt_snap = _collect_engine_snapshot(eng_browser)
+                    if alt_snap is None:
+                        continue
+                    alt_metrics, alt_layout = alt_snap
+                    results.extend(
+                        _diff_cross_browser_metrics(
+                            base_metrics,
+                            alt_metrics,
+                            engine_name=eng_name,
+                            norm_route=norm_route,
+                            base_layout_anomalies=base_layout,
+                            alt_layout_anomalies=alt_layout,
+                        )
+                    )
+            finally:
+                for _, eng_browser in launchable_engines:
+                    with suppress(Exception):
+                        eng_browser.close()
+    except Exception:  # noqa: BLE001
+        return []
+
+    return results
