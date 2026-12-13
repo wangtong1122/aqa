@@ -1228,6 +1228,8 @@ const autopilotForm = reactive({
   run_exploration: true,
   exploration_personas: ['flow_walker', 'boundary_breaker', 'security_auditor', 'ux_inspector'] as string[],
   exploration_max_steps: 45,
+  deep_mode: false,
+  include_a11y_audit: false,
   generate_report: true,
   model: '',
   custom_prompt: '',
@@ -1274,6 +1276,8 @@ async function openAutopilotDialog() {
   autopilotForm.run_exploration = true
   autopilotForm.exploration_personas = ['flow_walker', 'boundary_breaker', 'security_auditor', 'ux_inspector']
   autopilotForm.exploration_max_steps = 45
+  autopilotForm.deep_mode = false
+  autopilotForm.include_a11y_audit = false
   autopilotForm.generate_report = true
   autopilotForm.model = ''
   autopilotForm.custom_prompt = ''
@@ -1291,7 +1295,10 @@ async function triggerAutopilotRequest(force = false) {
   const dims: CaseDimension[] = autopilotForm.dimensions.length
     ? [...autopilotForm.dimensions]
     : ['functional', 'ux', 'unit', 'security', 'integration']
-  const payload: AutopilotTriggerPayload = {
+  const payload: AutopilotTriggerPayload & {
+    deep_mode?: boolean
+    include_a11y_audit?: boolean
+  } = {
     version_id: autopilotForm.version_id || null,
     dimensions: dims,
     target_cases: autopilotForm.target_cases,
@@ -1305,6 +1312,8 @@ async function triggerAutopilotRequest(force = false) {
       ? [...autopilotForm.exploration_personas]
       : ['flow_walker', 'boundary_breaker', 'security_auditor', 'ux_inspector'],
     exploration_max_steps: autopilotForm.exploration_max_steps,
+    deep_mode: autopilotForm.deep_mode,
+    include_a11y_audit: autopilotForm.include_a11y_audit,
     generate_report: autopilotForm.generate_report,
     model: autopilotForm.model.trim() || null,
     force,
@@ -2248,6 +2257,17 @@ watch(
                 <div class="autopilot-inline-ctrl">
                   <span class="autopilot-inline-label">单人设最大步数</span>
                   <el-input-number v-model="autopilotForm.exploration_max_steps" :min="5" :max="500" size="small" style="width: 100px" />
+                </div>
+              </div>
+              <div v-if="autopilotForm.run_exploration" class="autopilot-sub-row autopilot-sub-row--wrap">
+                <div class="autopilot-dim-group">
+                  <el-checkbox v-model="autopilotForm.deep_mode">
+                    深度挖雷模式
+                    <span class="autopilot-inline-label">（≥12 分区 · ≥70 步 · 多标签并发深挖）</span>
+                  </el-checkbox>
+                  <el-checkbox v-model="autopilotForm.include_a11y_audit">
+                    包含无障碍(WCAG)扫描
+                  </el-checkbox>
                 </div>
               </div>
             </div>
