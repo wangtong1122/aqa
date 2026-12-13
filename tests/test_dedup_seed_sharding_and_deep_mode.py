@@ -402,6 +402,80 @@ def test_discover_functional_areas_keeps_root_splits_entity_tabs_and_bans_api_or
         assert "API Bridge" in cm["charter"]
 
 
+def test_lazy_feature_module_prefixes_and_dash_namespace_routes() -> None:
+    # 1) Lazy-loaded feature-module child routes inherit parent directory mount prefix (/account/*, /admin/*)
+    spa_cm = {
+        "frontend_routes": [
+            {"file": "src/app/app-routing.module.ts", "path": "/", "component": "HomeViewComponent"},
+            {"file": "src/app/app-routing.module.ts", "path": "/checkout", "component": "CheckoutViewComponent"},
+            {"file": "src/app/app-routing.module.ts", "path": "/account", "component": ""},
+            {"file": "src/app/app-routing.module.ts", "path": "/admin", "component": ""},
+            {"file": "src/app/account/account.module.ts", "path": "/", "component": "AccountOverviewComponent"},
+            {"file": "src/app/account/account.module.ts", "path": "/invoices", "component": "InvoicesViewComponent"},
+            {"file": "src/app/account/account.module.ts", "path": "/favorites", "component": "FavoritesViewComponent"},
+            {"file": "src/app/account/account.module.ts", "path": "/profile", "component": "ProfileViewComponent"},
+            {"file": "src/app/admin/admin.module.ts", "path": "/orders", "component": "AdminOrdersComponent"},
+            {"file": "src/app/admin/admin.module.ts", "path": "/users", "component": "AdminUsersComponent"},
+            {"file": "src/app/admin/admin.module.ts", "path": "/reports/sales", "component": "SalesReportComponent"},
+            {"file": "src/app/admin/admin.module.ts", "path": "/reports/weekly", "component": "WeeklyReportComponent"},
+            {"file": "src/app/admin/admin.module.ts", "path": "/reports/monthly", "component": "MonthlyReportComponent"},
+        ]
+    }
+    spa_live = [
+        {"path": "/#/", "label": "Home", "is_hash": True, "parent_entity": ""},
+        {"path": "/#/category/undefined", "label": "UNDEFINED", "is_hash": True, "parent_entity": ""},
+        {"path": "/#/category/power-equipment", "label": "Power Equipment", "is_hash": True, "parent_entity": ""},
+    ]
+    spa_areas = workflows_db._discover_functional_areas(
+        code_map=spa_cm,
+        knowledge_docs=[],
+        rules=[],
+        uses_hash=True,
+        live_routes=spa_live,
+    )
+    spa_by_key = {a["area_key"]: a for a in spa_areas}
+    assert spa_by_key["account"]["entry_route"] == "/#/account"
+    assert spa_by_key["account/invoices"]["entry_route"] == "/#/account/invoices"
+    assert spa_by_key["admin/orders"]["entry_route"] == "/#/admin/orders"
+    assert spa_by_key["admin/reports"]["entry_route"] == "/#/admin/reports/sales"
+    assert "orders" not in spa_by_key
+    assert "invoices" not in spa_by_key
+    assert spa_by_key["category"]["entry_route"] == "/#/category/power-equipment"
+
+    # 2) Reserved `/-/` namespace routes (`/-/admin`, `/-/admin/users`) and non-trivial compare ranges
+    dash_docs = [
+        {
+            "title": "Instance Routes",
+            "category": "domain",
+            "content_md": (
+                "- 入口 `/-/admin`\n"
+                "- 入口 `/-/admin/users`\n"
+                "- 入口 `/-/admin/repos`\n"
+                "- 入口 `/-/admin/config`\n"
+                "- 入口 `/team-alpha/platform-core/issues`\n"
+                "- 入口 `/team-alpha/platform-core/pulls`\n"
+                "- 入口 `/team-alpha/platform-core/wiki`\n"
+                "- 入口 `/team-alpha/platform-core/compare/main...main`\n"
+                "- 入口 `/team-alpha/platform-core/compare/main..feature/auth`\n"
+            ),
+        }
+    ]
+    dash_areas = workflows_db._discover_functional_areas(
+        code_map={"frontend_routes": []},
+        knowledge_docs=dash_docs,
+        rules=[],
+        uses_hash=False,
+        live_routes=[{"path": "/", "label": "Dashboard", "is_hash": False, "parent_entity": ""}],
+    )
+    dash_by_key = {a["area_key"]: a for a in dash_areas}
+    assert "admin" in dash_by_key
+    assert dash_by_key["admin"]["entry_route"] == "/-/admin"
+    assert dash_by_key["admin"]["requires_privileged"] is True
+    assert "-/admin" not in dash_by_key
+    assert dash_by_key["team-alpha/platform-core/compare"]["entry_route"] == "/team-alpha/platform-core/compare/main..feature/auth"
+
+
+
 # ---------------------------------------------------------------- 3. P1-1 & P0-3: Multi-Tab Tools, deep_mode, include_a11y_audit & Sentinel Auto-Fallback
 
 

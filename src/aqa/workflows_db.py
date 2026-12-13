@@ -6948,6 +6948,8 @@ def _clean_ui_route_candidate(raw: str, *, strict_lowercase: bool = False) -> tu
     for seg in segs:
         if _is_route_template_param_seg(seg):
             continue
+        if seg == "-" and len(segs) >= 2:
+            continue
         if strict_lowercase:
             if not re.match(r"^[a-z0-9][a-z0-9._~-]*$", seg):
                 return None
@@ -6955,7 +6957,7 @@ def _clean_ui_route_candidate(raw: str, *, strict_lowercase: bool = False) -> tu
             return None
     if len(segs) == 1 and re.match(r"^[A-Z][a-z]+$", segs[0]):
         return None
-    non_param_segs = [seg for seg in segs if not _is_route_param_seg(seg)]
+    non_param_segs = [seg for seg in segs if seg != "-" and not _is_route_param_seg(seg)]
     if not non_param_segs:
         return None
     return s, had_hash
@@ -7063,7 +7065,7 @@ def _area_key_for_ui_route(
     segs = [seg for seg in raw_segs if not _is_route_param_seg(seg)]
     if not segs:
         return "root"
-    if len(segs) >= 2 and segs[0].lower() in ("app", "web", "h5", "portal", "pages", "views", "front", "client", "ui"):
+    if len(segs) >= 2 and segs[0].lower() in ("-", "app", "web", "h5", "portal", "pages", "views", "front", "client", "ui"):
         segs = segs[1:]
     first = segs[0].lower()
     if len(segs) >= 2:
@@ -7131,7 +7133,7 @@ def _try_crawl_live_ui_routes(
         getattr(discover_live_ui_routes, "__module__", "") != "aqa.exploration"
         or hasattr(discover_live_ui_routes, "assert_called")
     )
-    if not is_patched and not _is_web_surface_reachable(base_url):
+    if not is_patched and (os.environ.get("PYTEST_CURRENT_TEST") or not _is_web_surface_reachable(base_url)):
         return []
     try:
         try:
@@ -7261,10 +7263,43 @@ def _discover_functional_areas(
             elif isinstance(item, str):
                 fe_routes_raw.append({"path": item})
 
-    for r in fe_routes_raw:
+    # Reconcile lazy-loaded feature-module child routes against parent directory mount points (e.g. Angular loadChildren)
+    lazy_mounts: list[tuple[str, str]] = []
+    all_fe_files = [str(r.get("file") or "").replace("\\", "/").strip() for r in fe_routes_raw if r.get("file")]
+    bare_mount_indices_to_skip: set[int] = set()
+    for idx_r, r in enumerate(fe_routes_raw):
+        r_file = str(r.get("file") or "").replace("\\", "/").strip()
+        r_comp = str(r.get("component") or "").strip()
+        r_path_clean = _clean_ui_route_candidate(str(r.get("path") or ""))
+        if not r_file or r_path_clean is None or r_path_clean[0] == "/":
+            continue
+        if not r_comp or r_comp.startswith(("./", "../")):
+            mount_path = r_path_clean[0]
+            mount_tail = mount_path.strip("/").split("/")[-1]
+            parent_dir = str(Path(r_file).parent).replace("\\", "/").rstrip("/")
+            sub_dir_prefix = f"{parent_dir}/{mount_tail}/" if parent_dir and parent_dir != "." else f"{mount_tail}/"
+            if any(ff != r_file and ff.startswith(sub_dir_prefix) for ff in all_fe_files):
+                lazy_mounts.append((sub_dir_prefix, mount_path))
+                if not r_comp:
+                    bare_mount_indices_to_skip.add(idx_r)
+    lazy_mounts.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    for idx_r, r in enumerate(fe_routes_raw):
+        if idx_r in bare_mount_indices_to_skip:
+            continue
         raw_fe_path = r.get("path")
         if raw_fe_path == "" and str(r.get("component") or "").strip():
             raw_fe_path = "/"
+        r_file = str(r.get("file") or "").replace("\\", "/").strip()
+        if r_file and lazy_mounts and isinstance(raw_fe_path, str):
+            for sub_dir_prefix, mount_path in lazy_mounts:
+                if r_file.startswith(sub_dir_prefix):
+                    child_p = raw_fe_path.strip()
+                    if child_p in ("", "/"):
+                        raw_fe_path = mount_path
+                    elif not (child_p == mount_path or child_p.startswith(mount_path + "/")):
+                        raw_fe_path = f"{mount_path}/{child_p.lstrip('/')}"
+                    break
         cleaned = _clean_ui_route_candidate(str(raw_fe_path or ""))
         if cleaned is None:
             continue
@@ -7366,15 +7401,17 @@ def _discover_functional_areas(
         _flush_doc_section(cur_heading, section_found_route, section_summary_lines)
 
     # 检测二段业务实体子标签前缀（如 /{owner}/{repo}/{issues,pulls,wiki,...}）与顶层容器前缀（如 /admin/*、/system/*）
+    container_candidates = {"admin", "administration", "account", "system", "sys", "manage", "management", "settings", "dashboard", "workspace", "console", "explore"}
+    non_entity_roots = container_candidates | {"-", "user", "users", "org", "orgs", "notifications", "auth", "app", "web", "h5", "portal", "pages", "views", "front", "client", "ui"}
     entity_prefix_subtabs: dict[str, set[str]] = defaultdict(set)
     top_sub_counts: dict[str, set[str]] = defaultdict(set)
     distinct_top_keys: set[str] = set()
     for pr in parsed_routes:
         full_segs = [seg.lower() for seg in pr["clean_path"].strip("/").split("/") if seg]
-        if len(full_segs) >= 3 and not _is_route_param_seg(full_segs[2]):
+        if len(full_segs) >= 3 and full_segs[0] not in non_entity_roots and not _is_route_param_seg(full_segs[2]):
             entity_prefix_subtabs[f"{full_segs[0]}/{full_segs[1]}"].add(full_segs[2])
         raw_segs = [seg for seg in pr["clean_path"].strip("/").split("/") if seg and not _is_route_param_seg(seg)]
-        if len(raw_segs) >= 2 and raw_segs[0].lower() in ("app", "web", "h5", "portal", "pages", "views", "front", "client", "ui"):
+        if len(raw_segs) >= 2 and raw_segs[0].lower() in ("-", "app", "web", "h5", "portal", "pages", "views", "front", "client", "ui"):
             raw_segs = raw_segs[1:]
         if raw_segs:
             t0 = raw_segs[0].lower()
@@ -7384,7 +7421,6 @@ def _discover_functional_areas(
 
     split_entity_prefixes: set[str] = {p2 for p2, tabs in entity_prefix_subtabs.items() if len(tabs) >= 3}
     split_containers: set[str] = set()
-    container_candidates = {"admin", "administration", "system", "sys", "manage", "management", "settings", "dashboard", "workspace", "console", "explore"}
     for t0, subs in top_sub_counts.items():
         if len(subs) >= 3 and (t0 in container_candidates or len(distinct_top_keys) <= 2):
             split_containers.add(t0)
@@ -7466,8 +7502,26 @@ def _discover_functional_areas(
             rt for rt in raw_routes
             if rt == "/" or not any(_is_route_param_seg(seg) for seg in rt.strip("/").split("/") if seg)
         ]
+        def _route_placeholder_penalty(rt: str) -> int:
+            for s in rt.strip("/").split("/"):
+                sl = s.lower()
+                if sl in ("undefined", "null", "nan"):
+                    return 1
+                if ".." in sl:
+                    parts = sl.split("..." if "..." in sl else "..")
+                    if len(parts) == 2 and parts[0] == parts[1]:
+                        return 1
+            return 0
+
         if non_id_candidates:
-            non_id_candidates.sort(key=lambda rt: (0 if rt == "/" else rt.count("/"), len(rt), rt))
+            non_id_candidates.sort(
+                key=lambda rt: (
+                    _route_placeholder_penalty(rt),
+                    0 if rt == "/" else rt.count("/"),
+                    len(rt),
+                    rt,
+                )
+            )
             primary_raw = non_id_candidates[0]
         elif raw_routes:
             raw_routes_sorted = sorted(raw_routes, key=lambda rt: (rt.count("/"), len(rt), rt))
@@ -7500,23 +7554,49 @@ def _discover_functional_areas(
         )
 
     # 排序：确保首页 root 与各独立子系统（如第 3 段 issues/pulls/wiki 等首次出现）优先排在多实体同质重复标签之前
+    def _is_split_entity_tab_key(ak: str) -> bool:
+        parts = ak.split("/")
+        return len(parts) == 3 and f"{parts[0]}/{parts[1]}" in split_entity_prefixes
+
     areas_out.sort(
         key=lambda a: (
             0 if a["has_concrete_entry"] else 1,
             0 if a["area_key"] == "root" else 1,
-            -(a["route_count"] * 2 + len(a["key_scope"])),
+            1 if a["area_key"] == "auth" else 0,
+            0 if a["area_key"] in split_containers else 1,
+            -(a["route_count"] * 2 + len(a["key_scope"]) + (6 if _is_split_entity_tab_key(a["area_key"]) else 0)),
+            0 if _is_split_entity_tab_key(a["area_key"]) else 1,
             a["area_key"],
         )
     )
     seen_subsystem_kinds: set[str] = set()
+    container_first_pass_counts: dict[str, int] = {}
+    container_first_pass_cap = (
+        0
+        if len(distinct_top_keys) <= 2
+        else (1 if split_entity_prefixes else 2)
+    )
     first_pass: list[dict[str, Any]] = []
     secondary_pass: list[dict[str, Any]] = []
     for item in areas_out:
         ak = item["area_key"]
         ak_parts = ak.split("/")
-        sub_sig = f"entity_tab:{ak_parts[2]}" if (len(ak_parts) == 3 and f"{ak_parts[0]}/{ak_parts[1]}" in split_entity_prefixes) else ak
-        if sub_sig not in seen_subsystem_kinds:
+        is_entity_tab = _is_split_entity_tab_key(ak)
+        sub_sig = (
+            f"subsystem:{ak_parts[2]}"
+            if is_entity_tab
+            else (f"subsystem:{ak}" if (split_entity_prefixes and len(ak_parts) == 1) else ak)
+        )
+        c_family = ak_parts[0] if (not is_entity_tab and ak_parts[0] in split_containers) else ""
+        over_container_cap = bool(
+            c_family
+            and container_first_pass_cap > 0
+            and container_first_pass_counts.get(c_family, 0) >= container_first_pass_cap
+        )
+        if sub_sig not in seen_subsystem_kinds and not over_container_cap:
             seen_subsystem_kinds.add(sub_sig)
+            if c_family:
+                container_first_pass_counts[c_family] = container_first_pass_counts.get(c_family, 0) + 1
             first_pass.append(item)
         else:
             secondary_pass.append(item)

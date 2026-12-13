@@ -1441,7 +1441,8 @@ def discover_live_ui_routes(
             return False
 
         with suppress(Exception):
-            page.wait_for_load_state("networkidle", timeout=min(1200, effective_timeout // 4))
+            page.wait_for_timeout(120)
+            page.wait_for_load_state("networkidle", timeout=min(1500, effective_timeout // 3))
 
         try:
             info = page.evaluate(_LIVE_ROUTE_HARVEST_JS)
@@ -1525,17 +1526,21 @@ def discover_live_ui_routes(
                 ignore_https_errors=True,
             )
 
+            base_host = (parsed_base.hostname or "").lower()
+            allowed_low = [h.lower() for h in allowed_hosts if h]
+
             def _crawl_route_guard(route: Any) -> None:
                 req_url = str(getattr(route.request, "url", "") or "")
                 if req_url.startswith(("data:", "blob:", "about:")):
                     route.continue_()
                     return
                 p_req = urlparse(req_url)
-                if p_req.netloc.lower() != base_netloc.lower():
-                    route.abort()
-                    return
-                r_host = p_req.hostname or ""
-                if allowed_hosts and not (r_host in allowed_hosts or any(r_host.endswith("." + h) for h in allowed_hosts)):
+                r_host = (p_req.hostname or "").lower()
+                if allowed_low:
+                    if not (r_host in allowed_low or any(r_host.endswith("." + h) for h in allowed_low)):
+                        route.abort()
+                        return
+                elif r_host != base_host:
                     route.abort()
                     return
                 route.continue_()
@@ -1576,6 +1581,32 @@ def discover_live_ui_routes(
             if has_hash_links and "/#/" not in visited_paths:
                 _visit_and_harvest(page, "/#/")
 
+            # 2b. Synthesize implied 2-segment entity roots when >=2 deep links share `/{seg0}/{seg1}/...`
+            prefix_counts: dict[tuple[str, bool], int] = {}
+            non_entity_seg0 = {
+                "admin",
+                "explore",
+                "user",
+                "users",
+                "org",
+                "orgs",
+                "notifications",
+                "settings",
+                "account",
+                "auth",
+                "-",
+                "api",
+            }
+            for item in list(discovered_by_path.values()):
+                segs = _route_logical_segments(item["path"])
+                if len(segs) >= 3 and segs[0].lower() not in non_entity_seg0:
+                    is_h = bool(item["is_hash"])
+                    root2 = f"/#/{segs[0]}/{segs[1]}" if is_h else f"/{segs[0]}/{segs[1]}"
+                    prefix_counts[(root2, is_h)] = prefix_counts.get((root2, is_h), 0) + 1
+            for (root2, is_h), cnt in prefix_counts.items():
+                if cnt >= 2 and root2 not in discovered_by_path and root2 not in invalid_paths:
+                    _record_route(root2, label="", is_hash=is_h)
+
             # 3. Dynamically select up to `max_entity_seeds` diverse primary content/entity links to harvest 2nd/3rd-level sub-tabs
             seeds_visited = 0
             seed_attempts = 0
@@ -1585,6 +1616,7 @@ def discover_live_ui_routes(
                 best_item: dict[str, Any] | None = None
                 best_score = -1
                 best_bucket = ""
+                all_known_paths = [p for p in discovered_by_path if p not in invalid_paths]
                 for cand in list(discovered_by_path.values()):
                     c_path = cand["path"]
                     if c_path in visited_paths or c_path in invalid_paths:
@@ -1592,7 +1624,8 @@ def discover_live_ui_routes(
                     score, bucket = _score_entity_seed_candidate(cand)
                     if score < 0:
                         continue
-                    eff_score = score + (20 if bucket not in picked_buckets else 0)
+                    child_cnt = sum(1 for kp in all_known_paths if kp != c_path and kp.startswith(c_path.rstrip("/") + "/"))
+                    eff_score = score + min(25, child_cnt * 5) + (20 if bucket not in picked_buckets else 0)
                     if eff_score > best_score:
                         best_score = eff_score
                         best_item = cand
