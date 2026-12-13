@@ -154,6 +154,8 @@ class AutopilotTriggerReq(BaseModel):
     exploration_max_sessions: int = Field(default=10, ge=1, le=30)
     enable_area_exploration: bool = True
     exploration_concurrency: int | None = Field(default=None, ge=1, le=4)
+    deep_mode: bool = False
+    include_a11y_audit: bool = False
     generate_report: bool = True
     model: str | None = None
     force: bool = False

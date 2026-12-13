@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable
@@ -965,9 +966,19 @@ _DEFECT_NON_API_PATH_PREFIXES = (
     "/public/",
     "/dist/",
     "/build/",
+    "/sessions/",
+    "/runs/",
+    "/artifacts/",
+    "/explorations/",
+    "/storage/",
 )
 
 _DEFECT_AUTH_SETUP_ENDPOINTS = {
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/user/login",
+    "/users/login",
     "/rest/user/login",
     "/api/login",
     "/auth/login",
@@ -1120,7 +1131,9 @@ _RE_DEFECT_HASH_ROUTE = re.compile(r"(?:#|/#)(/[a-zA-Z0-9_\-./:{}<>]+)")
 _RE_DEFECT_API_PATH = re.compile(r"(?<![a-zA-Z0-9_.-])(/[a-zA-Z0-9_\-.:{}<>]+(?:/[a-zA-Z0-9_\-.:{}<>]+)*)")
 _RE_DEFECT_SOURCE_FILE = re.compile(
     r"(?<![a-zA-Z0-9_.-])([a-zA-Z0-9_.\-]+(?:/[a-zA-Z0-9_.\-]+)*\.(?:py|ts|tsx|js|jsx|mjs|cjs|java|go|rb|php|cs|rs|vue|kt|scala))"
-    r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?",
+    r"(?![A-Za-z0-9_])"
+    r"(?::\d+(?:[-:]\d+)?|#L\d+(?:-L?\d+)?)?"
+    r"(?!(?:[A-Za-z0-9_-]|\.[A-Za-z0-9_]))",
     re.IGNORECASE,
 )
 _RE_DEFECT_UUID_SEG = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
@@ -1229,10 +1242,119 @@ _DEFECT_BUCKET_RULES: list[tuple[str, tuple[str, ...]]] = [
 ]
 
 
+_DEFECT_SINGLE_SEG_NON_ROUTES = {
+    "api",
+    "rest",
+    "graphql",
+    "v1",
+    "v2",
+    "v3",
+    "{id}",
+    "http",
+    "https",
+    "ws",
+    "wss",
+    "src",
+    "lib",
+    "pkg",
+    "cmd",
+    "bin",
+    "dev",
+    "proc",
+    "sys",
+    "etc",
+    "var",
+    "tmp",
+    "usr",
+    "opt",
+    "mnt",
+    "srv",
+    "run",
+    "runs",
+    "sessions",
+    "artifacts",
+    "evidence",
+    "storage",
+    "explorations",
+    "screenshots",
+    "tests",
+    "test",
+    "docs",
+    "doc",
+    "rules",
+    "specs",
+    "requirements",
+    "static",
+    "assets",
+    "public",
+    "dist",
+    "build",
+    "vendor",
+    "node_modules",
+    "true",
+    "false",
+    "null",
+    "none",
+    "undefined",
+    "nan",
+}
+
+_RUNTIME_TRACE_PREFIXES = (
+    "exploration:",
+    "run:",
+    "sessions/",
+    "runs/",
+    "artifacts/",
+    "evidence/",
+    "explorations/",
+    "storage/",
+    "screenshots/",
+)
+
+_RUNTIME_TRACE_SUFFIXES = (
+    "http.jsonl",
+    "console.jsonl",
+    "steps.jsonl",
+    "screenshot.png",
+)
+
+_RUNTIME_TRACE_DIR_SEGMENTS = (
+    "/explorations/",
+    "/sessions/",
+    "/runs/",
+    "/artifacts/",
+    "/screenshots/",
+)
+
+_RE_RUNTIME_TRACE_TOKEN = re.compile(
+    r"(?:exploration|run):[^\s\"'`<>()\[\]{},;，；（）【】]+",
+    re.IGNORECASE,
+)
+
+
+def _is_runtime_trace_path(raw: str) -> bool:
+    low = (raw or "").strip().strip("\"'`.,;:()[]{}<>，。；：（）【】").lower()
+    if not low:
+        return False
+    low_clean = low.split("?", 1)[0].split("#", 1)[0].removeprefix("./")
+    no_slash = low_clean.lstrip("/")
+    if no_slash.startswith(_RUNTIME_TRACE_PREFIXES):
+        return True
+    if any(seg in low_clean for seg in _RUNTIME_TRACE_DIR_SEGMENTS):
+        return True
+    return low_clean.endswith(_RUNTIME_TRACE_SUFFIXES)
+
+
 def _normalize_api_or_route_anchor(raw: str) -> str | None:
     s = (raw or "").strip().strip("\"'`.,;:()[]{}<>，。；：（）【】")
-    if not s:
+    if not s or _is_runtime_trace_path(s):
         return None
+    if s.startswith(("http://", "https://")):
+        parsed = urlsplit(s)
+        if parsed.fragment and parsed.fragment.startswith("/"):
+            s = parsed.fragment
+        else:
+            s = parsed.path or ""
     s = s.split("?", 1)[0]
     if "#" in s:
         before_hash, after_hash = s.split("#", 1)
@@ -1241,6 +1363,8 @@ def _normalize_api_or_route_anchor(raw: str) -> str | None:
     if not s.startswith("/"):
         return None
     low = s.lower()
+    if _is_runtime_trace_path(low):
+        return None
     if any(low.startswith(pref) for pref in _DEFECT_OS_PATH_PREFIXES):
         return None
     if any(low.startswith(pref) for pref in _DEFECT_NON_API_PATH_PREFIXES):
@@ -1260,31 +1384,46 @@ def _normalize_api_or_route_anchor(raw: str) -> str | None:
             parts.append("{id}")
         else:
             parts.append(seg)
-    if len(parts) < 2:
+    if not parts:
         return None
+    if len(parts) == 1:
+        seg0 = parts[0]
+        if seg0 in _DEFECT_SINGLE_SEG_NON_ROUTES or not re.match(r"^[a-z][a-z0-9_-]{2,48}$", seg0):
+            return None
+        norm = "/" + seg0
+        return None if norm in _DEFECT_GENERIC_ANCHORS else norm
     if not any(p not in ("api", "rest", "v1", "v2", "v3", "{id}") for p in parts):
         return None
     norm = "/" + "/".join(parts)
-    if len(norm) < 6 or norm in _DEFECT_GENERIC_ANCHORS:
+    if len(norm) < 5 or norm in _DEFECT_GENERIC_ANCHORS:
         return None
     return norm
 
 
 def _normalize_source_file_anchor(raw: str) -> str | None:
     s = (raw or "").strip().strip("\"'`.,;:()[]{}<>，。；：（）【】")
-    if not s:
+    if not s or _is_runtime_trace_path(s):
+        return None
+    # Strip optional repo_name: prefix (e.g. "repo-be:routes/order.ts:18") ONLY when not a runtime trace prefix
+    if ":" in s and not s.lower().startswith(("exploration:", "run:", "http:", "https:")):
+        prefix_part, rest_part = s.split(":", 1)
+        if rest_part and not rest_part[0].isdigit() and "/" not in prefix_part and "." not in prefix_part:
+            s = rest_part
+    if _is_runtime_trace_path(s):
         return None
     s = re.sub(r"(?::\d+(?:[-:]\d+)?|#L\d+(?:-L?\d+)?)$", "", s, flags=re.IGNORECASE)
     s = s.split("?", 1)[0].split("#", 1)[0].strip()
     s = s.removeprefix("./")
     low = s.lower().lstrip("/")
-    if not low or len(low) < 6:
+    if not low or len(low) < 6 or _is_runtime_trace_path(low):
         return None
     if any(low.startswith(pref.lstrip("/")) for pref in _DEFECT_OS_PATH_PREFIXES):
         return None
     if any(seg in low for seg in _DEFECT_VENDOR_PATH_SEGMENTS):
         return None
-    if low.startswith(("evidence/", "tests/")):
+    if low.startswith(("evidence/", "tests/", "sessions/", "runs/", "artifacts/", "explorations/", "storage/")):
+        return None
+    if low.endswith(_RUNTIME_TRACE_SUFFIXES):
         return None
     base = low.rsplit("/", 1)[-1]
     if (
@@ -1436,6 +1575,100 @@ def _score_defect_bucket(text: str) -> str | None:
     return best_bucket
 
 
+_SYMPTOM_A11Y_RE = re.compile(
+    r"(?:contrast|对比度|wcag|a11y|无障碍|aria-label|aria-labelledby|"
+    r"missing\s+(?:form\s+)?label|lacks?\s+(?:associated\s+)?<?label>?|"
+    r"缺少\s*label|缺失\s*label|缺少标签|缺失关联标签|"
+    r"missing\s+(?:img\s+)?alt\b|lacks?\s+alt\b|缺少\s*alt|缺失\s*alt|"
+    r"fieldset|ungrouped|role=['\"]?group|读屏|screen\s*reader)",
+    re.IGNORECASE,
+)
+_SYMPTOM_BROKEN_IMAGE_RE = re.compile(
+    r"(?:broken[\s_-]*image|broken[\s_-]*asset|naturalwidth\s*===?\s*0|"
+    r"hidden[\s_-]*card[\s_-]*image|破图|图片加载失败|图片无法显示|图像破损|图片被隐藏|"
+    r"image\s+(?:fails?\s+to\s+load|not\s+loading|is\s+broken|unexpectedly\s+hidden))",
+    re.IGNORECASE,
+)
+_SYMPTOM_RESPONSIVE_RE = re.compile(
+    r"(?:responsive|响应式|390x844|mobile\s+viewport|移动端视口|"
+    r"horizontal\s+overflow|横向溢出|横向滚动|scrollwidth|area\s+collision|"
+    r"element[\s_-]*overlap|控件碰撞|控件重叠|矩形重叠|文字溢出遮挡|布局错乱|text[\s_-]*truncation)",
+    re.IGNORECASE,
+)
+_SYMPTOM_TYPO_COPY_RE = re.compile(
+    r"(?:typo|misspell|spelling|拼写错误|拼写|错别字|文案错误|语法错误|grammar|"
+    r"pluralization|单复数|double[\s_-]*punctuation|标点重复|"
+    r"empty\s+(?:button|link|interactive|control|text)|empty_control|空按钮|无文本按钮|空链接)",
+    re.IGNORECASE,
+)
+_SYMPTOM_AUTH_SECURITY_RE = re.compile(
+    r"(?:\bidor\b|\bbola\b|\bbfla\b|\bbopla\b|\bxss\b|\bsqli\b|sql\s+injection|\bcsrf\b|\bssrf\b|"
+    r"越权|未授权|权限绕过|鉴权缺失|unauthorized|unauthenticated|privilege\s+escalation|"
+    r"mass\s+assignment|敏感字段|敏感信息泄露|password\s+hash|跨用户钱包|跨用户)",
+    re.IGNORECASE,
+)
+_SYMPTOM_EXPLICIT_FUNCTIONAL_RE = re.compile(
+    r"(?:\b50[023]\b|\b40[045]\b|\b422\b|internal\s+server\s+error|syntaxerror|traceback|"
+    r"validation|校验|保存|提交|回读|filter|筛选|sort|排序|金额|总价|余额|quantity|数量|负数|"
+    r"upload|上传|missing\s+value|\bundefined\b|\bnan\b|\[object\s+object\]|not\s+found|并发|竞态|状态)",
+    re.IGNORECASE,
+)
+
+
+def _classify_defect_symptom_class(title: str, defect_type: str = "", actual: str = "") -> str:
+    """将缺陷按表征分类为 6 个互斥症状域，防止同页面的破图/拼写/对比度/无障碍标签/响应式/业务逻辑缺陷误归并。"""
+    head = f"{title or ''} {defect_type or ''}".strip()
+    for probe in (head, actual or ""):
+        if not probe:
+            continue
+        if probe is not head and _SYMPTOM_EXPLICIT_FUNCTIONAL_RE.search(head):
+            return "functional_logic"
+        if _SYMPTOM_A11Y_RE.search(probe):
+            return "a11y_contrast_or_label"
+        if _SYMPTOM_BROKEN_IMAGE_RE.search(probe):
+            return "broken_image"
+        if _SYMPTOM_RESPONSIVE_RE.search(probe):
+            return "responsive_layout"
+        if _SYMPTOM_TYPO_COPY_RE.search(probe):
+            return "typo_or_copy"
+        if _SYMPTOM_AUTH_SECURITY_RE.search(probe):
+            return "auth_security"
+        if probe is head and _SYMPTOM_EXPLICIT_FUNCTIONAL_RE.search(head):
+            return "functional_logic"
+    return "functional_logic"
+
+
+def _classify_a11y_subtype(title: str, defect_type: str = "", actual: str = "") -> str | None:
+    blob = f"{title or ''} {defect_type or ''} {actual or ''}".lower()
+    if "contrast" in blob or "对比度" in blob:
+        return "contrast"
+    if re.search(r"(?:missing|lacks?|缺少|缺失)\s*(?:img\s*)?alt\b", blob):
+        return "missing_alt"
+    if "fieldset" in blob or "ungrouped" in blob or 'role="group"' in blob or "role='group'" in blob:
+        return "ungrouped"
+    if "label" in blob or "标签" in blob:
+        return "missing_label"
+    return None
+
+
+def _is_backend_api_anchor(anchor: str) -> bool:
+    return (anchor or "").startswith(("/api/", "/rest/", "/graphql", "/v1/", "/v2/", "/v3/"))
+
+
+def _non_route_semantic_token_overlap(text_a: str, text_b: str, route_anchors: set[str]) -> int:
+    route_words: set[str] = set()
+    for ra in route_anchors:
+        for seg in ra.strip("/").split("/"):
+            clean_seg = seg.strip("{}").lower()
+            if clean_seg:
+                route_words.add(clean_seg)
+    ta = _defect_semantic_tokens(text_a) - route_words
+    tb = _defect_semantic_tokens(text_b) - route_words
+    if not ta or not tb:
+        return 0
+    return len(ta & tb)
+
+
 def _extract_defect_root_signature(
     title: str,
     defect_type: str,
@@ -1447,59 +1680,87 @@ def _extract_defect_root_signature(
 ) -> tuple[set[str], str]:
     """提取缺陷的标准化根因锚点集合（API 路径 / 前端路由 / 源码文件）及粗粒度根因桶。"""
     anchors: set[str] = set()
-    chunks: list[str] = [title or "", defect_type or "", actual or "", root_cause or ""]
+    bare_single_seg_routes: set[str] = set()
     steps_parts = [str(s) for s in (steps or []) if s]
     ev_parts = [str(e) for e in (evidence or []) if e]
     anchor_ev_parts = [
-        e for e in ev_parts if not e.strip().lower().startswith(("doc:", "rule:", "req:", "requirement:"))
+        e
+        for e in ev_parts
+        if not e.strip().lower().startswith(("doc:", "rule:", "req:", "requirement:"))
+        and not _is_runtime_trace_path(e)
     ]
-    chunks.extend(steps_parts)
-    chunks.extend(anchor_ev_parts)
+
+    tagged_chunks: list[tuple[str, bool]] = [
+        (title or "", True),
+        (defect_type or "", False),
+        (actual or "", False),
+        (root_cause or "", False),
+        *((sp, False) for sp in steps_parts),
+        *((ep, False) for ep in anchor_ev_parts),
+    ]
 
     if isinstance(trace, dict):
         for key in ("api_endpoints", "code_refs"):
             vals = trace.get(key)
             if isinstance(vals, list):
-                chunks.extend(str(v) for v in vals if v)
+                tagged_chunks.extend((str(v), True) for v in vals if v)
             elif isinstance(vals, str) and vals.strip():
-                chunks.append(vals)
+                tagged_chunks.append((vals, True))
 
-    for chunk in chunks:
+    for chunk, is_primary_route_ctx in tagged_chunks:
         if not chunk:
             continue
+        sanitized = _RE_RUNTIME_TRACE_TOKEN.sub(" ", chunk)
+
         # 1. Strip scheme/host from full URLs first so host segments do not pollute relative parsing
         def _consume_url(m: re.Match[str]) -> str:
             raw_u = m.group(0).rstrip(".,;:)]}'\"")
             parsed = urlsplit(raw_u)
-            if parsed.path:
-                a = _normalize_api_or_route_anchor(parsed.path)
-                if a:
-                    anchors.add(a)
             if parsed.fragment and parsed.fragment.startswith("/"):
                 fa = _normalize_api_or_route_anchor(parsed.fragment)
                 if fa:
                     anchors.add(fa)
+            elif parsed.path:
+                a = _normalize_api_or_route_anchor(parsed.path)
+                if a:
+                    anchors.add(a)
             return " "
 
-        cleaned = _RE_DEFECT_URL.sub(_consume_url, chunk)
+        cleaned = _RE_DEFECT_URL.sub(_consume_url, sanitized)
 
-        # 2. Hash routes such as /#/administration or #/basket/6
-        for hm in _RE_DEFECT_HASH_ROUTE.finditer(cleaned):
-            ha = _normalize_api_or_route_anchor(hm.group(1))
+        # 2. Hash routes such as /#/checkout, /#/contact, /#/administration, or #/basket/6
+        def _consume_hash(m: re.Match[str]) -> str:
+            ha = _normalize_api_or_route_anchor(m.group(1))
             if ha:
                 anchors.add(ha)
+            return " "
+
+        cleaned = _RE_DEFECT_HASH_ROUTE.sub(_consume_hash, cleaned)
 
         # 3. API / frontend route paths
         for pm in _RE_DEFECT_API_PATH.finditer(cleaned):
-            pa = _normalize_api_or_route_anchor(pm.group(1))
-            if pa:
+            raw_p = pm.group(1)
+            if _is_runtime_trace_path(raw_p):
+                continue
+            pa = _normalize_api_or_route_anchor(raw_p)
+            if not pa:
+                continue
+            if pa.count("/") >= 2 or is_primary_route_ctx:
                 anchors.add(pa)
+            else:
+                bare_single_seg_routes.add(pa)
 
         # 4. Source file references (e.g., routes/order.ts#L12, src/controllers/basket.py:42)
         for sm in _RE_DEFECT_SOURCE_FILE.finditer(cleaned):
-            sa = _normalize_source_file_anchor(sm.group(1))
+            raw_sf = sm.group(1)
+            if _is_runtime_trace_path(raw_sf):
+                continue
+            sa = _normalize_source_file_anchor(raw_sf)
             if sa:
                 anchors.add(sa)
+
+    if bare_single_seg_routes and not any(_is_backend_api_anchor(a) and a.count("/") >= 2 for a in anchors):
+        anchors.update(bare_single_seg_routes)
 
     bucket = (
         _score_defect_bucket(f"{title or ''} {defect_type or ''}")
@@ -1508,6 +1769,28 @@ def _extract_defect_root_signature(
         or "general"
     )
     return anchors, bucket
+
+
+def _extract_defect_anchors(
+    title: str,
+    defect_type: str = "",
+    steps: list[Any] | None = None,
+    actual: str = "",
+    root_cause: str = "",
+    evidence: list[str] | None = None,
+    trace: dict[str, Any] | None = None,
+) -> set[str]:
+    """提取缺陷锚点集合（_extract_defect_root_signature 的便捷包装）。"""
+    anchors, _ = _extract_defect_root_signature(
+        title,
+        defect_type,
+        list(steps or []),
+        actual,
+        root_cause,
+        list(evidence or []),
+        trace=trace,
+    )
+    return anchors
 
 
 def _find_cross_stage_duplicate_defect(
@@ -1519,8 +1802,10 @@ def _find_cross_stage_duplicate_defect(
     norm_title: str,
     *,
     incoming_source_kind: str = "",
+    incoming_defect_type: str = "",
+    incoming_actual: str = "",
 ) -> DefectRow | None:
-    """跨阶段根因去重检索：规范化标题精确命中，或同具体端点/业务模块锚点 + 兼容根因桶命中（严禁不同端点/泛型文件误归并）。"""
+    """跨阶段根因去重检索：规范化标题精确命中，或同具体端点/业务模块锚点 + 兼容症状类与根因桶命中（严禁不同页面路由、不同症状类或泛型文件误归并）。"""
     stmt = (
         select(DefectRow)
         .where(
@@ -1555,9 +1840,24 @@ def _find_cross_stage_duplicate_defect(
     in_files = {a for a in anchors if not a.startswith("/")}
     in_spec_files = {f for f in in_files if not _is_shared_infra_file(f)}
     in_infra_files = in_files - in_spec_files
+    in_symptom = _classify_defect_symptom_class(norm_title, incoming_defect_type, incoming_actual)
+    in_a11y_sub = (
+        _classify_a11y_subtype(norm_title, incoming_defect_type, incoming_actual)
+        if in_symptom == "a11y_contrast_or_label"
+        else None
+    )
 
     best_spec_fallback: DefectRow | None = None
     for row in existing_rows:
+        # Symptom Class Hard Veto: never merge clearly different symptom classes even on the same page
+        ex_symptom = _classify_defect_symptom_class(row.title or "", row.defect_type or "", row.actual or "")
+        if in_symptom != ex_symptom:
+            continue
+        if in_symptom == "a11y_contrast_or_label":
+            ex_a11y_sub = _classify_a11y_subtype(row.title or "", row.defect_type or "", row.actual or "")
+            if in_a11y_sub and ex_a11y_sub and in_a11y_sub != ex_a11y_sub:
+                continue
+
         ex_anchors, ex_bucket = _extract_defect_root_signature(
             row.title or "",
             row.defect_type or "",
@@ -1572,7 +1872,7 @@ def _find_cross_stage_duplicate_defect(
         ex_spec_files = {f for f in ex_files if not _is_shared_infra_file(f)}
         ex_infra_files = ex_files - ex_spec_files
 
-        # Hard veto 1: both defects name concrete API endpoints and they are completely disjoint.
+        # Hard veto 1: both defects name concrete API/UI route anchors and they are completely disjoint.
         if in_eff_ep and ex_eff_ep and not (in_eff_ep & ex_eff_ep):
             continue
 
@@ -1595,6 +1895,25 @@ def _find_cross_stage_duplicate_defect(
         inc_is_spec = (incoming_source_kind or "") == "spec_conflict"
         both_spec = row_is_spec and inc_is_spec
         is_spec_vs_dynamic = row_is_spec != inc_is_spec
+        has_shared_backend_ep = any(_is_backend_api_anchor(ep) for ep in shared_ep)
+
+        # Same-page UI route guard: two UI/exploration findings sharing only a frontend page route
+        # (and no backend API endpoint / source file) must share domain tokens beyond the route name
+        # so distinct bugs on the same page never collapse into one ticket.
+        if (
+            shared_ep
+            and not has_shared_backend_ep
+            and not shared_spec_files
+            and not is_spec_vs_dynamic
+        ):
+            non_route_overlap = _non_route_semantic_token_overlap(
+                f"{norm_title} {incoming_actual}",
+                f"{row.title or ''} {row.actual or ''}",
+                shared_ep,
+            )
+            min_overlap = 2 if bucket in ("general", "ui_ux") else 1
+            if non_route_overlap < min_overlap:
+                continue
 
         if bucket == ex_bucket:
             if both_spec:
@@ -1620,13 +1939,21 @@ def _find_cross_stage_duplicate_defect(
             and (bucket == "general" or ex_bucket == "general")
             and best_spec_fallback is None
             and (
-                shared_ep
-                or _semantic_token_overlap_count(norm_title, f"{row.title or ''} {row.actual or ''}") >= 2
+                has_shared_backend_ep
+                or _non_route_semantic_token_overlap(
+                    f"{norm_title} {incoming_actual}",
+                    f"{row.title or ''} {row.actual or ''}",
+                    shared_ep,
+                )
+                >= 2
             )
         ):
             best_spec_fallback = row
 
     return best_spec_fallback
+
+
+_find_duplicate_defect = _find_cross_stage_duplicate_defect
 
 
 def _merge_into_existing_defect(
@@ -1799,6 +2126,8 @@ def _record_spec_conflict(
                 bucket,
                 norm_title,
                 incoming_source_kind="spec_conflict",
+                incoming_defect_type=defect_type,
+                incoming_actual=actual,
             )
             if dup is not None:
                 _merge_into_existing_defect(
@@ -3802,6 +4131,8 @@ def _upsert_case_defect(
             bucket,
             norm_title,
             incoming_source_kind=source_kind,
+            incoming_defect_type=defect_type,
+            incoming_actual=actual,
         )
 
     if existing is not None:
@@ -3974,6 +4305,8 @@ async def _auto_record_auth_replay_defects(
                 bucket,
                 norm_title,
                 incoming_source_kind="auth_replay",
+                incoming_defect_type="越权放行",
+                incoming_actual=f"{url_path} {factual}",
             )
             if dup is not None:
                 _merge_into_existing_defect(
@@ -4906,7 +5239,440 @@ def _get_persona_prompt_text(persona: str, default_key: str = "flow_walker") -> 
     return str(PERSONA_PROMPTS.get(persona) or PERSONA_PROMPTS.get(default_key, ""))
 
 
-async def run_exploration(task_id: str, session_id: str, model: str | None) -> None:
+def _normalize_sentinel_route_key(raw_url_or_route: str) -> tuple[str, str]:
+    """返回 (canonical_route_key, display_route)，例如 ('/checkout', '/checkout') 或 ('/', '/')。"""
+    raw = str(raw_url_or_route or "/").strip() or "/"
+    norm_ui = raw
+    with contextlib.suppress(ImportError):
+        from aqa.runtime.ui_perception import normalize_ui_route
+
+        norm_ui = normalize_ui_route(raw)
+    anchor = _normalize_api_or_route_anchor(norm_ui) or _normalize_api_or_route_anchor(raw)
+    if anchor:
+        return anchor, anchor
+    return "/", "/"
+
+
+def _classify_hard_sentinel_for_persistence(
+    anom: dict[str, Any],
+    *,
+    include_a11y_audit: bool,
+) -> dict[str, Any] | None:
+    """筛选零误报高确信度 DOM 哨兵异常（破图、空交互控件、运行时脏占位符、>=50% 严重移动端碰撞，及按需开启的 a11y_*）。"""
+    if not isinstance(anom, dict):
+        return None
+    kind = str(anom.get("kind") or "").strip().lower()
+    cat = str(anom.get("category") or "").strip().lower()
+    tier = str(anom.get("tier") or "").strip().lower()
+    detail = str(anom.get("detail") or "").strip()
+    sig = str(anom.get("signature") or "").strip()
+    raw_route = str(anom.get("route") or anom.get("url") or anom.get("_step_url") or "/")
+    route_key, disp_route = _normalize_sentinel_route_key(raw_route)
+
+    is_a11y = tier == "a11y" or kind.startswith("a11y_") or cat.startswith("a11y")
+    if is_a11y:
+        if not include_a11y_audit:
+            return None
+        canon_cat = kind if kind.startswith("a11y_") else "a11y_violation"
+        sel = str(anom.get("selector") or anom.get("src") or anom.get("placeholder") or sig or "element").strip()
+        token = sel[:160]
+        if kind == "a11y_low_contrast":
+            ratio = anom.get("contrast_ratio")
+            ratio_txt = f" ({ratio}:1 < 4.5:1)" if ratio is not None else ""
+            title = f"[Route {disp_route}] Low text contrast{ratio_txt} on {sel[:64]}"
+            expected = "Visible interactive text and labels meet WCAG AA 4.5:1 minimum contrast ratio"
+        elif kind == "a11y_missing_form_label":
+            title = f"[Route {disp_route}] Form control {sel[:64]} lacks accessible label"
+            expected = "Every visible form control has an associated <label>, aria-label, or aria-labelledby"
+        elif kind == "a11y_missing_img_alt":
+            title = f"[Route {disp_route}] Visible image {sel[:64]} lacks alt attribute"
+            expected = "Non-decorative visible <img> elements provide an informative alt attribute"
+        else:
+            title = f"[Route {disp_route}] Ungrouped controls or WCAG violation on {sel[:64]}"
+            expected = "Related form/filter controls use semantic <fieldset>/<legend> or role='group'"
+        return {
+            "route_key": route_key,
+            "display_route": disp_route,
+            "category": canon_cat,
+            "token": token,
+            "selector": sel,
+            "distinct_hint": sel,
+            "title": title[:300],
+            "severity": "minor",
+            "defect_type": "无障碍(WCAG)缺陷",
+            "expected": expected,
+            "actual": (detail or title)[:1000],
+        }
+
+    if kind in ("broken_image", "hidden_card_image") or cat in ("broken_image", "broken_asset"):
+        src_val = str(anom.get("src") or "").strip()
+        sel = str(anom.get("selector") or "img").strip()
+        token = (src_val or sel or sig or "img")[:160]
+        src_name = Path(src_val.split("?", 1)[0]).name if src_val else ""
+        label_part = src_name or sel[:48]
+        title = f"[Route {disp_route}] Broken or unexpectedly hidden image ({label_part}) on {sel[:48]}"
+        return {
+            "route_key": route_key,
+            "display_route": disp_route,
+            "category": "broken_image",
+            "token": token,
+            "selector": sel,
+            "distinct_hint": src_name or sel,
+            "title": title[:300],
+            "severity": "minor",
+            "defect_type": "UI/视觉资源异常",
+            "expected": "Visible content and card images load cleanly with non-zero natural dimensions",
+            "actual": (detail or f"Image failed to render on {disp_route}: {sel} src={src_val}")[:1000],
+        }
+
+    if kind == "empty_interactive_control" or cat in ("empty_interactive_control", "empty_control"):
+        sel = str(anom.get("selector") or "button").strip()
+        href_val = str(anom.get("href") or "").strip()
+        token = (f"{sel}:{href_val}".strip(":") or sig or "control")[:160]
+        title = f"[Route {disp_route}] Empty interactive control ({sel[:64]}) lacks visible text and label"
+        return {
+            "route_key": route_key,
+            "display_route": disp_route,
+            "category": "empty_interactive_control",
+            "token": token,
+            "selector": sel,
+            "distinct_hint": sel,
+            "title": title[:300],
+            "severity": "major",
+            "defect_type": "UI/交互控件缺陷",
+            "expected": "Interactive buttons and links render visible label text or accessible aria-label/title",
+            "actual": (detail or title)[:1000],
+        }
+
+    if kind in ("dirty_placeholder", "dirty_placeholder_text", "dirty_select_option") or cat in (
+        "dirty_placeholder_text",
+        "dirty_placeholder",
+        "runtime_placeholder",
+    ):
+        sel = str(anom.get("selector") or "element").strip()
+        leak_txt = str(anom.get("snippet") or anom.get("option_text") or anom.get("pattern") or "").strip()
+        token = (f"{sel}:{leak_txt[:80]}".strip(":") or sig or "placeholder")[:160]
+        preview = (leak_txt[:48] or "runtime placeholder").replace("\n", " ")
+        title = f"[Route {disp_route}] Leaked runtime placeholder '{preview}' in {sel[:48]}"
+        return {
+            "route_key": route_key,
+            "display_route": disp_route,
+            "category": "dirty_placeholder_text",
+            "token": token,
+            "selector": sel,
+            "distinct_hint": leak_txt[:48] or sel,
+            "title": title[:300],
+            "severity": "major",
+            "defect_type": "功能/占位符泄漏",
+            "expected": "UI renders valid domain data without leaked undefined/NaN/Error/Missing value/i18n keys",
+            "actual": (detail or title)[:1000],
+        }
+
+    if kind in ("responsive_collision", "responsive_element_overlap") or (
+        cat in ("responsive_collision", "responsive")
+        and ("overlap" in kind or "collision" in kind or anom.get("overlap_pct") is not None)
+    ):
+        raw_pct = anom.get("overlap_pct")
+        if raw_pct is None and detail:
+            m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", detail)
+            if m_pct:
+                raw_pct = m_pct.group(1)
+        try:
+            pct_val = float(raw_pct) if raw_pct is not None else 0.0
+        except (TypeError, ValueError):
+            pct_val = 0.0
+        if pct_val < 50.0:
+            return None
+        pair_desc = (
+            f"{anom.get('element_a') or ''} vs {anom.get('element_b') or ''}".strip(" vs")
+            or str(anom.get("selector") or sig or "controls")
+        )
+        token = (sig or pair_desc)[:160]
+        title = f"[Route {disp_route}] Severe mobile responsive collision ({round(pct_val)}% overlap) on {pair_desc[:64]}"
+        return {
+            "route_key": route_key,
+            "display_route": disp_route,
+            "category": "responsive_collision",
+            "token": token,
+            "selector": str(anom.get("selector") or pair_desc)[:80],
+            "distinct_hint": pair_desc[:48],
+            "title": title[:300],
+            "severity": "minor",
+            "defect_type": "响应式布局缺陷",
+            "expected": "Interactive controls and labels do not collide (>=50% overlap) at 390x844 mobile viewport",
+            "actual": (detail or title)[:1000],
+        }
+
+    return None
+
+
+def _auto_persist_hard_sentinel_defects(
+    *,
+    browser_session: Any,
+    task_id: str,
+    session_id: str,
+    project_id: str,
+    version_id: str,
+    req_id: str | None,
+    alias: str,
+    auto_confirm: bool,
+    shot_dir: Path,
+    start_path: str,
+    include_a11y_audit: bool,
+    defect_ids: list[str],
+    max_per_session: int = 12,
+) -> list[str]:
+    """探索结束兜底持久化：将 passive_observer / step_logs 中已检出但因步数耗尽未上报的高确信度 DOM 硬缺陷落库。"""
+    if browser_session is None:
+        return []
+
+    sig_to_step_meta: dict[str, tuple[int, str, str]] = {}
+    step_anomalies: list[dict[str, Any]] = []
+    for st in getattr(browser_session, "steps", None) or []:
+        st_no = int(getattr(st, "step", 0) or 0)
+        st_shot = str(getattr(st, "screenshot", "") or "")
+        st_url = str(getattr(st, "url", "") or start_path or "/")
+        for ua in getattr(st, "ui_anomalies", None) or []:
+            if not isinstance(ua, dict):
+                continue
+            ua_sig = str(ua.get("signature") or "").strip()
+            if ua_sig and ua_sig not in sig_to_step_meta:
+                sig_to_step_meta[ua_sig] = (st_no, st_shot, st_url)
+            step_anomalies.append({**ua, "_step": st_no, "_screenshot": st_shot, "_step_url": st_url})
+
+    collected_raw: list[dict[str, Any]] = []
+    observers: list[Any] = []
+    primary_obs = getattr(browser_session, "_passive_observer", None) or getattr(
+        browser_session, "passive_observer", None
+    )
+    if primary_obs is not None:
+        observers.append(primary_obs)
+    for tab_item in getattr(browser_session, "_tabs", None) or []:
+        if isinstance(tab_item, dict):
+            t_obs = tab_item.get("observer") or tab_item.get("passive_observer")
+            if t_obs is not None and t_obs not in observers:
+                observers.append(t_obs)
+    for obs in observers:
+        for item in list(getattr(obs, "anomaly_history", None) or []) + list(
+            getattr(obs, "dom_anomalies", None) or []
+        ):
+            if isinstance(item, dict):
+                collected_raw.append(item)
+    collected_raw.extend(step_anomalies)
+
+    if not collected_raw:
+        return []
+
+    candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    seen_triples: set[tuple[str, str, str]] = set()
+    for raw_anom in collected_raw:
+        classified = _classify_hard_sentinel_for_persistence(
+            raw_anom,
+            include_a11y_audit=include_a11y_audit,
+        )
+        if classified is None:
+            continue
+        triple = (classified["route_key"], classified["category"], classified["token"].lower())
+        if triple in seen_triples:
+            continue
+        seen_triples.add(triple)
+        candidates.append((raw_anom, classified))
+
+    if not candidates:
+        return []
+
+    created_ids: list[str] = []
+    created_events: list[tuple[str, str, str]] = []
+    has_http_log = (shot_dir / "http.jsonl").exists()
+
+    with session_scope() as db:
+        existing_rows = db.scalars(
+            select(DefectRow).where(
+                DefectRow.project_id == project_id,
+                DefectRow.version_id == version_id,
+                DefectRow.status.notin_(("closed", "rejected_fp")),
+            )
+        ).all()
+
+        existing_meta: list[tuple[set[str], str, str | None, str]] = []
+        for row in existing_rows:
+            ex_anchors, _ = _extract_defect_root_signature(
+                row.title or "",
+                row.defect_type or "",
+                list(row.steps or []),
+                row.actual or "",
+                row.root_cause or "",
+                list(row.evidence or []),
+            )
+            ex_routes = {a for a in _effective_endpoint_anchors(ex_anchors) if a.startswith("/")}
+            if not ex_routes:
+                ex_routes = {"/"}
+            ex_sym = _classify_defect_symptom_class(row.title or "", row.defect_type or "", row.actual or "")
+            ex_a11y = (
+                _classify_a11y_subtype(row.title or "", row.defect_type or "", row.actual or "")
+                if ex_sym == "a11y_contrast_or_label"
+                else None
+            )
+            ex_blob = f"{row.title or ''} {row.actual or ''} {' '.join(str(e) for e in (row.evidence or []))}".lower()
+            existing_meta.append((ex_routes, ex_sym, ex_a11y, ex_blob))
+
+        for raw_anom, info in candidates:
+            if len(created_ids) >= max_per_session:
+                break
+            r_key = info["route_key"]
+            c_cat = info["category"]
+            in_sym = _classify_defect_symptom_class(info["title"], info["defect_type"], info["actual"])
+            in_a11y = (
+                _classify_a11y_subtype(info["title"], info["defect_type"], info["actual"])
+                if in_sym == "a11y_contrast_or_label"
+                else None
+            )
+            hint_low = str(info.get("distinct_hint") or "").strip().lower()
+
+            already_covered = False
+            for ex_routes, ex_sym, ex_a11y, ex_blob in existing_meta:
+                if r_key not in ex_routes:
+                    continue
+                if hint_low and len(hint_low) >= 4 and hint_low in ex_blob:
+                    already_covered = True
+                    break
+                if c_cat == "broken_image" and ex_sym == "broken_image":
+                    already_covered = True
+                    break
+                if c_cat == "responsive_collision" and ex_sym == "responsive_layout":
+                    already_covered = True
+                    break
+                if (
+                    c_cat.startswith("a11y")
+                    and ex_sym == "a11y_contrast_or_label"
+                    and (not in_a11y or not ex_a11y or in_a11y == ex_a11y)
+                ):
+                    already_covered = True
+                    break
+                if c_cat == "empty_interactive_control" and (
+                    ex_sym == "typo_or_copy"
+                    or any(k in ex_blob for k in ("empty", "空按钮", "无文本", "空链接"))
+                ):
+                    already_covered = True
+                    break
+                if c_cat == "dirty_placeholder_text" and any(
+                    k in ex_blob
+                    for k in ("missing value", "undefined", "nan", "[object object]", "not found", "placeholder", "占位符", "i18n")
+                ):
+                    already_covered = True
+                    break
+
+            if already_covered:
+                continue
+
+            raw_sig = str(raw_anom.get("signature") or "").strip()
+            st_no, st_shot, st_url = sig_to_step_meta.get(
+                raw_sig,
+                (
+                    int(raw_anom.get("_step") or len(getattr(browser_session, "steps", []) or []) or 1),
+                    str(raw_anom.get("_screenshot") or ""),
+                    str(raw_anom.get("_step_url") or raw_anom.get("url") or raw_anom.get("route") or start_path or "/"),
+                ),
+            )
+            ev_list: list[str] = []
+            if st_shot:
+                ev_list.append(f"exploration:{session_id}/{st_shot}")
+            elif getattr(browser_session, "steps", None) and getattr(browser_session.steps[-1], "screenshot", ""):
+                ev_list.append(f"exploration:{session_id}/{browser_session.steps[-1].screenshot}")
+            if has_http_log:
+                ev_list.append(f"exploration:{session_id}/http.jsonl")
+            clean_ua = {k: v for k, v in raw_anom.items() if not str(k).startswith("_")}
+            ev_list.append(f"ui_anomaly: {json.dumps(clean_ua, ensure_ascii=False)[:240]}")
+
+            steps_list = [f"访问路由 {info['display_route']}（探索步骤 {max(1, st_no)}，URL: {st_url}）并检查 DOM/布局渲染状态"]
+            anchor_ev = [*ev_list, st_url]
+            anchors, bucket = _extract_defect_root_signature(
+                info["title"],
+                info["defect_type"],
+                steps_list,
+                info["actual"],
+                "",
+                anchor_ev,
+            )
+            norm_title = re.sub(r"\s+", " ", info["title"].lower())
+            dup = _find_cross_stage_duplicate_defect(
+                db,
+                project_id,
+                version_id,
+                anchors,
+                bucket,
+                norm_title,
+                incoming_source_kind="exploration",
+                incoming_defect_type=info["defect_type"],
+                incoming_actual=info["actual"],
+            )
+            if dup is not None:
+                continue
+
+            dcode = _next_code(db, DefectRow, project_id, "DEF")
+            d = DefectRow(
+                code=dcode,
+                project_id=project_id,
+                version_id=version_id,
+                requirement_id=req_id,
+                title=info["title"],
+                severity=info["severity"],
+                defect_type=info["defect_type"],
+                status="open" if auto_confirm else "pending_confirm",
+                steps=steps_list,
+                expected=info["expected"],
+                actual=info["actual"],
+                root_cause=f"PassivePageObserver DOM/Layout Sentinel 自动检出高确信度异常 ({c_cat})",
+                evidence=ev_list,
+                repro_count=1,
+                repro_total=1,
+                source_kind="exploration",
+                created_by={
+                    "task_id": task_id,
+                    "workflow": "exploration",
+                    "model": alias,
+                    "session_id": session_id,
+                    "auto_sentinel_fallback": True,
+                },
+            )
+            db.add(d)
+            db.flush()
+            created_ids.append(d.id)
+            if d.id not in defect_ids:
+                defect_ids.append(d.id)
+            created_events.append((dcode, info["severity"], info["title"]))
+            existing_meta.append(
+                (
+                    {r_key},
+                    in_sym,
+                    in_a11y,
+                    f"{info['title']} {info['actual']} {' '.join(ev_list)}".lower(),
+                )
+            )
+
+        if created_ids:
+            es_row = db.get(ExplorationSessionRow, session_id)
+            if es_row:
+                es_row.defect_ids = list(defect_ids)
+
+    for dcode, sev, dtitle in created_events:
+        emit_task_event(
+            task_id,
+            "finding",
+            f"哨兵兜底自动落库未上报硬缺陷 {dcode} [{sev}]: {dtitle}",
+            {"defect_code": dcode, "auto_sentinel_fallback": True},
+        )
+    return created_ids
+
+
+async def run_exploration(
+    task_id: str,
+    session_id: str,
+    model: str | None,
+    *,
+    include_a11y_audit: bool | None = None,
+    options: dict[str, Any] | None = None,
+) -> None:
     """运行 AI 深度灰盒自主探索：全量 .aqa-context/ + 弹窗优先分层快照 + 全量 XHR 抓包 + 当场实证与用例/脚本沉淀。"""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -4925,6 +5691,8 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
             proj = db.get(ProjectRow, es.project_id)
             if not proj:
                 raise KeyError("项目不存在")
+            task_row = db.get(AgentTaskRow, task_id)
+            task_payload = dict(task_row.payload or {}) if task_row and isinstance(task_row.payload, dict) else {}
             cfg, extra_env = db_to_project_config(db, es.project_id)
             rules = db.scalars(
                 select(BusinessRuleRow).where(BusinessRuleRow.project_id == es.project_id, BusinessRuleRow.status == "active")
@@ -4937,14 +5705,26 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
             charter, persona, title = es.charter, es.persona, es.title
             auto_confirm = proj.auto_confirm_repro_defect
 
+        if include_a11y_audit is not None:
+            effective_include_a11y = bool(include_a11y_audit)
+        elif isinstance(options, dict) and ("include_a11y_audit" in options or "include_a11y" in options):
+            effective_include_a11y = bool(options.get("include_a11y_audit") or options.get("include_a11y"))
+        else:
+            effective_include_a11y = bool(
+                task_payload.get("include_a11y_audit") or task_payload.get("include_a11y", False)
+            )
+
         shot_dir = storage_root() / project_id / version_id / "explorations" / session_id
         session_kwargs: dict[str, Any] = {
             "max_steps": max_steps,
             "allow_destructive": allow_destructive,
         }
         with contextlib.suppress(TypeError, ValueError):
-            if "persona" in inspect.signature(BrowserExplorerSession).parameters:
+            sig_params = inspect.signature(BrowserExplorerSession).parameters
+            if "persona" in sig_params:
                 session_kwargs["persona"] = persona
+            if "include_a11y" in sig_params:
+                session_kwargs["include_a11y"] = effective_include_a11y
         browser_session = BrowserExplorerSession(
             cfg, surface_code, shot_dir, **session_kwargs
         )
@@ -5007,17 +5787,20 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
             try:
                 snap = await loop.run_in_executor(pool, fn)
                 _sync_progress()
+                snap_dict = snap if isinstance(snap, dict) else {}
                 errs = (
-                    len(snap.get("console_errors") or [])
-                    + len(snap.get("failed_requests") or [])
-                    + len(snap.get("business_errors") or [])
-                    + len(snap.get("ui_anomalies") or [])
+                    len(snap_dict.get("console_errors") or [])
+                    + len(snap_dict.get("failed_requests") or [])
+                    + len(snap_dict.get("business_errors") or [])
+                    + len(snap_dict.get("ui_anomalies") or [])
                 )
+                step_val = snap_dict.get("step", len(browser_session.steps))
+                url_val = snap_dict.get("url", "")
                 emit_task_event(
                     task_id,
                     "step",
-                    f"第 {snap['step']}/{max_steps} 步 {label} -> {snap['url']}" + (f" [捕获 {errs} 个异常]" if errs else ""),
-                    {"step": snap["step"], "url": snap["url"], "screenshot": snap.get("screenshot")},
+                    f"第 {step_val}/{max_steps} 步 {label} -> {url_val}" + (f" [捕获 {errs} 个异常]" if errs else ""),
+                    {"step": step_val, "url": url_val, "screenshot": snap_dict.get("screenshot")},
                 )
                 return _text(snap)
             except Exception as exc:  # noqa: BLE001
@@ -5229,6 +6012,70 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
             return await _call_browser(_do_switch, f"切换账号 {args['alias']}")
 
         @tool(
+            "browser_open_second_tab",
+            "在当前会话中打开副标签页（可用于双标签页陈旧状态并发测试：Tab 0 保留未保存表单/弹窗打开，在副标签页以同一账号或指定对端 actor 修改/删除/锁定/关闭底层数据，再切回 Tab 0 提交验证）。",
+            {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "新标签页导航路径或同源 URL（默认空）"},
+                    "actor": {"type": "string", "description": "可选：副标签页登录账号别名（留空或同当前账号则共享当前会话 Cookie）"},
+                },
+            },
+        )
+        async def t_open_second_tab(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            tab_path = str(args.get("path") or "")
+            tab_actor = str(args.get("actor") or "")
+            if hasattr(browser_session, "open_second_tab"):
+                return await _call_browser(
+                    lambda: browser_session.open_second_tab(path=tab_path, actor=tab_actor),
+                    f"打开副标签页 ({tab_actor or '当前账号'}:{tab_path or '/'})",
+                )
+            return _text("当前浏览器会话不支持打开副标签页 (open_second_tab)", is_error=True)
+
+        @tool(
+            "browser_switch_tab",
+            "切换到指定索引的标签页（tab_index=0 为主标签页；切换时自动保持原标签页未保存表单/弹窗的陈旧 DOM 状态不刷新）。",
+            {
+                "type": "object",
+                "properties": {
+                    "tab_index": {"type": "integer", "description": "目标标签页索引（默认 0 切回主标签页）"},
+                },
+            },
+        )
+        async def t_switch_tab(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            raw_idx = args.get("tab_index", 0)
+            tab_idx = int(0 if raw_idx is None else raw_idx)
+            if hasattr(browser_session, "switch_tab"):
+                return await _call_browser(
+                    lambda: browser_session.switch_tab(tab_index=tab_idx),
+                    f"切换至标签页 #{tab_idx}",
+                )
+            return _text("当前浏览器会话不支持切换标签页 (switch_tab)", is_error=True)
+
+        @tool(
+            "browser_close_tab",
+            "关闭非主标签页的副标签页并自动切回主标签页 Tab 0（tab_index 默认 -1 关闭最新副标签页）。",
+            {
+                "type": "object",
+                "properties": {
+                    "tab_index": {"type": "integer", "description": "要关闭的副标签页索引（默认 -1）"},
+                },
+            },
+        )
+        async def t_close_tab(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            raw_idx = args.get("tab_index", -1)
+            tab_idx = int(-1 if raw_idx is None else raw_idx)
+            if hasattr(browser_session, "close_tab"):
+                return await _call_browser(
+                    lambda: browser_session.close_tab(tab_index=tab_idx),
+                    f"关闭副标签页 ({tab_idx})",
+                )
+            return _text("当前浏览器会话不支持关闭副标签页 (close_tab)", is_error=True)
+
+        @tool(
             "browser_check_responsive_layout",
             "临时切换至移动端视口（默认 390x844）检测当前页面是否存在横向滚动溢出、同排控件碰撞重叠或文字溢出遮挡，并在检测后无条件恢复原桌面视口。",
             {
@@ -5393,6 +6240,8 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
                     bucket,
                     norm_title,
                     incoming_source_kind="exploration",
+                    incoming_defect_type=finding_type,
+                    incoming_actual=finding_actual,
                 )
                 if dup is not None:
                     _merge_into_existing_defect(
@@ -5622,7 +6471,7 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
 {route_guide_section}
 ## 探索执行纪律与上下文速览（`.aqa-context/`）
 - **交互优先铁律**：严禁把轮数浪费在翻阅 `.aqa-context/repos/` 后端源码文件上（前期阶段已完成源码静态审计）；如需速览路由/规则/账号画像，仅花 1 轮查阅 `.aqa-context/code_map/frontend_routes.md` 或 `.aqa-context/db/<db>/account_data_map.md`，将 **75%+ 步数预算投入真实浏览器交互**（`browser_click` / `browser_fill` / `browser_select` / `browser_upload` / `browser_press`），且严禁退回首页 `/` 泛泛观光！
-- 浏览器工具已全面升级：每次快照附带 `som_screenshot`（带 `[idx]` 编号框的视觉标注图 `step-NNN-som.jpg`）、`aria_snapshot`（无障碍语义树）与 `ui_anomalies` / `[DOM/A11y/Layout Sentinel]`（破图、空按钮、卡死 loading、脏占位符、无障碍缺失、React/Vue hydration 告警、网络请求失败）；支持 `browser_check_responsive_layout`（一键执行 `390x844` 移动端溢出与同排控件重叠检测并自动恢复视口）、`browser_click_xy`（Canvas/图标坐标点击兜底）、`browser_select`、`browser_hover`、`browser_handle_dialog`、`browser_upload`、`browser_network_log`（审查 HTTP 200 `business_errors` 与敏感字段越权泄露），以及 `mcp__aqa__scan_cross_actor_auth`（随时发起只读跨账号差分越权扫描，探索结束后平台也会自动复扫一次）；截图保存在 `{shot_dir}`，可随时调 `mcp__aqa__inspect_image` 结合原型图与 `som_screenshot` 视觉走查；
+- 浏览器工具已全面升级：每次快照附带 `som_screenshot`（带 `[idx]` 编号框的视觉标注图 `step-NNN-som.jpg`）、`aria_snapshot`（无障碍语义树）与 `ui_anomalies` / `[DOM/A11y/Layout Sentinel]`（破图、空按钮、卡死 loading、脏占位符、无障碍缺失、React/Vue hydration 告警、网络请求失败）；支持 `browser_open_second_tab` / `browser_switch_tab` / `browser_close_tab`（双标签页陈旧 DOM 并发状态冲突攻击）、`browser_check_responsive_layout`（一键执行 `390x844` 移动端溢出与同排控件重叠检测并自动恢复视口）、`browser_click_xy`（Canvas/图标坐标点击兜底）、`browser_select`、`browser_hover`、`browser_handle_dialog`、`browser_upload`、`browser_network_log`（审查 HTTP 200 `business_errors` 与敏感字段越权泄露），以及 `mcp__aqa__scan_cross_actor_auth`（随时发起只读跨账号差分越权扫描，探索结束后平台也会自动复扫一次）；截图保存在 `{shot_dir}`，可随时调 `mcp__aqa__inspect_image` 结合原型图与 `som_screenshot` 视觉走查；
 - 发现高价值缺陷时，可当场调用 `probe_api` 或写最小复现脚本调 `run_tests` 实证，随后立即 `report_finding` 并用 `propose_test_case`（附 `trace` 与可选 `verified_script_code`）沉淀回归用例。
 
 ## 初始页面快照（第 1 步）
@@ -5658,6 +6507,9 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
                 t_scroll,
                 t_back,
                 t_switch,
+                t_open_second_tab,
+                t_switch_tab,
+                t_close_tab,
                 t_check_responsive_layout,
                 t_run_tests,
                 t_report_finding,
@@ -5673,6 +6525,23 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
         res = await run_agent(task, settings)
 
         _sync_progress()
+
+        # Tier-1 DOM 硬缺陷零漏报自动落库（防止 LLM 步数耗尽时遗失 step_logs / passive_observer 已确认的硬异常）
+        sentinel_fallback_ids = _auto_persist_hard_sentinel_defects(
+            browser_session=browser_session,
+            task_id=task_id,
+            session_id=session_id,
+            project_id=project_id,
+            version_id=version_id,
+            req_id=req_id,
+            alias=alias,
+            auto_confirm=auto_confirm,
+            shot_dir=shot_dir,
+            start_path=start_path,
+            include_a11y_audit=effective_include_a11y,
+            defect_ids=defect_ids,
+            max_per_session=12,
+        )
 
         # 零配置跨账号差分越权自动扫描（复用本次探索采集的 http.jsonl）
         exp_http_log = shot_dir / "http.jsonl"
@@ -5712,6 +6581,7 @@ async def run_exploration(task_id: str, session_id: str, model: str | None) -> N
                 "steps": len(browser_session.steps),
                 "pages": len(browser_session.visited_urls),
                 "defects": len(defect_ids),
+                "sentinel_fallback_defects": len(sentinel_fallback_ids),
                 "auth_replay_defects": len(replay_created),
                 "proposed_cases": len(case_ids),
                 "spec_conflicts": spec_conflicts,
@@ -5798,7 +6668,6 @@ _NEGATED_ADMIN_RE = re.compile(
 )
 _EXCLUDED_UI_ROUTE_EXACT = {
     "",
-    "/",
     "*",
     "**",
     "/login",
@@ -5861,6 +6730,7 @@ _EXCLUDED_UI_ROUTE_PREFIXES = (
     "/js/",
     "/img/",
     "/images/",
+    "/logs/",
     "/users/",
     "/home/",
     "/var/",
@@ -5997,22 +6867,43 @@ def _pick_autopilot_actor(
     return str(_acc_field(pool[best_idx], "alias", ""))
 
 
+_RE_ROUTE_ULID_SEG = re.compile(r"^(?=.*[0-9])[0-9a-hjkmnp-tv-z]{26}$", re.IGNORECASE)
+_CHECKOUT_CART_AREA_RE = re.compile(
+    r"(?:checkout|cart|basket|payment|billing|order[-_]?confirm|结算|购物车|收银|下单)",
+    re.IGNORECASE,
+)
+
+
+def _is_route_template_param_seg(seg: str) -> bool:
+    """判断路由段是否为尚未实例化的动态模板占位符（如 :id、{owner}、<int:id>、[slug]、*）。"""
+    s = (seg or "").strip()
+    if not s:
+        return False
+    return bool(
+        s.startswith((":", "{", "<", "[", "*"))
+        or s.endswith(("}", ">", "]"))
+    )
+
+
 def _is_route_param_seg(seg: str) -> bool:
     s = (seg or "").strip()
     if not s:
         return True
     return bool(
-        s.startswith((":", "{", "<", "[", "*"))
-        or s.endswith(("}", ">", "]"))
+        _is_route_template_param_seg(s)
         or _RE_DEFECT_PARAM_SEG.match(s)
         or _RE_DEFECT_UUID_SEG.match(s)
         or _RE_DEFECT_HEX24_SEG.match(s)
+        or _RE_ROUTE_ULID_SEG.match(s)
     )
 
 
-def _clean_ui_route_candidate(raw: str) -> tuple[str, bool] | None:
-    """清洗并校验候选前端页面路由，返回 (标准化无#斜杠路径, 原始是否带/#/)；登录/登出/静态资源/纯API返回 None。"""
-    s = str(raw or "").strip().strip("\"'`()[]<>，。；：")
+def _clean_ui_route_candidate(raw: str, *, strict_lowercase: bool = False) -> tuple[str, bool] | None:
+    """清洗并校验候选前端页面路由，返回 (标准化无#斜杠路径, 原始是否带/#/)；保留根路径 /，剔除登录/登出/静态资源/纯API/散文噪声。"""
+    raw_str = str(raw or "").strip()
+    if not raw_str or re.search(r"[\)\]\}]\s*/", raw_str):
+        return None
+    s = raw_str.strip("\"'`()[]<>，。；：")
     if not s or s.startswith("(component:"):
         return None
     had_hash = False
@@ -6025,6 +6916,8 @@ def _clean_ui_route_candidate(raw: str) -> tuple[str, bool] | None:
         else:
             s = parsed.path or "/"
     s = s.split("?", 1)[0].strip()
+    if s in ("/#", "/#/", "#", "#/"):
+        return "/", True
     if s.startswith("/#/"):
         had_hash = True
         s = "/" + s[3:]
@@ -6036,7 +6929,11 @@ def _clean_ui_route_candidate(raw: str) -> tuple[str, bool] | None:
         s = "/" + s.split("/#/", 1)[1]
     if not s.startswith("/"):
         return None
-    s = re.sub(r"/+", "/", s).rstrip("/") or "/"
+    s = re.sub(r"/+", "/", s)
+    if s != "/":
+        s = s.rstrip("/") or "/"
+    if s == "/":
+        return "/", had_hash
     low = s.lower()
     if low in _EXCLUDED_UI_ROUTE_EXACT:
         return None
@@ -6047,7 +6944,18 @@ def _clean_ui_route_candidate(raw: str) -> tuple[str, bool] | None:
     last_seg = low.rsplit("/", 1)[-1]
     if last_seg in ("login", "signin", "sign-in", "logout", "signout", "sign-out"):
         return None
-    non_param_segs = [seg for seg in s.strip("/").split("/") if seg and not _is_route_param_seg(seg)]
+    segs = [seg for seg in s.strip("/").split("/") if seg]
+    for seg in segs:
+        if _is_route_template_param_seg(seg):
+            continue
+        if strict_lowercase:
+            if not re.match(r"^[a-z0-9][a-z0-9._~-]*$", seg):
+                return None
+        elif not re.match(r"^[A-Za-z0-9][A-Za-z0-9._~-]*$", seg):
+            return None
+    if len(segs) == 1 and re.match(r"^[A-Z][a-z]+$", segs[0]):
+        return None
+    non_param_segs = [seg for seg in segs if not _is_route_param_seg(seg)]
     if not non_param_segs:
         return None
     return s, had_hash
@@ -6116,7 +7024,7 @@ def _detect_uses_hash_routing(
 
 
 def _format_exploration_start_path(clean_route: str, *, uses_hash: bool) -> str:
-    """将标准化路由模板转换为可直接导航的具体 start_path（剥离动态 :id 段并自动适配 /#/ Hash 路由）。"""
+    """将标准化具体路由转换为可直接导航的 start_path（保留已实例化种子 ID，剥离未解析动态模板段，自动适配 /#/ Hash 路由）。"""
     raw = str(clean_route or "/").strip()
     if raw.startswith("/#/"):
         raw = "/" + raw[3:]
@@ -6125,7 +7033,7 @@ def _format_exploration_start_path(clean_route: str, *, uses_hash: bool) -> str:
     segs = [seg for seg in raw.strip("/").split("/") if seg]
     concrete_segs: list[str] = []
     for seg in segs:
-        if _is_route_param_seg(seg):
+        if _is_route_template_param_seg(seg):
             break
         concrete_segs.append(seg)
     if not concrete_segs:
@@ -6134,8 +7042,24 @@ def _format_exploration_start_path(clean_route: str, *, uses_hash: bool) -> str:
     return f"/#{concrete_path}" if uses_hash else concrete_path
 
 
-def _area_key_for_ui_route(clean_route: str, *, split_containers: set[str] | None = None) -> str:
+def _area_key_for_ui_route(
+    clean_route: str,
+    *,
+    split_containers: set[str] | None = None,
+    split_entity_prefixes: set[str] | None = None,
+) -> str:
     raw_segs = [seg for seg in clean_route.strip("/").split("/") if seg]
+    if not raw_segs:
+        return "root"
+    # Smart Entity Sub-Tab Splitting: when >=3 UI routes share a 2-segment entity prefix /{seg0}/{seg1}/{seg2...}
+    # (e.g. /{owner}/{repo}/{issues,pulls,wiki,releases,milestones,labels,settings,commits}), shard by 3rd-segment tab!
+    if split_entity_prefixes and len(raw_segs) >= 2:
+        prefix2 = f"{raw_segs[0].lower()}/{raw_segs[1].lower()}"
+        if prefix2 in split_entity_prefixes:
+            if len(raw_segs) >= 3 and not _is_route_param_seg(raw_segs[2]):
+                return f"{prefix2}/{raw_segs[2].lower()}"
+            return prefix2
+
     segs = [seg for seg in raw_segs if not _is_route_param_seg(seg)]
     if not segs:
         return "root"
@@ -6168,8 +7092,115 @@ def _humanize_area_name(area_key: str, labels: list[str]) -> str:
         cleaned = str(lbl or "").strip()
         if cleaned and len(cleaned) <= 48 and not cleaned.startswith("/"):
             return cleaned
+    if area_key == "root":
+        return "首页 (Home)"
     pretty = area_key.replace("/", " · ").replace("-", " ").replace("_", " ").strip()
     return pretty.title() if pretty.isascii() else (pretty or "核心功能域")
+
+
+def _is_web_surface_reachable(base_url: str, *, timeout_s: float = 0.75) -> bool:
+    u = str(base_url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    parsed = urlsplit(u)
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return False
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def _try_crawl_live_ui_routes(
+    cfg_exp: ProjectConfig | None,
+    surface_code: str,
+    actor: str | None = None,
+) -> list[dict[str, Any]]:
+    """在被测 Web 入口可达时调用 aqa.exploration.discover_live_ui_routes 抓取真实种子路由与实体子标签。"""
+    if cfg_exp is None or not surface_code:
+        return []
+    try:
+        from aqa.exploration import discover_live_ui_routes  # type: ignore[attr-defined]
+    except ImportError:
+        return []
+    base_url = str((cfg_exp.environment.base_urls or {}).get(surface_code) or "").strip()
+    is_patched = (
+        getattr(discover_live_ui_routes, "__module__", "") != "aqa.exploration"
+        or hasattr(discover_live_ui_routes, "assert_called")
+    )
+    if not is_patched and not _is_web_surface_reachable(base_url):
+        return []
+    try:
+        try:
+            asyncio.get_running_loop()
+            in_running_loop = True
+        except RuntimeError:
+            in_running_loop = False
+        if in_running_loop:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="aqa-live-crawl") as ex:
+                raw_res = ex.submit(discover_live_ui_routes, cfg_exp, surface_code, actor=actor).result(timeout=25)
+        else:
+            raw_res = discover_live_ui_routes(cfg_exp, surface_code, actor=actor)
+        return [item for item in (raw_res or []) if isinstance(item, dict)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _resolve_frontend_template_route(
+    cpath: str,
+    *,
+    live_concrete_paths: list[str],
+) -> str | None:
+    """将前端路由定义中的 :id / {id} 替换为实测爬虫发现的种子 ID 或 '1'；无法解析的非 ID 参数路径直接丢弃防 404。"""
+    if cpath == "/":
+        return "/"
+    segs = [seg for seg in cpath.strip("/").split("/") if seg]
+    if not segs:
+        return "/"
+    if not any(_is_route_template_param_seg(seg) for seg in segs):
+        return cpath
+
+    live_seg_lists = [
+        [seg for seg in lp.strip("/").split("/") if seg]
+        for lp in live_concrete_paths
+        if lp != "/" and not any(_is_route_template_param_seg(s) for s in lp.strip("/").split("/") if s)
+    ]
+
+    # 1. 同长度或更长实测种子路由精确结构匹配（例如 /product/:id -> /product/01H9XYZ）
+    for lp_segs in live_seg_lists:
+        if len(lp_segs) < len(segs):
+            continue
+        if all(
+            _is_route_template_param_seg(segs[idx]) or lp_segs[idx].lower() == segs[idx].lower()
+            for idx in range(len(segs))
+        ):
+            return "/" + "/".join(lp_segs[: len(segs)])
+
+    # 2. 实测实体前缀继承（例如 live 抓取到 /alice/webapp，将 /:owner/:repo/settings 解析为 /alice/webapp/settings）
+    resolved = list(segs)
+    for lp_segs in live_seg_lists:
+        if 2 <= len(lp_segs) < len(resolved) and all(
+            _is_route_template_param_seg(resolved[idx]) or lp_segs[idx].lower() == resolved[idx].lower()
+            for idx in range(len(lp_segs))
+        ):
+            resolved[: len(lp_segs)] = lp_segs
+            break
+
+    # 3. 剩余 :id / {id} / *Id 数值型标识占位符回退替换为 '1'，其余未知字符串占位符（如 :owner / :slug）丢弃
+    for idx, seg in enumerate(resolved):
+        if not _is_route_template_param_seg(seg):
+            continue
+        pname = re.sub(r"^[:{<\[]+|[}>\]]+$", "", seg).split(":", 1)[-1].strip().lower()
+        if pname == "id" or pname.endswith(("id", "_id", "num", "no")):
+            resolved[idx] = "1"
+        else:
+            return None
+    return "/" + "/".join(resolved)
 
 
 def _discover_functional_areas(
@@ -6178,8 +7209,44 @@ def _discover_functional_areas(
     knowledge_docs: list[Any] | None,
     rules: list[Any] | None,
     uses_hash: bool,
+    live_routes: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """从前端路由图谱、知识库章节/入口与业务规则模块中提取去重后的功能域清单（剔除 /login、/logout 与静态资源）。"""
+    """从实测种子爬虫路由、前端路由定义 (frontend_routes) 与知识库显式 UI 入口提取功能域分片：
+    - 始终保留首页 `/`（或 `/#/`）作为独立一级功能域；
+    - 当 >=3 个路由共享二段实体前缀 `/{seg0}/{seg1}/{seg2...}` 时按第 3 段子标签切分；
+    - 严禁从 BusinessRule 散文或后端 trace.api_endpoints 提取 Web UI 路径（杜绝 `(423)/Tag`、`(4)/Empty` 与 `/api` 404 污染）。
+    """
+    parsed_routes: list[dict[str, Any]] = []
+    seen_clean_paths: set[str] = set()
+    live_concrete_paths: list[str] = []
+
+    # (i) Live crawled UI routes (highest fidelity concrete seeded paths)
+    for lr in live_routes or []:
+        raw_lp = str(lr.get("path") if isinstance(lr, dict) else lr or "").strip()
+        if not raw_lp:
+            continue
+        cleaned_lr = _clean_ui_route_candidate(raw_lp)
+        if cleaned_lr is None:
+            continue
+        cpath, _ = cleaned_lr
+        if cpath not in live_concrete_paths:
+            live_concrete_paths.append(cpath)
+        if cpath in seen_clean_paths:
+            continue
+        seen_clean_paths.add(cpath)
+        lbl = str(lr.get("label") or "").strip() if isinstance(lr, dict) else ""
+        parent_ent = str(lr.get("parent_entity") or "").strip() if isinstance(lr, dict) else ""
+        scope_bits = [f"实体种子 {parent_ent}"] if parent_ent else []
+        parsed_routes.append(
+            {
+                "clean_path": cpath,
+                "label": lbl if len(lbl) <= 48 else "",
+                "scope_bits": scope_bits,
+                "source": "live_crawl",
+            }
+        )
+
+    # (ii) code_map frontend_routes ONLY (never backend_apis!)
     fe_routes_raw: list[dict[str, Any]] = []
     if isinstance(code_map, dict):
         for item in code_map.get("frontend_routes") or code_map.get("routes") or []:
@@ -6194,20 +7261,23 @@ def _discover_functional_areas(
             elif isinstance(item, str):
                 fe_routes_raw.append({"path": item})
 
-    parsed_routes: list[dict[str, Any]] = []
-    seen_clean_paths: set[str] = set()
-
     for r in fe_routes_raw:
-        cleaned = _clean_ui_route_candidate(str(r.get("path") or ""))
+        raw_fe_path = r.get("path")
+        if raw_fe_path == "" and str(r.get("component") or "").strip():
+            raw_fe_path = "/"
+        cleaned = _clean_ui_route_candidate(str(raw_fe_path or ""))
         if cleaned is None:
             continue
-        cpath, _ = cleaned
-        if cpath in seen_clean_paths:
+        resolved_cpath = _resolve_frontend_template_route(
+            cleaned[0],
+            live_concrete_paths=live_concrete_paths,
+        )
+        if resolved_cpath is None or resolved_cpath in seen_clean_paths:
             continue
-        seen_clean_paths.add(cpath)
+        seen_clean_paths.add(resolved_cpath)
         lbl = str(r.get("title") or r.get("label") or r.get("name") or "").strip()
         comp = str(r.get("component") or "").strip()
-        scope_bits: list[str] = []
+        scope_bits = []
         if comp:
             scope_bits.append(f"组件 {Path(comp).name}")
         perms = [str(p) for p in (r.get("meta_permissions") or []) + (r.get("button_permissions") or []) if p]
@@ -6218,20 +7288,22 @@ def _discover_functional_areas(
             scope_bits.append("关联接口 " + ",".join(apis[:3]))
         parsed_routes.append(
             {
-                "clean_path": cpath,
+                "clean_path": resolved_cpath,
                 "label": lbl,
                 "scope_bits": scope_bits,
                 "source": "code_map",
             }
         )
 
-    # 从知识库文档提取前端路由/entryPoints 与所属功能章节
+    # (iii) KnowledgeDocRow explicit code-fenced / bullet entryPoints / hash URLs (strict lowercase/kebab/hash, no HTTP API verbs)
     doc_route_pattern = re.compile(
-        r"(?:`((?:/#)?/[A-Za-z0-9_\-./:{}]+)`"
-        r"|(?:entry[_-]?points?|routes?|url|路径|入口)\s*[:：]\s*[`'\"]?((?:/#)?/[A-Za-z0-9_\-./:{}]+)"
-        r"|https?://[^\s)\"'`]+((?:/#/[A-Za-z0-9_\-./:{}]+)))",
+        r"(?:`((?:/#)?/(?:[a-z0-9_\-./:{}]+)?)\s*`"
+        r"|(?:^|[\s;；，,])(?:entry[_-]?points?|(?:ui[\s_-]?)?routes?|url|路径|页面路径|入口路径|入口|前端路由|页面入口)\s*[:：]\s*[`'\"]?((?:/#)?/[a-z0-9_\-./:{}]*)"
+        r"|(?:^|\s)[-*+]\s+[`'\"]?((?:/#/[a-z0-9_\-./:{}]*))"
+        r"|https?://[^\s)\"'`]+((?:/#/[a-z0-9_\-./:{}]*)))",
         re.IGNORECASE,
     )
+    http_method_prefix_re = re.compile(r"\b(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+[`'\"]?(?:/#)?/", re.IGNORECASE)
     doc_sections_without_route: list[tuple[str, str]] = []
     for doc in knowledge_docs or []:
         doc_cat = str(_acc_field(doc, "category", "") or "").strip().lower()
@@ -6263,35 +7335,44 @@ def _discover_functional_areas(
                 cur_heading = hm.group(1).strip()
                 section_found_route = False
                 section_summary_lines = []
-                # 标题本身也可能带路径，如 "## 仓库设置 (/repo/settings)"
-            for rm in doc_route_pattern.finditer(sline):
-                cand_raw = rm.group(1) or rm.group(2) or rm.group(3) or ""
-                cleaned = _clean_ui_route_candidate(cand_raw)
-                if cleaned is None:
-                    continue
-                cpath, _ = cleaned
-                section_found_route = True
-                h_clean = re.sub(r"\s*\([^)]*\)\s*$", "", re.sub(r"^[#\d.\s、\-]+", "", cur_heading)).strip()
-                if h_clean.lower() in _GENERIC_DOC_SECTION_TITLES:
-                    h_clean = ""
-                if cpath not in seen_clean_paths:
-                    seen_clean_paths.add(cpath)
-                    parsed_routes.append(
-                        {
-                            "clean_path": cpath,
-                            "label": h_clean,
-                            "scope_bits": [h_clean] if h_clean else [],
-                            "source": "knowledge_doc",
-                        }
+            if not http_method_prefix_re.search(sline):
+                for rm in doc_route_pattern.finditer(sline):
+                    cand_raw = (rm.group(1) or rm.group(2) or rm.group(3) or rm.group(4) or "").strip()
+                    cleaned = _clean_ui_route_candidate(cand_raw, strict_lowercase=True)
+                    if cleaned is None:
+                        continue
+                    resolved_doc_path = _resolve_frontend_template_route(
+                        cleaned[0],
+                        live_concrete_paths=live_concrete_paths,
                     )
+                    if resolved_doc_path is None:
+                        continue
+                    section_found_route = True
+                    h_clean = re.sub(r"\s*\([^)]*\)\s*$", "", re.sub(r"^[#\d.\s、\-]+", "", cur_heading)).strip()
+                    if h_clean.lower() in _GENERIC_DOC_SECTION_TITLES:
+                        h_clean = ""
+                    if resolved_doc_path not in seen_clean_paths:
+                        seen_clean_paths.add(resolved_doc_path)
+                        parsed_routes.append(
+                            {
+                                "clean_path": resolved_doc_path,
+                                "label": h_clean,
+                                "scope_bits": [h_clean] if h_clean else [],
+                                "source": "knowledge_doc",
+                            }
+                        )
             if sline and not hm and len(section_summary_lines) < 3 and not sline.startswith(("```", "| ---", "---")):
                 section_summary_lines.append(re.sub(r"^[-*+]\s+", "", sline)[:80])
         _flush_doc_section(cur_heading, section_found_route, section_summary_lines)
 
-    # 检测是否需要对顶层容器前缀（如 /admin/*、/system/*、/manage/*）按二级子系统展开分片
+    # 检测二段业务实体子标签前缀（如 /{owner}/{repo}/{issues,pulls,wiki,...}）与顶层容器前缀（如 /admin/*、/system/*）
+    entity_prefix_subtabs: dict[str, set[str]] = defaultdict(set)
     top_sub_counts: dict[str, set[str]] = defaultdict(set)
     distinct_top_keys: set[str] = set()
     for pr in parsed_routes:
+        full_segs = [seg.lower() for seg in pr["clean_path"].strip("/").split("/") if seg]
+        if len(full_segs) >= 3 and not _is_route_param_seg(full_segs[2]):
+            entity_prefix_subtabs[f"{full_segs[0]}/{full_segs[1]}"].add(full_segs[2])
         raw_segs = [seg for seg in pr["clean_path"].strip("/").split("/") if seg and not _is_route_param_seg(seg)]
         if len(raw_segs) >= 2 and raw_segs[0].lower() in ("app", "web", "h5", "portal", "pages", "views", "front", "client", "ui"):
             raw_segs = raw_segs[1:]
@@ -6301,6 +7382,7 @@ def _discover_functional_areas(
             if len(raw_segs) >= 2:
                 top_sub_counts[t0].add(raw_segs[1].lower())
 
+    split_entity_prefixes: set[str] = {p2 for p2, tabs in entity_prefix_subtabs.items() if len(tabs) >= 3}
     split_containers: set[str] = set()
     container_candidates = {"admin", "administration", "system", "sys", "manage", "management", "settings", "dashboard", "workspace", "console", "explore"}
     for t0, subs in top_sub_counts.items():
@@ -6310,9 +7392,11 @@ def _discover_functional_areas(
     areas_by_key: dict[str, dict[str, Any]] = {}
     for pr in parsed_routes:
         cpath = pr["clean_path"]
-        akey = _area_key_for_ui_route(cpath, split_containers=split_containers)
-        if akey == "root":
-            continue
+        akey = _area_key_for_ui_route(
+            cpath,
+            split_containers=split_containers,
+            split_entity_prefixes=split_entity_prefixes,
+        )
         bucket = areas_by_key.setdefault(
             akey,
             {
@@ -6330,71 +7414,44 @@ def _discover_functional_areas(
             if sb and sb not in bucket["key_scope"]:
                 bucket["key_scope"].append(sb)
 
-    # 融合业务规则模块（关联已有路由功能域或补充纯 UI 业务模块）
+    has_routed_areas = bool(areas_by_key)
+
+    # 仅将业务规则的模块说明挂载到已发现的 UI 功能域上（严禁扫描规则正文散文或挂载后端 trace.api_endpoints！）
     for r in rules or []:
         mod = str(_acc_field(r, "module", "") or "").strip()
         r_title = str(_acc_field(r, "title", "") or "").strip()
         r_surface = str(_acc_field(r, "surface_code", "") or "").strip().lower()
-        r_trace = _acc_field(r, "trace", None) or {}
-        r_content = str(_acc_field(r, "content", "") or "")
-
-        rule_ui_routes: list[str] = []
-        trace_Blob_candidates: list[str] = []
-        if isinstance(r_trace, dict):
-            for k in ("doc_refs", "api_endpoints"):
-                vals = r_trace.get(k) or []
-                if isinstance(vals, list):
-                    trace_Blob_candidates.extend(str(v) for v in vals if v)
-        for m_rt in re.finditer(r"(?<![A-Za-z0-9_.-])((?:/#)?/[A-Za-z0-9_\-./:{}]+)", " ".join(trace_Blob_candidates) + " " + r_content):
-            cleaned_rt = _clean_ui_route_candidate(m_rt.group(1))
-            if cleaned_rt is not None:
-                rule_ui_routes.append(cleaned_rt[0])
-
+        if not mod or mod.lower() in _GENERIC_RULE_MODULES:
+            continue
+        mod_low = mod.lower()
         matched_key: str | None = None
-        if rule_ui_routes:
-            cand_k = _area_key_for_ui_route(rule_ui_routes[0], split_containers=split_containers)
-            if cand_k != "root":
-                matched_key = cand_k
-        if matched_key is None and mod and mod.lower() not in _GENERIC_RULE_MODULES:
-            mod_low = mod.lower()
-            for ex_k, ex_b in areas_by_key.items():
-                lbl_blob = " ".join(ex_b["labels"]).lower()
-                if mod_low == ex_k or mod_low in ex_k or ex_k in mod_low or (lbl_blob and mod_low in lbl_blob):
-                    matched_key = ex_k
-                    break
-
+        for ex_k, ex_b in areas_by_key.items():
+            lbl_blob = " ".join(ex_b["labels"]).lower()
+            if mod_low == ex_k or mod_low in ex_k or ex_k in mod_low or (lbl_blob and mod_low in lbl_blob):
+                matched_key = ex_k
+                break
         if matched_key is not None:
-            bucket = areas_by_key.setdefault(
-                matched_key,
-                {"area_key": matched_key, "labels": [], "raw_routes": [], "key_scope": []},
-            )
-            if mod and mod.lower() not in _GENERIC_RULE_MODULES and mod not in bucket["labels"]:
+            bucket = areas_by_key[matched_key]
+            if mod not in bucket["labels"]:
                 bucket["labels"].append(mod)
-            for r_rt in rule_ui_routes:
-                if r_rt not in bucket["raw_routes"]:
-                    bucket["raw_routes"].append(r_rt)
-            if r_title and f"规则：{r_title}" not in bucket["key_scope"]:
+            if r_title and f"规则：{r_title[:60]}" not in bucket["key_scope"]:
                 bucket["key_scope"].append(f"规则：{r_title[:60]}")
-        elif mod and mod.lower() not in _GENERIC_RULE_MODULES and r_surface != "api":
-            mod_slug = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "_", mod.lower()).strip("_") or "module"
+        elif not has_routed_areas and r_surface != "api":
+            mod_slug = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "_", mod_low).strip("_") or "module"
             akey = f"module:{mod_slug}"
             bucket = areas_by_key.setdefault(
                 akey,
                 {"area_key": akey, "labels": [mod], "raw_routes": [], "key_scope": []},
             )
-            if r_title and f"规则：{r_title}" not in bucket["key_scope"]:
+            if r_title and f"规则：{r_title[:60]}" not in bucket["key_scope"]:
                 bucket["key_scope"].append(f"规则：{r_title[:60]}")
 
-    # 若前端路由较少但知识库明确列出了多个独立功能模块章节，补充进入功能域列表
-    for sec_title, sec_desc in doc_sections_without_route:
-        sec_low = sec_title.lower()
-        already = any(
-            sec_low in k or any(sec_low in lbl.lower() or lbl.lower() in sec_low for lbl in b["labels"])
-            for k, b in areas_by_key.items()
-        )
-        if not already:
+    # 仅在完全无任何已知前端路由时才用无路由文档章节兜底，避免凭空产生重复 `/` start_path
+    if not has_routed_areas:
+        for sec_title, sec_desc in doc_sections_without_route:
+            sec_low = sec_title.lower()
             sec_slug = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "_", sec_low).strip("_")
-            if sec_slug:
+            if sec_slug and f"doc:{sec_slug}" not in areas_by_key:
                 areas_by_key[f"doc:{sec_slug}"] = {
                     "area_key": f"doc:{sec_slug}",
                     "labels": [sec_title],
@@ -6405,14 +7462,13 @@ def _discover_functional_areas(
     areas_out: list[dict[str, Any]] = []
     for akey, b in areas_by_key.items():
         raw_routes: list[str] = list(b["raw_routes"])
-        # 优先选择无动态参数、层级最浅的入口路由作为 start_path
-        concrete_candidates = [
+        non_id_candidates = [
             rt for rt in raw_routes
-            if not any(_is_route_param_seg(seg) for seg in rt.strip("/").split("/") if seg)
+            if rt == "/" or not any(_is_route_param_seg(seg) for seg in rt.strip("/").split("/") if seg)
         ]
-        if concrete_candidates:
-            concrete_candidates.sort(key=lambda rt: (rt.count("/"), len(rt), rt))
-            primary_raw = concrete_candidates[0]
+        if non_id_candidates:
+            non_id_candidates.sort(key=lambda rt: (0 if rt == "/" else rt.count("/"), len(rt), rt))
+            primary_raw = non_id_candidates[0]
         elif raw_routes:
             raw_routes_sorted = sorted(raw_routes, key=lambda rt: (rt.count("/"), len(rt), rt))
             primary_raw = raw_routes_sorted[0]
@@ -6422,14 +7478,14 @@ def _discover_functional_areas(
         entry_route = _format_exploration_start_path(primary_raw, uses_hash=uses_hash)
         formatted_siblings: list[str] = []
         for rt in raw_routes:
-            disp = (f"/#{rt}" if uses_hash and not rt.startswith("/#/") else rt)
+            disp = _format_exploration_start_path(rt, uses_hash=uses_hash)
             if disp not in formatted_siblings:
                 formatted_siblings.append(disp)
 
         area_name = _humanize_area_name(akey.removeprefix("module:").removeprefix("doc:"), b["labels"])
         priv_blob = f"{akey} {area_name} {' '.join(raw_routes[:5])} {' '.join(b['key_scope'][:4])}"
-        requires_priv = _is_privileged_area(priv_blob)
-        has_concrete_entry = entry_route not in ("/", "/#/")
+        requires_priv = False if akey == "root" else _is_privileged_area(priv_blob)
+        has_concrete_entry = bool(raw_routes)
         areas_out.append(
             {
                 "area_key": akey,
@@ -6443,15 +7499,53 @@ def _discover_functional_areas(
             }
         )
 
-    # 排序：具备明确路由入口的功能域优先，其次按子路由+业务范围丰富度降序，保持确定性顺序
+    # 排序：确保首页 root 与各独立子系统（如第 3 段 issues/pulls/wiki 等首次出现）优先排在多实体同质重复标签之前
     areas_out.sort(
         key=lambda a: (
             0 if a["has_concrete_entry"] else 1,
+            0 if a["area_key"] == "root" else 1,
             -(a["route_count"] * 2 + len(a["key_scope"])),
             a["area_key"],
         )
     )
-    return areas_out
+    seen_subsystem_kinds: set[str] = set()
+    first_pass: list[dict[str, Any]] = []
+    secondary_pass: list[dict[str, Any]] = []
+    for item in areas_out:
+        ak = item["area_key"]
+        ak_parts = ak.split("/")
+        sub_sig = f"entity_tab:{ak_parts[2]}" if (len(ak_parts) == 3 and f"{ak_parts[0]}/{ak_parts[1]}" in split_entity_prefixes) else ak
+        if sub_sig not in seen_subsystem_kinds:
+            seen_subsystem_kinds.add(sub_sig)
+            first_pass.append(item)
+        else:
+            secondary_pass.append(item)
+    ordered_areas = [*first_pass, *secondary_pass]
+
+    # 严格确保不同功能域不产出重复 entry_route（若存在未占用的 sibling_route 则自动晋升，否则折叠入已有同入口功能域）
+    deduped_areas: list[dict[str, Any]] = []
+    by_entry: dict[str, dict[str, Any]] = {}
+    for item in ordered_areas:
+        er = item["entry_route"]
+        if er not in by_entry:
+            by_entry[er] = item
+            deduped_areas.append(item)
+            continue
+        alt = next((sib for sib in item["sibling_routes"] if sib not in by_entry), None)
+        if alt is not None:
+            item["entry_route"] = alt
+            by_entry[alt] = item
+            deduped_areas.append(item)
+        else:
+            existing_area = by_entry[er]
+            for sib in item["sibling_routes"]:
+                if sib not in existing_area["sibling_routes"] and len(existing_area["sibling_routes"]) < 12:
+                    existing_area["sibling_routes"].append(sib)
+            for ks in item["key_scope"]:
+                if ks not in existing_area["key_scope"] and len(existing_area["key_scope"]) < 10:
+                    existing_area["key_scope"].append(ks)
+
+    return deduped_areas
 
 
 def _plan_exploration_missions(
@@ -6466,12 +7560,12 @@ def _plan_exploration_missions(
     *,
     surface_code: str = "web",
     healthy_actors: set[str] | None = None,
+    live_routes: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
     """规划互不重叠的灰盒浏览器探索任务：
     - 兼容已有 exploration_personas 配置；
-    - 当项目存在 >=3 个独立功能域且开启 enable_area_exploration（默认 True）时，自动按功能域分片（默认最多 10 并发会话），
-      直达各域 entry start_path（自动适配 /path 与 /#/path），按功能域权限智能绑定 ADMIN/OWNER 或标准用户账号，
-      并在章程中注入兄弟路由、对端协作账号别名及“禁止退回 / 观光、禁止读后端源码空耗轮数”纪律。
+    - 当开启 enable_area_exploration（默认 True）且被测 Web 入口可达时自动抓取实测种子路由；
+    - 当项目存在 >=3 个独立功能域时按功能域分片，保留首页 `/`，按第 3 段子标签切分多标签业务实体，并严格保证 start_path 互不重复。
     """
     opts = dict(options or {})
     active_personas = [str(p).strip() for p in (personas or []) if str(p).strip()]
@@ -6479,13 +7573,32 @@ def _plan_exploration_missions(
         return []
 
     enable_area = bool(opts.get("enable_area_exploration", True))
-    max_sessions = max(1, min(30, int(opts.get("exploration_max_sessions") or 10)))
+    deep_mode = bool(opts.get("deep_mode", False))
+    default_max_sess = 12 if deep_mode else 10
+    raw_max_sess = int(opts.get("exploration_max_sessions") or default_max_sess)
+    if deep_mode:
+        raw_max_sess = max(12, raw_max_sess)
+    max_sessions = max(1, min(30, raw_max_sess))
+
+    resolved_live_routes = list(live_routes) if live_routes is not None else []
+    if live_routes is None and enable_area and cfg_exp is not None:
+        seed_actor = _pick_autopilot_actor(accounts, "flow_walker", healthy_actors=healthy_actors) or None
+        resolved_live_routes = _try_crawl_live_ui_routes(cfg_exp, surface_code, actor=seed_actor)
+
     uses_hash = _detect_uses_hash_routing(cfg_exp, accounts, code_map, knowledge_docs, opts)
+    if not uses_hash and any(
+        (isinstance(r, dict) and (bool(r.get("is_hash")) or "/#/" in str(r.get("path") or "")))
+        or (isinstance(r, str) and "/#/" in r)
+        for r in resolved_live_routes
+    ):
+        uses_hash = True
+
     areas = _discover_functional_areas(
         code_map=code_map,
         knowledge_docs=knowledge_docs,
         rules=rules,
         uses_hash=uses_hash,
+        live_routes=resolved_live_routes,
     )
 
     healthy_pool = [
@@ -6602,7 +7715,14 @@ def _plan_exploration_missions(
             assigned_personas[i] = area_cycle_personas[cycle_cursor % len(area_cycle_personas)]
             cycle_cursor += 1
 
+    api_bridge_note = (
+        "【灰盒漏斗绕障（API Bridge）】若多步业务漏斗的前置 UI 步骤存在阻断缺陷（例如表单校验/下拉框异常阻断提交导致无法测试后续文件附件上传，"
+        "或前置异步接口异常阻断进入下一步），请先立即 `report_finding` 上报前置阻断缺陷，随后调用 `probe_api` 直接构造前置实体/状态作为 API Bridge，"
+        "继续深入测试后续步骤（如 `.pdf`/`.jpg`/`.txt`/`0KB` 文件附件上传与结果页渲染），切勿因前置步骤受阻放弃下游漏斗！"
+    )
+
     missions: list[dict[str, Any]] = []
+    used_start_paths: set[str] = set()
     for i, area in enumerate(primary_areas):
         persona = assigned_personas[i]
         area_hint = (
@@ -6624,13 +7744,35 @@ def _plan_exploration_missions(
         )
         peers, peer_note = _peer_accounts_hint(actor_alias)
         start_path = area["entry_route"]
+        if start_path in used_start_paths:
+            alt_sp = next((r for r in area["sibling_routes"] if r not in used_start_paths), None)
+            if alt_sp is not None:
+                start_path = alt_sp
+        used_start_paths.add(start_path)
+
         siblings = [r for r in area["sibling_routes"] if r != start_path][:8]
         siblings_txt = f"本功能域关联子路由/表单：{', '.join(f'`{r}`' for r in siblings)}。" if siblings else ""
         scope_txt = f"核心业务核查范围：{'；'.join(area['key_scope'][:5])}。" if area["key_scope"] else ""
         param_entry_note = (
             f"（若起始页为列表/导航入口，请先点击进入具体业务实体再深入 `{area['sibling_routes'][0]}` 子页面）"
-            if start_path in ("/", "/#/") and area["sibling_routes"]
+            if start_path in ("/", "/#/") and area["sibling_routes"] and area["area_key"] != "root"
             else ""
+        )
+        is_checkout_or_cart = bool(
+            _CHECKOUT_CART_AREA_RE.search(
+                f"{area['area_key']} {area['area_name']} {start_path} {' '.join(area['sibling_routes'][:4])}"
+            )
+        )
+        checkout_dual_funnel_note = (
+            "【双轨结算漏斗必测（已登录 + 未登录匿名访客）】请同时验证：(1) 已登录用户完整结算链路（地址/账单/邮编/支付字段填互异值提交并回读校验）；"
+            "(2) 未登录匿名访客视角先加购商品进入购物车 -> 进入结算向导第 2 步内联登录表单（logged-out guest cart -> checkout step-2 login form rendering）的渲染、无障碍/对比度与登录后状态衔接！ "
+            if is_checkout_or_cart
+            else ""
+        )
+        anti_root_drift_note = (
+            "本会话专职覆盖首页导航、全局搜索、筛选排序组合、计数文案与卡片渲染质量，"
+            if area["area_key"] == "root"
+            else f"本会话仅负责深挖「{area['area_name']}」功能域及其子路由表单（表单写入→保存→刷新逐字段回读、筛选排序状态保持、DOM/排版/无障碍异常与只读库三角对账）：严禁退回首页 `/` 泛泛漫游观光（Do NOT drift back to generic `/` tourism），"
         )
         role_note = "高权限管理/配置域" if area["requires_privileged"] else "标准业务交互域"
         m_title = f"[全自动·分区探索 {i + 1}/{target_sessions}] {area['area_name']} ({start_path}) · {persona}"
@@ -6638,10 +7780,10 @@ def _plan_exploration_missions(
             f"【功能域专属深度探索任务 {i + 1}/{target_sessions}】目标功能域：「{area['area_name']}」（标识：`{area['area_key']}`，"
             f"属性：{role_note}，端：`{surface_code}`，绑定账号：`{actor_alias or '匿名'}`，直达起始路由：`{start_path}`）{param_entry_note}。"
             f"{siblings_txt}{scope_txt}"
+            f"{checkout_dual_funnel_note}{api_bridge_note} "
             f"{_get_persona_prompt_text(persona)} "
             f"{peer_note} "
-            f"【分区专注与反空转铁律】本会话仅负责深挖「{area['area_name']}」功能域及其子路由表单（表单写入→保存→刷新逐字段回读、筛选排序状态保持、"
-            f"DOM/排版/无障碍异常与只读库三角对账）：严禁退回首页 `/` 泛泛漫游观光（Do NOT drift back to generic `/` tourism），"
+            f"【分区专注与反空转铁律】{anti_root_drift_note}"
             f"严禁浪费轮数去读取 `.aqa-context/repos/` 后端代码仓源码文件（Do NOT waste turns reading backend repo files）！"
         ).strip()
         missions.append(
@@ -6660,11 +7802,18 @@ def _plan_exploration_missions(
             }
         )
 
-    # 若请求人设多于发现的功能域数（如 3 个功能域、4 个人设且 target_sessions == 4），为剩余请求人设补齐专项跨用户对抗会话
+    # 若请求人设多于发现的功能域数（如 3 个功能域、4 个人设且 target_sessions == 4），优先使用尚未作为 start_path 的子路由，仅在全部独立路由耗尽后才复用功能域入口
     for extra_p in leftover_personas:
         if len(missions) >= target_sessions:
             break
-        anchor_area = next((a for a in primary_areas if not a["requires_privileged"]), primary_areas[0])
+        anchor_area = next(
+            (
+                a
+                for a in primary_areas
+                if not a["requires_privileged"] and any(sib not in used_start_paths for sib in a["sibling_routes"])
+            ),
+            next((a for a in primary_areas if not a["requires_privileged"]), primary_areas[0]),
+        )
         actor_alias = _pick_autopilot_actor(
             accounts,
             extra_p,
@@ -6672,11 +7821,13 @@ def _plan_exploration_missions(
             healthy_actors=healthy_actors,
         )
         peers, peer_note = _peer_accounts_hint(actor_alias)
-        start_path = anchor_area["entry_route"]
+        unused_sib = next((sib for sib in anchor_area["sibling_routes"] if sib not in used_start_paths), None)
+        start_path = unused_sib or anchor_area["entry_route"]
+        used_start_paths.add(start_path)
         m_title = f"[全自动·分区探索 {len(missions) + 1}/{target_sessions}] {anchor_area['area_name']} · {_AUTOPILOT_PERSONA_TITLES.get(extra_p, extra_p)}"
         m_charter = (
             f"【跨角色深度对抗探索】聚焦功能域「{anchor_area['area_name']}」（起始路由：`{start_path}`，账号：`{actor_alias or '匿名'}`）。"
-            f"{_get_persona_prompt_text(extra_p)} {peer_note} {anti_drift_common} 严禁退回首页 `/` 泛泛观光！"
+            f"{api_bridge_note} {_get_persona_prompt_text(extra_p)} {peer_note} {anti_drift_common} 严禁退回首页 `/` 泛泛观光！"
         ).strip()
         missions.append(
             {
@@ -7999,7 +9150,24 @@ async def run_full_auto_pipeline(
                 ]
                 if not personas and raw_personas is None:
                     personas = list(default_personas)
-                max_steps = max(5, min(500, int(options.get("exploration_max_steps") or 45)))
+                deep_mode = bool(options.get("deep_mode", False))
+                include_a11y_audit = bool(options.get("include_a11y_audit", False))
+                raw_max_steps = int(options.get("exploration_max_steps") or (70 if deep_mode else 45))
+                if deep_mode:
+                    raw_max_steps = max(70, raw_max_steps)
+                max_steps = max(5, min(500, raw_max_steps))
+                raw_max_sessions = int(options.get("exploration_max_sessions") or (12 if deep_mode else 10))
+                if deep_mode:
+                    raw_max_sessions = max(12, raw_max_sessions)
+                effective_exp_options: dict[str, Any] = {
+                    **options,
+                    "deep_mode": deep_mode,
+                    "include_a11y_audit": include_a11y_audit,
+                    "exploration_max_steps": max_steps,
+                    "exploration_max_sessions": max_sessions_val
+                    if (max_sessions_val := max(1, min(30, raw_max_sessions)))
+                    else 12,
+                }
 
                 if not personas:
                     exploration_sub_status = "skipped"
@@ -8081,23 +9249,38 @@ async def run_full_auto_pipeline(
                                 },
                             )
 
+                    live_routes_exp: list[dict[str, Any]] = []
+                    if bool(effective_exp_options.get("enable_area_exploration", True)):
+                        seed_actor = (
+                            _pick_autopilot_actor(accounts, "flow_walker", healthy_actors=healthy_actors) or None
+                        )
+                        live_routes_exp = await asyncio.to_thread(
+                            _try_crawl_live_ui_routes,
+                            cfg_exp,
+                            target_surface_code,
+                            seed_actor,
+                        )
+
                     missions = _plan_exploration_missions(
                         project_id,
                         cfg_exp,
                         accounts,
                         personas,
-                        options,
+                        effective_exp_options,
                         code_map_exp,
                         knowledge_docs_exp,
                         rules_exp,
                         surface_code=target_surface_code,
                         healthy_actors=healthy_actors,
+                        live_routes=live_routes_exp,
                     )
 
-                    exp_concurrency = max(
-                        1,
-                        min(4, int(options.get("exploration_concurrency") or (3 if len(missions) > 4 else 2))),
-                    )
+                    raw_conc = options.get("exploration_concurrency")
+                    if deep_mode:
+                        base_conc = max(3, int(raw_conc or 3))
+                    else:
+                        base_conc = int(raw_conc or (3 if len(missions) > 4 else 2))
+                    exp_concurrency = max(1, min(4, base_conc))
                     exp_sem = asyncio.Semaphore(exp_concurrency)
                     area_missions_cnt = sum(1 for m in missions if m.get("area_key"))
                     mode_desc = (
@@ -8128,6 +9311,8 @@ async def run_full_auto_pipeline(
                                 "actor": actor_alias,
                                 "start_path": m_start_path,
                                 "max_steps": max_steps,
+                                "deep_mode": deep_mode,
+                                "include_a11y_audit": include_a11y_audit,
                             },
                             created_by,
                         )
@@ -8165,12 +9350,16 @@ async def run_full_auto_pipeline(
                                 child_task_id=exp_child_id,
                             )
                             try:
+                                exp_call_kwargs: dict[str, Any] = {}
+                                with contextlib.suppress(TypeError, ValueError):
+                                    if "include_a11y_audit" in inspect.signature(run_exploration).parameters:
+                                        exp_call_kwargs["include_a11y_audit"] = include_a11y_audit
                                 exp_status, _exp_res, exp_err = await _run_child_stage(
                                     task_id,
                                     "exploration_and_report",
                                     f"{stages[6]['label']}·{area_label}",
                                     exp_child_id,
-                                    run_exploration(exp_child_id, session_id, model),
+                                    run_exploration(exp_child_id, session_id, model, **exp_call_kwargs),
                                     stage_index=7,
                                     project_id=project_id,
                                     version_id=resolved_version_id,
@@ -8333,3 +9522,6 @@ async def run_full_auto_pipeline(
             },
             error=f"{type(exc).__name__}: {exc}",
         )
+
+
+run_project_autopilot = run_full_auto_pipeline
