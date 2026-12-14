@@ -218,6 +218,7 @@ def normalize_routes(routes: dict[str, str] | None) -> dict[str, str]:
 
 _ROUTE_FALLBACKS: dict[str, tuple[str, ...]] = {
     "rule_extraction": ("case_design",),
+    "case_import": ("case_design",),
     "case_review": ("case_design",),
     "exploration": ("case_design",),
     "ai_login": ("failure_triage",),

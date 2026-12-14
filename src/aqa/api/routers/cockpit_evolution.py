@@ -740,7 +740,7 @@ def _task_matches_scope(t: AgentTaskRow, scope: str | None) -> bool:
     if scope == "autopilot":
         return wf == "full_auto"
     if scope == "test_cases":
-        if wf in ("case_design", "case_review"):
+        if wf in ("case_design", "case_import", "case_review"):
             return True
         if wf == "script_generation":
             return payload.get("kind") != "regression_api"

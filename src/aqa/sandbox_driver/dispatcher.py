@@ -173,6 +173,7 @@ async def execute_task_in_process(task_id: str) -> None:
         run_case_review,
         run_exploration,
         run_full_auto_pipeline,
+        run_imported_case_design,
         run_rule_extraction,
         run_script_generation,
         run_test_execution,
@@ -195,6 +196,20 @@ async def execute_task_in_process(task_id: str) -> None:
             task_id, pid, vid, p.get("requirement_id") or None,
             p.get("dimensions") or ["functional", "ux", "unit", "security", "integration"],
             int(p.get("target") or 15), model,
+            custom_prompt=str(p.get("custom_prompt") or ""),
+        )
+    elif wf == "case_import":
+        await run_imported_case_design(
+            task_id,
+            pid,
+            vid,
+            str(p.get("batch_id") or ""),
+            generation_mode=str(p.get("generation_mode") or "transform_and_enhance"),
+            requirement_id=p.get("requirement_id") or None,
+            legacy_to_req_id=dict(p.get("legacy_to_req_id") or {}),
+            dimensions=p.get("dimensions") or ["functional", "ux", "unit", "security", "integration"],
+            target=int(p.get("target") or 15),
+            model=model,
             custom_prompt=str(p.get("custom_prompt") or ""),
         )
     elif wf == "case_review":

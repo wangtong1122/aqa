@@ -20,6 +20,9 @@ import type {
   ExplorationPersona,
   ExplorationSessionItem,
   KnowledgeDoc,
+  LegacyCaseImportGeneratePayload,
+  LegacyCaseImportGenerateResp,
+  LegacyCaseImportPreviewResp,
   LoginResp,
   ModelPingResp,
   ModelsConfigResp,
@@ -426,6 +429,26 @@ export const testCasesApi = {
       method: 'POST',
       body: payload,
     }),
+
+  importPreview: (projectId: string, versionId: string, files: File[]) => {
+    const form = new FormData()
+    for (const f of files) {
+      form.append('files', f)
+    }
+    return uploadForm<LegacyCaseImportPreviewResp>(
+      `/projects/${projectId}/versions/${versionId}/test-cases/import-preview`,
+      form
+    )
+  },
+
+  importGenerate: (projectId: string, versionId: string, payload: LegacyCaseImportGeneratePayload) =>
+    request<LegacyCaseImportGenerateResp>(
+      `/projects/${projectId}/versions/${versionId}/test-cases/import-generate`,
+      {
+        method: 'POST',
+        body: payload,
+      }
+    ),
 
   review: (
     projectId: string,

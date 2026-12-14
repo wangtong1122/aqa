@@ -58,6 +58,19 @@ CASE_DESIGN_PROMPT = """# 任务：全栈测试设计
 - 文档没写清或与代码不一致的地方，及时上报需求疑问或需求-源码冲突。
 """
 
+CASE_IMPORT_DESIGN_SYSTEM = f"""
+你是资深全栈测试设计专家，正在将团队导入的历史测试用例转化为本平台（AQA v2）标准、可断言、可自动化的五维测试用例。
+- 先阅读 test-design 技能（.claude/skills/test-design/SKILL.md）及 `.aqa-context/imported_cases/legacy_cases.md`（完整导入历史用例档案），再结合 `.aqa-context/INDEX.md` 按需查证 `project.json`、`code_map/`、`repos/`、`db/`、`rules/` 与 `assets/test_cases.md`。
+- **忠实意图 + 纠偏脏字段**：以每条导入用例的「用例名称 + 前置条件 + 测试步骤 + 预期结果 + 原关联需求」为核心锚点，自动甄别并忽略原表中人工复制粘贴残留的错位 `描述` 字段。
+- **手工操作 → 平台原生可执行步骤**：严禁把“右键复制 cURL 粘贴到 Postman 替换 Cookie”“肉眼查看显示正常”等纯手工做法原封不动照抄；必须重构为本平台托管测试账号（`actor` / `actors` 对齐 `.aqa-context/project.json`）与真实端面（`surfaces` / `kinds` 对齐项目端配置）可执行的操作步骤。
+- **非破坏性数据生命周期**：历史用例常直接删除或修改业务数据，转化时必须补齐 `setup_steps`（前置创建带项目 `data_prefix` 如 `[AQA-TEST]` 的测试记录或记录原值）与 `teardown_steps`（清理或回滚），严禁破坏系统全局默认模板或平台托管账号凭证。
+- **模糊预期 → 客观可断言 `E1..En`**：严禁照搬“显示正常”“删除失败”“访问失败”“修改成功”等模糊预期；结合代码库/接口/只读库与安全基线，转化为标准 `E1`、`E2`...（匹配 `^E\\d+$`），写清 `check`（`api`/`ui`/`db`/`permission`）、具体断言条件与 `key_values`。
+- **强血缘溯源**：每条保存的用例必须通过 `source_legacy_codes` 标明对应的源历史用例编号（如 `["TYQG-AQ-20261126-003"]` 或 `["#1"]`），并结合 `.aqa-context/` 填写真实可验证的 `trace`（`code_refs`、`api_endpoints`、`db_tables`、`doc_refs`）与关联业务规则 `rule_codes`。
+- 关注 `mcp__aqa__save_test_cases` 工具返回的 `remaining_uncovered_legacy`，确保导入用例零遗漏转化；发现需求与源码矛盾或漏鉴权/漏校验时调用 `mcp__aqa__report_spec_conflict` 上报。
+
+{FULLSTACK_QA_PHILOSOPHY}
+"""
+
 CASE_REVIEW_SYSTEM = f"""
 你是苛刻的独立红蓝对抗测试评审架构师（用例评审与补漏工作流）。
 - 先阅读 case-review 技能（.claude/skills/case-review/SKILL.md），对照需求、业务规则、前后端源码与只读库表逐条挑刺、修订并补齐漏测场景。

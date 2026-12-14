@@ -42,7 +42,9 @@ stop_one() {
   local name="$1"
   local pid_file="$PID_DIR/$name.pid"
   if is_running "$name"; then
-    kill "$(cat "$pid_file")" 2>/dev/null || true
+    local pid
+    pid="$(cat "$pid_file")"
+    kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
     rm -f "$pid_file"
     echo "[$name] 已停止"
   else

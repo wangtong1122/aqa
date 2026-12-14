@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import type { TableInstance } from 'element-plus'
+import type { TableInstance, UploadUserFile } from 'element-plus'
 import {
   Check,
   Cpu,
@@ -15,6 +15,8 @@ import {
   Plus,
   Refresh,
   Search,
+  Upload,
+  UploadFilled,
   VideoPlay,
   WarningFilled,
 } from '@element-plus/icons-vue'
@@ -27,8 +29,11 @@ import type {
   BusinessRule,
   CaseDimension,
   CaseExpectation,
+  CaseImportGenerationMode,
   CasePriority,
   ChecklistItemDef,
+  LegacyCaseImportPreviewResp,
+  LegacyCasePreviewItem,
   ProjectAccount,
   RequirementItem,
   ReviewChecklist,
@@ -251,6 +256,259 @@ async function submitGenerate() {
     ElMessage.error(err instanceof Error ? err.message : '启动 AI 生成用例失败')
   } finally {
     generating.value = false
+  }
+}
+
+// ---- 导入历史测试用例并由 AI 智能体生成本平台标准测试用例
+const importDialog = ref(false)
+const importUploadFiles = ref<UploadUserFile[]>([])
+const importPreviewLoading = ref(false)
+const importSubmitting = ref(false)
+const importPreviewError = ref('')
+const importPreviewData = ref<LegacyCaseImportPreviewResp | null>(null)
+const importPreviewTableRef = ref<TableInstance | null>(null)
+const selectedLegacyCases = ref<LegacyCasePreviewItem[]>([])
+const importFilterKeyword = ref('')
+
+const filteredImportPreviewCases = computed<LegacyCasePreviewItem[]>(() => {
+  const all = importPreviewData.value?.cases_preview || []
+  const kw = importFilterKeyword.value.trim().toLowerCase()
+  if (!kw) return all
+  const tokens = kw.split(/\s+/).filter(Boolean)
+  return all.filter((item) => {
+    const hay = [
+      item.legacy_code,
+      item.title,
+      item.module,
+      item.directory,
+      item.req_code,
+      item.req_title,
+    ]
+      .join(' ')
+      .toLowerCase()
+    return tokens.every((tok) => hay.includes(tok))
+  })
+})
+
+const importGenForm = reactive({
+  generation_mode: 'transform_and_enhance' as CaseImportGenerationMode,
+  requirement_id: '',
+  auto_match_requirements: true,
+  save_to_knowledge: true,
+  custom_prompt: '',
+  dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
+  target: 15,
+  model: '',
+})
+
+const IMPORT_MODE_OPTIONS: Array<{ value: CaseImportGenerationMode; label: string; desc: string }> = [
+  {
+    value: 'transform_and_enhance',
+    label: '智能转化并补齐边界（推荐）',
+    desc: '100% 保留导入用例测试意图，升级为本平台标准可执行结构，并针对所涉功能补齐高危逆向与越权边界。',
+  },
+  {
+    value: 'strict_1to1',
+    label: '严格逐条规范化转化',
+    desc: '仅将所选历史用例逐条重写为本平台标准格式（对齐账号/端面/数据清理/可断言预期与溯源），不发散新场景。',
+  },
+  {
+    value: 'expand_from_seeds',
+    label: '作为种子全面扩写',
+    desc: '以导入历史用例为领域种子，结合项目源码图谱、业务规则与需求全面扩展五维测试集。',
+  },
+]
+
+let importPreviewTimer: number | null = null
+let importPreviewSeq = 0
+
+onBeforeUnmount(() => {
+  if (importPreviewTimer !== null) {
+    window.clearTimeout(importPreviewTimer)
+    importPreviewTimer = null
+  }
+})
+
+function recommendedImportTarget(mode: CaseImportGenerationMode, count: number): number {
+  const n = Math.max(0, count)
+  if (n === 0) return mode === 'expand_from_seeds' ? 20 : 15
+  if (mode === 'strict_1to1') return Math.min(2500, Math.max(1, n))
+  if (mode === 'expand_from_seeds') {
+    const scaled = n > 60 ? Math.ceil(n * 1.5) : n * 2
+    return Math.min(2500, Math.max(15, scaled))
+  }
+  const scaled = n > 60 ? Math.ceil(n * 1.15) : Math.ceil(n * 1.25)
+  return Math.min(2500, Math.max(n, scaled))
+}
+
+function resetImportPreviewState() {
+  importPreviewData.value = null
+  importPreviewError.value = ''
+  selectedLegacyCases.value = []
+  importFilterKeyword.value = ''
+}
+
+function selectOnlyFilteredLegacyCases() {
+  const tbl = importPreviewTableRef.value
+  const filtered = filteredImportPreviewCases.value
+  if (!tbl) return
+  tbl.clearSelection()
+  for (const row of filtered) {
+    tbl.toggleRowSelection(row, true)
+  }
+}
+
+function selectAllLegacyCases() {
+  const tbl = importPreviewTableRef.value
+  const all = importPreviewData.value?.cases_preview || []
+  if (!tbl) return
+  tbl.clearSelection()
+  for (const row of all) {
+    tbl.toggleRowSelection(row, true)
+  }
+}
+
+function clearLegacyCaseSelection() {
+  importPreviewTableRef.value?.clearSelection()
+}
+
+function openImportCasesDialog() {
+  importUploadFiles.value = []
+  resetImportPreviewState()
+  importGenForm.generation_mode = 'transform_and_enhance'
+  importGenForm.requirement_id = filterReq.value || ''
+  importGenForm.auto_match_requirements = true
+  importGenForm.save_to_knowledge = true
+  importGenForm.custom_prompt = ''
+  importGenForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
+  importGenForm.target = 15
+  importGenForm.model = ''
+  importDialog.value = true
+  void refreshAvailableModels()
+}
+
+function scheduleImportPreview() {
+  if (importPreviewTimer !== null) {
+    window.clearTimeout(importPreviewTimer)
+  }
+  importPreviewTimer = window.setTimeout(() => {
+    importPreviewTimer = null
+    void runImportPreview()
+  }, 200)
+}
+
+function handleImportFileChange(_file: UploadUserFile, fileList: UploadUserFile[]) {
+  importUploadFiles.value = fileList
+  scheduleImportPreview()
+}
+
+function handleImportFileRemove(_file: UploadUserFile, fileList: UploadUserFile[]) {
+  importUploadFiles.value = fileList
+  if (!fileList.length) {
+    importPreviewSeq += 1
+    resetImportPreviewState()
+    return
+  }
+  scheduleImportPreview()
+}
+
+async function runImportPreview() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  const rawFiles: File[] = importUploadFiles.value.flatMap((f) => (f.raw ? [f.raw] : []))
+  if (!rawFiles.length) {
+    resetImportPreviewState()
+    return
+  }
+  const seq = ++importPreviewSeq
+  importPreviewLoading.value = true
+  importPreviewError.value = ''
+  try {
+    const resp = await testCasesApi.importPreview(store.activeProjectId, store.activeVersionId, rawFiles)
+    if (seq !== importPreviewSeq) return
+    importPreviewData.value = resp
+    selectedLegacyCases.value = [...(resp.cases_preview || [])]
+    importGenForm.target = recommendedImportTarget(importGenForm.generation_mode, resp.cases_preview.length)
+    await nextTick()
+    if (importPreviewTableRef.value && resp.cases_preview.length) {
+      importPreviewTableRef.value.clearSelection()
+      for (const row of resp.cases_preview) {
+        importPreviewTableRef.value.toggleRowSelection(row, true)
+      }
+    }
+  } catch (err) {
+    if (seq !== importPreviewSeq) return
+    resetImportPreviewState()
+    importPreviewError.value = err instanceof Error ? err.message : '解析历史用例文件失败'
+  } finally {
+    if (seq === importPreviewSeq) {
+      importPreviewLoading.value = false
+    }
+  }
+}
+
+watch(
+  () => importGenForm.generation_mode,
+  (mode) => {
+    const cnt = selectedLegacyCases.value.length || importPreviewData.value?.total_cases || 0
+    importGenForm.target = recommendedImportTarget(mode, cnt)
+  }
+)
+
+function handleLegacySelectionChange(rows: LegacyCasePreviewItem[]) {
+  selectedLegacyCases.value = rows
+  if (importPreviewData.value?.total_cases) {
+    importGenForm.target = recommendedImportTarget(importGenForm.generation_mode, rows.length)
+  }
+}
+
+async function submitImportGenerate() {
+  if (!store.activeProjectId || !store.activeVersionId) {
+    ElMessage.warning('请先选择项目与版本')
+    return
+  }
+  if (!importPreviewData.value?.batch_id) {
+    ElMessage.warning('请先上传并解析历史测试用例文件')
+    return
+  }
+  const hasStructured = importPreviewData.value.total_cases > 0
+  if (hasStructured && !selectedLegacyCases.value.length && importPreviewData.value.unstructured_doc_count === 0) {
+    ElMessage.warning('请至少勾选一条需要转化的历史测试用例')
+    return
+  }
+  if (!importGenForm.dimensions.length) {
+    ElMessage.warning('请至少选择一个覆盖维度')
+    return
+  }
+  importSubmitting.value = true
+  try {
+    const allSelected =
+      hasStructured && selectedLegacyCases.value.length === importPreviewData.value.cases_preview.length
+    const res = await testCasesApi.importGenerate(store.activeProjectId, store.activeVersionId, {
+      batch_id: importPreviewData.value.batch_id,
+      selected_indices:
+        hasStructured && !allSelected ? selectedLegacyCases.value.map((c) => c.index) : null,
+      generation_mode: importGenForm.generation_mode,
+      requirement_id: importGenForm.requirement_id || null,
+      auto_match_requirements: !importGenForm.requirement_id && importGenForm.auto_match_requirements,
+      save_to_knowledge: importGenForm.save_to_knowledge,
+      custom_prompt: importGenForm.custom_prompt.trim(),
+      dimensions: importGenForm.dimensions,
+      target: importGenForm.target,
+      model: importGenForm.model || null,
+    })
+    importDialog.value = false
+    if (res.synced_requirements?.length) {
+      await loadMeta()
+    }
+    const reqNote = res.synced_requirements?.length
+      ? `（已自动关联 ${res.synced_requirements.length} 条版本需求）`
+      : ''
+    ElMessage.success(`已启动 AI 转化生成任务：共导入 ${res.imported_count} 条历史用例${reqNote}`)
+    await taskWorkbenchRef.value?.watchTask(res.task_id)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '启动导入转化生成失败')
+  } finally {
+    importSubmitting.value = false
   }
 }
 
@@ -809,20 +1067,29 @@ function extractTraceTags(trace?: Record<string, unknown> | null): {
   codeRefs: string[]
   apiEndpoints: string[]
   dbTables: string[]
+  legacyCodes: string[]
 } {
   if (!trace || typeof trace !== 'object') {
-    return { codeRefs: [], apiEndpoints: [], dbTables: [] }
+    return { codeRefs: [], apiEndpoints: [], dbTables: [], legacyCodes: [] }
   }
+  const explicitLegacy = toStringList(trace.legacy_codes)
+  const docRefs = toStringList(trace.doc_refs)
+  const docLegacy = docRefs
+    .filter((d) => d.toLowerCase().startsWith('legacy:'))
+    .map((d) => d.slice(7).trim())
+    .filter(Boolean)
+  const legacyCodes = Array.from(new Set([...explicitLegacy, ...docLegacy]))
   return {
     codeRefs: toStringList(trace.code_refs),
     apiEndpoints: toStringList(trace.api_endpoints),
     dbTables: toStringList(trace.db_tables),
+    legacyCodes,
   }
 }
 
 function hasTrace(trace?: Record<string, unknown> | null): boolean {
   const t = extractTraceTags(trace)
-  return t.codeRefs.length + t.apiEndpoints.length + t.dbTables.length > 0
+  return t.codeRefs.length + t.apiEndpoints.length + t.dbTables.length + t.legacyCodes.length > 0
 }
 
 function compactRef(refStr: string): string {
@@ -844,6 +1111,9 @@ function compactRef(refStr: string): string {
         <el-button :icon="List" :disabled="!store.activeProjectId" @click="openChecklistDrawer">评审检查清单</el-button>
         <el-button :icon="DocumentChecked" :disabled="!store.activeVersionId" @click="openReviewHistory">评审历史记录</el-button>
         <el-button :icon="Plus" :disabled="!store.activeVersionId" @click="openNewCaseDrawer">新建用例</el-button>
+        <el-button type="primary" plain :icon="Upload" :disabled="!store.activeVersionId" @click="openImportCasesDialog">
+          导入旧用例 AI 生成
+        </el-button>
         <el-button type="primary" :icon="MagicStick" :disabled="!store.activeVersionId" @click="openGenerateDialog">
           AI 生成用例
         </el-button>
@@ -956,13 +1226,16 @@ function compactRef(refStr: string): string {
       >
         <template #empty>
           <el-empty
-            :description="hasActiveFilters ? '当前筛选条件下没有匹配的测试用例' : '本版本暂无测试用例，可点击下方按钮由 AI 自动生成或手动新建'"
+            :description="hasActiveFilters ? '当前筛选条件下没有匹配的测试用例' : '本版本暂无测试用例，可导入已有历史用例由 AI 转化生成，或直接 AI 生成 / 手动新建'"
             :image-size="64"
           >
             <div class="empty-action-wrap">
               <el-button v-if="hasActiveFilters" size="small" @click="resetFilters">重置筛选条件</el-button>
               <template v-else>
                 <el-button size="small" :icon="Plus" :disabled="!store.activeVersionId" @click="openNewCaseDrawer">新建用例</el-button>
+                <el-button type="primary" plain size="small" :icon="Upload" :disabled="!store.activeVersionId" @click="openImportCasesDialog">
+                  导入旧用例 AI 生成
+                </el-button>
                 <el-button type="primary" size="small" :icon="MagicStick" :disabled="!store.activeVersionId" @click="openGenerateDialog">
                   AI 生成用例
                 </el-button>
@@ -1038,6 +1311,21 @@ function compactRef(refStr: string): string {
                 :title="extractTraceTags(row.trace).dbTables.join('\n')"
               >
                 +{{ extractTraceTags(row.trace).dbTables.length - 2 }}
+              </span>
+              <span
+                v-for="lc in extractTraceTags(row.trace).legacyCodes.slice(0, 2)"
+                :key="`l-${lc}`"
+                class="trace-chip trace-chip-legacy mono"
+                :title="`源自导入历史用例: ${lc}`"
+              >
+                源用例 {{ lc }}
+              </span>
+              <span
+                v-if="extractTraceTags(row.trace).legacyCodes.length > 2"
+                class="trace-chip trace-chip-legacy mono"
+                :title="extractTraceTags(row.trace).legacyCodes.join('\n')"
+              >
+                +{{ extractTraceTags(row.trace).legacyCodes.length - 2 }}
               </span>
             </div>
           </template>
@@ -1128,6 +1416,227 @@ function compactRef(refStr: string): string {
       <template #footer>
         <el-button @click="genDialog = false">取消</el-button>
         <el-button type="primary" :icon="MagicStick" :loading="generating" @click="submitGenerate">开始生成</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 导入历史测试用例并由 AI 智能体生成本平台用例弹窗 -->
+    <el-dialog v-model="importDialog" title="导入历史用例 · AI 生成本平台标准测试用例" width="880px" destroy-on-close>
+      <div class="import-dialog-body">
+        <el-upload
+          drag
+          multiple
+          :auto-upload="false"
+          :file-list="importUploadFiles"
+          accept=".xlsx,.csv,.json,.xmind,.md,.markdown,.txt,.docx,.doc"
+          :on-change="handleImportFileChange"
+          :on-remove="handleImportFileRemove"
+        >
+          <el-icon class="el-icon--upload"><UploadFilled /></el-icon>
+          <div class="el-upload__text">
+            将历史测试用例文件拖到此处，或 <em>点击选择上传</em>
+          </div>
+          <template #tip>
+            <div class="el-upload__tip">
+              支持华为云 CodeArts TestPlan 导出表、禅道 / TAPD / 通用 <code>.xlsx</code>、<code>.csv</code>、<code>.xmind</code>、<code>.docx</code>、<code>.md</code>、<code>.txt</code>、<code>.json</code>；AI 智能体将结合本项目代码库、数据库、业务规则与托管账号重构为可断言可执行用例。
+            </div>
+          </template>
+        </el-upload>
+
+        <div v-if="importPreviewError" class="callout-box callout-danger" style="margin-top: 12px">
+          <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
+          <span>{{ importPreviewError }}</span>
+        </div>
+
+        <div v-if="importPreviewLoading" v-loading="true" class="import-preview-loading">
+          正在结构化解析上传的历史测试用例…
+        </div>
+
+        <div v-if="importPreviewData && !importPreviewLoading" class="import-preview-panel">
+          <div class="import-preview-head">
+            <div class="import-preview-stats">
+              <span class="status-pill pill-success">
+                已识别 {{ importPreviewData.total_cases }} 条历史用例
+              </span>
+              <span
+                v-if="importPreviewData.detected_requirements.length"
+                class="status-pill pill-primary"
+              >
+                检测到 {{ importPreviewData.detected_requirements.length }} 个原关联需求
+              </span>
+              <span
+                v-if="importPreviewData.unstructured_doc_count"
+                class="status-pill pill-muted"
+              >
+                含 {{ importPreviewData.unstructured_doc_count }} 份自由文本用例文档
+              </span>
+              <span
+                v-for="(cnt, dim) in importPreviewData.stats.by_dimension"
+                :key="dim"
+                class="status-pill pill-muted"
+              >
+                {{ DIMENSION_LABELS[dim] || dim }} {{ cnt }}
+              </span>
+            </div>
+            <span v-if="importPreviewData.total_cases" class="num" style="font-size: 12px; color: var(--text-muted)">
+              已勾选 {{ selectedLegacyCases.length }} / {{ importPreviewData.cases_preview.length }} 条参与生成（当前筛选显示 {{ filteredImportPreviewCases.length }} 条）
+            </span>
+          </div>
+
+          <div
+            v-if="importPreviewData.cases_preview.length"
+            class="import-filter-bar"
+          >
+            <el-input
+              v-model="importFilterKeyword"
+              clearable
+              size="small"
+              placeholder="按平台 / 模块 / 编号 / 标题 / 需求筛选（支持空格多词，如：企管PC 安全网关）"
+              style="flex: 1"
+            />
+            <el-button size="small" @click="selectOnlyFilteredLegacyCases">
+              仅勾选筛选结果 ({{ filteredImportPreviewCases.length }})
+            </el-button>
+            <el-button size="small" @click="selectAllLegacyCases">全选全部</el-button>
+            <el-button size="small" @click="clearLegacyCaseSelection">清空勾选</el-button>
+          </div>
+
+          <div
+            v-if="!importPreviewData.total_cases && importPreviewData.unstructured_doc_count"
+            class="callout-box callout-info"
+            style="margin-top: 8px"
+          >
+            已提取文档正文内容，AI 智能体将直接从历史用例文档中识别场景并转化为本平台标准用例。
+          </div>
+
+          <el-table
+            v-if="importPreviewData.cases_preview.length"
+            ref="importPreviewTableRef"
+            :data="filteredImportPreviewCases"
+            size="small"
+            border
+            stripe
+            max-height="230"
+            row-key="index"
+            style="margin-top: 8px"
+            @selection-change="handleLegacySelectionChange"
+          >
+            <el-table-column type="selection" width="42" :reserve-selection="true" />
+            <el-table-column label="原编号" width="164" show-overflow-tooltip>
+              <template #default="{ row }">
+                <span class="mono" style="font-size: 12px">{{ row.legacy_code || `#${row.index}` }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="title" label="历史用例名称" min-width="220" show-overflow-tooltip />
+            <el-table-column label="推断维度 / 等级" width="136" align="center">
+              <template #default="{ row }">
+                <div style="display: flex; gap: 4px; justify-content: center; align-items: center">
+                  <span style="font-size: 12px">{{ DIMENSION_LABELS[row.dimension_hint] || row.dimension_hint }}</span>
+                  <el-tag :type="priorityTagType(row.priority_hint)" size="small" effect="plain">
+                    {{ row.priority_hint }}
+                  </el-tag>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="步骤" width="60" align="center">
+              <template #default="{ row }">
+                <span class="num">{{ row.step_pairs?.length || 0 }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="原关联需求" min-width="180" show-overflow-tooltip>
+              <template #default="{ row }">
+                <span v-if="row.req_code || row.req_title" style="font-size: 12px; color: var(--text-muted)">
+                  {{ row.req_code ? `${row.req_code} ` : '' }}{{ row.req_title }}
+                </span>
+                <span v-else style="color: var(--text-muted)">-</span>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+
+        <el-form label-position="top" style="margin-top: 14px">
+          <el-form-item label="AI 转化生成策略">
+            <div class="import-mode-grid">
+              <button
+                v-for="opt in IMPORT_MODE_OPTIONS"
+                :key="opt.value"
+                type="button"
+                class="import-mode-card"
+                :class="{ active: importGenForm.generation_mode === opt.value }"
+                @click="importGenForm.generation_mode = opt.value"
+              >
+                <div class="import-mode-title">{{ opt.label }}</div>
+                <div class="import-mode-desc">{{ opt.desc }}</div>
+              </button>
+            </div>
+          </el-form-item>
+
+          <div class="two-col">
+            <el-form-item label="关联目标需求（选填）">
+              <el-select
+                v-model="importGenForm.requirement_id"
+                clearable
+                style="width: 100%"
+                placeholder="不指定单一需求（可自动按原表需求同步）"
+              >
+                <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="使用模型（选填）">
+              <el-select v-model="importGenForm.model" clearable placeholder="沿用「AI 生成测试用例」默认模型" style="width: 100%">
+                <el-option v-for="m in availableModels" :key="m" :label="m" :value="m" />
+              </el-select>
+            </el-form-item>
+          </div>
+
+          <div class="import-switch-row">
+            <el-switch
+              v-if="!importGenForm.requirement_id && (importPreviewData?.detected_requirements.length || 0) > 0"
+              v-model="importGenForm.auto_match_requirements"
+              :active-text="`自动按原表需求编号/名称匹配或创建本版本需求（检测到 ${importPreviewData?.detected_requirements.length} 个）`"
+            />
+            <el-switch
+              v-model="importGenForm.save_to_knowledge"
+              active-text="同步归档至项目知识库（历史测试用例）"
+            />
+          </div>
+
+          <el-form-item label="补充转换说明 / 账号端面映射提示（选填）" style="margin-top: 10px">
+            <el-input
+              v-model="importGenForm.custom_prompt"
+              type="textarea"
+              :rows="3"
+              placeholder="例如：原用例里的「用户A」对应企管管理员账号、「用户B」对应普通员工账号；重点强化接口响应码、敏感词拦截与数据库落库一致性的断言。"
+            />
+          </el-form-item>
+
+          <div class="two-col">
+            <el-form-item label="覆盖维度">
+              <el-checkbox-group v-model="importGenForm.dimensions">
+                <el-checkbox v-for="d in DIMENSION_OPTIONS" :key="d.value" :value="d.value">{{ d.label }}</el-checkbox>
+              </el-checkbox-group>
+            </el-form-item>
+            <el-form-item label="目标生成条数">
+              <el-input-number
+                v-model="importGenForm.target"
+                :min="1"
+                :max="2500"
+                style="width: 100%"
+              />
+            </el-form-item>
+          </div>
+        </el-form>
+      </div>
+      <template #footer>
+        <el-button @click="importDialog = false">取消</el-button>
+        <el-button
+          type="primary"
+          :icon="MagicStick"
+          :loading="importSubmitting"
+          :disabled="!importPreviewData || importPreviewLoading"
+          @click="submitImportGenerate"
+        >
+          开始 AI 转化生成
+        </el-button>
       </template>
     </el-dialog>
 
@@ -1448,6 +1957,13 @@ function compactRef(refStr: string): string {
                 >
                   库表: {{ tbl }}
                 </span>
+                <span
+                  v-for="lc in extractTraceTags(drawerCase?.trace).legacyCodes"
+                  :key="`dl-${lc}`"
+                  class="trace-chip trace-chip-legacy mono"
+                >
+                  源历史用例: {{ lc }}
+                </span>
               </div>
             </div>
 
@@ -1665,6 +2181,96 @@ function compactRef(refStr: string): string {
   color: var(--success);
 }
 
+.trace-chip-legacy {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+  color: var(--warning);
+}
+
+.import-dialog-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.import-preview-loading {
+  margin-top: 12px;
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+}
+
+.import-preview-panel {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
+}
+
+.import-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.import-preview-stats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.import-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+
+.import-mode-card {
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.import-mode-card:hover {
+  border-color: var(--primary-border);
+}
+
+.import-mode-card.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.import-mode-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  margin-bottom: 4px;
+}
+
+.import-mode-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.import-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
 .drawer-trace-box {
   margin-top: 12px;
   padding: 10px 12px;
@@ -1816,5 +2422,13 @@ function compactRef(refStr: string): string {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.import-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
 }
 </style>

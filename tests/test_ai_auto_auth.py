@@ -107,6 +107,71 @@ _SMS_LOGIN_HTML = """<!doctype html>
 _DASHBOARD_HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>看板</title></head><body><h1>看板</h1></body></html>"""
 
+_ELEMENT_UI_SMS_LOGIN_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><title>企管登录</title>
+  <style>
+    .el-checkbox { display: inline-flex; align-items: center; cursor: pointer; }
+    .el-checkbox__input { position: relative; display: inline-flex; margin-right: 8px; }
+    .el-checkbox__inner { display: inline-block; width: 14px; height: 14px; border: 1px solid #dcdfe6; }
+    .el-checkbox__original { opacity: 0; width: 0; height: 0; position: absolute; margin: 0; z-index: -1; }
+  </style>
+</head>
+<body>
+  <form onsubmit="return false">
+    <div><input id="el-mobile" placeholder="请输入手机号码" /></div>
+    <div>
+      <input id="el-sms" placeholder="请输入验证码" />
+      <button type="button" onclick="fetch('/api/send-sms', {method:'POST'})">获取验证码</button>
+    </div>
+    <div>
+      <label class="el-checkbox agree-checkbox">
+        <span class="el-checkbox__input">
+          <span class="el-checkbox__inner"></span>
+          <input id="el-agree" type="checkbox" class="el-checkbox__original" />
+        </span>
+        <span class="el-checkbox__label">
+          我已阅读并同意 《<span onclick="event.preventDefault(); event.stopPropagation();">企业工作号服务协议</span>》、《<span onclick="event.preventDefault(); event.stopPropagation();">企业工作号隐私政策</span>》
+        </span>
+      </label>
+    </div>
+    <button type="button" onclick="submitElSms()">登 录</button>
+  </form>
+  <script>
+    const cb = document.getElementById('el-agree');
+    const lbl = document.querySelector('.agree-checkbox');
+    cb.addEventListener('change', () => {
+      lbl.classList.toggle('is-checked', cb.checked);
+    });
+    async function submitElSms() {
+      if (!cb.checked) return;
+      const phone = document.getElementById('el-mobile').value;
+      const code = document.getElementById('el-sms').value;
+      const r = await fetch('/api/el-sms-login', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ phone, code })
+      });
+      if (r.ok) {
+        location.href = '/el-dashboard';
+      }
+    }
+  </script>
+</body>
+</html>"""
+
+_EL_DASHBOARD_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>工作台</title></head>
+<body>
+  <h1>企管工作台</h1>
+  <script>
+    fetch('/api/el-overview', { headers: { 'x-company-id': '855', 'x-team-id': '0', 'x-current-department': '0' } });
+  </script>
+</body>
+</html>"""
+
 
 @pytest.fixture
 def mock_login_sites():
@@ -122,6 +187,8 @@ def mock_login_sites():
                 "/home": _HOME_HTML,
                 "/sms-login": _SMS_LOGIN_HTML,
                 "/dashboard": _DASHBOARD_HTML,
+                "/el-sms-login": _ELEMENT_UI_SMS_LOGIN_HTML,
+                "/el-dashboard": _EL_DASHBOARD_HTML,
             }
             if self.path in pages:
                 body = pages[self.path].encode("utf-8")
@@ -130,7 +197,7 @@ def mock_login_sites():
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if self.path == "/api/profile":
+            if self.path in ("/api/profile", "/api/el-overview"):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -162,6 +229,14 @@ def mock_login_sites():
                 self.send_header("Set-Cookie", "work_sid=sms-cookie; Path=/")
                 self.end_headers()
                 self.wfile.write(json.dumps({"code": 0, "data": {"token": "tok-sms-999"}}).encode("utf-8"))
+                return
+            if self.path == "/api/el-sms-login" and body.get("phone") == "13802885224" and body.get("code") == "992432":
+                state["last_login_body"] = body
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Set-Cookie", "company_token=el-cookie-855; Path=/")
+                self.end_headers()
+                self.wfile.write(json.dumps({"code": 0, "success": True, "data": {"userInfo": {"id": 1}}}).encode("utf-8"))
                 return
             self.send_response(401)
             self.end_headers()
@@ -217,6 +292,26 @@ def test_ai_auto_phone_sms_with_checkbox_and_ignore_send_btn(
     sess = AuthManager(proj).api_session("u_sms")
     assert sess.headers.get("Authorization") == "Bearer tok-sms-999"
     assert sess.cookies.get("work_sid") == "sms-cookie"
+    assert state["send_sms_clicked"] is False
+
+
+def test_ai_auto_element_ui_wrapper_checkbox_and_tenant_headers(
+    mock_login_sites: tuple[str, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Element UI 隐藏原生 checkbox + 协议弹窗拦截链接：点击 .el-checkbox__inner 勾选并捕获 Cookie 与多租户头。"""
+    monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
+    base_url, state = mock_login_sites
+    acc = Account(
+        alias="u_emp",
+        role="ENTERPRISE_ADMIN",
+        credentials={"phone": encrypt_value("13802885224"), "sms_code": encrypt_value("992432")},
+    )
+    proj = _make_project(f"{base_url}/el-sms-login", acc, options={"disable_llm_plan": True})
+    sess = AuthManager(proj).api_session("u_emp")
+    assert sess.cookies.get("company_token") == "el-cookie-855"
+    assert sess.headers.get("x-company-id") == "855"
+    assert sess.headers.get("x-team-id") == "0"
+    assert sess.headers.get("x-current-department") == "0"
     assert state["send_sms_clicked"] is False
 
 

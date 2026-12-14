@@ -3,22 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import re
 import subprocess
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
-from aqa.db.session import get_session
+from aqa.db.session import get_session, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
     BusinessRuleRow,
+    KnowledgeDocRow,
     RequirementRow,
     ReviewChecklistRow,
     TestCaseRow,
@@ -29,6 +33,13 @@ from aqa.db.tables import (
 )
 from aqa.db.utils import collect_project_repos
 from aqa.guard.assertions import analyze_script
+from aqa.ingest.legacy_cases import (
+    LEGACY_CASE_EXTENSIONS,
+    LegacyCasesParseReport,
+    filter_legacy_report,
+    parse_legacy_cases_files,
+    render_legacy_cases_markdown,
+)
 from aqa.sandbox_driver import dispatch_task
 from aqa.workflows_db import (
     _case_to_test_point,
@@ -66,6 +77,22 @@ class GenerateReq(BaseModel):
     custom_prompt: str = ""
     dimensions: list[str] = Field(default_factory=lambda: ["functional", "ux", "unit", "security", "integration"])
     target: int = 15
+    model: str | None = None
+
+
+class ImportGenerateReq(BaseModel):
+    batch_id: str = Field(min_length=12, max_length=64)
+    selected_indices: list[int] | None = None
+    generation_mode: str = Field(
+        default="transform_and_enhance",
+        pattern="^(strict_1to1|transform_and_enhance|expand_from_seeds)$",
+    )
+    requirement_id: str | None = None
+    auto_match_requirements: bool = True
+    save_to_knowledge: bool = True
+    custom_prompt: str = ""
+    dimensions: list[str] = Field(default_factory=lambda: ["functional", "ux", "unit", "security", "integration"])
+    target: int | None = None
     model: str | None = None
 
 
@@ -277,6 +304,304 @@ def trigger_generate(
     db.commit()
     bg.add_task(asyncio.run, dispatch_task(task.id))
     return {"task_id": task.id, "status": "running"}
+
+
+_SAFE_BATCH_ID_RE = re.compile(r"^[a-f0-9]{12,36}$")
+
+
+def _safe_upload_filename(raw_name: str | None, idx: int) -> str:
+    base = Path(raw_name or f"cases_{idx}.xlsx").name
+    cleaned = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff._\-()（）【】\s]+", "_", base).strip()
+    return cleaned or f"cases_{idx}.xlsx"
+
+
+_OTHER_PLATFORM_REQ_TOKENS = ("运管", "员工端", "小程序", "招采卫士", "AI供应商", "低代码", "采购方")
+
+
+def _resolve_primary_requirement(req_code: str, req_title: str) -> tuple[str, str]:
+    """拆解 CodeArts 等表中逗号拼接的多需求编号/名称，选出最干净的主需求 (code, title)。"""
+    raw_code = (req_code or "").strip()
+    raw_title = (req_title or "").strip()
+    codes = [c.strip() for c in raw_code.split(",") if c.strip()]
+    titles = [t.strip() for t in raw_title.split(",") if t.strip()]
+
+    if codes and len(codes) == len(titles):
+        pairs = list(zip(codes, titles, strict=False))
+    elif codes:
+        pairs = [(codes[0], titles[0] if titles else raw_title)]
+    elif titles:
+        pairs = [("", titles[0])]
+    else:
+        return ("", "")
+
+    def _pair_score(item: tuple[int, tuple[str, str]]) -> tuple[int, int, int, int]:
+        idx, (c, t) = item
+        has_qg = 1 if "企管" in t else 0
+        not_other_only = (
+            0
+            if (not has_qg and any(tok in t for tok in _OTHER_PLATFORM_REQ_TOKENS))
+            else 1
+        )
+        is_ir = 1 if c.upper().startswith("IR") else 0
+        return (has_qg, not_other_only, is_ir, -idx)
+
+    _, (picked_c, picked_t) = max(enumerate(pairs), key=_pair_score)
+    return (picked_c[:48], (picked_t or picked_c)[:256])
+
+
+@router.post("/versions/{version_id}/test-cases/import-preview")
+async def preview_import_legacy_cases(
+    project_id: str,
+    version_id: str,
+    files: list[UploadFile] = File(...),
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """上传历史测试用例文件（Excel/CSV/XMind/Word/Markdown/JSON），即时结构化解析并返回预览与批次号。"""
+    assert_project_access(db, user, project_id)
+    ver = db.get(VersionRow, version_id)
+    if not ver or ver.project_id != project_id:
+        raise HTTPException(status_code=404, detail="版本不存在")
+    if not files:
+        raise HTTPException(status_code=400, detail="请至少上传一个历史测试用例文件")
+
+    supported_str = " / ".join(sorted(LEGACY_CASE_EXTENSIONS))
+    for uf in files:
+        fname = _safe_upload_filename(uf.filename, 1)
+        ext = Path(fname).suffix.lower()
+        if ext not in LEGACY_CASE_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的文件格式「{ext or fname}」，目前支持：{supported_str}",
+            )
+
+    batch_id = uuid.uuid4().hex
+    batch_dir = storage_root() / project_id / "imported_cases" / batch_id
+    raw_dir = batch_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_entries: list[tuple[str, Path]] = []
+    for idx, uf in enumerate(files, start=1):
+        display_name = Path(uf.filename or f"cases_{idx}.xlsx").name
+        safe_name = _safe_upload_filename(display_name, idx)
+        dest = raw_dir / f"{idx:02d}_{safe_name}"
+        dest.write_bytes(await uf.read())
+        saved_entries.append((display_name, dest))
+
+    report = parse_legacy_cases_files(saved_entries)
+    if not report.cases and not report.unstructured_docs:
+        err_details = "；".join(
+            f"{f['filename']}: {f['error']}" for f in report.files if f.get("error")
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=f"未解析到有效的历史测试用例内容（{err_details or '请检查文件内容是否为空'}）",
+        )
+
+    legacy_md = render_legacy_cases_markdown(report)
+    (batch_dir / "parsed_report.json").write_text(
+        json.dumps(report.to_dict(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (batch_dir / "legacy_cases.md").write_text(legacy_md, encoding="utf-8")
+
+    return {
+        "batch_id": batch_id,
+        "files": report.files,
+        "total_cases": len(report.cases),
+        "unstructured_doc_count": len(report.unstructured_docs),
+        "stats": report.stats,
+        "detected_requirements": report.detected_requirements,
+        "cases_preview": [c.to_dict() for c in report.cases[:5000]],
+    }
+
+
+@router.post("/versions/{version_id}/test-cases/import-generate")
+def trigger_import_generate(
+    project_id: str,
+    version_id: str,
+    body: ImportGenerateReq,
+    bg: BackgroundTasks,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """根据已预览解析的历史测试用例批次，触发 AI 智能体生成本平台标准测试用例。"""
+    assert_project_access(db, user, project_id)
+    ver = db.get(VersionRow, version_id)
+    if not ver or ver.project_id != project_id:
+        raise HTTPException(status_code=404, detail="版本不存在")
+    if not _SAFE_BATCH_ID_RE.fullmatch(body.batch_id.strip()):
+        raise HTTPException(status_code=400, detail="无效的导入批次编号")
+
+    batch_id = body.batch_id.strip()
+    batch_dir = storage_root() / project_id / "imported_cases" / batch_id
+    parsed_path = batch_dir / "parsed_report.json"
+    if not parsed_path.exists():
+        raise HTTPException(status_code=404, detail="导入批次不存在或已过期，请重新上传文件")
+
+    raw_report = json.loads(parsed_path.read_text(encoding="utf-8"))
+    report = LegacyCasesParseReport.from_dict(raw_report)
+    filtered = filter_legacy_report(report, body.selected_indices)
+    if not filtered.cases and not filtered.unstructured_docs:
+        raise HTTPException(status_code=400, detail="请至少勾选一条历史测试用例，或确认上传文件包含有效内容")
+
+    selected_md = render_legacy_cases_markdown(filtered)
+    (batch_dir / "selected_report.json").write_text(
+        json.dumps(filtered.to_dict(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (batch_dir / "selected_cases.md").write_text(selected_md, encoding="utf-8")
+
+    # 可选同步归档至项目知识库（category = history_case），幂等防重
+    knowledge_source_tag = f"imported_cases/{batch_id}"
+    if body.save_to_knowledge:
+        existing_kd = db.scalar(
+            select(KnowledgeDocRow).where(
+                KnowledgeDocRow.project_id == project_id,
+                KnowledgeDocRow.source_file == knowledge_source_tag,
+            )
+        )
+        if not existing_kd:
+            fnames = [str(f.get("filename") or "") for f in filtered.files if f.get("filename")]
+            kd_title = f"历史测试用例：{', '.join(fnames[:3])}"[:200] if fnames else f"历史测试用例批次 {batch_id[:8]}"
+            db.add(
+                KnowledgeDocRow(
+                    project_id=project_id,
+                    title=kd_title,
+                    category="history_case",
+                    content_md=selected_md,
+                    source_file=knowledge_source_tag,
+                    updated_by=user.username,
+                )
+            )
+
+    req_id = (body.requirement_id or "").strip() or None
+    if req_id:
+        req_row = db.get(RequirementRow, req_id)
+        if not req_row or req_row.version_id != version_id:
+            raise HTTPException(status_code=404, detail="指定的目标需求不存在")
+
+    legacy_to_req_id: dict[str, str] = {}
+    synced_requirements: list[dict[str, Any]] = []
+
+    if not req_id and body.auto_match_requirements and filtered.cases:
+        existing_reqs = db.scalars(
+            select(RequirementRow).where(
+                RequirementRow.project_id == project_id,
+                RequirementRow.version_id == version_id,
+            )
+        ).all()
+        by_code: dict[str, RequirementRow] = {
+            r.code.strip().lower(): r for r in existing_reqs if (r.code or "").strip()
+        }
+        by_title: dict[str, RequirementRow] = {
+            r.title.strip(): r for r in existing_reqs if (r.title or "").strip()
+        }
+        req_seq = len(existing_reqs)
+
+        req_groups: dict[tuple[str, str], list[Any]] = {}
+        for item in filtered.cases:
+            rc, rt = _resolve_primary_requirement(item.req_code, item.req_title)
+            if rc or rt:
+                req_groups.setdefault((rc, rt), []).append(item)
+
+        synced_by_req_id: dict[str, dict[str, Any]] = {}
+        for (rc, rt), group_items in req_groups.items():
+            matched_req = (by_code.get(rc.lower()) if rc else None) or (by_title.get(rt) if rt else None)
+            created_flag = False
+            if not matched_req:
+                req_seq += 1
+                new_code = rc[:48] if rc else f"REQ-{req_seq:03d}"
+                if new_code.lower() in by_code:
+                    matched_req = by_code[new_code.lower()]
+                else:
+                    new_title = (rt or rc)[:256]
+                    ac_bullets = "\n".join(f"- [{it.ref_key}] {it.title}" for it in group_items[:20])
+                    matched_req = RequirementRow(
+                        project_id=project_id,
+                        version_id=version_id,
+                        code=new_code,
+                        title=new_title,
+                        summary=f"由导入历史测试用例自动同步（关联 {len(group_items)} 条历史用例）",
+                        acceptance_criteria_md=ac_bullets,
+                        status="active",
+                        created_by=user.username,
+                    )
+                    db.add(matched_req)
+                    db.flush()
+                    if matched_req.code.strip():
+                        by_code[matched_req.code.strip().lower()] = matched_req
+                    if matched_req.title.strip():
+                        by_title[matched_req.title.strip()] = matched_req
+                    created_flag = True
+
+            if matched_req.id in synced_by_req_id:
+                synced_by_req_id[matched_req.id]["case_count"] += len(group_items)
+            else:
+                entry = {
+                    "id": matched_req.id,
+                    "code": matched_req.code,
+                    "title": matched_req.title,
+                    "created": created_flag,
+                    "case_count": len(group_items),
+                }
+                synced_by_req_id[matched_req.id] = entry
+                synced_requirements.append(entry)
+            for it in group_items:
+                for key in (it.ref_key, it.ref_key.lower(), f"#{it.index}", it.legacy_code, it.legacy_code.lower()):
+                    if key:
+                        legacy_to_req_id[key] = matched_req.id
+
+    n_cases = len(filtered.cases)
+    if body.target is not None:
+        resolved_target = max(1, min(int(body.target), 2500))
+    elif body.generation_mode == "strict_1to1":
+        resolved_target = max(1, n_cases) if n_cases else 15
+    elif body.generation_mode == "expand_from_seeds":
+        resolved_target = (
+            max(15, min(2500, math.ceil(n_cases * 1.5) if n_cases > 60 else n_cases * 2))
+            if n_cases
+            else 20
+        )
+    else:
+        resolved_target = (
+            max(n_cases, min(2500, math.ceil(n_cases * 1.15) if n_cases > 60 else math.ceil(n_cases * 1.25)))
+            if n_cases
+            else 15
+        )
+
+    task_payload: dict[str, Any] = {
+        "batch_id": batch_id,
+        "generation_mode": body.generation_mode,
+        "requirement_id": req_id,
+        "legacy_to_req_id": legacy_to_req_id,
+        "imported_count": n_cases,
+        "selected_indices": [c.index for c in filtered.cases],
+        "dimensions": list(body.dimensions or ["functional", "ux", "unit", "security", "integration"]),
+        "target": resolved_target,
+        "custom_prompt": (body.custom_prompt or "").strip(),
+        "model": body.model or None,
+    }
+    task = AgentTaskRow(
+        project_id=project_id,
+        version_id=version_id,
+        workflow="case_import",
+        status="running",
+        model=body.model or "",
+        payload=task_payload,
+        created_by=user.username,
+    )
+    db.add(task)
+    db.commit()
+    bg.add_task(asyncio.run, dispatch_task(task.id))
+    return {
+        "task_id": task.id,
+        "status": "running",
+        "batch_id": batch_id,
+        "imported_count": n_cases,
+        "target": resolved_target,
+        "synced_requirements": synced_requirements,
+    }
 
 
 @router.post("/versions/{version_id}/test-cases/review")

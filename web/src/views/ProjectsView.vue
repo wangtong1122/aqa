@@ -12,10 +12,11 @@ import {
   Plus,
   Refresh,
   Right,
+  Search,
   VideoPlay,
   WarningFilled,
 } from '@element-plus/icons-vue'
-import { modelsApi, projectsApi } from '@/api'
+import { modelsApi, projectsApi, requirementsApi } from '@/api'
 import { ApiError } from '@/api/client'
 import { useAppStore } from '@/stores/app'
 import type {
@@ -30,6 +31,7 @@ import type {
   ProjectRepo,
   ProjectVersion,
   RepoType,
+  RequirementItem,
   SurfaceContract,
 } from '@/types/api'
 import {
@@ -48,6 +50,7 @@ const route = useRoute()
 const router = useRouter()
 const store = useAppStore()
 const autopilotWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
+const autopilotWorkbenchWrapRef = ref<HTMLElement | null>(null)
 
 const loadingDetail = ref(false)
 const selectedProjectId = ref('')
@@ -1217,8 +1220,13 @@ const AUTOPILOT_PERSONA_OPTIONS = [
 const autopilotDialog = ref(false)
 const startingAutopilot = ref(false)
 const availableModels = ref<string[]>([])
+const loadingAutopilotReqs = ref(false)
+const autopilotRequirements = ref<RequirementItem[]>([])
+const autopilotReqSearch = ref('')
+let autopilotReqSeq = 0
 const autopilotForm = reactive({
   version_id: '' as string,
+  requirement_ids: [] as string[],
   dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
   target_cases: 30,
   script_kind: 'executable' as 'executable' | 'regression_api',
@@ -1234,6 +1242,85 @@ const autopilotForm = reactive({
   model: '',
   custom_prompt: '',
 })
+
+const resolvedAutopilotVersionId = computed(() => {
+  if (autopilotForm.version_id) return autopilotForm.version_id
+  const versions = detail.value?.versions || []
+  const activeVer = versions.find((v) => v.status === 'active')
+  return activeVer?.id || versions[0]?.id || ''
+})
+
+const autopilotActiveReqs = computed(() =>
+  autopilotRequirements.value.filter((r) => r.status === 'active')
+)
+
+const filteredAutopilotReqs = computed(() => {
+  const kw = autopilotReqSearch.value.trim().toLowerCase()
+  if (!kw) return autopilotActiveReqs.value
+  return autopilotActiveReqs.value.filter(
+    (r) =>
+      r.title.toLowerCase().includes(kw) ||
+      (r.code || '').toLowerCase().includes(kw) ||
+      (r.summary || '').toLowerCase().includes(kw)
+  )
+})
+
+const autopilotZeroCaseReqs = computed(() =>
+  autopilotActiveReqs.value.filter((r) => (r.case_count ?? 0) === 0)
+)
+
+async function loadAutopilotRequirements(projectId: string, versionId: string) {
+  const seq = ++autopilotReqSeq
+  if (!projectId || !versionId) {
+    autopilotRequirements.value = []
+    loadingAutopilotReqs.value = false
+    return
+  }
+  loadingAutopilotReqs.value = true
+  try {
+    const list = await requirementsApi.list(projectId, versionId)
+    if (seq !== autopilotReqSeq) return
+    autopilotRequirements.value = list
+    const activeIds = new Set(list.filter((r) => r.status === 'active').map((r) => r.id))
+    autopilotForm.requirement_ids = autopilotForm.requirement_ids.filter((id) => activeIds.has(id))
+  } catch {
+    if (seq === autopilotReqSeq) {
+      autopilotRequirements.value = []
+    }
+  } finally {
+    if (seq === autopilotReqSeq) {
+      loadingAutopilotReqs.value = false
+    }
+  }
+}
+
+watch(
+  () => [autopilotDialog.value, detail.value?.id || '', resolvedAutopilotVersionId.value] as const,
+  ([open, pid, vid], prev) => {
+    if (!open) return
+    if (prev && (prev[1] !== pid || prev[2] !== vid)) {
+      autopilotForm.requirement_ids = []
+      autopilotReqSearch.value = ''
+    }
+    void loadAutopilotRequirements(pid, vid)
+  }
+)
+
+function selectFilteredAutopilotReqs() {
+  const merged = new Set(autopilotForm.requirement_ids)
+  for (const r of filteredAutopilotReqs.value) {
+    merged.add(r.id)
+  }
+  autopilotForm.requirement_ids = Array.from(merged)
+}
+
+function selectZeroCaseAutopilotReqs() {
+  autopilotForm.requirement_ids = autopilotZeroCaseReqs.value.map((r) => r.id)
+}
+
+function clearAutopilotReqs() {
+  autopilotForm.requirement_ids = []
+}
 
 const autopilotReadiness = computed(() => {
   const d = detail.value
@@ -1267,6 +1354,8 @@ async function openAutopilotDialog() {
   const versions = detail.value.versions || []
   const matchActive = versions.some((v) => v.id === store.activeVersionId)
   autopilotForm.version_id = matchActive ? store.activeVersionId : ''
+  autopilotForm.requirement_ids = []
+  autopilotReqSearch.value = ''
   autopilotForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
   autopilotForm.target_cases = 30
   autopilotForm.script_kind = 'executable'
@@ -1300,6 +1389,7 @@ async function triggerAutopilotRequest(force = false) {
     include_a11y_audit?: boolean
   } = {
     version_id: autopilotForm.version_id || null,
+    requirement_ids: [...autopilotForm.requirement_ids],
     dimensions: dims,
     target_cases: autopilotForm.target_cases,
     custom_prompt: autopilotForm.custom_prompt.trim(),
@@ -1328,6 +1418,8 @@ async function triggerAutopilotRequest(force = false) {
   await loadProjectDetail(projectId)
   await nextTick()
   await autopilotWorkbenchRef.value?.watchTask(resp.task_id)
+  await nextTick()
+  autopilotWorkbenchWrapRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   ElMessage.success(`全自动 AI 测试已启动（版本 ${resp.version_name}），7 阶段智能体正在串联运行`)
 }
 
@@ -1764,14 +1856,16 @@ watch(
       </section>
 
       <!-- 项目全自动 AI 测试流水线工作台（全智能体串联） -->
-      <PageTaskWorkbench
-        v-if="detail"
-        ref="autopilotWorkbenchRef"
-        :project-id="detail.id"
-        scope="autopilot"
-        title="项目全自动 AI 测试流水线（全智能体串联）"
-        @task-completed="onAutopilotCompleted"
-      />
+      <div ref="autopilotWorkbenchWrapRef">
+        <PageTaskWorkbench
+          v-if="detail"
+          ref="autopilotWorkbenchRef"
+          :project-id="detail.id"
+          scope="autopilot"
+          title="项目全自动 AI 测试流水线（全智能体串联）"
+          @task-completed="onAutopilotCompleted"
+        />
+      </div>
 
       <!-- 智能体原生挂载上下文状态面板 (.aqa-context/) -->
       <section v-if="detail" v-loading="loadingContext" class="panel context-status-panel">
@@ -2197,6 +2291,95 @@ watch(
                   {{ dim.label }}
                 </el-checkbox>
               </el-checkbox-group>
+
+              <div v-if="loadingAutopilotReqs || autopilotActiveReqs.length > 0" class="autopilot-req-picker">
+                <div class="autopilot-req-head">
+                  <div class="autopilot-req-title-row">
+                    <span class="autopilot-inline-label" style="font-weight: 600; color: var(--text-strong)">
+                      指定覆盖需求（可选）
+                    </span>
+                    <span
+                      v-if="autopilotForm.requirement_ids.length > 0"
+                      class="status-pill pill-primary num"
+                    >
+                      已勾选 {{ autopilotForm.requirement_ids.length }} / {{ autopilotActiveReqs.length }} 条
+                    </span>
+                    <span
+                      v-else
+                      class="status-pill num"
+                      :class="autopilotActiveReqs.length >= 10 ? 'pill-warning' : 'pill-muted'"
+                    >
+                      未勾选将串行跑全部 {{ autopilotActiveReqs.length }} 条活跃需求
+                    </span>
+                  </div>
+                  <div class="autopilot-req-actions">
+                    <el-button
+                      size="small"
+                      link
+                      type="primary"
+                      :disabled="!filteredAutopilotReqs.length"
+                      @click="selectFilteredAutopilotReqs"
+                    >
+                      全选当前 ({{ filteredAutopilotReqs.length }})
+                    </el-button>
+                    <el-button
+                      size="small"
+                      link
+                      type="primary"
+                      :disabled="!autopilotZeroCaseReqs.length"
+                      @click="selectZeroCaseAutopilotReqs"
+                    >
+                      仅选无用例 ({{ autopilotZeroCaseReqs.length }})
+                    </el-button>
+                    <el-button
+                      size="small"
+                      link
+                      :disabled="!autopilotForm.requirement_ids.length"
+                      @click="clearAutopilotReqs"
+                    >
+                      清空
+                    </el-button>
+                  </div>
+                </div>
+
+                <el-input
+                  v-model="autopilotReqSearch"
+                  size="small"
+                  clearable
+                  :prefix-icon="Search"
+                  placeholder="按需求编号或标题关键词筛选…"
+                  style="margin-top: 6px"
+                />
+
+                <div v-loading="loadingAutopilotReqs" class="autopilot-req-list">
+                  <el-checkbox-group
+                    v-if="filteredAutopilotReqs.length"
+                    v-model="autopilotForm.requirement_ids"
+                    class="autopilot-req-group"
+                  >
+                    <el-checkbox
+                      v-for="req in filteredAutopilotReqs"
+                      :key="req.id"
+                      :value="req.id"
+                      class="autopilot-req-item"
+                    >
+                      <div class="autopilot-req-item-row">
+                        <span class="code-badge mono autopilot-req-code">{{ req.code || req.id.slice(0, 8) }}</span>
+                        <span class="autopilot-req-title" :title="req.title">{{ req.title }}</span>
+                        <span
+                          class="autopilot-req-count num"
+                          :class="(req.case_count ?? 0) > 0 ? 'has-cases' : ''"
+                        >
+                          {{ req.case_count ?? 0 }} 用例
+                        </span>
+                      </div>
+                    </el-checkbox>
+                  </el-checkbox-group>
+                  <div v-else-if="!loadingAutopilotReqs" class="autopilot-req-empty">
+                    未匹配到符合条件的活跃需求
+                  </div>
+                </div>
+              </div>
             </div>
 
             <div class="autopilot-toggle-row">
@@ -3053,6 +3236,108 @@ watch(
 }
 
 .autopilot-inline-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.autopilot-req-picker {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.autopilot-req-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.autopilot-req-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.autopilot-req-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.autopilot-req-list {
+  margin-top: 8px;
+  max-height: 210px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  padding: 4px 8px;
+}
+
+.autopilot-req-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.autopilot-req-item {
+  width: 100%;
+  height: auto;
+  margin-right: 0;
+  padding: 4px 2px;
+  align-items: center;
+}
+
+.autopilot-req-item :deep(.el-checkbox__label) {
+  flex: 1;
+  min-width: 0;
+  padding-left: 8px;
+}
+
+.autopilot-req-item-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.autopilot-req-code {
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+.autopilot-req-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text-strong);
+}
+
+.autopilot-req-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.autopilot-req-count.has-cases {
+  color: var(--primary);
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+}
+
+.autopilot-req-empty {
+  padding: 14px 8px;
+  text-align: center;
   font-size: 12px;
   color: var(--text-muted);
 }

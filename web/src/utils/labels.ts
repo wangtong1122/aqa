@@ -146,6 +146,7 @@ export function normalizeWorkflow(workflow?: string | null): string {
 export const WORKFLOW_LABELS: Record<string, string> = {
   rule_extraction: '从历史资料与代码提炼规则',
   case_design: 'AI 生成测试用例',
+  case_import: '导入旧用例 AI 生成',
   case_review: 'AI 辅助评审用例',
   script_generation: 'AI 生成自动化脚本',
   test_execution: '执行测试并分析失败原因',

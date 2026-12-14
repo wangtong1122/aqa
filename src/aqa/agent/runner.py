@@ -354,6 +354,7 @@ def build_agent_env(settings: RuntimeSettings, token: str, model: str, config_di
             "DISABLE_BUG_COMMAND": "1",
             "DO_NOT_TRACK": "1",
             "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": os.environ.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "").strip() or "32768",
             "PYTHONIOENCODING": "utf-8",
             "BASH_DEFAULT_TIMEOUT_MS": "120000",
         }

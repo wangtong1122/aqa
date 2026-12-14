@@ -56,7 +56,7 @@ _LOGIN_SNAPSHOT_JS = """
     return '';
   };
   const nodes = Array.from(document.querySelectorAll(
-    'input:not([type="hidden"]), button, [role="button"], [role="tab"], a, label, .el-tabs__item, .van-tab, .el-radio, .el-checkbox'
+    'input:not([type="hidden"]), button, [role="button"], [role="tab"], [role="checkbox"], a, label, .el-tabs__item, .van-tab, .el-radio, .el-checkbox, .ant-checkbox-wrapper, .van-checkbox'
   ));
   const elements = [];
   let idx = 0;
@@ -71,12 +71,35 @@ _LOGIN_SNAPSHOT_JS = """
     const name = (el.getAttribute('name') || el.id || '').trim().slice(0, 40);
     // 过滤无文本的非输入元素，保持快照紧凑
     if (tag !== 'input' && !text) continue;
+    const innerCb = tag !== 'input' ? el.querySelector('input[type="checkbox"]') : null;
+    const isWrapperCheckbox =
+      tag !== 'input' &&
+      Boolean(
+        (innerCb && !isVisible(innerCb)) ||
+          role === 'checkbox' ||
+          el.classList.contains('el-checkbox') ||
+          el.classList.contains('ant-checkbox-wrapper') ||
+          el.classList.contains('van-checkbox')
+      );
+    const effectiveRole = isWrapperCheckbox ? (role || 'checkbox') : role;
+    const checkedVal =
+      tag === 'input' && (type === 'checkbox' || type === 'radio')
+        ? Boolean(el.checked)
+        : isWrapperCheckbox
+          ? Boolean(
+              (innerCb && innerCb.checked) ||
+                el.classList.contains('is-checked') ||
+                el.classList.contains('ant-checkbox-wrapper-checked') ||
+                el.classList.contains('van-checkbox--checked') ||
+                el.getAttribute('aria-checked') === 'true'
+            )
+          : undefined;
     el.setAttribute('data-aqa-login-idx', String(idx));
     const inOverlay = Boolean(el.closest('mat-dialog-container, [role="dialog"], .cc-window, .el-dialog, .ant-modal'));
     elements.push({
       idx,
       tag,
-      role,
+      role: effectiveRole,
       type,
       name,
       placeholder,
@@ -84,7 +107,7 @@ _LOGIN_SNAPSHOT_JS = """
       aria_label: (el.getAttribute('aria-label') || '').trim().slice(0, 60),
       in_overlay: inOverlay,
       label: tag === 'input' ? getLabel(el) : '',
-      checked: tag === 'input' && (type === 'checkbox' || type === 'radio') ? Boolean(el.checked) : undefined,
+      checked: checkedVal,
       value_len: tag === 'input' && type !== 'checkbox' && type !== 'radio' ? (el.value || '').length : undefined,
     });
     idx += 1;
@@ -96,6 +119,7 @@ _LOGIN_SNAPSHOT_JS = """
 
 _TOKEN_KEY_RE = re.compile(r"(?:^|_|-)(access_?token|token|auth_?token|jwt|satoken|authorization|bearer)(?:$|_|-)", re.IGNORECASE)
 _AUTH_HEADER_KEYS = ("authorization", "x-access-token", "x-token", "token", "satoken")
+_CONTEXT_HEADER_KEYS = ("x-company-id", "x-team-id", "x-current-department", "x-tenant-id", "x-org-id")
 
 MANAGED_ACCOUNT_MUTATION_REASON = (
     "AQA 托管账号防污染护栏：禁止修改、重置或注销平台共享托管测试账号凭证；"
@@ -486,9 +510,9 @@ def _plan_login_heuristic(
     # 3. 协议复选框自动勾选
     agree_re = re.compile(r"同意|协议|隐私|条款|agree|policy|terms", re.IGNORECASE)
     for el in elements:
+        is_cb = (el.get("tag") == "input" and el.get("type") == "checkbox") or el.get("role") == "checkbox"
         if (
-            el.get("tag") == "input"
-            and el.get("type") == "checkbox"
+            is_cb
             and not el.get("checked")
             and agree_re.search(f"{el.get('label', '')} {el.get('text', '')}")
         ):
@@ -509,6 +533,64 @@ def _plan_login_heuristic(
             break
 
     return steps, False
+
+
+def _is_checkbox_wrapper(loc: Any) -> bool:
+    try:
+        return bool(
+            loc.evaluate(
+                """(el) => {
+                  const tag = el.tagName.toLowerCase();
+                  if (tag === 'input') return false;
+                  return Boolean(
+                    el.classList.contains('el-checkbox') ||
+                    el.classList.contains('ant-checkbox-wrapper') ||
+                    el.classList.contains('van-checkbox') ||
+                    el.getAttribute('role') === 'checkbox' ||
+                    el.querySelector('input[type="checkbox"]')
+                  );
+                }"""
+            )
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _check_login_checkbox(loc: Any) -> None:
+    """安全勾选原生或 UI 组件库（Element UI / Ant Design / Vant）复选框，避开协议弹窗链接。"""
+    already = False
+    with contextlib.suppress(Exception):
+        already = bool(
+            loc.evaluate(
+                """(el) => {
+                  const cb = el.tagName.toLowerCase() === 'input' ? el : el.querySelector('input[type="checkbox"]');
+                  return Boolean(
+                    (cb && cb.checked) ||
+                    el.classList.contains('is-checked') ||
+                    el.classList.contains('ant-checkbox-wrapper-checked') ||
+                    el.classList.contains('van-checkbox--checked') ||
+                    el.getAttribute('aria-checked') === 'true'
+                  );
+                }"""
+            )
+        )
+    if already:
+        return
+    tag_name = ""
+    with contextlib.suppress(Exception):
+        tag_name = str(loc.evaluate("(el) => el.tagName.toLowerCase()") or "")
+    if tag_name == "input":
+        loc.check(timeout=3000)
+        return
+    inner_box = loc.locator(".el-checkbox__inner, .ant-checkbox-inner, .van-checkbox__icon, .el-checkbox__input").first
+    if inner_box.count() > 0:
+        inner_box.click(timeout=3000)
+        return
+    inner_cb = loc.locator('input[type="checkbox"]').first
+    if inner_cb.count() > 0:
+        inner_cb.check(timeout=3000, force=True)
+        return
+    loc.click(timeout=3000)
 
 
 def _execute_login_steps(page: Any, steps: list[dict[str, Any]], creds: dict[str, str]) -> bool:
@@ -533,7 +615,7 @@ def _execute_login_steps(page: Any, steps: list[dict[str, Any]], creds: dict[str
                 loc.fill(val, timeout=5000)
         elif action == "check":
             with contextlib.suppress(Exception):
-                loc.check(timeout=3000)
+                _check_login_checkbox(loc)
         elif action == "click":
             visible = False
             with contextlib.suppress(Exception):
@@ -543,7 +625,15 @@ def _execute_login_steps(page: Any, steps: list[dict[str, Any]], creds: dict[str
             has_later_fill = any(
                 str(later.get("action") or "").lower() == "fill" for later in steps[step_idx + 1 :]
             )
-            if has_later_fill:
+            has_later_click = any(
+                str(later.get("action") or "").lower() == "click" for later in steps[step_idx + 1 :]
+            )
+            if _is_checkbox_wrapper(loc):
+                with contextlib.suppress(Exception):
+                    _check_login_checkbox(loc)
+                if not has_later_fill and not has_later_click:
+                    submitted = True
+            elif has_later_fill:
                 with contextlib.suppress(Exception):
                     loc.click(timeout=2500)
             else:
@@ -566,6 +656,7 @@ def _ai_auto_ui_login(ctx: AuthContext, page: Any, account: Account, creds: dict
         return sess
 
     captured_headers: dict[str, str] = {}
+    captured_context_headers: dict[str, str] = {}
     captured_resp_tokens: list[str] = []
 
     def _on_response(resp: Any) -> None:
@@ -586,6 +677,8 @@ def _ai_auto_ui_login(ctx: AuthContext, page: Any, account: Account, creds: dict
             if kl in _AUTH_HEADER_KEYS and v and len(str(v)) >= 8:
                 canonical = "Authorization" if kl == "authorization" else k
                 captured_headers[canonical] = str(v)
+            elif kl in _CONTEXT_HEADER_KEYS and v is not None and str(v).strip() != "":
+                captured_context_headers[kl] = str(v).strip()
 
     page.on("response", _on_response)
     page.on("request", _on_request)
@@ -672,7 +765,8 @@ def _ai_auto_ui_login(ctx: AuthContext, page: Any, account: Account, creds: dict
             if tok:
                 scheme = "" if tok.lower().startswith("bearer ") else "Bearer "
                 headers["Authorization"] = f"{scheme}{tok}"
-        return ApiSession(headers=headers, cookies=cookies, extra={"captured_url": page.url})
+        final_headers = {**captured_context_headers, **headers}
+        return ApiSession(headers=final_headers, cookies=cookies, extra={"captured_url": page.url})
     finally:
         with contextlib.suppress(Exception):
             page.remove_listener("response", _on_response)

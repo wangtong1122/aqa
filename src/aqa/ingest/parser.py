@@ -311,24 +311,46 @@ def _parse_doc(
     )
 
 
+def _trim_unused_trailing_columns(rows: list[list[str]], keep_min_cols: int = 12) -> list[list[str]]:
+    """裁剪宽表末尾在所有数据行中均为空的冗余列（如 234 列导出表未使用的步骤列），避免生成海量空管道单元格。"""
+    if len(rows) <= 1:
+        return rows
+    max_cols = max((len(r) for r in rows), default=0)
+    if max_cols <= keep_min_cols:
+        return rows
+    last_used = 0
+    for r in rows[1:]:
+        for idx in range(len(r) - 1, -1, -1):
+            if r[idx]:
+                last_used = max(last_used, idx + 1)
+                break
+    cutoff = max(keep_min_cols, last_used)
+    if cutoff >= max_cols:
+        return rows
+    return [r[:cutoff] for r in rows]
+
+
 def _parse_xlsx(path: Path) -> ParseResult:
     import openpyxl
 
     wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
     parts: list[str] = [f"# {path.stem}"]
     sheet_count = 0
-    for name in wb.sheetnames:
-        ws = wb[name]
-        rows: list[list[str]] = []
-        for row in ws.iter_rows(values_only=True, max_row=500):
-            vals = ["" if v is None else str(v).strip().replace("\n", " ") for v in row]
-            if any(vals):
-                rows.append(vals)
-        if not rows:
-            continue
-        sheet_count += 1
-        parts.append(f"## 工作表：{name}\n\n{_md_table(rows)}")
-    wb.close()
+    try:
+        for name in wb.sheetnames:
+            ws = wb[name]
+            rows: list[list[str]] = []
+            for row in ws.iter_rows(values_only=True, max_row=500):
+                vals = ["" if v is None else str(v).strip().replace("\n", " ") for v in row]
+                if any(vals):
+                    rows.append(vals)
+            if not rows:
+                continue
+            rows = _trim_unused_trailing_columns(rows)
+            sheet_count += 1
+            parts.append(f"## 工作表：{name}\n\n{_md_table(rows)}")
+    finally:
+        wb.close()
     return ParseResult(markdown="\n\n".join(parts), meta={"sheets": sheet_count})
 
 

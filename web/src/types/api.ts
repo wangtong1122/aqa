@@ -485,6 +485,92 @@ export interface TestReviewRecord {
   created_at: string
 }
 
+export type CaseImportGenerationMode = 'strict_1to1' | 'transform_and_enhance' | 'expand_from_seeds'
+
+export interface LegacyCaseStepPair {
+  step: string
+  expected: string
+}
+
+export interface LegacyCasePreviewItem {
+  index: number
+  ref_key: string
+  source_file: string
+  sheet_name: string
+  legacy_code: string
+  title: string
+  module: string
+  directory: string
+  raw_type: string
+  dimension_hint: CaseDimension | string
+  raw_priority: string
+  priority_hint: CasePriority | string
+  req_code: string
+  req_title: string
+  description: string
+  preconditions: string[]
+  step_pairs: LegacyCaseStepPair[]
+  tags: string[]
+}
+
+export interface DetectedLegacyRequirement {
+  code: string
+  title: string
+  case_count: number
+}
+
+export interface LegacyCaseImportFileInfo {
+  filename: string
+  ext: string
+  status: 'parsed' | 'partial' | 'failed' | string
+  case_count: number
+  format_detected: string
+  error: string
+}
+
+export interface LegacyCaseImportPreviewResp {
+  batch_id: string
+  files: LegacyCaseImportFileInfo[]
+  total_cases: number
+  unstructured_doc_count: number
+  stats: {
+    total_cases: number
+    by_dimension: Record<string, number>
+    by_priority: Record<string, number>
+    by_module: Record<string, number>
+  }
+  detected_requirements: DetectedLegacyRequirement[]
+  cases_preview: LegacyCasePreviewItem[]
+}
+
+export interface LegacyCaseImportGeneratePayload {
+  batch_id: string
+  selected_indices?: number[] | null
+  generation_mode: CaseImportGenerationMode
+  requirement_id?: string | null
+  auto_match_requirements: boolean
+  save_to_knowledge: boolean
+  custom_prompt?: string
+  dimensions: CaseDimension[]
+  target?: number | null
+  model?: string | null
+}
+
+export interface LegacyCaseImportGenerateResp {
+  task_id: string
+  status: string
+  batch_id: string
+  imported_count: number
+  target: number
+  synced_requirements: Array<{
+    id: string
+    code: string
+    title: string
+    created: boolean
+    case_count: number
+  }>
+}
+
 // ---- 执行记录与缺陷中心
 
 export interface TestRunSummary {

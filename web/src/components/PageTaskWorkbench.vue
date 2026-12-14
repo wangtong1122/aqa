@@ -137,7 +137,7 @@ function clientMatchesScope(task: AgentTaskItem, scope: TaskScope, versionId?: s
     return false
   }
   if (scope === 'test_cases') {
-    if (wf === 'case_design' || wf === 'case_review') return true
+    if (wf === 'case_design' || wf === 'case_import' || wf === 'case_review') return true
     if (wf === 'script_generation') return payload.kind !== 'regression_api'
     if (wf === 'test_execution') return payload.kind !== 'regression'
     return false
@@ -921,6 +921,15 @@ function summarizePayloadShort(task: AgentTaskItem): string {
   if (wf === 'case_design') {
     const dims = Array.isArray(p.dimensions) ? p.dimensions.length : 0
     return `${dims} 维度 · 目标 ${p.target ?? '-'} 条`
+  }
+  if (wf === 'case_import') {
+    const cnt = p.imported_count ?? '-'
+    const modeMap: Record<string, string> = {
+      strict_1to1: '严格逐条转化',
+      transform_and_enhance: '智能转化+补漏',
+      expand_from_seeds: '种子全面扩写',
+    }
+    return `导入 ${cnt} 条 · ${modeMap[String(p.generation_mode || '')] || '智能转化'}`
   }
   if (wf === 'case_review') {
     return p.auto_fix ? '评审并自动修订' : '仅输出评审意见'
