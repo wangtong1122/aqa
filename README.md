@@ -106,6 +106,7 @@ uv run aqa eval scorecard finops
 ## 6. 文档导航
 
 - [架构与功能设计](docs/architecture.md)
+- [系统 AI 功能实现全览指南](docs/ai-capabilities-guide.md)
 - [系统原理与关键代码指南](docs/system-guide.md)
 - [工作流智能体原生上下文挂载升级方案（待实施）](docs/native-context-plan.md)
 - [模型连接服务（Provider Proxy）技术说明](services/provider-proxy/README.md)
