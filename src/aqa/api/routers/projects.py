@@ -19,6 +19,7 @@ from aqa.api.deps import (
     maybe_encrypt,
     require_qa,
 )
+from aqa.common import clip_str, normalize_optional_model
 from aqa.context import ProjectContextHub
 from aqa.db.session import get_session
 from aqa.db.tables import (
@@ -38,7 +39,7 @@ from aqa.db.tables import (
 from aqa.db.utils import collect_project_repos, normalize_local_path
 from aqa.runtime.db import ReadonlyDB
 from aqa.sandbox_driver import dispatch_task
-from aqa.workflows_db import db_to_project_config
+from aqa.workflows import db_to_project_config
 
 router = APIRouter(prefix="/projects", tags=["Projects"])
 
@@ -103,14 +104,14 @@ class RepoIn(BaseModel):
 
 class DatabaseIn(BaseModel):
     name: str = Field(min_length=1, max_length=64)
-    db_type: str = Field(default="mysql", pattern="^(mysql|postgres)$")
-    host: str = ""
+    db_type: str = Field(default="mysql", pattern="^mysql$")
+    host: str = Field(default="", max_length=256)
     port: int = Field(default=3306, ge=1, le=65535)
-    database: str = ""
-    username: str = ""
+    database: str = Field(default="", max_length=128)
+    username: str = Field(default="", max_length=128)
     password: str = ""
     dsn: str = ""
-    dsn_env: str = ""
+    dsn_env: str = Field(default="", max_length=128)
     description: str = ""
     max_rows: int = 200
 
@@ -163,18 +164,18 @@ class AutopilotTriggerReq(BaseModel):
     @field_validator("model", mode="before")
     @classmethod
     def _normalize_model(cls, v: Any) -> str | None:
-        if v is None:
-            return None
-        cleaned = str(v).strip()
-        return cleaned or None
+        return normalize_optional_model(v)
 
 
-def _project_summary(db: Session, p: ProjectRow) -> dict[str, Any]:
-    surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == p.id)).all()
-    repos = db.scalars(select(ProjectRepoRow).where(ProjectRepoRow.project_id == p.id)).all()
-    accounts = db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == p.id)).all()
-    dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == p.id)).all()
-    versions = db.scalars(select(VersionRow).where(VersionRow.project_id == p.id).order_by(VersionRow.created_at.desc())).all()
+def _format_project_summary(
+    p: ProjectRow,
+    *,
+    surfaces: list[AppSurfaceRow],
+    repos: list[ProjectRepoRow],
+    accounts: list[ProjectAccountRow],
+    dbs: list[ProjectDatabaseRow],
+    versions: list[VersionRow],
+) -> dict[str, Any]:
     return {
         "id": p.id, "code": p.code, "name": p.name, "description": p.description,
         "data_prefix": p.data_prefix, "default_auth": p.default_auth, "default_headers": p.default_headers,
@@ -185,6 +186,19 @@ def _project_summary(db: Session, p: ProjectRow) -> dict[str, Any]:
         "latest_version": {"id": versions[0].id, "name": versions[0].name} if versions else None,
         "updated_at": p.updated_at.isoformat() if p.updated_at else None,
     }
+
+
+def _project_summary(db: Session, p: ProjectRow) -> dict[str, Any]:
+    return _format_project_summary(
+        p,
+        surfaces=list(db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == p.id)).all()),
+        repos=list(db.scalars(select(ProjectRepoRow).where(ProjectRepoRow.project_id == p.id)).all()),
+        accounts=list(db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == p.id)).all()),
+        dbs=list(db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == p.id)).all()),
+        versions=list(
+            db.scalars(select(VersionRow).where(VersionRow.project_id == p.id).order_by(VersionRow.created_at.desc())).all()
+        ),
+    )
 
 
 def _repo_view(r: ProjectRepoRow) -> dict[str, Any]:
@@ -217,7 +231,7 @@ def _db_view(d: ProjectDatabaseRow) -> dict[str, Any]:
         "name": d.name,
         "db_type": d.db_type or "mysql",
         "host": d.host or "",
-        "port": d.port or (5432 if (d.db_type or "").startswith("postgres") else 3306),
+        "port": d.port or 3306,
         "database": d.database or "",
         "username": d.username or "",
         "has_password": bool(d.password_encrypted),
@@ -268,14 +282,14 @@ def create_project(body: ProjectIn, user: UserRow = Depends(require_qa), db: Ses
 @router.get("/{project_id}")
 def get_project(project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> dict:
     p = assert_project_access(db, user, project_id)
-    surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
-    repos = db.scalars(select(ProjectRepoRow).where(ProjectRepoRow.project_id == project_id).order_by(ProjectRepoRow.created_at)).all()
-    accounts = db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all()
-    dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id)).all()
-    contracts = db.scalars(select(SurfaceContractRow).where(SurfaceContractRow.project_id == project_id)).all()
-    versions = db.scalars(select(VersionRow).where(VersionRow.project_id == project_id).order_by(VersionRow.created_at.desc())).all()
+    surfaces = list(db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all())
+    repos = list(db.scalars(select(ProjectRepoRow).where(ProjectRepoRow.project_id == project_id).order_by(ProjectRepoRow.created_at)).all())
+    accounts = list(db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all())
+    dbs = list(db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id)).all())
+    contracts = list(db.scalars(select(SurfaceContractRow).where(SurfaceContractRow.project_id == project_id)).all())
+    versions = list(db.scalars(select(VersionRow).where(VersionRow.project_id == project_id).order_by(VersionRow.created_at.desc())).all())
     return {
-        **_project_summary(db, p),
+        **_format_project_summary(p, surfaces=surfaces, repos=repos, accounts=accounts, dbs=dbs, versions=versions),
         "surfaces": [_surface_view(s) for s in surfaces],
         "repos": [_repo_view(r) for r in repos],
         "accounts": [_account_view(a) for a in accounts],
@@ -314,6 +328,8 @@ def refresh_project_context(
 ) -> dict[str, Any]:
     """强制刷新项目全仓 code_map 索引与只读数据库深层画像缓存。"""
     assert_project_access(db, user, project_id)
+    # 先释放外层只读连接，再执行耗时较长的代码图谱与外部数据库画像刷新
+    db.close()
     req = body or ContextRefreshReq()
     return ProjectContextHub.refresh_project_context(
         project_id,
@@ -552,11 +568,12 @@ def delete_repo(project_id: str, repo_id: str, user: UserRow = Depends(require_q
 @router.post("/{project_id}/databases")
 def create_database(project_id: str, body: DatabaseIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
     assert_project_access(db, user, project_id)
-    if db.scalar(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id, ProjectDatabaseRow.name == body.name)):
-        raise HTTPException(status_code=409, detail=f"数据库名称 {body.name} 已存在")
+    clean_name = clip_str(body.name, 64)
+    if db.scalar(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id, ProjectDatabaseRow.name == clean_name)):
+        raise HTTPException(status_code=409, detail=f"数据库名称 {clean_name} 已存在")
     row = ProjectDatabaseRow(
         project_id=project_id,
-        name=body.name.strip(),
+        name=clean_name,
         db_type=body.db_type,
         host=body.host.strip(),
         port=body.port,
@@ -622,8 +639,10 @@ def test_database(project_id: str, db_id: str, user: UserRow = Depends(require_q
     if not row or row.project_id != project_id:
         raise HTTPException(status_code=404, detail="数据库配置不存在")
     cfg, extra_env = db_to_project_config(db, project_id)
+    db_name = row.name
+    db.close()  # 测试外部 MySQL 连通性前释放平台库连接
     try:
-        rows = ReadonlyDB(cfg, dsn_overrides=extra_env).query(row.name, "SELECT 1 AS ok")
+        rows = ReadonlyDB(cfg, dsn_overrides=extra_env).query(db_name, "SELECT 1 AS ok")
         return {"ok": True, "sample": rows}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}

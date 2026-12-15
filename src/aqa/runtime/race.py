@@ -18,62 +18,15 @@ from urllib.parse import urlparse
 
 import httpx
 
+from aqa.common import extract_business_error, is_empty_err_code, is_host_allowed, is_ok_biz_code
 from aqa.config import ProjectConfig
 from aqa.runtime.auth import ApiSession, AuthManager
 from aqa.runtime.context import RunContext, redact
 from aqa.runtime.db import actor_session_lock
 
-
-def _is_ok_biz_code(code: Any) -> bool:
-    if code is None:
-        return True
-    if isinstance(code, bool):
-        return code is True
-    if isinstance(code, int):
-        return code in (0, 200)
-    if isinstance(code, str):
-        return code in ("0", "200", "OK", "ok", "SUCCESS", "success")
-    return False
-
-
-def _is_empty_err_code(err_code: Any) -> bool:
-    if err_code is None or err_code is False:
-        return True
-    if isinstance(err_code, bool):
-        return False
-    if isinstance(err_code, int):
-        return err_code == 0
-    if isinstance(err_code, str):
-        return err_code in ("", "0")
-    return False
-
-
-def _extract_biz_error(parsed: Any) -> dict[str, Any] | None:
-    """识别 HTTP 2xx JSON 响应中的业务错误（success=False / errCode 非空 / code 非成功值）。"""
-    if not isinstance(parsed, dict):
-        return None
-    if parsed.get("success") is False:
-        return {
-            "code": parsed.get("code"),
-            "success": False,
-            "message": str(parsed.get("msg") or parsed.get("message") or parsed.get("error") or "success=false")[:300],
-        }
-    if "errCode" in parsed or "err_code" in parsed:
-        err_code = parsed.get("errCode") if "errCode" in parsed else parsed.get("err_code")
-        if not _is_empty_err_code(err_code):
-            return {
-                "code": err_code,
-                "errCode": err_code,
-                "message": str(parsed.get("errMsg") or parsed.get("msg") or parsed.get("message") or "")[:300],
-            }
-    if "code" in parsed:
-        code = parsed.get("code")
-        if not _is_ok_biz_code(code):
-            return {
-                "code": code,
-                "message": str(parsed.get("msg") or parsed.get("message") or parsed.get("error") or "")[:300],
-            }
-    return None
+_is_ok_biz_code = is_ok_biz_code
+_is_empty_err_code = is_empty_err_code
+_extract_biz_error = extract_business_error
 
 
 def _is_biz_500(parsed: Any) -> bool:
@@ -149,9 +102,7 @@ class RaceBurstResult:
 
 
 def _host_allowed(url: str, project: ProjectConfig) -> bool:
-    host = urlparse(url).hostname or ""
-    allowed = project.environment.allowed_hosts
-    return host in allowed or any(host.endswith("." + h) for h in allowed)
+    return is_host_allowed(url, project.environment.allowed_hosts)
 
 
 def _accepts_positional_arg(fn: Callable[..., Any], *, required_only: bool = False) -> bool:

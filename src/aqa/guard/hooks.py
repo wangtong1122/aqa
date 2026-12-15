@@ -375,13 +375,9 @@ class GuardPolicy:
 
     @staticmethod
     def _under(path: Path, roots: list[Path]) -> bool:
-        for root in roots:
-            try:
-                path.relative_to(root.resolve())
-                return True
-            except ValueError:
-                continue
-        return False
+        from aqa.common import is_path_under
+
+        return is_path_under(path, roots)
 
     def _is_readonly_target(self, raw_path: str, base_cwd: Path) -> Path | None:
         """若 raw_path 解析后落入 read_roots 且不在 write_roots，返回解析后的 Path。"""

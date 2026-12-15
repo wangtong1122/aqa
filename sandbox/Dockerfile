@@ -42,7 +42,8 @@ RUN apt-get update \
 WORKDIR /opt/aqa
 
 # 2. 安装 Python 依赖（包含 claude-agent-sdk 及其内置 Claude Code CLI）
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md alembic.ini ./
+COPY migrations ./migrations
 COPY src ./src
 COPY skills ./skills
 RUN pip install --no-cache-dir uv \

@@ -3,52 +3,40 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import json
 import os
-import sqlite3
 import subprocess
-from pathlib import Path
 from typing import Any
 
+from aqa.common import rewrite_loopback_url, sandbox_resource_name
 from aqa.config import aqa_home, config_dir, workspace_root
 from aqa.db.session import database_url, storage_root
-from aqa.sandbox_driver.base import EVENT_LINE_PREFIX, SandboxConfig, SandboxDriver, TaskLaunchSpec
+from aqa.sandbox_driver.base import SandboxConfig, SandboxDriver, TaskLaunchSpec, parse_event_line
+
+DEFAULT_IMAGE = "aqa-v2-sandbox:latest"
+
+_container_name = sandbox_resource_name
+_rewrite_loopback = rewrite_loopback_url
 
 
-def _container_name(task_id: str) -> str:
-    clean = "".join(ch for ch in task_id.lower() if ch.isalnum())[:18]
-    return f"aqa-task-{clean}"
-
-
-def _rewrite_loopback(url: str) -> str:
-    return (
-        url.replace("://127.0.0.1", "://host.docker.internal")
-        .replace("://localhost", "://host.docker.internal")
-        .replace("@127.0.0.1", "@host.docker.internal")
-        .replace("@localhost", "@host.docker.internal")
-    )
+def build_sandbox_image(image: str = DEFAULT_IMAGE, no_cache: bool = False) -> int:
+    """构建加固沙箱 Docker 镜像（原位于 `aqa.sandbox`，现统一收口至 Docker 驱动）。"""
+    root = aqa_home()
+    cmd = [
+        "docker",
+        "build",
+        "-f",
+        str(root / "sandbox" / "Dockerfile"),
+        "-t",
+        image,
+        *(["--no-cache"] if no_cache else []),
+        str(root),
+    ]
+    return subprocess.call(cmd)
 
 
 def _docker_memory(limit: str) -> str:
     # 将 K8s 风格的 2Gi 转为 Docker 的 2g
     return limit.lower().replace("gi", "g").replace("mi", "m")
-
-
-def _flush_sqlite_for_container(db_url: str) -> None:
-    """若仍使用 SQLite 作为共享库，拉起容器前强制刷盘并退出 WAL，避免 macOS↔Linux 跨内核丢事务。"""
-    if not db_url.startswith("sqlite:///"):
-        return
-    db_file = Path(db_url.removeprefix("sqlite:///")).resolve()
-    if not db_file.exists():
-        return
-    with contextlib.suppress(sqlite3.Error):
-        conn = sqlite3.connect(str(db_file), timeout=10)
-        try:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            conn.execute("PRAGMA journal_mode=DELETE")
-        finally:
-            conn.close()
 
 
 class DockerSandboxDriver(SandboxDriver):
@@ -67,17 +55,7 @@ class DockerSandboxDriver(SandboxDriver):
         st.mkdir(parents=True, exist_ok=True)
         cfg_d = config_dir()
 
-        db_url = database_url()
-        if db_url.startswith("sqlite:///"):
-            # 将本地 SQLite 文件所在目录挂载进容器内同一路径结构
-            db_file = Path(db_url.removeprefix("sqlite:///")).resolve()
-            try:
-                rel = db_file.relative_to(ws)
-                container_db_url = f"sqlite:////opt/aqa/workspace/{rel}"
-            except ValueError:
-                container_db_url = db_url
-        else:
-            container_db_url = _rewrite_loopback(db_url)
+        container_db_url = _rewrite_loopback(database_url())
 
         proxy = _rewrite_loopback(spec.proxy_url or os.environ.get("AQA_PROXY_URL", "http://127.0.0.1:8790"))
 
@@ -140,9 +118,8 @@ class DockerSandboxDriver(SandboxDriver):
         return cname, cmd
 
     async def run_task(self, spec: TaskLaunchSpec) -> str:
-        from aqa.workflows_db import emit_task_event, event_bus
+        from aqa.workflows import emit_task_event, event_bus
 
-        _flush_sqlite_for_container(database_url())
         cname, cmd = self.build_command(spec)
         self._active[spec.task_id] = cname
         emit_task_event(spec.task_id, "sandbox_started", f"已分配独立 Docker 沙箱容器 {cname}（镜像 {self.cfg.image}）",
@@ -164,10 +141,9 @@ class DockerSandboxDriver(SandboxDriver):
                     if not raw:
                         break
                     line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                    if line.startswith(EVENT_LINE_PREFIX):
-                        with contextlib.suppress(json.JSONDecodeError):
-                            ev = json.loads(line[len(EVENT_LINE_PREFIX) :])
-                            event_bus.publish(f"task:{spec.task_id}", ev)
+                    ev = parse_event_line(line)
+                    if ev is not None:
+                        event_bus.publish(f"task:{spec.task_id}", ev)
                     elif line:
                         tail_lines.append(line)
                         if len(tail_lines) > 40:

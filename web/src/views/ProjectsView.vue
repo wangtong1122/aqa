@@ -447,7 +447,7 @@ interface QuickRepoDraft {
 
 interface QuickDbDraft {
   name: string
-  db_type: 'mysql' | 'postgres'
+  db_type: 'mysql'
   host: string
   port: number
   database: string
@@ -501,10 +501,7 @@ function removeQuickDb(idx: number) {
   createProjForm.databases.splice(idx, 1)
 }
 
-function onQuickDbTypeChange(row: QuickDbDraft) {
-  if (row.db_type === 'postgres' && row.port === 3306) row.port = 5432
-  if (row.db_type === 'mysql' && row.port === 5432) row.port = 3306
-}
+
 
 function openCreateProject() {
   createProjForm.id = ''
@@ -607,7 +604,7 @@ async function submitCreateProject(autoStartAutopilot = false) {
         name: d.name.trim() || d.database.trim() || `db_${i + 1}`,
         db_type: d.db_type,
         host: d.host.trim(),
-        port: Number(d.port) || (d.db_type === 'postgres' ? 5432 : 3306),
+        port: Number(d.port) || 3306,
         database: d.database.trim(),
         username: d.username.trim(),
         password: d.password,
@@ -1013,7 +1010,7 @@ const testingDbId = ref('')
 const dbTestResult = ref<Record<string, { ok: boolean; msg: string }>>({})
 const dbForm = reactive({
   name: '',
-  db_type: 'mysql' as 'mysql' | 'postgres',
+  db_type: 'mysql' as const,
   host: '',
   port: 3306,
   database: '',
@@ -1025,17 +1022,14 @@ const dbForm = reactive({
   max_rows: 200,
 })
 
-function onDbTypeChange() {
-  if (dbForm.db_type === 'postgres' && dbForm.port === 3306) dbForm.port = 5432
-  if (dbForm.db_type === 'mysql' && dbForm.port === 5432) dbForm.port = 3306
-}
+
 
 function openDbModal(row?: ProjectDatabase) {
   editingDbId.value = row?.id || ''
   dbForm.name = row?.name || ''
   dbForm.db_type = row?.db_type || 'mysql'
   dbForm.host = row?.host || ''
-  dbForm.port = row?.port || (dbForm.db_type === 'postgres' ? 5432 : 3306)
+  dbForm.port = row?.port || 3306
   dbForm.database = row?.database || ''
   dbForm.username = row?.username || ''
   dbForm.password = ''
@@ -1061,7 +1055,7 @@ async function submitDatabase() {
     name: dbForm.name.trim(),
     db_type: dbForm.db_type,
     host: dbForm.host.trim(),
-    port: Number(dbForm.port) || (dbForm.db_type === 'postgres' ? 5432 : 3306),
+    port: Number(dbForm.port) || 3306,
     database: dbForm.database.trim(),
     username: dbForm.username.trim(),
     password: dbForm.password,
@@ -1763,8 +1757,8 @@ watch(
                     <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.name }}</span></template>
                   </el-table-column>
                   <el-table-column label="类型" width="105" align="center">
-                    <template #default="{ row }">
-                      <span class="status-pill pill-primary">{{ row.db_type === 'postgres' ? 'PostgreSQL' : 'MySQL' }}</span>
+                    <template #default>
+                      <span class="status-pill pill-primary">MySQL</span>
                     </template>
                   </el-table-column>
                   <el-table-column label="数据库地址" min-width="210" show-overflow-tooltip>
@@ -2118,9 +2112,8 @@ watch(
           <div v-for="(dbItem, idx) in createProjForm.databases" :key="idx" class="quick-row-box">
             <div class="quick-db-row1">
               <el-input v-model="dbItem.name" size="small" placeholder="别名（如 核心库）" />
-              <el-select v-model="dbItem.db_type" size="small" @change="onQuickDbTypeChange(dbItem)">
+              <el-select v-model="dbItem.db_type" size="small" disabled>
                 <el-option label="MySQL" value="mysql" />
-                <el-option label="PostgreSQL" value="postgres" />
               </el-select>
               <el-input v-model="dbItem.host" size="small" placeholder="数据库地址（IP 或域名）" />
               <el-input-number v-model="dbItem.port" size="small" :min="1" :max="65535" :controls="false" placeholder="端口" />
@@ -2707,9 +2700,8 @@ watch(
             <el-input v-model="dbForm.name" placeholder="例如 核心业务库 / order_db" />
           </el-form-item>
           <el-form-item label="数据库类型">
-            <el-select v-model="dbForm.db_type" style="width: 100%" @change="onDbTypeChange">
+            <el-select v-model="dbForm.db_type" style="width: 100%" disabled>
               <el-option label="MySQL" value="mysql" />
-              <el-option label="PostgreSQL" value="postgres" />
             </el-select>
           </el-form-item>
         </div>

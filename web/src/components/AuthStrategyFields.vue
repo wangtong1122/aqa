@@ -286,7 +286,7 @@ function setPlugin(value: string): void {
         <el-form-item label="自定义登录脚本路径">
           <el-input
             :model-value="modelValue.plugin || ''"
-            placeholder="例如 config/projects/finops/auth.py"
+            placeholder="例如 custom_auth/login.py"
             @update:model-value="setPlugin($event)"
           />
         </el-form-item>

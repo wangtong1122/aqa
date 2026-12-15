@@ -402,7 +402,7 @@ def test_ai_auto_llm_planner_never_sends_plaintext_secrets(
 def test_create_project_defaults_to_ai_auto(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """新建项目接口未显式传 default_auth 时，默认使用 ai_auto。"""
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
-    monkeypatch.setenv("AQA_DB_URL", f"sqlite:///{tmp_path / 'ai_auth_default.db'}")
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'ai_auth_default.db'}")
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "workspace"))
     monkeypatch.setenv("AQA_JWT_SECRET", "test-jwt-secret-for-ai-auto-auth-0123456789")
 

@@ -13,7 +13,8 @@ import yaml
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from aqa import workflows_db
+from aqa import workflows
+from aqa.agent import runner as runner_mod
 from aqa.agent.runner import AgentResult, AgentTask
 from aqa.config import (
     Account,
@@ -47,6 +48,9 @@ from aqa.models import (
 from aqa.sandbox_driver import reset_sandbox_driver
 from aqa.secrets import encrypt_value, generate_master_key
 from aqa.store import Store
+from aqa.workflows import autopilot as wf_autopilot
+from aqa.workflows import exploration as wf_exploration
+from aqa.workflows import runtime_bridge as wf_bridge
 
 # ---------------------------------------------------------------- Helpers
 
@@ -171,14 +175,14 @@ def test_case_to_test_point_repairs_expectations_in_memory_and_deduplicates() ->
             {"id": "E1", "check": "api", "text": "重复编号自动顺延为 E2", "key_values": ["200"]},
         ],
     )
-    tp = workflows_db._case_to_test_point(tc)
+    tp = wf_bridge._case_to_test_point(tc)
     assert [e.id for e in tp.expectations] == ["E1", "E2"]
     assert tp.expectations[0].check == "ui"
     # TestCaseRow 内存中的 expectations 已同步修复为规范 E1/E2
     assert [e["id"] for e in tc.expectations] == ["E1", "E2"]
-    assert workflows_db.expectation_hash(
+    assert workflows.expectation_hash(
         [{"id": "EXP-01", "check": "ui", "text": "刷新后字段正确回显", "key_values": ["Alice"]}]
-    ) == workflows_db.expectation_hash(
+    ) == workflows.expectation_hash(
         [{"id": "E1", "check": "ui", "text": "刷新后字段正确回显", "key_values": ["Alice"]}]
     )
 
@@ -191,7 +195,7 @@ def test_case_to_test_point_repairs_expectations_in_memory_and_deduplicates() ->
         expectations="CORRUPT_NON_LIST",  # type: ignore[arg-type]
     )
     with pytest.raises(ValueError):
-        workflows_db._case_to_test_point(bad_non_list)
+        wf_bridge._case_to_test_point(bad_non_list)
 
 
 # ---------------------------------------------------------------- 2. Per-Case Fault Isolation
@@ -369,17 +373,17 @@ async def test_per_case_fault_isolation_across_review_script_gen_and_execution(
 
             raise AssertionError(f"Unexpected workflow: {task.workflow}")
 
-        monkeypatch.setattr(workflows_db, "run_agent", _fake_agent)
+        monkeypatch.setattr(runner_mod, "run_agent", _fake_agent)
 
         # 1) case_review 单条容错
-        await workflows_db.run_case_review(rv_tid, "isoproj", vid, None, None, False, None, case_ids=all_cids)
+        await workflows.run_case_review(rv_tid, "isoproj", vid, None, None, False, None, case_ids=all_cids)
         with session_scope() as db:
             rv_row = db.get(AgentTaskRow, rv_tid)
             assert rv_row is not None and rv_row.status == "completed"
             assert any(ev.get("type") == "case_conversion_warning" for ev in (rv_row.events or []))
 
         # 2) script_generation 单条容错 + 内存 Expectation ID 归一化
-        await workflows_db.run_script_generation(sg_tid, "isoproj", all_cids, "executable", None)
+        await workflows.run_script_generation(sg_tid, "isoproj", all_cids, "executable", None)
         assert seen_target_expectations["TP-ISOP-0001"][0]["id"] == "E1"
         assert seen_target_expectations["TP-ISOP-0003"][0]["id"] == "E2"
 
@@ -399,7 +403,7 @@ async def test_per_case_fault_isolation_across_review_script_gen_and_execution(
             assert len(saved_scripts) == 2
 
         # 3) test_execution 单条容错：混入损坏用例不影响其余 2 条脚本正常批量执行
-        await workflows_db.run_test_execution(ex_tid, "isoproj", vid, run_id, all_cids, "requirement", False, None)
+        await workflows.run_test_execution(ex_tid, "isoproj", vid, run_id, all_cids, "requirement", False, None)
         with session_scope() as db:
             ex_row = db.get(AgentTaskRow, ex_tid)
             assert ex_row is not None and ex_row.status == "completed", ex_row.error if ex_row else ""
@@ -492,12 +496,12 @@ async def test_web_ui_e2e_mandate_injected_for_web_projects_and_skipped_for_api_
             captured_prompts[key] = task.prompt
             return AgentResult(task_id=task.task_id, status="completed", model="glm-5.1", num_turns=1)
 
-        monkeypatch.setattr(workflows_db, "run_agent", _capture_agent)
+        monkeypatch.setattr(runner_mod, "run_agent", _capture_agent)
 
-        await workflows_db.run_case_design(tid_dw, "webproj", v_web_id, None, ["functional", "ux"], 20, None)
-        await workflows_db.run_case_review(tid_rw, "webproj", v_web_id, None, None, True, None, case_ids=[ui_case_id])
-        await workflows_db.run_script_generation(tid_sw, "webproj", [ui_case_id], "executable", None)
-        await workflows_db.run_case_design(tid_da, "apiproj", v_api_id, None, ["functional", "security"], 20, None)
+        await workflows.run_case_design(tid_dw, "webproj", v_web_id, None, ["functional", "ux"], 20, None)
+        await workflows.run_case_review(tid_rw, "webproj", v_web_id, None, None, True, None, case_ids=[ui_case_id])
+        await workflows.run_script_generation(tid_sw, "webproj", [ui_case_id], "executable", None)
+        await workflows.run_case_design(tid_da, "apiproj", v_api_id, None, ["functional", "security"], 20, None)
 
         web_design_prompt = next(v for k, v in captured_prompts.items() if k.startswith("webproj:case_design:"))
         assert "45%–50%" in web_design_prompt
@@ -591,7 +595,7 @@ def test_plan_exploration_missions_area_sharding_and_privileged_actor_matching()
     ]
     personas = ["flow_walker", "boundary_breaker", "security_auditor", "ux_inspector"]
 
-    missions = workflows_db._plan_exploration_missions(
+    missions = wf_autopilot._plan_exploration_missions(
         "portal-app",
         cfg,
         accounts,
@@ -632,7 +636,7 @@ def test_plan_exploration_missions_area_sharding_and_privileged_actor_matching()
         assert any(peer in m["charter"] for peer in m["peer_actors"])
 
     # 4) 健康账号回退：当 org_owner 预检离线时自动切到 sys_admin；当所有管理员离线时优雅降级到 member_std
-    missions_admin_fallback = workflows_db._plan_exploration_missions(
+    missions_admin_fallback = wf_autopilot._plan_exploration_missions(
         "portal-app",
         cfg,
         accounts,
@@ -646,7 +650,7 @@ def test_plan_exploration_missions_area_sharding_and_privileged_actor_matching()
     priv_actors = {m["actor"] for m in missions_admin_fallback if m["requires_privileged"]}
     assert priv_actors == {"sys_admin"}
 
-    missions_graceful = workflows_db._plan_exploration_missions(
+    missions_graceful = wf_autopilot._plan_exploration_missions(
         "portal-app",
         cfg,
         accounts,
@@ -682,7 +686,7 @@ def test_plan_exploration_missions_hash_route_formatting_and_backward_compat() -
     }
     personas = ["flow_walker", "boundary_breaker", "security_auditor", "ux_inspector"]
 
-    hash_missions = workflows_db._plan_exploration_missions(
+    hash_missions = wf_autopilot._plan_exploration_missions(
         "spa-app",
         cfg_hash,
         accounts,
@@ -704,7 +708,7 @@ def test_plan_exploration_missions_hash_route_formatting_and_backward_compat() -
     assert by_area["basket"]["actor"] == "customer_one"
 
     # 向后兼容：显式关闭 enable_area_exploration=False 或功能域 < 3 时退回原有人设列表模式
-    compat_missions = workflows_db._plan_exploration_missions(
+    compat_missions = wf_autopilot._plan_exploration_missions(
         "spa-app",
         cfg_hash,
         accounts,
@@ -736,7 +740,7 @@ def test_plan_exploration_missions_container_subsharding_and_overflow_folding() 
             {"path": "/system/audit"},
         ]
     }
-    sub_missions = workflows_db._plan_exploration_missions(
+    sub_missions = wf_autopilot._plan_exploration_missions(
         "backoffice",
         cfg,
         accounts,
@@ -757,7 +761,7 @@ def test_plan_exploration_missions_container_subsharding_and_overflow_folding() 
 
     # 2) 12 个功能域在 exploration_max_sessions=10 时收敛为 10 个并发会话，且尾部 2 个域折叠入 sibling_routes 零遗漏
     twelve_routes = [{"path": f"/module_{idx:02d}"} for idx in range(1, 13)]
-    capped_missions = workflows_db._plan_exploration_missions(
+    capped_missions = wf_autopilot._plan_exploration_missions(
         "mega-app",
         cfg,
         accounts,
@@ -895,12 +899,12 @@ async def test_autopilot_stage4_lock_fault_isolation_and_stage7_area_sessions(
                     es.status = "completed"
                     es.steps_executed = 5
                     es.pages_visited = [es.start_path]
-            workflows_db._finish_task(exp_task_id, "completed", {"session_id": session_id, "steps": 5})
+            wf_bridge._finish_task(exp_task_id, "completed", {"session_id": session_id, "steps": 5})
 
-        monkeypatch.setattr(workflows_db, "run_agent", _fake_design_agent)
-        monkeypatch.setattr(workflows_db, "run_exploration", _fake_run_exploration)
+        monkeypatch.setattr(runner_mod, "run_agent", _fake_design_agent)
+        monkeypatch.setattr(wf_exploration, "run_exploration", _fake_run_exploration)
 
-        await workflows_db.run_full_auto_pipeline(
+        await workflows.run_full_auto_pipeline(
             master_id,
             "areaproj",
             vid,
@@ -964,9 +968,9 @@ async def test_cross_module_prompts_persona_and_responsive_layout_tool_wiring(
             "EXPLORATION_SYSTEM_UPGRADED_SENTINEL",
             raising=False,
         )
-        assert "Triangle Oracle Mandate" in workflows_db._compose_workflow_system_append("基础设计提示")
+        assert "Triangle Oracle Mandate" in wf_bridge._compose_workflow_system_append("基础设计提示")
         assert (
-            workflows_db._compose_workflow_system_append("兜底探索提示", preferred_attr="EXPLORATION_SYSTEM")
+            wf_bridge._compose_workflow_system_append("兜底探索提示", preferred_attr="EXPLORATION_SYSTEM")
             == "EXPLORATION_SYSTEM_UPGRADED_SENTINEL"
         )
 
@@ -975,12 +979,12 @@ async def test_cross_module_prompts_persona_and_responsive_layout_tool_wiring(
             exp_mod,
             "PERSONA_PROMPTS",
             {
-                **workflows_db.PERSONA_PROMPTS,
+                **workflows.PERSONA_PROMPTS,
                 "ux_inspector": "UPGRADED_UX_PERSONA_ORACLE_PROMPT",
             },
             raising=False,
         )
-        assert workflows_db._get_persona_prompt_text("ux_inspector") == "UPGRADED_UX_PERSONA_ORACLE_PROMPT"
+        assert wf_exploration._get_persona_prompt_text("ux_inspector") == "UPGRADED_UX_PERSONA_ORACLE_PROMPT"
 
         captured_session_init: dict[str, Any] = {}
         responsive_calls: list[tuple[int, int]] = []
@@ -1065,8 +1069,8 @@ async def test_cross_module_prompts_persona_and_responsive_layout_tool_wiring(
             assert not resp.get("is_error"), resp
             return AgentResult(task_id=task.task_id, status="completed", model="glm-5.1", num_turns=2)
 
-        monkeypatch.setattr(workflows_db, "run_agent", _fake_exp_agent)
-        await workflows_db.run_exploration(t_exp_id, es_id, None)
+        monkeypatch.setattr(runner_mod, "run_agent", _fake_exp_agent)
+        await workflows.run_exploration(t_exp_id, es_id, None)
 
         assert "browser_check_responsive_layout" in observed_exp_task["tool_names"]
         assert responsive_calls == [(390, 844)]

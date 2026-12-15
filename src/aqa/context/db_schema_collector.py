@@ -1,7 +1,7 @@
 """只读数据库深层画像采集器（Schema DDL / 脱敏样例 / 枚举分布 / 字典小表 / 账号数据映射 / 脏数据检测）。
 
 特性：
-- 兼容 MySQL、PostgreSQL（通过协程安全的 `ReadonlyDB(cfg, dsn_overrides=...)`）与本地只读 SQLite（`mode=ro`）；
+- 面向被测 MySQL 数据库（通过协程安全的 `ReadonlyDB(cfg, dsn_overrides=...)`），同时允许单测显式传入只读 SQLite（`mode=ro`）；
 - 缓存于 `workspace/context_cache/<project_id>/db/<db_name>/`，默认 TTL 1800s（`AQA_DB_SCHEMA_CACHE_TTL_S` 可配）；
 - 严格脱敏敏感列（password/token/phone/id_card/email 等非空值统一掩码为 `***MASKED***`）；
 - 自动生成 `README.md`、`meta.json`、`SUMMARY.md`、`tables/<table>.md`、`dictionaries/<table>.md`、`account_data_map.md`、`dirty_data_report.md`。
@@ -14,15 +14,16 @@ import logging
 import os
 import re
 import shutil
-import sqlite3
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
+from sqlalchemy.engine import make_url
+
+from aqa.common import md_table, safe_slug
 from aqa.config import ProjectConfig, workspace_root
-from aqa.runtime.db import ReadonlyDB, _sqlite_path_from_dsn
+from aqa.runtime.db import ReadonlyDB, open_readonly_sqlite
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +59,7 @@ def _cache_ttl_s() -> int:
 
 
 def _safe_name(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_.\-]+", "_", (name or "").strip()).strip("_")
-    return cleaned or "unnamed"
+    return safe_slug(name, default="unnamed")
 
 
 def _db_cache_dir(project_id: str, db_name: str) -> Path:
@@ -94,12 +94,10 @@ def _md_table_from_rows(rows: list[dict[str, Any]], columns: list[str] | None = 
     if not rows:
         return "_（无记录）_"
     cols = columns or list(rows[0].keys())
-    header = "| " + " | ".join(_fmt_cell(c, 80) for c in cols) + " |"
-    sep = "| " + " | ".join("---" for _ in cols) + " |"
-    lines = [header, sep]
-    for r in rows:
-        lines.append("| " + " | ".join(_fmt_cell(r.get(c)) for c in cols) + " |")
-    return "\n".join(lines)
+    return md_table(
+        [_fmt_cell(c, 80) for c in cols],
+        [[_fmt_cell(r.get(c)) for c in cols] for r in rows],
+    )
 
 
 # ---------------------------------------------------------------- 多方言只读适配器
@@ -168,16 +166,7 @@ class _SQLiteAdapter(_BaseDBAdapter):
     dialect = "sqlite"
 
     def __init__(self, dsn: str) -> None:
-        db_path = _sqlite_path_from_dsn(dsn)
-        if db_path and db_path != ":memory:":
-            resolved = Path(db_path).expanduser().resolve()
-            if not resolved.exists():
-                raise FileNotFoundError(f"SQLite 数据库文件不存在: {resolved}")
-            self.conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, timeout=15.0)
-        else:
-            self.conn = sqlite3.connect(":memory:", timeout=15.0)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA query_only = ON")
+        self.conn = open_readonly_sqlite(dsn, timeout=15.0, must_exist=True)
 
     def close(self) -> None:
         self.conn.close()
@@ -384,164 +373,10 @@ class _MySQLAdapter(_BaseDBAdapter):
         )
         return [(r["val"], int(r["cnt"])) for r in rows]
 
-    def _lit(self, value: Any) -> str:
-        s = str(value).replace("\\", "\\\\").replace("'", "''").replace("\x00", "").replace(";", "")
-        return f"'{s}'"
-
     def sample_pks_for_value(self, table: str, column: str, pk_col: str, val: Any, limit: int = 5) -> list[Any]:
         q_tbl, q_col, q_pk = self.quote(table), self.quote(column), self.quote(pk_col)
         rows = self._query(
-            f"SELECT {q_pk} AS pk FROM {q_tbl} WHERE CAST({q_col} AS CHAR) = {self._lit(val)} LIMIT {int(limit)}"
-        )
-        return [r["pk"] for r in rows]
-
-    def count_prefix_matches(
-        self, table: str, column: str, pk_col: str | None, prefix: str
-    ) -> tuple[int, list[dict[str, Any]]]:
-        q_tbl, q_col = self.quote(table), self.quote(column)
-        lit_pat = self._lit(f"{prefix}%")
-        cnt_rows = self._query(f"SELECT COUNT(*) AS cnt FROM {q_tbl} WHERE {q_col} LIKE {lit_pat} LIMIT 1")
-        cnt = int(cnt_rows[0]["cnt"]) if cnt_rows else 0
-        samples: list[dict[str, Any]] = []
-        if cnt > 0:
-            sel = f"{self.quote(pk_col)}, {q_col}" if pk_col and pk_col != column else q_col
-            samples = self._query(f"SELECT {sel} FROM {q_tbl} WHERE {q_col} LIKE {lit_pat} LIMIT 10")
-        return cnt, samples
-
-
-class _PostgresAdapter(_BaseDBAdapter):
-    dialect = "postgres"
-
-    def __init__(self, rdb: ReadonlyDB, db_name: str) -> None:
-        self.rdb = rdb
-        self.db_name = db_name
-        self._cols_cache: dict[str, list[dict[str, Any]]] | None = None
-        self._fks_cache: dict[str, list[dict[str, str]]] | None = None
-
-    def _query(self, sql: str, params: tuple[Any, ...] | None = None) -> list[dict[str, Any]]:
-        return self.rdb.query(self.db_name, sql, params)
-
-    def list_relations(self) -> list[dict[str, Any]]:
-        rows = self._query(
-            "SELECT c.relname AS table_name, "
-            "CASE WHEN c.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END AS table_kind, "
-            "COALESCE(s.n_live_tup, 0) AS approx_rows, "
-            "COALESCE(obj_description(c.oid), '') AS table_comment "
-            "FROM pg_class c "
-            "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid "
-            "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm') "
-            "ORDER BY table_kind, c.relname LIMIT 1000"
-        )
-        return [
-            {
-                "name": str(r["table_name"]),
-                "kind": str(r["table_kind"]),
-                "approx_rows": int(r.get("approx_rows") or 0),
-                "comment": str(r.get("table_comment") or ""),
-                "ddl": "",
-            }
-            for r in rows
-        ]
-
-    def _ensure_columns(self) -> None:
-        if self._cols_cache is not None:
-            return
-        pk_rows = self._query(
-            "SELECT kcu.table_name, kcu.column_name "
-            "FROM information_schema.table_constraints tc "
-            "JOIN information_schema.key_column_usage kcu "
-            "  ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema "
-            "WHERE tc.table_schema = current_schema() AND tc.constraint_type = 'PRIMARY KEY' LIMIT 10000"
-        )
-        pks: set[tuple[str, str]] = {(str(r["table_name"]), str(r["column_name"])) for r in pk_rows}
-
-        rows = self._query(
-            "SELECT c.relname AS table_name, a.attname AS column_name, "
-            "pg_catalog.format_type(a.atttypid, a.atttypmod) AS column_type, "
-            "NOT a.attnotnull AS is_nullable, "
-            "COALESCE(pg_get_expr(ad.adbin, ad.adrelid), '') AS column_default, "
-            "COALESCE(col_description(c.oid, a.attnum), '') AS column_comment "
-            "FROM pg_attribute a "
-            "JOIN pg_class c ON c.oid = a.attrelid "
-            "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum "
-            "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm') "
-            "AND a.attnum > 0 AND NOT a.attisdropped "
-            "ORDER BY c.relname, a.attnum LIMIT 25000"
-        )
-        by_tbl: dict[str, list[dict[str, Any]]] = {}
-        for r in rows:
-            tname = str(r["table_name"])
-            cname = str(r["column_name"])
-            by_tbl.setdefault(tname, []).append(
-                {
-                    "name": cname,
-                    "type": str(r.get("column_type") or ""),
-                    "nullable": bool(r.get("is_nullable", True)),
-                    "is_pk": (tname, cname) in pks,
-                    "default": r.get("column_default") or None,
-                    "comment": str(r.get("column_comment") or ""),
-                }
-            )
-        self._cols_cache = by_tbl
-
-    def list_columns(self, table: str) -> list[dict[str, Any]]:
-        self._ensure_columns()
-        assert self._cols_cache is not None
-        return list(self._cols_cache.get(table, []))
-
-    def list_foreign_keys(self, table: str) -> list[dict[str, str]]:
-        if self._fks_cache is None:
-            rows = self._query(
-                "SELECT kcu.table_name, kcu.column_name, ccu.table_name AS ref_table, ccu.column_name AS ref_column "
-                "FROM information_schema.table_constraints tc "
-                "JOIN information_schema.key_column_usage kcu "
-                "  ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema "
-                "JOIN information_schema.constraint_column_usage ccu "
-                "  ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema "
-                "WHERE tc.table_schema = current_schema() AND tc.constraint_type = 'FOREIGN KEY' LIMIT 5000"
-            )
-            by_tbl: dict[str, list[dict[str, str]]] = {}
-            for r in rows:
-                by_tbl.setdefault(str(r["table_name"]), []).append(
-                    {
-                        "column": str(r["column_name"]),
-                        "ref_table": str(r["ref_table"]),
-                        "ref_column": str(r["ref_column"]),
-                    }
-                )
-            self._fks_cache = by_tbl
-        return list(self._fks_cache.get(table, []))
-
-    def get_ddl(self, table: str, kind: str, cols: list[dict[str, Any]], fks: list[dict[str, str]]) -> str:
-        if kind == "view":
-            try:
-                rows = self._query("SELECT pg_get_viewdef(%s::regclass, true) AS vdef LIMIT 1", (table,))
-                if rows and rows[0].get("vdef"):
-                    return f"CREATE VIEW {table} AS\n{rows[0]['vdef']};"
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("pg_get_viewdef failed for %s: %s", table, exc)
-        return _synthesize_ddl(table, cols, fks)
-
-    def count_rows(self, table: str) -> int:
-        rows = self._query(f"SELECT COUNT(*) AS cnt FROM {self.quote(table)} LIMIT 1")
-        return int(rows[0]["cnt"]) if rows else 0
-
-    def sample_rows(self, table: str, limit: int = SAMPLE_ROWS_LIMIT) -> list[dict[str, Any]]:
-        return self._query(f"SELECT * FROM {self.quote(table)} LIMIT {int(limit)}")
-
-    def distinct_distribution(self, table: str, column: str, limit: int = ENUM_DISTINCT_LIMIT) -> list[tuple[Any, int]]:
-        q_tbl, q_col = self.quote(table), self.quote(column)
-        rows = self._query(
-            f"SELECT {q_col} AS val, COUNT(*) AS cnt FROM {q_tbl} GROUP BY {q_col} ORDER BY cnt DESC LIMIT {int(limit)}"
-        )
-        return [(r["val"], int(r["cnt"])) for r in rows]
-
-    def sample_pks_for_value(self, table: str, column: str, pk_col: str, val: Any, limit: int = 5) -> list[Any]:
-        q_tbl, q_col, q_pk = self.quote(table), self.quote(column), self.quote(pk_col)
-        rows = self._query(
-            f"SELECT {q_pk} AS pk FROM {q_tbl} WHERE CAST({q_col} AS TEXT) = %s LIMIT {int(limit)}",
+            f"SELECT {q_pk} AS pk FROM {q_tbl} WHERE CAST({q_col} AS CHAR) = %s LIMIT {int(limit)}",
             (str(val),),
         )
         return [r["pk"] for r in rows]
@@ -563,11 +398,11 @@ class _PostgresAdapter(_BaseDBAdapter):
 def _open_adapter(cfg: ProjectConfig, db_name: str, dsn_overrides: dict[str, str] | None) -> _BaseDBAdapter:
     rdb = ReadonlyDB(cfg, dsn_overrides=dsn_overrides)
     dsn, _ = rdb._dsn(db_name)
-    scheme = (urlparse(dsn).scheme or "").lower()
-    if scheme.startswith("sqlite"):
+    driver = make_url(dsn).drivername.lower()
+    if driver.startswith("sqlite"):
         return _SQLiteAdapter(dsn)
-    if scheme.startswith("postgres"):
-        return _PostgresAdapter(rdb, db_name)
+    if not driver.startswith("mysql"):
+        raise ValueError(f"被测只读数据库仅支持 MySQL，收到不支持的连接协议: {driver!r}")
     return _MySQLAdapter(rdb, db_name)
 
 
@@ -1014,7 +849,7 @@ def collect_database_schema(
             dirty_lines.append("| 表名 | 命中列 | 残留行数 | 样例记录（脱敏） |")
             dirty_lines.append("| --- | --- | --- | --- |")
             for dt in dirty_tables:
-                sample_preview = json.dumps(dt["samples"][:5], ensure_ascii=False)
+                sample_preview = json.dumps(dt["samples"][:5], ensure_ascii=False, default=str)
                 dirty_lines.append(
                     f"| `{dt['table']}` | `{dt['column']}` | {dt['dirty_rows']} | `{_fmt_cell(sample_preview, 320)}` |"
                 )

@@ -35,10 +35,12 @@ def encrypt_creds_dict(creds: dict[str, str], existing: dict[str, str] | None = 
 
 
 def mask_creds_dict(creds: dict[str, Any] | None) -> dict[str, str]:
+    """将凭证字典中的非空值替换为 `******`，避免响应体回显明文或密文。"""
     return {k: ("******" if v else "") for k, v in (creds or {}).items()}
 
 
-def get_current_user(request: Request, db: Session = Depends(get_session)) -> UserRow:
+def resolve_user_from_request(request: Request, db: Session) -> UserRow:
+    """从请求头 `Authorization: Bearer` 或 `aqa_session` Cookie 解析当前启用用户。"""
     token = ""
     auth_header = request.headers.get("authorization", "")
     if auth_header.lower().startswith("bearer "):
@@ -57,19 +59,27 @@ def get_current_user(request: Request, db: Session = Depends(get_session)) -> Us
     return user
 
 
+def get_current_user(request: Request, db: Session = Depends(get_session)) -> UserRow:
+    """FastAPI 依赖：校验并返回当前登录用户。"""
+    return resolve_user_from_request(request, db)
+
+
 def require_qa(user: UserRow = Depends(get_current_user)) -> UserRow:
+    """要求当前用户具备 `admin` 或 `qa` 写权限。"""
     if user.role not in ("admin", "qa"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="只读成员无写权限")
     return user
 
 
 def require_admin(user: UserRow = Depends(get_current_user)) -> UserRow:
+    """要求当前用户具备 `admin` 管理员权限。"""
     if user.role != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="需要管理员权限")
     return user
 
 
 def assert_project_access(db: Session, user: UserRow, project_id: str) -> ProjectRow:
+    """校验项目存在且当前用户有权访问（管理员默认放行，其余须为项目成员）。"""
     proj = db.get(ProjectRow, project_id)
     if not proj:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")

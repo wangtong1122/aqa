@@ -9,9 +9,9 @@ import docx
 import pytest
 from fastapi.testclient import TestClient
 
-from aqa.db.seed import seed_demo_projects
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.sandbox_driver import reset_sandbox_driver
+from tests.helpers import seed_demo_projects
 
 
 def test_platform_enhancements_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,7 +180,7 @@ def test_multi_repos_and_structured_multi_databases(tmp_path: Path, monkeypatch:
     """验证单项目配置多个代码库 + 多个数据库（地址/端口/库名/用户名/加密密码）的 CRUD、DSN 安全组装与运行期汇聚。"""
     from aqa.db.session import session_scope
     from aqa.secrets import generate_master_key
-    from aqa.workflows_db import db_to_project_config
+    from aqa.workflows import db_to_project_config
 
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
@@ -221,7 +221,20 @@ def test_multi_repos_and_structured_multi_databases(tmp_path: Path, monkeypatch:
         )
         assert upd_r1.status_code == 200 and upd_r1.json()["name"] == "order-service-v2"
 
-        # 2. 创建 2 个结构化数据库（MySQL + PostgreSQL，含特殊字符密码），验证不泄露明文且编辑留空密码保留原密文
+        # 2. 创建 2 个结构化 MySQL 数据库（含特殊字符密码），验证不泄露明文且编辑留空密码保留原密文；非法 db_type 被拒绝
+        bad_db = client.post(
+            "/api/v1/projects/mall/databases",
+            headers=headers,
+            json={
+                "name": "bad_pg",
+                "db_type": "postgres",
+                "host": "10.20.1.51",
+                "port": 5432,
+                "database": "mall_audit",
+            },
+        )
+        assert bad_db.status_code == 422
+
         db1 = client.post(
             "/api/v1/projects/mall/databases",
             headers=headers,
@@ -240,13 +253,13 @@ def test_multi_repos_and_structured_multi_databases(tmp_path: Path, monkeypatch:
             "/api/v1/projects/mall/databases",
             headers=headers,
             json={
-                "name": "audit_pg",
-                "db_type": "postgres",
+                "name": "audit_db",
+                "db_type": "mysql",
                 "host": "10.20.1.51",
-                "port": 5432,
+                "port": 3308,
                 "database": "mall_audit",
                 "username": "ro_audit",
-                "password": "PgSecret!9",
+                "password": "AuditSecret!9",
                 "description": "审计库",
             },
         )
@@ -281,11 +294,11 @@ def test_multi_repos_and_structured_multi_databases(tmp_path: Path, monkeypatch:
         with session_scope() as db:
             cfg, extra_env = db_to_project_config(db, "mall")
         assert {rp.name for rp in cfg.repos} == {"order-service-v2", "mall-web"}
-        assert set(cfg.databases.keys()) == {"order_db", "audit_pg"}
+        assert set(cfg.databases.keys()) == {"order_db", "audit_db"}
         mysql_dsn = extra_env[cfg.databases["order_db"].dsn_env]
-        pg_dsn = extra_env[cfg.databases["audit_pg"].dsn_env]
-        assert mysql_dsn == "mysql+pymysql://ro_order:P%40ss%23123%2Fabc@10.20.1.50:3307/mall_order"
-        assert pg_dsn == "postgresql://ro_audit:PgSecret%219@10.20.1.51:5432/mall_audit"
+        audit_dsn = extra_env[cfg.databases["audit_db"].dsn_env]
+        assert mysql_dsn == "mysql+pymysql://ro_order:P%40ss%23123%2Fabc@10.20.1.50:3307/mall_order?charset=utf8mb4"
+        assert audit_dsn == "mysql+pymysql://ro_audit:AuditSecret%219@10.20.1.51:3308/mall_audit?charset=utf8mb4"
 
         # 4. 删除其中一个仓库与一个数据库
         assert client.delete(f"/api/v1/projects/mall/repos/{r2.json()['id']}", headers=headers).status_code == 200
@@ -431,7 +444,7 @@ def test_w0_scan_multiple_repos_no_sqlite_lock(tmp_path: Path, monkeypatch: pyte
 
     from aqa.db.session import init_db, session_scope
     from aqa.db.tables import AgentTaskRow, KnowledgeDocRow, ProjectRepoRow, ProjectRow
-    from aqa.workflows_db import run_rule_extraction
+    from aqa.workflows import run_rule_extraction
 
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
@@ -555,16 +568,12 @@ def test_per_feature_model_routes_and_fallbacks() -> None:
     assert cfg.model_for("ai_login") == "m_triage"
     assert cfg.model_for("script_generation") == "m_def"
 
-    # 兼容历史旧配置键名（w0_import / w1_design 等自动归一化）
-    legacy_cfg = ModelsConfig(
-        models={"m_def": {}, "m_design": {}, "m_triage": {}, "m_exp": {}},
-        routes={"default": "m_def", "w1_design": "m_design", "w3_triage": "m_triage", "w4_exploration": "m_exp"},
+    # 未配置的旧式或未知键名不会被映射，统一回退到 default
+    unknown_cfg = ModelsConfig(
+        models={"m_def": {}, "m_design": {}},
+        routes={"default": "m_def", "case_design": "m_design"},
     )
-    assert legacy_cfg.routes["case_design"] == "m_design"
-    assert legacy_cfg.model_for("case_design") == "m_design"
-    assert legacy_cfg.model_for("exploration") == "m_exp"
-    assert legacy_cfg.model_for("rule_extraction") == "m_design"
-    assert legacy_cfg.model_for("ai_login") == "m_triage"
+    assert unknown_cfg.model_for("unknown_workflow") == "m_def"
 
 
 

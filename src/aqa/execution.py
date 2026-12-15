@@ -11,28 +11,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from aqa.config import ProjectConfig, aqa_home, config_dir, workspace_root
+from aqa.config import ProjectConfig, aqa_home, config_dir, load_project, workspace_root
 from aqa.models import RunRecord, TestOutcome, utcnow
 from aqa.store import Store, new_id
 
 PASS_THROUGH_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH", "SSL_CERT_FILE",
                     "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "VIRTUAL_ENV", "AQA_SANDBOX", "AQA_REWRITE_LOCALHOST")
-
-
-def _load_project_from_dir(project_id: str, cfg_dir: Path) -> ProjectConfig:
-    import yaml
-
-    base = cfg_dir.resolve() / "projects"
-    for candidate in (base / f"{project_id}.yaml", base / project_id / "project.yaml"):
-        if candidate.exists():
-            data = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
-            cfg = ProjectConfig.model_validate(data)
-            cfg.config_path = candidate
-            for repo in cfg.repos:
-                if not repo.path.is_absolute():
-                    repo.path = (candidate.parent / repo.path).resolve()
-            return cfg
-    raise FileNotFoundError(f"找不到项目配置: {base}/{project_id}.yaml 或 {base}/{project_id}/project.yaml")
 
 
 def _runtime_env(
@@ -78,14 +62,10 @@ def run_pytest(
     config_dir_override: Path | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> RunRecord:
-    from aqa.config import load_project
-
     if project_override is not None:
         project = project_override
-    elif config_dir_override is not None:
-        project = _load_project_from_dir(project_id, config_dir_override)
     else:
-        project = load_project(project_id)
+        project = load_project(project_id, cfg_dir=config_dir_override)
     store = Store(project_id)
     run = RunRecord(id=new_id("RUN"), project=project_id, kind=kind, files=[str(f) for f in files], task_id=task_id)  # type: ignore[arg-type]
     run_dir = store.run_dir(run.id)

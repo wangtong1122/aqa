@@ -28,7 +28,7 @@ from sqlalchemy import select
 import aqa.agent.runner as runner_mod
 import aqa.api.routers.explorations as explorations_router
 import aqa.api.routers.rules_knowledge as rules_knowledge_router
-from aqa import workflows_db
+from aqa import workflows
 from aqa.agent.runner import DISABLED_TOOLS, AgentResult, AgentTask, run_agent
 from aqa.agent.tools import unified_context_tools
 from aqa.config import (
@@ -45,7 +45,6 @@ from aqa.context import ProjectContextHub, verify_asset_trace
 from aqa.context.code_map_collector import collect_repo_code_map
 from aqa.context.db_schema_collector import collect_project_db_schemas, get_db_cache_status
 from aqa.context.git_collector import collect_repo_git_snapshot, inspect_repo_git
-from aqa.db.seed import seed_demo_projects
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import (
     AgentTaskRow,
@@ -75,6 +74,8 @@ from aqa.runtime.db import ReadonlyDB, actor_session_lock
 from aqa.sandbox_driver import DockerSandboxDriver, SandboxConfig, TaskLaunchSpec, reset_sandbox_driver
 from aqa.secrets import encrypt_value, generate_master_key
 from aqa.store import Store
+from aqa.workflows import defects as wf_defects
+from tests.helpers import seed_demo_projects
 
 # ---------------------------------------------------------------- Helpers
 
@@ -1274,7 +1275,7 @@ async def test_readonly_db_actor_lock_and_unified_context_tools(
                 workdir=workdir,
                 dsn_overrides=dsn_overrides,
                 allowed_read_roots=[repo, workdir],
-                on_spec_conflict=lambda args: workflows_db._record_spec_conflict(
+                on_spec_conflict=lambda args: wf_defects._record_spec_conflict(
                     task_id=tid,
                     project_id="finops",
                     workflow="case_design",
@@ -1578,8 +1579,8 @@ async def test_script_generation_three_state_idempotency_and_repro_gates(
                 context_manifest=manifest,
             )
 
-        monkeypatch.setattr(workflows_db, "run_agent", _fake_run_agent)
-        await workflows_db.run_script_generation(tid, "gateproj", list(ids), "executable", None)
+        monkeypatch.setattr(runner_mod, "run_agent", _fake_run_agent)
+        await workflows.run_script_generation(tid, "gateproj", list(ids), "executable", None)
 
         assert non_idempotent_rejected.get("is_error") is True
         # product_defect 1 次首跑 + repro_times(2) 次隔离重跑 = 3 次真实命中
@@ -1748,8 +1749,8 @@ async def test_case_design_critic_stage_patches_rejects_and_materializes_missing
             context_manifest=manifest,
         )
 
-    monkeypatch.setattr(workflows_db, "run_agent", _fake_design_and_critic)
-    await workflows_db.run_case_design(tid, "cdproj", vid, rid, ["functional", "security"], 5, None)
+    monkeypatch.setattr(runner_mod, "run_agent", _fake_design_and_critic)
+    await workflows.run_case_design(tid, "cdproj", vid, rid, ["functional", "security"], 5, None)
 
     assert stage_workflows == ["case_design", "case_review"]
 

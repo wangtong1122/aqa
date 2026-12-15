@@ -13,11 +13,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
-from aqa.config import RuntimeSettings, load_models
+from aqa.common import clip_str, resolve_vision_route, safe_upload_filename
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import RequirementFileRow, RequirementRow, TestCaseRow, UserRow, VersionRow
 from aqa.ingest.parser import parse_file, synthesize_requirement_summary
-from aqa.secrets import sign_task_token
 
 router = APIRouter(prefix="/projects/{project_id}/versions/{version_id}/requirements", tags=["Requirements"])
 
@@ -61,17 +60,7 @@ def _assert_version(db: Session, project_id: str, version_id: str) -> VersionRow
     return v
 
 
-def _vision_params(project_id: str) -> tuple[str | None, str | None, str | None]:
-    try:
-        models = load_models()
-        v_alias = models.routes.get("vision")
-        if not v_alias or v_alias not in models.models:
-            return None, None, None
-        settings = RuntimeSettings()
-        tok = sign_task_token(settings.task_token_secret, task_id="vision", project=project_id, workflow="ingest", model=v_alias) if settings.task_token_secret else None
-        return settings.proxy_url, tok, v_alias
-    except Exception:  # noqa: BLE001
-        return None, None, None
+_vision_params = resolve_vision_route
 
 
 @router.get("")
@@ -126,15 +115,16 @@ async def create_requirement_from_files(
     filenames: list[str] = []
     parsed_docs: list[str] = []
     for uf in files:
-        fname = uf.filename or f"file-{uuid.uuid4().hex[:6]}.txt"
+        fname = safe_upload_filename(uf.filename, fallback=f"file-{uuid.uuid4().hex[:6]}.txt")
         raw = await uf.read()
         saved = dest_dir / f"{uuid.uuid4().hex[:8]}_{fname}"
         saved.write_bytes(raw)
         pr = parse_file(saved, vision_endpoint=v_url, vision_token=v_tok, vision_model=v_model)
         db.add(
             RequirementFileRow(
-                requirement_id=req.id, filename=fname, file_role=file_role, ext=saved.suffix.lower(),
-                content_type=uf.content_type or "", storage_path=str(saved), size_bytes=len(raw),
+                requirement_id=req.id, filename=clip_str(fname, 256), file_role=clip_str(file_role, 32, default="prd"),
+                ext=clip_str(saved.suffix.lower(), 16), content_type=clip_str(uf.content_type, 128),
+                storage_path=clip_str(saved, 512), size_bytes=len(raw),
                 parsed_md=pr.markdown, parse_status=pr.status, parse_error=pr.error,
             )
         )
@@ -144,7 +134,7 @@ async def create_requirement_from_files(
 
     auto_title, auto_summary, auto_ac = synthesize_requirement_summary(filenames, parsed_docs)
     if not title.strip():
-        req.title = auto_title
+        req.title = clip_str(auto_title, 256, default="未命名需求")
     req.summary = auto_summary
     req.acceptance_criteria_md = auto_ac
     db.commit()
@@ -198,14 +188,15 @@ async def upload_requirement_files(
     v_url, v_tok, v_model = _vision_params(project_id)
     added = []
     for uf in files:
-        fname = uf.filename or f"file-{uuid.uuid4().hex[:6]}.txt"
+        fname = safe_upload_filename(uf.filename, fallback=f"file-{uuid.uuid4().hex[:6]}.txt")
         raw = await uf.read()
         saved = dest_dir / f"{uuid.uuid4().hex[:8]}_{fname}"
         saved.write_bytes(raw)
         pr = parse_file(saved, vision_endpoint=v_url, vision_token=v_tok, vision_model=v_model)
         frow = RequirementFileRow(
-            requirement_id=r.id, filename=fname, file_role=file_role, ext=saved.suffix.lower(),
-            content_type=uf.content_type or "", storage_path=str(saved), size_bytes=len(raw),
+            requirement_id=r.id, filename=clip_str(fname, 256), file_role=clip_str(file_role, 32, default="prd"),
+            ext=clip_str(saved.suffix.lower(), 16), content_type=clip_str(uf.content_type, 128),
+            storage_path=clip_str(saved, 512), size_bytes=len(raw),
             parsed_md=pr.markdown, parse_status=pr.status, parse_error=pr.error,
         )
         db.add(frow)

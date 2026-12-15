@@ -1,7 +1,7 @@
 # AQA v2 系统 AI 功能实现全览指南
 
 > 本文基于仓库当前最新源码逐行核查整理，系统梳理 AQA v2 中 AI 的整体运行架构、四大底层机制、8 大核心智能体工作流、嵌入式轻量 AI 能力、以及刻意保留为纯确定性逻辑的能力边界。
-> 相关文档：[架构与功能设计](./architecture.md) · [系统原理与关键代码指南](./system-guide.md) · [仓库首页 README](../README.md)
+> 相关文档：[架构与功能设计](./architecture.md) · [仓库首页 README](../README.md)
 
 ---
 
@@ -81,7 +81,7 @@ flowchart TB
 | `repos/<slug>` | [hub.py](../src/aqa/context/hub.py) | 指向各被测代码仓的只读软链（Docker 模式下以同路径 `:ro` 只读挂载） |
 | `code_map/` | [code_map_collector.py](../src/aqa/context/code_map_collector.py) | 无文件数上限扫描全仓：解析 4 大后端栈（FastAPI/Flask/Django、Spring Boot、Go Gin/Echo、NestJS/Express/Koa）路由/鉴权注解/DTO 校验；解析 Vue/Angular/React 前端路由、按钮权限指令与 API 调用；白名单内自动探测在线 OpenAPI/Swagger；静态扫描 4 类灰盒高危线索（`code_risk_hints`：漏鉴权、原始 SQL 拼接、无过滤批量赋值、未校验跳转/读文件）。按 Git SHA 或目录指纹持久化缓存。 |
 | `code_map/coverage_ledger.{json,md}` | [hub.py](../src/aqa/context/hub.py) | 接口归一化分模块未覆盖统计、高优未访问前端路由排序，以及结合外键拓扑自动合成的 **4 类跨接口长链路交易与对账蓝图（`stateful_flows`）**：结算支付对账、会员提权校验、跨角色归属矩阵、评价/上传/并发竞态状态机。 |
-| `db/<db_name>/` | [db_schema_collector.py](../src/aqa/context/db_schema_collector.py) | SQLite / MySQL / PostgreSQL 深层只读画像（默认 1800s TTL 缓存）：全局表清单与外键拓扑、单表 DDL 与脱敏样例、枚举/状态列 `DISTINCT` 分布、字典/权限小表全量快照、**测试账号数据归属与跨账号 IDOR 越权靶标（`account_data_map`）**、`[AQA-TEST]` 残留脏数据报告。 |
+| `db/<db_name>/` | [db_schema_collector.py](../src/aqa/context/db_schema_collector.py) | MySQL 深层只读画像（单测支持显式 SQLite URL，默认 1800s TTL 缓存）：全局表清单与外键拓扑、单表 DDL 与脱敏样例、枚举/状态列 `DISTINCT` 分布、字典/权限小表全量快照、**测试账号数据归属与跨账号 IDOR 越权靶标（`account_data_map`）**、`[AQA-TEST]` 残留脏数据报告。 |
 | `git/<slug>/` | [git_collector.py](../src/aqa/context/git_collector.py) | 严格只读 Git 快照：`info.json`、近 40 次提交日志、近 100 次提交高频热点文件 Top 50、`recent_diff.patch`（上限 512KB）。 |
 | `rules/` & `contracts/` | [hub.py](../src/aqa/context/hub.py) | 全量启用业务规则（总表 + 按分类拆分，含溯源 `trace`）与多端交互契约表。 |
 | `knowledge/` & `requirements/` | [hub.py](../src/aqa/context/hub.py) | 无截断知识库文档、当前与全版本需求正文、多格式解析附件及原型图/内嵌图软链。 |
@@ -117,7 +117,7 @@ flowchart TB
 
 ## 三、逐功能拆解：各项业务功能中 AI 如何工作
 
-### 第一类：8 大核心 AI 智能体工作流（编排位于 [workflows_db.py](../src/aqa/workflows_db.py)）
+### 第一类：8 大核心 AI 智能体工作流（编排位于 [src/aqa/workflows/](../src/aqa/workflows/__init__.py)）
 
 #### 1. 业务规则与多端契约提炼（`rule_extraction`）
 - **触发入口**：`POST /api/v1/projects/{project_id}/knowledge/cold-start`（[rules_knowledge.py](../src/aqa/api/routers/rules_knowledge.py)）
@@ -164,7 +164,7 @@ flowchart TB
 
 #### 7. AI 深度灰盒自主探索（`exploration`）
 - **触发入口**：`POST /api/v1/projects/{project_id}/versions/{version_id}/explorations`（[explorations.py](../src/aqa/api/routers/explorations.py)）
-- **核心机制（[exploration.py](../src/aqa/exploration.py) + [workflows_db.py](../src/aqa/workflows_db.py)）**：
+- **核心机制（[exploration.py](../src/aqa/exploration.py) + [workflows/exploration.py](../src/aqa/workflows/exploration.py)）**：
   - 支持 **5 种测试人设**（`flow_walker` / `boundary_breaker` / `ux_inspector` / `security_auditor` / `cross_surface`），启动前自动注入覆盖率账本未访问路由地图制导。
   - 挂载 **33 个 MCP 工具**（12 个通用 + **18 个 `browser_*` 工具**：快照、跳转、点击/坐标点击、填表、下拉、悬停、弹窗预置、工作区文件上传、XHR 日志检索、按键、滚动、后退、切账号/端、**3 标签页并发切换不刷新 `open_second_tab`/`switch_tab`/`close_tab`**、移动端 `390x844` 响应式布局检测 + `run_tests` / `report_finding` / `propose_test_case`）。
   - **交互教练与防误删**：内置 `Interaction Coach` 监测连续 `goto` 观光行为并实时纠偏；默认开启 `DANGEROUS_CLICK_RE` 拦截删除/清空/注销等高危点击（含坐标点击 DOM 反查）。
@@ -209,7 +209,7 @@ flowchart TB
 | **质量驾驶舱评分、发布门禁与版本报告** | [reports.py](../src/aqa/reports.py) · [cockpit_evolution.py](../src/aqa/api/routers/cockpit_evolution.py) | SQL 聚合统计 + 扣分公式计算质量分与 `ALLOW`/`WARN`/`BLOCK` 门禁 + Jinja2 渲染 MD/HTML/Word（`.docx`） |
 | **历史避坑模式沉淀与晋升规则/清单** | [runs_defects.py](../src/aqa/api/routers/runs_defects.py) · [cockpit_evolution.py](../src/aqa/api/routers/cockpit_evolution.py) | 缺陷确认后按缺陷类型归集至 `DefectPatternRow`，一键转为规则/评审项采用模板映射 |
 | **历史用例导入解析预览与自动关联需求** | [legacy_cases.py](../src/aqa/ingest/legacy_cases.py) · [test_cases.py](../src/aqa/api/routers/test_cases.py) | 表头评分、宽表步骤配对、XMind 树展开与正则归并（仅在发起转化生成后才进入 `case_import` Agent） |
-| **跨阶段 3-in-1 缺陷去重与归并** | [workflows_db.py](../src/aqa/workflows_db.py) `_find_cross_stage_duplicate_defect` | 标准化 API/路由/源码锚点 + 6 类互斥症状域 + 根因桶确定性匹配，支持静态冲突升级合并动态证据并防止不同页面/症状误合并 |
+| **跨阶段 3-in-1 缺陷去重与归并** | [workflows/defects.py](../src/aqa/workflows/defects.py) `_find_cross_stage_duplicate_defect` | 标准化 API/路由/源码锚点 + 6 类互斥症状域 + 根因桶确定性匹配，支持静态冲突升级合并动态证据并防止不同页面/症状误合并 |
 
 ---
 
@@ -241,7 +241,7 @@ flowchart TB
 | **Agent 运行器、环境变量隔离与遥测采集** | [src/aqa/agent/runner.py](../src/aqa/agent/runner.py) |
 | **全栈质量猎手 Prompt 与系统提示词** | [src/aqa/agent/prompts.py](../src/aqa/agent/prompts.py) · [skills/](../skills/) |
 | **12 个全员标配进程内 MCP 工具** | [src/aqa/agent/tools.py](../src/aqa/agent/tools.py) |
-| **8 大核心工作流与 7 阶段 Autopilot 编排** | [src/aqa/workflows_db.py](../src/aqa/workflows_db.py) |
+| **8 大核心工作流与 7 阶段 Autopilot 编排** | [src/aqa/workflows/](../src/aqa/workflows/__init__.py)（`runtime_bridge` / `defects` / `rules` / `design` / `case_import` / `review` / `scripting` / `execution` / `exploration` / `autopilot`） |
 | **原生上下文物化、代码图谱、库表画像与 Git 快照** | [hub.py](../src/aqa/context/hub.py) · [code_map_collector.py](../src/aqa/context/code_map_collector.py) · [db_schema_collector.py](../src/aqa/context/db_schema_collector.py) · [git_collector.py](../src/aqa/context/git_collector.py) |
 | **AI 自动登录与托管账号零破坏护栏** | [src/aqa/runtime/auth.py](../src/aqa/runtime/auth.py) |
 | **多格式文档/原型图识图与历史用例解析** | [parser.py](../src/aqa/ingest/parser.py) · [legacy_cases.py](../src/aqa/ingest/legacy_cases.py) |

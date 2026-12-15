@@ -12,21 +12,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from aqa.sandbox_driver.base import EVENT_LINE_PREFIX, SandboxConfig, SandboxDriver, TaskLaunchSpec
+from aqa.common import sandbox_resource_name
+from aqa.db.session import database_url
+from aqa.sandbox_driver.base import SandboxConfig, SandboxDriver, TaskLaunchSpec, parse_event_line
 
 SA_TOKEN_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
-
-
-def _job_name(task_id: str) -> str:
-    clean = "".join(ch for ch in task_id.lower() if ch.isalnum())[:18]
-    return f"aqa-task-{clean}"
+_job_name = sandbox_resource_name
 
 
 class KubernetesSandboxDriver(SandboxDriver):
@@ -61,10 +58,11 @@ class KubernetesSandboxDriver(SandboxDriver):
 
     def build_secret_manifest(self, spec: TaskLaunchSpec, name: str) -> dict[str, Any]:
         data: dict[str, str] = {
-            "AQA_DATABASE_URL": os.environ.get("AQA_DATABASE_URL", ""),
+            "AQA_DATABASE_URL": database_url(),
             "AQA_PROXY_URL": spec.proxy_url or os.environ.get("AQA_PROXY_URL", "http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790"),
             "AQA_SANDBOX": "1",
             "AQA_WORKER_STDOUT_EVENTS": "1",
+            "TZ": os.environ.get("TZ", "UTC"),
         }
         for k, v in spec.secret_env.items():
             if v:
@@ -161,7 +159,7 @@ class KubernetesSandboxDriver(SandboxDriver):
         }
 
     async def run_task(self, spec: TaskLaunchSpec) -> str:
-        from aqa.workflows_db import emit_task_event, event_bus
+        from aqa.workflows import emit_task_event, event_bus
 
         base = self._api_base()
         if not base:
@@ -199,9 +197,9 @@ class KubernetesSandboxDriver(SandboxDriver):
                             if log_resp.status_code == 200:
                                 lines = log_resp.text.splitlines()
                                 for line in lines[seen_lines:]:
-                                    if line.startswith(EVENT_LINE_PREFIX):
-                                        with contextlib.suppress(json.JSONDecodeError):
-                                            event_bus.publish(f"task:{spec.task_id}", json.loads(line[len(EVENT_LINE_PREFIX) :]))
+                                    ev = parse_event_line(line)
+                                    if ev is not None:
+                                        event_bus.publish(f"task:{spec.task_id}", ev)
                                 seen_lines = len(lines)
 
                     jr = await client.get(f"/apis/batch/v1/namespaces/{ns}/jobs/{name}")

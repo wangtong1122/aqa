@@ -55,10 +55,9 @@ class ExplorationCreateReq(BaseModel):
     @field_validator("model", mode="before")
     @classmethod
     def _normalize_model(cls, v: Any) -> str | None:
-        if v is None:
-            return None
-        cleaned = str(v).strip()
-        return cleaned or None
+        from aqa.common import normalize_optional_model
+
+        return normalize_optional_model(v)
 
 
 def _session_view(db: Session, row: ExplorationSessionRow, include_detail: bool = False) -> dict[str, Any]:

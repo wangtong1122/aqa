@@ -16,10 +16,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 import aqa.api.routers.projects as projects_router
-from aqa import workflows_db
+from aqa import workflows
+from aqa.agent import runner as runner_mod
 from aqa.agent.runner import AgentResult, AgentTask
 from aqa.config import RuntimeSettings, load_models
-from aqa.db.seed import seed_demo_projects
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import (
     AgentTaskRow,
@@ -42,6 +42,7 @@ from aqa.sandbox_driver import DockerSandboxDriver, SandboxConfig, TaskLaunchSpe
 from aqa.sandbox_driver.dispatcher import execute_task_in_process
 from aqa.secrets import encrypt_value, generate_master_key
 from aqa.store import Store
+from tests.helpers import seed_demo_projects
 
 # ---------------------------------------------------------------- Helpers
 
@@ -764,11 +765,11 @@ async def test_full_auto_pipeline_seven_stages_autonomous_e2e(
 
             raise AssertionError(f"未预期的 workflow: {task.workflow}")
 
-        monkeypatch.setattr(workflows_db, "run_agent", _fake_run_agent)
+        monkeypatch.setattr(runner_mod, "run_agent", _fake_run_agent)
 
-        live_q = workflows_db.event_bus.subscribe(f"task:{master_task_id}")
+        live_q = workflows.event_bus.subscribe(f"task:{master_task_id}")
         try:
-            await workflows_db.run_full_auto_pipeline(
+            await workflows.run_full_auto_pipeline(
                 master_task_id,
                 "autoproj",
                 "",
@@ -788,7 +789,7 @@ async def test_full_auto_pipeline_seven_stages_autonomous_e2e(
                 None,
             )
         finally:
-            workflows_db.event_bus.unsubscribe(f"task:{master_task_id}", live_q)
+            workflows.event_bus.unsubscribe(f"task:{master_task_id}", live_q)
 
         live_events: list[dict[str, Any]] = []
         while not live_q.empty():
@@ -1025,11 +1026,11 @@ async def test_full_auto_pipeline_repo_only_skips_exploration_and_generates_repo
                 context_manifest=manifest,
             )
 
-        monkeypatch.setattr(workflows_db, "run_agent", _fake_repo_only_agent)
+        monkeypatch.setattr(runner_mod, "run_agent", _fake_repo_only_agent)
 
-        live_q = workflows_db.event_bus.subscribe(f"task:{master_task_id}")
+        live_q = workflows.event_bus.subscribe(f"task:{master_task_id}")
         try:
-            await workflows_db.run_full_auto_pipeline(
+            await workflows.run_full_auto_pipeline(
                 master_task_id,
                 "repoonly",
                 vid,
@@ -1044,7 +1045,7 @@ async def test_full_auto_pipeline_repo_only_skips_exploration_and_generates_repo
                 None,
             )
         finally:
-            workflows_db.event_bus.unsubscribe(f"task:{master_task_id}", live_q)
+            workflows.event_bus.unsubscribe(f"task:{master_task_id}", live_q)
 
         events: list[dict[str, Any]] = []
         while not live_q.empty():
@@ -1115,7 +1116,7 @@ async def test_full_auto_model_fallback_dispatcher_and_docker_timeout_scaling(
         ) -> None:
             dispatched_calls.append((task_id, project_id, version_id, options, model))
 
-        monkeypatch.setattr(workflows_db, "run_full_auto_pipeline", _spy_pipeline)
+        monkeypatch.setattr(workflows, "run_full_auto_pipeline", _spy_pipeline)
         await execute_task_in_process(tid)
         assert len(dispatched_calls) == 1
         assert dispatched_calls[0][0] == tid

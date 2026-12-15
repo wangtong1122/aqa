@@ -1,42 +1,71 @@
-"""沙箱执行驱动抽象与公共配置（local | docker | kubernetes）。
+"""沙箱执行驱动抽象与公共配置（`local` | `docker` | `kubernetes`）。
 
-每任务/每智能体独立一次性容器：
-- `local`：在当前进程内运行（本地快速调试与单测）；
-- `docker`：每任务拉起一个加固一次性容器（--rm --read-only --cap-drop=ALL --user 10000:10000），跑完即毁；
+每任务独立一次性容器隔离模型：
+- `local`：在当前控制面进程内运行（本地开发与单元测试）；
+- `docker`：每任务拉起一个加固一次性容器（`--rm --read-only --cap-drop=ALL --user 10000:10000`），跑完即毁；
 - `kubernetes`：在 `aqa-sandbox` 命名空间创建一次性 Secret + Job，受 NetworkPolicy 和 ResourceQuota 约束，跑完自动清理。
 """
 
 from __future__ import annotations
 
-import os
+import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 沙箱容器 stdout 向控制面转发实时 SSE 事件的行前缀
 EVENT_LINE_PREFIX = "@@AQA_EVENT@@"
 
 
-@dataclass
-class SandboxConfig:
-    mode: str = field(default_factory=lambda: os.environ.get("AQA_EXECUTION_MODE", "local").strip().lower())
-    image: str = field(default_factory=lambda: os.environ.get("AQA_SANDBOX_IMAGE", "aqa-v2-sandbox:latest"))
-    memory_limit: str = field(default_factory=lambda: os.environ.get("AQA_SANDBOX_MEMORY", "2Gi"))
-    cpu_limit: str = field(default_factory=lambda: os.environ.get("AQA_SANDBOX_CPU", "2"))
-    timeout_s: int = field(default_factory=lambda: int(os.environ.get("AQA_SANDBOX_TIMEOUT_S", "1800")))
+def parse_event_line(line: str) -> dict[str, Any] | None:
+    """解析沙箱 stdout 中携带 `EVENT_LINE_PREFIX` 的 JSON 事件行；非事件或非法 JSON 返回 `None`。"""
+    if not line.startswith(EVENT_LINE_PREFIX):
+        return None
+    try:
+        parsed = json.loads(line[len(EVENT_LINE_PREFIX) :])
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+class SandboxConfig(BaseSettings):
+    """沙箱调度环境变量配置（基于 `pydantic-settings`，支持字段名构造与环境变量注入）。"""
+
+    model_config = SettingsConfigDict(extra="ignore", populate_by_name=True)
+
+    mode: str = Field(default="local", validation_alias="AQA_EXECUTION_MODE")
+    image: str = Field(default="aqa-v2-sandbox:latest", validation_alias="AQA_SANDBOX_IMAGE")
+    memory_limit: str = Field(default="2Gi", validation_alias="AQA_SANDBOX_MEMORY")
+    cpu_limit: str = Field(default="2", validation_alias="AQA_SANDBOX_CPU")
+    timeout_s: int = Field(default=1800, validation_alias="AQA_SANDBOX_TIMEOUT_S")
+
     # Kubernetes 专用配置
-    k8s_namespace: str = field(default_factory=lambda: os.environ.get("AQA_K8S_SANDBOX_NAMESPACE", "aqa-sandbox"))
-    k8s_api_url: str = field(default_factory=lambda: os.environ.get("AQA_K8S_API_URL", ""))
-    k8s_token: str = field(default_factory=lambda: os.environ.get("AQA_K8S_TOKEN", ""))
-    k8s_ca_file: str = field(default_factory=lambda: os.environ.get("AQA_K8S_CA_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"))
-    k8s_data_pvc: str = field(default_factory=lambda: os.environ.get("AQA_K8S_DATA_PVC", ""))
-    k8s_models_configmap: str = field(default_factory=lambda: os.environ.get("AQA_K8S_MODELS_CONFIGMAP", "aqa-models-config"))
-    k8s_image_pull_policy: str = field(default_factory=lambda: os.environ.get("AQA_K8S_PULL_POLICY", "IfNotPresent"))
-    k8s_ttl_seconds: int = field(default_factory=lambda: int(os.environ.get("AQA_K8S_JOB_TTL_S", "120")))
+    k8s_namespace: str = Field(default="aqa-sandbox", validation_alias="AQA_K8S_SANDBOX_NAMESPACE")
+    k8s_api_url: str = Field(default="", validation_alias="AQA_K8S_API_URL")
+    k8s_token: str = Field(default="", validation_alias="AQA_K8S_TOKEN")
+    k8s_ca_file: str = Field(
+        default="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+        validation_alias="AQA_K8S_CA_FILE",
+    )
+    k8s_data_pvc: str = Field(default="", validation_alias="AQA_K8S_DATA_PVC")
+    k8s_models_configmap: str = Field(default="aqa-models-config", validation_alias="AQA_K8S_MODELS_CONFIGMAP")
+    k8s_image_pull_policy: str = Field(default="IfNotPresent", validation_alias="AQA_K8S_PULL_POLICY")
+    k8s_ttl_seconds: int = Field(default=120, validation_alias="AQA_K8S_JOB_TTL_S")
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _normalize_mode(cls, value: Any) -> str:
+        return str(value or "local").strip().lower()
 
 
 @dataclass
 class TaskLaunchSpec:
+    """派发单个后台任务到沙箱驱动的启动参数包。"""
+
     task_id: str
     project_id: str
     workflow: str
@@ -46,11 +75,13 @@ class TaskLaunchSpec:
 
 
 class SandboxDriver(ABC):
+    """沙箱执行后端抽象基类。"""
+
     mode: str
 
     @abstractmethod
     async def run_task(self, spec: TaskLaunchSpec) -> str:
-        """启动一次性沙箱执行任务并流式转发事件，返回 container_ref。"""
+        """启动一次性沙箱执行任务并流式转发事件，返回 `container_ref`。"""
 
     @abstractmethod
     async def cancel_task(self, task_id: str, container_ref: str) -> bool:

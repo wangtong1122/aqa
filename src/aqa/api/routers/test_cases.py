@@ -32,6 +32,7 @@ from aqa.db.tables import (
     VersionRow,
 )
 from aqa.db.utils import collect_project_repos
+from aqa.db.utils import next_seq_code as _next_code
 from aqa.guard.assertions import analyze_script
 from aqa.ingest.legacy_cases import (
     LEGACY_CASE_EXTENSIONS,
@@ -41,12 +42,8 @@ from aqa.ingest.legacy_cases import (
     render_legacy_cases_markdown,
 )
 from aqa.sandbox_driver import dispatch_task
-from aqa.workflows_db import (
-    _case_to_test_point,
-    _next_code,
-    expectation_hash,
-    match_case_trace,
-)
+from aqa.workflows import expectation_hash, match_case_trace
+from aqa.workflows.runtime_bridge import _case_to_test_point
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["Test Cases & Review"])
 
@@ -163,8 +160,8 @@ def _case_view(db: Session, c: TestCaseRow) -> dict[str, Any]:
             "id": latest_script.id, "version": latest_script.version, "kind": latest_script.kind,
             "filename": latest_script.filename, "source_code": latest_script.source_code,
             "assertions": latest_script.assertions or [], "change_reason": latest_script.change_reason,
-            "verification_status": getattr(latest_script, "verification_status", "passed") or "passed",
-            "verification_note": getattr(latest_script, "verification_note", "") or "",
+            "verification_status": latest_script.verification_status or "passed",
+            "verification_note": latest_script.verification_note or "",
         } if latest_script else None,
         "created_at": c.created_at.isoformat(),
     }
@@ -716,8 +713,8 @@ def inherit_regression_cases(
                 TestScriptRow(
                     test_case_id=new_tc.id, test_case_version=new_tc.version, kind=prev_script.kind, version=1,
                     filename=prev_script.filename, source_code=prev_script.source_code, assertions=prev_script.assertions,
-                    verification_status=getattr(prev_script, "verification_status", "passed") or "passed",
-                    verification_note=getattr(prev_script, "verification_note", "") or "",
+                    verification_status=prev_script.verification_status or "passed",
+                    verification_note=prev_script.verification_note or "",
                     change_reason=f"继承自版本 {body.from_version_id}", created_by={"user": user.username},
                 )
             )

@@ -4,7 +4,7 @@
 - **双命名空间**：控制面部署在 `aqa-control`，每任务一次性执行沙箱 Job 部署在 `aqa-sandbox`（Pod Security Standard：`enforce=baseline`，`warn/audit=restricted`）。
 - **最小权限 RBAC**：`aqa-orchestrator` ServiceAccount 只对 `aqa-sandbox` 拥有 `jobs`、`pods`、`pods/log`、`secrets` 权限。
 - **每任务独立一次性 Job + 临时 Secret**：每个 AI 任务由 `KubernetesSandboxDriver`（`src/aqa/sandbox_driver/k8s_driver.py`）创建独立 Secret `<job>-env` 与 `batch/v1` Job（非 root `10000:10000`、`readOnlyRootFilesystem: true`、`capabilities.drop: [ALL]`、`automountServiceAccountToken: false`、`backoffLimit: 0`）；任务完成、失败或手动取消时自动销毁临时 Secret，取消或超时同时删除 Job。
-- **默认拒绝网络策略**：`aqa-sandbox` 默认拒绝所有出入站，只放通 DNS、控制面（Provider Proxy / API）及按需配置的被测测试环境 CIDR。
+- **默认拒绝网络策略**：`aqa-sandbox` 默认拒绝所有出入站，只放通 DNS、控制面（Provider Proxy / API / MySQL 8.0）及按需配置的被测测试环境 CIDR。
 
 ## 部署顺序
 

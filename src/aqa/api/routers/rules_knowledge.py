@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import uuid
 from typing import Any
 
@@ -13,12 +12,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
-from aqa.config import RuntimeSettings, load_models
+from aqa.common import clip_str, resolve_vision_route, safe_upload_filename
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import AgentTaskRow, BusinessRuleRow, KnowledgeDocRow, TestCaseRow, UserRow
+from aqa.db.utils import next_seq_code
 from aqa.ingest.parser import parse_file
 from aqa.sandbox_driver import dispatch_task
-from aqa.secrets import sign_task_token
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["Rules & Knowledge"])
 
@@ -63,9 +62,7 @@ def _kd_view(k: KnowledgeDocRow) -> dict[str, Any]:
 
 
 def _next_rule_code(db: Session, project_id: str) -> str:
-    codes = db.scalars(select(BusinessRuleRow.code).where(BusinessRuleRow.project_id == project_id)).all()
-    nums = [int(m.group(1)) for c in codes if (m := re.search(r"(\d+)$", c))]
-    return f"BR-{(max(nums) if nums else 0) + 1:04d}"
+    return next_seq_code(db, BusinessRuleRow, project_id, "BR")
 
 
 @router.get("/rules")
@@ -166,21 +163,7 @@ def delete_knowledge(project_id: str, doc_id: str, user: UserRow = Depends(requi
     return {"deleted": doc_id}
 
 
-def _vision_params(project_id: str) -> tuple[str | None, str | None, str | None]:
-    try:
-        models = load_models()
-        v_alias = models.routes.get("vision")
-        if not v_alias or v_alias not in models.models:
-            return None, None, None
-        settings = RuntimeSettings()
-        tok = (
-            sign_task_token(settings.task_token_secret, task_id="vision", project=project_id, workflow="ingest", model=v_alias)
-            if settings.task_token_secret
-            else None
-        )
-        return settings.proxy_url, tok, v_alias
-    except Exception:  # noqa: BLE001
-        return None, None, None
+_vision_params = resolve_vision_route
 
 
 @router.post("/knowledge/import-files")
@@ -198,14 +181,14 @@ async def import_history_files(
     v_url, v_tok, v_model = _vision_params(project_id)
     imported = []
     for uf in files:
-        fname = uf.filename or f"upload-{uuid.uuid4().hex[:6]}.txt"
+        fname = safe_upload_filename(uf.filename, fallback=f"upload-{uuid.uuid4().hex[:6]}.txt")
         saved = dest_dir / f"{uuid.uuid4().hex[:8]}_{fname}"
         saved.write_bytes(await uf.read())
         parsed = parse_file(saved, vision_endpoint=v_url, vision_token=v_tok, vision_model=v_model)
         row = KnowledgeDocRow(
-            project_id=project_id, title=fname, category=category,
+            project_id=project_id, title=clip_str(fname, 200), category=clip_str(category, 48, default="history_req"),
             content_md=parsed.markdown or f"解析失败：{parsed.error}",
-            source_file=str(saved), updated_by=user.username,
+            source_file=clip_str(saved, 512), updated_by=user.username,
         )
         db.add(row)
         db.flush()

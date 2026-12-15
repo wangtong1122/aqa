@@ -29,7 +29,7 @@ AQA v2 是一套以**强 Agent + 可信工具与硬守卫 + 版本化测试资�
 | 6 | 测试资产形态 | **双层**：自然语言“测试用例 + 预期”是事实来源（评审后锁定）；pytest 代码是可重放执行资产，AI 可自愈“怎么做”，严禁改“测什么” |
 | 7 | 理解被测系统 | 像编码 Agent 一样**按需读代码** + 平台维护的**项目知识库与业务规则中心**；不做重型知识图谱和向量库 |
 | 8 | Agent 框架 | **Claude Agent SDK**（后台自动化）+ **Claude Code**（QA 交互入口），共用 MCP 工具与 Skills |
-| 9 | 存储 | **全部存平台数据库**（PostgreSQL + 对象存储）；Claude Code 通过 MCP 检出/回传 |
+| 9 | 存储 | **全部存平台数据库**（MySQL 8.0 + Alembic 迁移 + 对象存储） |
 | 10 | 模型通道 | 复用 `data-agent` 的 **Provider Proxy**（Anthropic ⇄ OpenAI 转换 + 苍穹动态签名）；先做 PoC 对比 **GLM-5.1 / GLM-5.2 / MiniMax-M2.7 / DeepSeek-V4-Flash**，成本只统计不硬限制 |
 | 11 | 部署与安全 | K8s 多项目部署，项目级隔离 + 本地账号；每任务独立 K8s Pod 沙箱（非 root `10000`、只读根文件系统、出口白名单）；测试账号密码加密存库，Agent 拿不到明文；数据库连接始终只读 |
 | 12 | 运维经验 | 复用 `data-agent` 的容器加固、环境变量白名单、PreToolUse 守卫、双命名空间最小 RBAC、默认拒绝 NetworkPolicy、流式事件与请求追踪（见 §11） |
@@ -80,7 +80,7 @@ flowchart TB
     end
 
     subgraph Store["5. 存储与事件"]
-        PG["PostgreSQL（本机开发自动降级 SQLite）<br/>26 张表覆盖全生命周期测试资产"]
+        DB["MySQL 8.0（InnoDB + utf8mb4 + Alembic）<br/>26 张表覆盖全生命周期测试资产"]
         OBJ["文件存储（本地目录 / K8s PVC；后续可扩展 MinIO/S3）<br/>上传文档与原型图 / 探索截图 / 证据 / 导出报告"]
         Q["内存事件总线 + 沙箱 stdout 实时转发 SSE<br/>（多副本集群可扩展 Redis Pub/Sub）"]
     end
@@ -95,13 +95,13 @@ flowchart TB
     API --> Orch
     Orch -->|"创建 Job"| Sandbox
     SDK --> MCP
-    MCP --> Guard --> PG
+    MCP --> Guard --> DB
     SDK --> Proxy --> GW
     Ingest -.->|"原型图视觉解析"| Proxy
     Tools -.->|"出口白名单"| SUT
     Sandbox -->|"多仓只读挂载"| Repos
     Tools --> OBJ
-    API --> PG
+    API --> DB
     API --> Q
 ```
 
@@ -332,9 +332,9 @@ erDiagram
 
 | 阶段 | 状态 | 核心交付与现状 |
 | :--- | :---: | :--- |
-| **M0 PoC 底座与评测框架** | **已完成代码，待服务器实测四模型** | Provider Proxy、3 道确定性守卫、`ai_auto` + 4 种手动认证策略、评测与盲评 CLI（`uv run aqa eval`）已就绪；待在测试环境服务器填入苍穹密钥跑通 4 模型对比 |
+| **M0 PoC 底座与安全守卫** | **已完成** | Provider Proxy、3 道确定性守卫、`ai_auto` + 4 种手动认证策略已沉淀为平台核心底座（历史 PoC 文件模式 CLI 与离线盲评代码已随平台化清理） |
 | **M1 全栈平台 MVP** | **已完成并验收通过** | 26 表数据库模型、全套 FastAPI 路由、11 页 Vue 3 控制台（全站通俗文案）、多格式文档解析与重新解析、规则提炼→用例设计→评审→脚本→执行诊断闭环、LIFO 数据清理、缺陷中心、质量驾驶舱、Word/PDF/HTML/MD 版本报告、账号与项目权限、Python 单测 + 11 页无头浏览器实测 0 报错 |
-| **M2 核心能力提前交付** | **大部分已完成** | **已落地**：AI 自主探索、历史避坑一键转规则/评审清单、按 Git Diff 圈选回归、每任务独立一次性容器调度（`local`/`docker`/`kubernetes` + 一键销毁）、AI 测试规范在线编辑、CI 提测 Webhook、多代码库与多只读库配置、模型 API Key 加密存储与 Proxy 热加载、9 个 AI 环节独立模型路由与单次任务临时换模型、页面内 AI 任务工作台与智能体遥测。<br/>**下一步**：工作流智能体原生上下文挂载与脚本实跑闭环（见 [native-context-plan.md](native-context-plan.md)，待实施）。<br/>**后续按需扩展**：① 本机 Claude Code CLI 独立 `aqa mcp-serve` 检出/回传插件；② 多副本集群 S3/MinIO 对象存储与 Redis 事件总线切换 |
+| **M2 核心能力交付** | **已完成** | 已落地：AI 自主探索、历史避坑一键转规则/评审清单、按 Git Diff 圈选回归、每任务独立一次性容器调度（`local`/`docker`/`kubernetes` + 一键销毁）、AI 测试规范在线编辑、CI 提测 Webhook、多代码库与多 MySQL 只读库配置、模型 API Key 加密存储与 Proxy 热加载、分环节独立模型路由与单次任务临时换模型、页面内 AI 任务工作台与智能体遥测、原生上下文挂载（`.aqa-context/`）、脚本双跑幂等门禁、MySQL 8.0 统一存储与 Alembic 迁移、以及 `src/aqa/workflows/` 模块化拆解。<br/>**后续按需扩展**：① 本机 Claude Code CLI 独立 `aqa mcp-serve` 插件；② 多副本集群 S3/MinIO 对象存储与 Redis 事件总线切换 |
 
 ---
 
@@ -363,7 +363,7 @@ erDiagram
 
 ## 11. 复用 data-agent 的运维与容器经验
 
-> 参考仓库：`/Users/sunset/work/agents/data-agent`。主要差异：`data-agent` 是每用户常驻 Deployment + PVC；AQA 是每任务一次性 Job，用完即毁，证据与上传文件存对象存储。
+> 主要差异：`data-agent` 是每用户常驻 Deployment + PVC；AQA 是每任务一次性 Job，用完即毁，证据与上传文件存对象存储。
 
 | 经验 | data-agent 出处 | 在 AQA v2 中怎么用 |
 | :--- | :--- | :--- |
@@ -381,7 +381,7 @@ erDiagram
 
 ## 12. 下一步待对接与运维项
 
-1. **接入真实模型密钥并测通**：在 `.env` 填入本机模型密钥或测试服务器的苍穹 `CANGQIONG_APP_ID`，进入控制台「AI 模型与系统设置」一键「测连通」；如需多模型横向对比，可使用 `uv run aqa eval` CLI（见 [README.md](../README.md)）。
+1. **接入真实模型密钥并测通**：在 `.env` 填入本机模型密钥或测试服务器的苍穹 `CANGQIONG_APP_ID`，进入控制台「AI 模型与系统设置」一键「测连通」（详见 [README.md](../README.md)）。
 2. **自定义团队测试用例规范**：直接在控制台「AI 模型与系统设置 → AI 测试规范」把团队详细的多维度用例设计规范粘贴保存即可生效（无需改代码）。
 3. **视觉模型确认**：确认苍穹平台已开通的模型中哪个支持图片输入，在模型路由中配给「原型图识别模型」后即可对已上传原型图点击「重新解析」。
 4. **自定义测试报告模板**：可在「版本测试报告 → 管理报告模板」直接调整为团队标准发版报告格式，支持一键导出 Word / PDF / 网页 / Markdown。

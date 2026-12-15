@@ -15,10 +15,10 @@ import yaml
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from aqa import workflows_db
+from aqa import workflows
+from aqa.agent import runner as runner_mod
 from aqa.agent.runner import AgentResult, AgentTask
 from aqa.config import load_models
-from aqa.db.seed import seed_demo_projects
 from aqa.db.session import init_db, reset_engine, session_scope, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -34,6 +34,7 @@ from aqa.ingest.legacy_cases import (
 from aqa.ingest.parser import parse_file
 from aqa.sandbox_driver import reset_sandbox_driver
 from aqa.secrets import generate_master_key
+from tests.helpers import seed_demo_projects
 
 # ---------------------------------------------------------------- 夹具与样本构造
 
@@ -682,14 +683,14 @@ async def test_run_imported_case_design_workflow_end_to_end_with_mock_agent(
         )
         return AgentResult(task_id=task.task_id, status="completed", model="glm-5.1", num_turns=2, context_manifest=manifest)
 
-    monkeypatch.setattr(workflows_db, "run_agent", _fake_run_agent_enhance)
+    monkeypatch.setattr(runner_mod, "run_agent", _fake_run_agent_enhance)
 
     with session_scope() as db:
         t_row = db.get(AgentTaskRow, task_enh_id)
         assert t_row is not None
         p = dict(t_row.payload or {})
 
-    await workflows_db.run_imported_case_design(
+    await workflows.run_imported_case_design(
         task_enh_id,
         "worknumber",
         vid,
@@ -794,9 +795,9 @@ async def test_run_imported_case_design_workflow_end_to_end_with_mock_agent(
         )
         return AgentResult(task_id=task.task_id, status="completed", model="glm-5.1", num_turns=1, context_manifest=manifest)
 
-    monkeypatch.setattr(workflows_db, "run_agent", _fake_run_agent_strict)
+    monkeypatch.setattr(runner_mod, "run_agent", _fake_run_agent_strict)
     assert (storage_root() / "worknumber" / "imported_cases" / batch_id / "selected_report.json").exists()
-    await workflows_db.run_imported_case_design(
+    await workflows.run_imported_case_design(
         task_strict_id,
         "worknumber",
         vid2,
@@ -833,7 +834,6 @@ def test_resolve_primary_requirement_comma_separated() -> None:
 @pytest.mark.asyncio
 async def test_run_imported_case_design_auto_sharding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import aqa.api.routers.test_cases as tc_router
-    from aqa import workflows_db
 
     client = _setup_env(tmp_path, monkeypatch)
     login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"})
@@ -912,14 +912,14 @@ async def test_run_imported_case_design_auto_sharding(tmp_path: Path, monkeypatc
         seen_shards.append((task.task_id, len(shard_cases), res_obj["remaining_uncovered_legacy"]))
         return AgentResult(task_id=task.task_id, status="completed", model="glm-5.2", num_turns=2, context_manifest=manifest)
 
-    monkeypatch.setattr(workflows_db, "run_agent", _fake_run_agent_sharded)
+    monkeypatch.setattr(runner_mod, "run_agent", _fake_run_agent_sharded)
 
     with session_scope() as db:
         trow = db.get(AgentTaskRow, task_id)
         assert trow is not None
         p = dict(trow.payload or {})
 
-    await workflows_db.run_imported_case_design(
+    await workflows.run_imported_case_design(
         task_id,
         "worknumber",
         vid,

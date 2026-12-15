@@ -1,4 +1,10 @@
-"""版本发布门禁评估与版本测试报告渲染（Markdown + 独立可分享 HTML）。"""
+"""版本发布门禁评估与版本测试报告渲染（Markdown、独立 HTML 与可编辑 Word `.docx`）。
+
+安全与开源库说明：
+- 自定义报告模板使用 `jinja2.sandbox.SandboxedEnvironment` 渲染，防范服务端模板注入（SSTI）；
+- Markdown → Word（`.docx`）使用 `markdown-it-py`（`commonmark` + `table` 扩展）解析 Token 流，
+  替代手写逐行正则解析，正确处理标题、加粗/斜体/行内代码、代码块、引用块、列表与表格。
+"""
 
 from __future__ import annotations
 
@@ -8,7 +14,9 @@ from typing import Any
 
 import docx
 import markdown as md_lib
-from jinja2 import Template
+from jinja2.sandbox import SandboxedEnvironment
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -86,11 +94,21 @@ SEVERITY_CN = {"critical": "致命", "major": "严重", "minor": "一般", "triv
 STATUS_CN = {"pending_confirm": "待确认", "open": "未修复", "closed": "已关闭", "rejected_fp": "误报驳回"}
 DECISION_CN = {"ALLOW": "建议放行", "WARN": "有风险需确认", "BLOCK": "暂不建议上线"}
 
+_SANDBOX_JINJA = SandboxedEnvironment(autoescape=False)
+_MD_PARSER = MarkdownIt("commonmark").enable("table")
+
 
 def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict[str, Any]:
-    reqs = db.scalars(select(RequirementRow).where(RequirementRow.project_id == project_id, RequirementRow.version_id == version_id)).all()
-    cases = db.scalars(select(TestCaseRow).where(TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id)).all()
-    defects = db.scalars(select(DefectRow).where(DefectRow.project_id == project_id, DefectRow.version_id == version_id)).all()
+    """汇总指定版本的需求、用例、最新执行结果、缺陷分布与上线门禁评估结论。"""
+    reqs = db.scalars(
+        select(RequirementRow).where(RequirementRow.project_id == project_id, RequirementRow.version_id == version_id)
+    ).all()
+    cases = db.scalars(
+        select(TestCaseRow).where(TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id)
+    ).all()
+    defects = db.scalars(
+        select(DefectRow).where(DefectRow.project_id == project_id, DefectRow.version_id == version_id)
+    ).all()
     runs = db.scalars(
         select(TestRunRow)
         .where(TestRunRow.project_id == project_id, TestRunRow.version_id == version_id)
@@ -102,7 +120,7 @@ def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict
 
     case_by_id = {c.id: c for c in cases}
 
-    # 最新一条结果按 test_case_id 归集
+    # 按 test_case_id 取最近一次执行结果
     latest_result_by_case: dict[str, TestResultRow] = {}
     if runs:
         run_ids = [r.id for r in runs]
@@ -139,7 +157,6 @@ def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict
     for d in valid_defects:
         by_type[d.defect_type] = by_type.get(d.defect_type, 0) + 1
 
-    # 门禁计算
     rule_changed_cases = [c for c in cases if c.status == "rule_changed"]
     checklist = [
         {"key": "no_critical_open", "label": "无未修复致命缺陷", "passed": open_sev["critical"] == 0,
@@ -251,9 +268,10 @@ def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict
 def render_version_report(
     db: Session, project: ProjectRow, version: VersionRow, template_md: str | None = None
 ) -> tuple[str, str, dict[str, Any]]:
+    """使用沙箱化 Jinja2 渲染版本测试报告，返回 `(content_md, content_html, stats_payload)`。"""
     ctx = collect_version_stats(db, project.id, version.id)
     now_str = datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    tpl = Template(template_md or DEFAULT_REPORT_TEMPLATE)
+    tpl = _SANDBOX_JINJA.from_string(template_md or DEFAULT_REPORT_TEMPLATE)
     content_md = tpl.render(
         project=project,
         version=version,
@@ -288,58 +306,120 @@ def render_version_report(
     return content_md, content_html, {"stats": ctx["stats"], "gate": ctx["gate"]}
 
 
+def _append_inline_runs(paragraph: Any, inline_token: Token) -> None:
+    """将 `markdown-it-py` 行内 Token（粗体、斜体、行内代码、换行）写入 Word 段落。"""
+    bold = False
+    italic = False
+    children = inline_token.children or []
+    if not children and inline_token.content:
+        paragraph.add_run(inline_token.content)
+        return
+    for tok in children:
+        if tok.type == "strong_open":
+            bold = True
+        elif tok.type == "strong_close":
+            bold = False
+        elif tok.type == "em_open":
+            italic = True
+        elif tok.type == "em_close":
+            italic = False
+        elif tok.type in ("softbreak", "hardbreak"):
+            paragraph.add_run("\n")
+        elif tok.type in ("text", "code_inline", "html_inline"):
+            run = paragraph.add_run(tok.content)
+            run.bold = bold
+            run.italic = italic
+            if tok.type == "code_inline":
+                run.font.name = "Consolas"
+
+
+def _inline_plain_text(inline_token: Token) -> str:
+    """提取行内 Token 的纯文本内容（用于标题等不拆分样式的位置）。"""
+    if not inline_token.children:
+        return inline_token.content
+    return "".join(c.content for c in inline_token.children if c.type in ("text", "code_inline"))
+
+
 def render_report_docx(content_md: str, title: str = "版本测试报告") -> bytes:
-    """将 Markdown 格式的版本测试报告转为可编辑的 Word (.docx) 文档字节流。"""
+    """将 Markdown 格式的版本测试报告转为可编辑的 Word（`.docx`）字节流。"""
     doc = docx.Document()
     doc.core_properties.title = title
+    tokens = _MD_PARSER.parse(content_md or "")
 
-    lines = content_md.splitlines()
     i = 0
-    while i < len(lines):
-        raw = lines[i].rstrip()
-        stripped = raw.strip()
-        if not stripped:
-            i += 1
+    blockquote_depth = 0
+    list_stack: list[str] = []
+    n = len(tokens)
+
+    while i < n:
+        tok = tokens[i]
+        if tok.type == "heading_open":
+            level = min(4, max(1, int(tok.tag[1]) if len(tok.tag) > 1 and tok.tag[1].isdigit() else 1))
+            if i + 1 < n and tokens[i + 1].type == "inline":
+                doc.add_heading(_inline_plain_text(tokens[i + 1]), level=level)
+            i += 3
             continue
 
-        # Markdown 表格块
-        if stripped.startswith("|") and i + 1 < len(lines) and "---" in lines[i + 1]:
-            table_lines: list[str] = []
-            while i < len(lines) and lines[i].strip().startswith("|"):
-                table_lines.append(lines[i].strip())
-                i += 1
-            rows: list[list[str]] = []
-            for idx, tl in enumerate(table_lines):
-                if idx == 1 and set(tl.replace("|", "").replace(":", "").replace("-", "").strip()) == set():
-                    continue
-                cells = [c.strip().replace("**", "") for c in tl.strip("|").split("|")]
-                rows.append(cells)
+        if tok.type == "blockquote_open":
+            blockquote_depth += 1
+        elif tok.type == "blockquote_close":
+            blockquote_depth = max(0, blockquote_depth - 1)
+        elif tok.type == "bullet_list_open":
+            list_stack.append("List Bullet")
+        elif tok.type == "ordered_list_open":
+            list_stack.append("List Number")
+        elif tok.type in ("bullet_list_close", "ordered_list_close"):
+            if list_stack:
+                list_stack.pop()
+        elif tok.type in ("fence", "code_block"):
+            p = doc.add_paragraph()
+            run = p.add_run(tok.content.rstrip("\n"))
+            run.font.name = "Consolas"
+            p.paragraph_format.left_indent = docx.shared.Inches(0.2)
+        elif tok.type == "paragraph_open":
+            style = list_stack[-1] if list_stack else None
+            p = doc.add_paragraph(style=style)
+            if blockquote_depth > 0:
+                p.paragraph_format.left_indent = docx.shared.Inches(0.25 * blockquote_depth)
+            if i + 1 < n and tokens[i + 1].type == "inline":
+                _append_inline_runs(p, tokens[i + 1])
+            i += 3
+            continue
+        elif tok.type == "table_open":
+            rows: list[tuple[bool, list[Token]]] = []
+            in_head = False
+            cur_cells: list[Token] = []
+            j = i + 1
+            while j < n and tokens[j].type != "table_close":
+                tt = tokens[j].type
+                if tt == "thead_open":
+                    in_head = True
+                elif tt == "thead_close":
+                    in_head = False
+                elif tt == "tr_open":
+                    cur_cells = []
+                elif tt == "tr_close":
+                    rows.append((in_head, cur_cells))
+                elif tt in ("th_open", "td_open") and j + 1 < n and tokens[j + 1].type == "inline":
+                    cur_cells.append(tokens[j + 1])
+                j += 1
             if rows:
-                col_count = max(len(r) for r in rows)
-                tbl = doc.add_table(rows=len(rows), cols=col_count)
-                tbl.style = "Table Grid"
-                for r_idx, row_vals in enumerate(rows):
-                    for c_idx in range(col_count):
-                        val = row_vals[c_idx] if c_idx < len(row_vals) else ""
-                        cell = tbl.cell(r_idx, c_idx)
-                        cell.text = val
-                        if r_idx == 0 and cell.paragraphs and cell.paragraphs[0].runs:
-                            cell.paragraphs[0].runs[0].bold = True
+                col_count = max(len(r[1]) for r in rows)
+                if col_count > 0:
+                    tbl = doc.add_table(rows=len(rows), cols=col_count)
+                    tbl.style = "Table Grid"
+                    for r_idx, (is_header, cells) in enumerate(rows):
+                        for c_idx in range(col_count):
+                            cell = tbl.cell(r_idx, c_idx)
+                            p = cell.paragraphs[0]
+                            p.text = ""
+                            if c_idx < len(cells):
+                                _append_inline_runs(p, cells[c_idx])
+                            if is_header:
+                                for run in p.runs:
+                                    run.bold = True
+            i = j + 1
             continue
-
-        if stripped.startswith("### "):
-            doc.add_heading(stripped[4:].strip(), level=3)
-        elif stripped.startswith("## "):
-            doc.add_heading(stripped[3:].strip(), level=2)
-        elif stripped.startswith("# "):
-            doc.add_heading(stripped[2:].strip(), level=1)
-        elif stripped.startswith("> "):
-            p = doc.add_paragraph(stripped[2:].replace("**", "").strip())
-            p.paragraph_format.left_indent = docx.shared.Inches(0.25)
-        elif stripped.startswith(("- ", "* ")):
-            doc.add_paragraph(stripped[2:].replace("**", "").strip(), style="List Bullet")
-        else:
-            doc.add_paragraph(stripped.replace("**", ""))
         i += 1
 
     buf = io.BytesIO()

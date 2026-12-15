@@ -11,24 +11,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from aqa.common import SENSITIVE_KEY_RE, redact_secrets
 from aqa.config import ProjectConfig, load_project
 
-SENSITIVE_KEYS = re.compile(
-    r"(authorization|cookie|set-cookie|password|passwd|secret|token|api[-_]?key|x-api-key)$",
-    re.IGNORECASE,
-)
+# 保持对外导出名 SENSITIVE_KEYS / redact 兼容已有调用方与测试
+SENSITIVE_KEYS = SENSITIVE_KEY_RE
 
 
 def redact(value: Any, depth: int = 0) -> Any:
-    if depth > 8:
-        return "…"
-    if isinstance(value, dict):
-        return {k: ("[REDACTED]" if SENSITIVE_KEYS.search(str(k)) else redact(v, depth + 1)) for k, v in value.items()}
-    if isinstance(value, list):
-        return [redact(v, depth + 1) for v in value[:200]]
-    if isinstance(value, str) and len(value) > 4000:
-        return value[:4000] + f"…(+{len(value) - 4000} chars)"
-    return value
+    """递归脱敏嵌套字典/列表中的敏感字段（委托 `aqa.common.redact_secrets`）。"""
+    return redact_secrets(value, _depth=depth)
 
 
 @dataclass

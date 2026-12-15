@@ -1,8 +1,7 @@
-"""端到端测试运行时与执行引擎：假 HTTP 服务、鉴权插件、出口白名单、证据脱敏、缺陷自动复现。"""
+"""端到端测试运行时与执行引擎：假 HTTP 服务、鉴权插件、出口白名单、证据脱敏与 LIFO 清理。"""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -12,10 +11,9 @@ import pytest
 import yaml
 
 from aqa.execution import run_pytest
-from aqa.models import DefectCandidate, DefectStatus, Expectation, ScriptManifest, TestPoint
+from aqa.runtime.auth import encrypt_aes_ecb_b64
 from aqa.secrets import encrypt_value, generate_master_key
 from aqa.store import Store
-from aqa.workflows import reproduce_defect
 
 
 class _FakeHandler(BaseHTTPRequestHandler):
@@ -105,7 +103,7 @@ def _setup_project(tmp_path: Path, base_url: str, monkeypatch: pytest.MonkeyPatc
     return Store("demo", root=tmp_path / "workspace")
 
 
-def test_run_pytest_auth_evidence_redaction_and_repro(tmp_path: Path, fake_server: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_pytest_auth_evidence_redaction_and_egress(tmp_path: Path, fake_server: str, monkeypatch: pytest.MonkeyPatch) -> None:
     store = _setup_project(tmp_path, fake_server, monkeypatch)
     script = tmp_path / "test_tp_demo_0001.py"
     script.write_text(
@@ -136,27 +134,7 @@ def test_rate_access(api):
     assert "cookie-secret" not in raw_log
     assert "[REDACTED]" in raw_log
 
-    # 2. 缺陷复现 2 次均在同一预期 E1 失败 -> 进入 PENDING_REVIEW
-    tp = store.save_tp_new_version(
-        TestPoint(
-            id="TP-DEMO-0001", project="demo", title="越权单价", actor="pm_lin", priority="P0",
-            kinds=["api"], steps=["GET /api/person-rate/list"],
-            expectations=[Expectation(id="E1", check="api", text="403", key_values=["403"])],
-        )
-    )
-    store.approve_tp(tp.id, reviewer="qa")
-    store.save_script(ScriptManifest(test_point_id=tp.id, test_point_version=1, version=0, file=script.name, assertions=[]), script)
-    defect = DefectCandidate(
-        id="DEF-1", project="demo", title="越权", test_point_id=tp.id, steps=["GET"], expected="403",
-        actual="200", source_run_id=run1.id, status=DefectStatus.PENDING_REPRO,
-    )
-    store.save_defect(defect)
-    reproduce_defect("demo", "DEF-1", times=2)
-    after = store.get_defect("DEF-1")
-    assert after.status == DefectStatus.PENDING_REVIEW
-    assert after.repro_passed == 2 and len(after.repro_run_ids) == 2
-
-    # 3. 服务端修复为返回 403 -> 脚本通过；非白名单主机被拦截
+    # 2. 服务端修复为返回 403 -> 脚本通过；非白名单主机被拦截
     _FakeHandler.fail_rate_api = False
     run2 = run_pytest("demo", [script], kind="regression")
     assert run2.exit_code == 0 and run2.outcomes[0].outcome == "passed"
@@ -176,17 +154,11 @@ def test_egress_blocked(api):
     assert run3.exit_code == 0
 
 
-def test_finops_aes_ecb_helper() -> None:
-    auth_path = Path(__file__).resolve().parents[1] / "config" / "projects" / "finops" / "auth.py"
-    spec = importlib.util.spec_from_file_location("finops_auth_test", auth_path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    enc = mod.encrypt_aes_ecb("13800138002", "1234567890abcdef")
+def test_aes_ecb_helper() -> None:
+    enc = encrypt_aes_ecb_b64("13800138002", "1234567890abcdef")
     assert enc and "13800138002" not in enc
     with pytest.raises(ValueError):
-        mod.encrypt_aes_ecb("13800138002", "too-short")
+        encrypt_aes_ecb_b64("13800138002", "too-short")
 
 
 def test_register_cleanup_runs_lifo_on_failure(tmp_path: Path, fake_server: str, monkeypatch: pytest.MonkeyPatch) -> None:

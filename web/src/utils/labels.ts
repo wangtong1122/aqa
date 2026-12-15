@@ -81,13 +81,9 @@ export const DIMENSION_OPTIONS = [
   { value: 'integration', label: '多端集成' },
 ] as const
 
-export const DIMENSION_LABELS: Record<string, string> = {
-  functional: '功能测试',
-  ux: '交互体验',
-  unit: '规则/单元',
-  security: '安全与权限',
-  integration: '多端集成',
-}
+export const DIMENSION_LABELS: Record<string, string> = Object.fromEntries(
+  DIMENSION_OPTIONS.map((item) => [item.value, item.label]),
+)
 
 export const PRIORITY_OPTIONS = ['P0', 'P1', 'P2', 'P3'] as const
 
@@ -128,19 +124,8 @@ export const DEFECT_SOURCE_LABELS: Record<string, string> = {
   manual: '手动录入',
 }
 
-const LEGACY_WORKFLOW_ALIASES: Record<string, string> = {
-  w0_import: 'rule_extraction',
-  w1_design: 'case_design',
-  w15_review: 'case_review',
-  w2_script: 'script_generation',
-  w3_run: 'test_execution',
-  w3_triage: 'failure_triage',
-  w4_exploration: 'exploration',
-}
-
 export function normalizeWorkflow(workflow?: string | null): string {
-  const key = (workflow || '').trim()
-  return LEGACY_WORKFLOW_ALIASES[key] || key
+  return (workflow || '').trim()
 }
 
 export const WORKFLOW_LABELS: Record<string, string> = {
@@ -159,7 +144,7 @@ export const DIAGNOSIS_LABELS: Record<string, { label: string; pill: string }> =
   product_defect: { label: '产品 Bug', pill: 'pill-danger' },
   script_issue: { label: '脚本需修复（AI 自动重修）', pill: 'pill-primary' },
   env_issue: { label: '测试环境异常', pill: 'pill-warning' },
-  spec_outdated: { label: '预期标准可能已过期', pill: 'pill-warning' },
+  expectation_outdated: { label: '预期标准可能已过期', pill: 'pill-warning' },
 }
 
 export const GATE_DECISION_MAP: Record<string, { label: string; pill: string; boxClass: string }> = {

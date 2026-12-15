@@ -12,14 +12,18 @@ from aqa.api.routers.explorations import ExplorationCreateReq
 from aqa.api.routers.projects import AutopilotTriggerReq
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import AgentTaskRow, DefectRow, ProjectRow, VersionRow
-from aqa.workflows_db import (
+from aqa.workflows.autopilot import (
+    _format_stateful_flows_block,
+    _run_child_stage,
+)
+from aqa.workflows.defects import (
     _extract_defect_root_signature,
     _find_cross_stage_duplicate_defect,
-    _format_stateful_flows_block,
     _merge_into_existing_defect,
     _record_spec_conflict,
-    _run_child_stage,
     _upsert_case_defect,
+)
+from aqa.workflows.runtime_bridge import (
     emit_task_event,
     event_bus,
 )

@@ -1362,7 +1362,7 @@ def test_upsert_case_defect_deduplicates_across_stages(
 ) -> None:
     from aqa.db.session import init_db, reset_engine, session_scope
     from aqa.db.tables import DefectRow, ProjectRow, TestCaseRow, TestRunRow, VersionRow
-    from aqa.workflows_db import _upsert_case_defect
+    from aqa.workflows.defects import _upsert_case_defect
 
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'dedup.db'}")
     reset_engine()

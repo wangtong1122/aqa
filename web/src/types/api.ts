@@ -126,7 +126,7 @@ export interface ProjectRepo {
 export interface ProjectDatabase {
   id: string
   name: string
-  db_type: 'mysql' | 'postgres'
+  db_type: 'mysql'
   host: string
   port: number
   database: string
@@ -249,7 +249,7 @@ export interface CodeMapStatus {
 export interface DbSchemaCacheStatus {
   name?: string
   db_name?: string
-  db_type?: 'mysql' | 'postgres' | 'sqlite' | string
+  db_type?: 'mysql' | string
   dialect?: string
   description?: string
   cached?: boolean

@@ -26,11 +26,11 @@ from aqa.agent.runner import (
     run_agent,
 )
 from aqa.config import EnvironmentConfig, ModelsConfig, ProjectConfig, RuntimeSettings, load_models
-from aqa.db.seed import seed_demo_projects
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import AgentTaskRow
 from aqa.guard.hooks import GuardPolicy
 from aqa.sandbox_driver import reset_sandbox_driver
+from tests.helpers import seed_demo_projects
 
 
 @pytest.mark.asyncio

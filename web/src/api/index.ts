@@ -154,7 +154,7 @@ export const projectsApi = {
     projectId: string,
     payload: {
       name: string
-      db_type: 'mysql' | 'postgres'
+      db_type: 'mysql'
       host: string
       port: number
       database: string
@@ -171,7 +171,7 @@ export const projectsApi = {
     dbId: string,
     payload: {
       name: string
-      db_type: 'mysql' | 'postgres'
+      db_type: 'mysql'
       host: string
       port: number
       database: string

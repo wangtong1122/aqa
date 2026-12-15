@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import get_current_user, require_admin
-from aqa.db.auth_hash import create_access_token, hash_password, verify_password
+from aqa.db.auth_hash import create_access_token, hash_password, verify_and_update_password
 from aqa.db.session import get_session
 from aqa.db.tables import ProjectMemberRow, UserRow
 
@@ -46,8 +46,15 @@ def _user_view(u: UserRow, project_ids: list[str] | None = None) -> dict:
 @router.post("/login")
 def login(body: LoginReq, response: Response, db: Session = Depends(get_session)) -> dict:
     user = db.scalar(select(UserRow).where(UserRow.username == body.username))
-    if not user or not user.is_active or not verify_password(body.password, user.password_hash):
+    if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+    ok, upgraded_hash = verify_and_update_password(body.password, user.password_hash)
+    if not ok:
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    if upgraded_hash:
+        # 命中历史 PBKDF2 或低强度参数时透明升级为 Argon2id
+        user.password_hash = upgraded_hash
+        db.commit()
     token = create_access_token(user.id, user.username, user.role)
     response.set_cookie("aqa_session", token, httponly=True, samesite="lax", max_age=24 * 3600)
     return {"access_token": token, "token_type": "bearer", "user": _user_view(user)}

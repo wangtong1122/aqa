@@ -144,7 +144,7 @@ def _extract_usage_counts(usage: Any) -> dict[str, int]:
 
 
 def _compact_value(val: Any, max_str: int = 1000, max_items: int = 20, depth: int = 0) -> Any:
-    """递归裁剪事件中的大字段，避免超长源码或快照导致 SQLite JSON 膨胀。"""
+    """递归裁剪事件中的大字段，避免超长源码或快照导致数据库 JSON 膨胀。"""
     if depth >= 5:
         return str(val)[:max_str]
     if isinstance(val, str):
@@ -432,7 +432,7 @@ def render_claude_md(
         "## 4 条安全底线（不可突破）",
         "1. **被测代码仓严格只读**：只能在当前工作目录写临时文件或脚本，禁止通过任何文件工具或 Bash 命令修改被测代码仓（含 `.aqa-context/repos/*` 软链目标与修改类 `git` 命令）。",
         "2. **数据库严格只读**：仅允许通过 `mcp__aqa__describe_db_schema` / `mcp__aqa__query_readonly_db` 执行单条只读查询，严禁调用数据库客户端或写操作 SQL。",
-        "3. **账号凭证与系统密钥永不可见**：严禁读取 `.env`、密钥文件、`config/projects/` 或探测环境变量；需要鉴权探测或执行测试时一律使用托管账号别名调用 `mcp__aqa__probe_api` / `mcp__aqa__probe_ui_page` / `mcp__aqa__run_tests`。",
+        "3. **账号凭证与系统密钥永不可见**：严禁读取 `.env`、密钥文件或探测环境变量；需要鉴权探测或执行测试时一律使用托管账号别名调用 `mcp__aqa__probe_api` / `mcp__aqa__probe_ui_page` / `mcp__aqa__run_tests`。",
         "4. **禁止提权、容器逃逸与未授权外联**：严禁使用 `curl`/`wget`/`ssh`/`docker`/`sudo` 等工具或访问项目白名单 `allowed_hosts` 之外的地址；全程使用中文输出。",
     ]
     return "\n".join(lines)
@@ -448,10 +448,6 @@ def _prepare_workdir(store: Store, task: AgentTask) -> tuple[Path, Path]:
         src = skills_src / name
         if src.exists():
             shutil.copytree(src, skills_dst / name, dirs_exist_ok=True)
-    (work / "CLAUDE.md").write_text(
-        render_claude_md(task.project, task.workflow, context_manifest=task.context_manifest),
-        encoding="utf-8",
-    )
     cfg_dir = session_dir / ".claude-config"
     (cfg_dir / "home").mkdir(parents=True, exist_ok=True)
     return session_dir, work

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import httpx
+from aqa.common import call_proxy_messages, md_table
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +187,28 @@ def _render_embedded_images_markdown(
     return sections, vision_count
 
 
+def _collect_embedded_image(
+    blob: bytes | None,
+    seen_hashes: set[str],
+    assets_dir: Path,
+    stem: str,
+    label: str,
+    extracted: list[tuple[Path, str, int, int]],
+) -> bool:
+    """对文档内嵌图片按 SHA-256 去重并落盘，成功追加到 `extracted` 后返回 `True`。"""
+    if not blob:
+        return False
+    digest = hashlib.sha256(blob).hexdigest()
+    if digest in seen_hashes:
+        return False
+    seen_hashes.add(digest)
+    saved = _save_embedded_image(blob, assets_dir, stem)
+    if saved is not None:
+        saved_path, w, h = saved
+        extracted.append((saved_path, label, w, h))
+    return True
+
+
 def _parse_docx(
     path: Path,
     *,
@@ -236,17 +258,10 @@ def _parse_docx(
         if not ctype.startswith("image/"):
             continue
         blob = getattr(target_part, "blob", None)
-        if not blob:
-            continue
-        digest = hashlib.sha256(blob).hexdigest()
-        if digest in seen_hashes:
-            continue
-        seen_hashes.add(digest)
-        img_seq += 1
-        saved = _save_embedded_image(blob, target_assets_dir, f"docx_img_{img_seq:02d}")
-        if saved is not None:
-            saved_path, w, h = saved
-            extracted.append((saved_path, f"内嵌图片 {img_seq}", w, h))
+        if _collect_embedded_image(
+            blob, seen_hashes, target_assets_dir, f"docx_img_{img_seq + 1:02d}", f"内嵌图片 {img_seq + 1}", extracted
+        ):
+            img_seq += 1
 
     img_sections, vision_count = _render_embedded_images_markdown(
         extracted,
@@ -393,17 +408,15 @@ def _parse_pdf(
         for img_obj in page_images:
             try:
                 raw_data = getattr(img_obj, "data", None)
-                if not raw_data:
-                    continue
-                digest = hashlib.sha256(raw_data).hexdigest()
-                if digest in seen_hashes:
-                    continue
-                seen_hashes.add(digest)
-                img_seq += 1
-                saved = _save_embedded_image(raw_data, target_assets_dir, f"pdf_p{i}_img_{img_seq:02d}")
-                if saved is not None:
-                    saved_path, w, h = saved
-                    extracted.append((saved_path, f"第 {i} 页插图 {img_seq}", w, h))
+                if _collect_embedded_image(
+                    raw_data,
+                    seen_hashes,
+                    target_assets_dir,
+                    f"pdf_p{i}_img_{img_seq + 1:02d}",
+                    f"第 {i} 页插图 {img_seq + 1}",
+                    extracted,
+                ):
+                    img_seq += 1
             except Exception as exc:  # noqa: BLE001
                 logger.debug("skip unreadable embedded pdf image on page %d: %s", i, exc)
                 continue
@@ -485,13 +498,8 @@ def _parse_image(
         try:
             b64 = base64.b64encode(path.read_bytes()).decode("ascii")
             mime = f"image/{'jpeg' if fmt.lower() in ('jpg', 'jpeg') else fmt.lower()}"
-            headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
-            if vision_token:
-                headers["Authorization"] = f"Bearer {vision_token}"
-            payload = {
-                "model": vision_model,
-                "max_tokens": 2048,
-                "messages": [
+            data = call_proxy_messages(
+                messages=[
                     {
                         "role": "user",
                         "content": [
@@ -503,16 +511,21 @@ def _parse_image(
                         ],
                     }
                 ],
-            }
-            r = httpx.post(f"{vision_endpoint.rstrip('/')}/v1/messages", headers=headers, json=payload, timeout=60.0)
-            if r.status_code == 200:
-                blocks = r.json().get("content") or []
-                txt = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
-                if txt:
-                    return ParseResult(
-                        markdown=f"# 原型图：{path.name}（{width}×{height} {fmt}）\n\n{txt}",
-                        meta={"width": width, "height": height, "format": fmt, "vision": True},
-                    )
+                model=vision_model,
+                workflow="vision",
+                task_id="vision-parse",
+                max_tokens=2048,
+                timeout_s=60.0,
+                proxy_url=vision_endpoint,
+                token=vision_token or "",
+            )
+            blocks = data.get("content") or []
+            txt = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+            if txt:
+                return ParseResult(
+                    markdown=f"# 原型图：{path.name}（{width}×{height} {fmt}）\n\n{txt}",
+                    meta={"width": width, "height": height, "format": fmt, "vision": True},
+                )
         except Exception as exc:  # noqa: BLE001
             return ParseResult(
                 markdown=f"# 原型图：{path.name}\n\n- 尺寸：{width}×{height}（{fmt}）\n- 视觉模型解析失败：{exc}\n- 已保存原图，可在配置视觉模型后重新解析，或人工补充页面交互说明。",
@@ -535,11 +548,7 @@ def _parse_image(
 def _md_table(rows: list[list[str]]) -> str:
     cols = max(len(r) for r in rows)
     norm = [r + [""] * (cols - len(r)) for r in rows]
-    esc = lambda s: s.replace("|", "\\|")
-    header = "| " + " | ".join(esc(c) for c in norm[0]) + " |"
-    sep = "| " + " | ".join("---" for _ in norm[0]) + " |"
-    body = ["| " + " | ".join(esc(c) for c in r) + " |" for r in norm[1:]]
-    return "\n".join([header, sep, *body])
+    return md_table(norm[0], norm[1:])
 
 
 def synthesize_requirement_summary(filenames: list[str], parsed_docs: list[str]) -> tuple[str, str, str]:

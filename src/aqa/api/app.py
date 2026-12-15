@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -27,6 +28,8 @@ from aqa.db.session import init_db, session_scope
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    """应用启停生命周期：加载 `.env`、执行 Alembic 迁移并幂等写入默认账号与模板。"""
+    load_dotenv(aqa_home() / ".env", override=False)
     init_db()
     with session_scope() as db:
         ensure_defaults(db)
@@ -34,6 +37,7 @@ async def _lifespan(_app: FastAPI):
 
 
 def create_app() -> FastAPI:
+    """装配 FastAPI 实例：注册 CORS、健康检查、`/api/v1` 业务路由及前端 SPA 静态托管。"""
     app = FastAPI(
         title="AQA v2 Platform API",
         version="2.1.0",
@@ -65,12 +69,18 @@ def create_app() -> FastAPI:
         if assets_dir.exists():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
+        web_dist_resolved = web_dist.resolve()
+
         @app.get("/{full_path:path}", include_in_schema=False)
         def spa_fallback(full_path: str):
-            candidate = web_dist / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(str(candidate))
-            return FileResponse(str(web_dist / "index.html"))
+            if full_path:
+                try:
+                    candidate = (web_dist_resolved / full_path).resolve()
+                    if candidate.is_relative_to(web_dist_resolved) and candidate.is_file():
+                        return FileResponse(str(candidate))
+                except (OSError, ValueError):
+                    pass
+            return FileResponse(str(web_dist_resolved / "index.html"))
 
     return app
 

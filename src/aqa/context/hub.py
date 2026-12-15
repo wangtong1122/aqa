@@ -1,7 +1,7 @@
 """统一项目原生上下文物化引擎（ProjectContextHub）与资产溯源硬校验器（verify_asset_trace）。
 
 职责：
-1. 在短事务内一次性快照平台数据库资产为纯 Python 字典并立即释放连接，避免 SQLite 锁竞争；
+1. 在短事务内一次性快照平台数据库资产为纯 Python 字典并立即释放连接，避免长耗时 I/O 占用 MySQL 连接池；
 2. 将多仓源码软链、全仓语义图谱 `code_map`、只读 Git 快照、深层数据库画像、无截断业务资产、
    需求文档与原图/内嵌图、参考脚本、运行证据完整物化至 `<workdir>/.aqa-context/`；
 3. 提供项目上下文状态巡检（`inspect_project_context_status`）与一键缓存刷新（`refresh_project_context`）；
@@ -21,15 +21,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from aqa.config import (
-    Account,
-    AuthConfig,
-    DatabaseConfig,
-    EnvironmentConfig,
-    ProjectConfig,
-    RepoConfig,
-    workspace_root,
-)
+from aqa.config import ProjectConfig, workspace_root
 from aqa.context.code_map_collector import collect_repo_code_map, get_code_map_cache_status
 from aqa.context.db_schema_collector import collect_project_db_schemas, get_db_cache_status
 from aqa.context.git_collector import collect_repo_git_snapshot, inspect_repo_git
@@ -50,7 +42,7 @@ from aqa.db.tables import (
     TestCaseRow,
     TestScriptRow,
 )
-from aqa.db.utils import build_database_dsn, collect_project_repos, db_env_key
+from aqa.db.utils import build_project_config, collect_project_repos
 from aqa.ingest.parser import IMAGE_EXTENSIONS
 from aqa.store import Store
 
@@ -70,94 +62,7 @@ def _safe_symlink(link_path: Path, target: Path) -> None:
     os.symlink(str(target), str(link_path))
 
 
-def _build_project_config_and_env(db: Session, project_id: str) -> tuple[ProjectConfig, dict[str, str], list[dict[str, Any]]]:
-    """在当前 DB 会话内构造运行期 ProjectConfig、解密后的 dsn_overrides 与去重后的多仓列表。"""
-    proj = db.get(ProjectRow, project_id)
-    if not proj:
-        raise KeyError(f"项目不存在: {project_id}")
-
-    surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
-    accounts = db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all()
-    dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id)).all()
-    repos_info = collect_project_repos(db, project_id)
-
-    rewrite_host = os.environ.get("AQA_REWRITE_LOCALHOST", "").strip()
-
-    def _rw_url(u: str) -> str:
-        if not rewrite_host:
-            return u
-        return (
-            u.replace("://127.0.0.1", f"://{rewrite_host}")
-            .replace("://localhost", f"://{rewrite_host}")
-            .replace("@127.0.0.1", f"@{rewrite_host}")
-            .replace("@localhost", f"@{rewrite_host}")
-        )
-
-    base_urls = {s.code: _rw_url(s.base_url) for s in surfaces if s.base_url}
-    if not base_urls:
-        base_urls = {"api": _rw_url("http://127.0.0.1:9000")}
-
-    repo_cfgs: list[RepoConfig] = []
-    for item in repos_info:
-        if item.get("local_path"):
-            repo_cfgs.append(
-                RepoConfig(
-                    name=item["name"],
-                    path=Path(item["local_path"]),
-                    docs_dir=item.get("docs_dir") or "docs",
-                    git_url=item.get("git_url") or None,
-                )
-            )
-
-    extra_env: dict[str, str] = {}
-    db_cfgs: dict[str, DatabaseConfig] = {}
-    for d in dbs:
-        env_key = db_env_key(d)
-        resolved_dsn = build_database_dsn(d)
-        if resolved_dsn:
-            extra_env[env_key] = _rw_url(resolved_dsn)
-        db_cfgs[d.name] = DatabaseConfig(dsn_env=env_key, description=d.description, max_rows=d.max_rows)
-
-    auth_raw = proj.default_auth or {}
-    auth_cfg = AuthConfig(
-        strategy=auth_raw.get("strategy", "ai_auto"),
-        plugin=auth_raw.get("plugin"),
-        options=auth_raw.get("options") or {},
-    )
-    acc_models = [
-        Account(
-            alias=a.alias,
-            role=a.role,
-            surface=a.surface_code,
-            description=a.description,
-            auth_override=a.auth_override,
-            attributes=a.attributes or {},
-            credentials=a.credentials_encrypted or {},
-        )
-        for a in accounts
-    ]
-    allowed_hosts = list(proj.allowed_hosts or [])
-    if rewrite_host and rewrite_host not in allowed_hosts:
-        allowed_hosts.append(rewrite_host)
-
-    cfg = ProjectConfig(
-        id=proj.id,
-        code=proj.code,
-        name=proj.name,
-        description=proj.description,
-        repos=repo_cfgs,
-        environment=EnvironmentConfig(
-            base_urls=base_urls,
-            allowed_hosts=allowed_hosts,
-            data_prefix=proj.data_prefix or "[AQA-TEST]",
-            default_headers=proj.default_headers or {},
-            timeout_s=proj.timeout_s or 20.0,
-        ),
-        databases=db_cfgs,
-        auth=auth_cfg,
-        accounts=acc_models,
-    )
-    return cfg, extra_env, repos_info
+_build_project_config_and_env = build_project_config
 
 
 def _snapshot_project_assets(

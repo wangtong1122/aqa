@@ -443,19 +443,9 @@ def _norm_key(key: str) -> str:
 
 
 def _host_allowed(url: str, allowed_hosts: list[str]) -> bool:
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return False
-    host = (parsed.hostname or "").lower()
-    if not host:
-        return False
-    for raw_h in allowed_hosts:
-        h = (raw_h or "").strip().lower()
-        if not h:
-            continue
-        if host == h or host.endswith("." + h):
-            return True
-    return False
+    from aqa.common import is_host_allowed
+
+    return is_host_allowed(url, allowed_hosts)
 
 
 def _is_safe_readonly_method(method: str, path: str) -> bool:
@@ -502,42 +492,10 @@ def _normalize_path(path: str) -> str:
     return normalized or "/"
 
 
-def _is_ok_biz_code(val: Any, *, allow_redacted: bool = False) -> bool:
-    if val is None:
-        return True
-    if isinstance(val, bool):
-        return val is True
-    if isinstance(val, int):
-        return val in (0, 200)
-    if isinstance(val, str):
-        if allow_redacted and val == "[REDACTED]":
-            return True
-        return val in _OK_BIZ_STR_CODES
-    return False
-
-
-def _is_zero_or_empty_err_code(val: Any) -> bool:
-    if val is None or val is False:
-        return True
-    if isinstance(val, bool):
-        return False
-    if isinstance(val, int):
-        return val == 0
-    if isinstance(val, str):
-        return val in ("", "0")
-    return False
-
-
 def _is_business_error(body: Any, *, allow_redacted_code: bool = False) -> bool:
-    if not isinstance(body, dict):
-        return False
-    if body.get("success") is False:
-        return True
-    if "errCode" in body or "err_code" in body:
-        err_code = body.get("errCode") if "errCode" in body else body.get("err_code")
-        if not _is_zero_or_empty_err_code(err_code):
-            return True
-    return "code" in body and not _is_ok_biz_code(body.get("code"), allow_redacted=allow_redacted_code)
+    from aqa.common import extract_business_error
+
+    return extract_business_error(body, allow_redacted_code=allow_redacted_code) is not None
 
 
 def _strip_noise(value: Any, depth: int = 0) -> Any:

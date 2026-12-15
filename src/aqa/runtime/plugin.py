@@ -12,7 +12,6 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
 import pytest
@@ -38,9 +37,9 @@ def _ctx() -> RunContext:
 
 
 def _host_allowed(url: str) -> bool:
-    host = urlparse(url).hostname or ""
-    allowed = _ctx().project.environment.allowed_hosts
-    return host in allowed or any(host.endswith("." + h) for h in allowed)
+    from aqa.common import is_host_allowed
+
+    return is_host_allowed(url, _ctx().project.environment.allowed_hosts)
 
 
 # ---------------------------------------------------------------- 夹具

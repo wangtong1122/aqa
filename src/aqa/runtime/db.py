@@ -1,4 +1,9 @@
-"""只读数据库访问（脚本运行时与 Agent 的 MCP 工具共用）及账号会话互斥锁。"""
+"""只读数据库访问（脚本运行时与 Agent 的 MCP 工具共用）及账号会话互斥锁。
+
+生产环境仅支持被测 MySQL 数据库（通过 `pymysql` + 会话级 `SET SESSION TRANSACTION READ ONLY`
++ `sqlglot` AST 只读守卫）；同时允许单元测试显式传入 `sqlite://` 连接串（以 `mode=ro` 与
+`PRAGMA query_only = ON` 打开）以支持无库离线回归。
+"""
 
 from __future__ import annotations
 
@@ -9,7 +14,9 @@ import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+
+import pymysql
+from sqlalchemy.engine import make_url
 
 from aqa.config import ProjectConfig
 from aqa.guard.sql import check_readonly_sql
@@ -20,7 +27,7 @@ _ACTOR_LOCKS: dict[tuple[str, str], threading.RLock] = {}
 
 @contextlib.contextmanager
 def actor_session_lock(project_id: str, actor_alias: str | None = None) -> Iterator[None]:
-    """按 (project_id, actor_alias) 串行化同一测试账号的会话操作，防止并发登录互踢 SSO Token。"""
+    """按 `(project_id, actor_alias)` 串行化同一测试账号的会话操作，防止并发登录互踢 SSO Token。"""
     key = (str(project_id or "__default__"), (actor_alias or "").strip() or "__anon__")
     with _ACTOR_LOCKS_GUARD:
         lock = _ACTOR_LOCKS.get(key)
@@ -34,92 +41,89 @@ def actor_session_lock(project_id: str, actor_alias: str | None = None) -> Itera
         lock.release()
 
 
-def _sqlite_path_from_dsn(dsn: str) -> str:
-    """将 sqlite:///... 或 sqlite+pysqlite:///... 解析为本地文件路径。"""
-    cleaned = dsn
-    for prefix in ("sqlite+pysqlite:///", "sqlite:///"):
-        if cleaned.startswith(prefix):
-            return unquote(cleaned[len(prefix) :])
-    parsed = urlparse(cleaned)
-    return unquote(parsed.path or "")
+def sqlite_path_from_dsn(dsn: str) -> str:
+    """使用 `sqlalchemy.engine.make_url` 从 SQLite DSN 中解析本地文件路径。"""
+    parsed = make_url(dsn)
+    return parsed.database or ""
+
+
+def open_readonly_sqlite(dsn: str, *, timeout: float = 30.0, must_exist: bool = False) -> sqlite3.Connection:
+    """以只读 URI 模式打开 SQLite 连接（仅用于显式传入 `sqlite://` 的单元测试）。"""
+    db_path = sqlite_path_from_dsn(dsn)
+    if db_path and db_path != ":memory:":
+        resolved = Path(db_path).expanduser().resolve()
+        if must_exist and not resolved.exists():
+            raise FileNotFoundError(f"SQLite 数据库文件不存在: {resolved}")
+        conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, timeout=timeout)
+    else:
+        conn = sqlite3.connect(":memory:", timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON")
+    return conn
 
 
 class ReadonlyDB:
+    """协程安全的只读业务数据库查询封装（支持 `dsn_overrides` 避免修改全局 `os.environ`）。"""
+
     def __init__(self, project: ProjectConfig, dsn_overrides: dict[str, str] | None = None):
         self.project = project
         self.dsn_overrides: dict[str, str] = dict(dsn_overrides) if dsn_overrides else {}
 
     def _dsn(self, name: str) -> tuple[str, Any]:
+        """解析数据库逻辑名对应的 DSN 与配置对象。"""
         if name not in self.project.databases:
             raise KeyError(f"未登记的数据库 {name!r}，可用: {sorted(self.project.databases)}")
         cfg = self.project.databases[name]
-        dsn = (self.dsn_overrides or {}).get(cfg.dsn_env) or os.environ.get(cfg.dsn_env, "")
-        if not dsn and self.dsn_overrides:
+        dsn = self.dsn_overrides.get(cfg.dsn_env) or os.environ.get(cfg.dsn_env, "")
+        if not dsn:
             dsn = self.dsn_overrides.get(name, "")
         if not dsn:
             raise RuntimeError(f"数据库 {name} 的环境变量 {cfg.dsn_env} 未设置")
         return dsn, cfg
 
     def query(self, name: str, sql: str, params: tuple | list | dict | None = None) -> list[dict[str, Any]]:
+        """经 `sqlglot` 只读守卫校验后执行单条查询，返回字典行列表。"""
         dsn, cfg = self._dsn(name)
-        url = urlparse(dsn)
-        scheme = (url.scheme or "").lower()
+        parsed = make_url(dsn)
+        driver = parsed.drivername.lower()
 
-        if scheme.startswith("sqlite"):
+        if driver.startswith("sqlite"):
             safe_sql = check_readonly_sql(sql, dialect="sqlite", max_rows=cfg.max_rows)
-            db_path = _sqlite_path_from_dsn(dsn)
-            if db_path and db_path != ":memory:":
-                resolved = Path(db_path).expanduser().resolve()
-                uri = f"file:{resolved}?mode=ro"
-                conn = sqlite3.connect(uri, uri=True, timeout=30.0)
-            else:
-                conn = sqlite3.connect(":memory:", timeout=30.0)
-            conn.row_factory = sqlite3.Row
+            conn = open_readonly_sqlite(dsn, timeout=30.0)
             try:
-                conn.execute("PRAGMA query_only = ON")
                 cur = conn.cursor()
-                if params is None:
-                    cur.execute(safe_sql)
-                else:
-                    cur.execute(safe_sql, params)
+                cur.execute(safe_sql) if params is None else cur.execute(safe_sql, params)
                 return [dict(r) for r in cur.fetchall()]
             finally:
                 conn.close()
 
-        dialect = "postgres" if scheme.startswith("postgres") else "mysql"
-        safe_sql = check_readonly_sql(sql, dialect=dialect, max_rows=cfg.max_rows)
-        if dialect == "mysql":
-            import pymysql
-
-            conn = pymysql.connect(
-                host=url.hostname or "127.0.0.1",
-                port=url.port or 3306,
-                user=unquote(url.username or ""),
-                password=unquote(url.password or ""),
-                database=(url.path or "/").lstrip("/") or None,
-                charset="utf8mb4",
-                cursorclass=pymysql.cursors.DictCursor,
-                read_timeout=30,
-                autocommit=True,
+        if not driver.startswith("mysql"):
+            raise ValueError(
+                f"被测只读数据库仅支持 MySQL，收到不支持的连接协议: {parsed.drivername!r}"
             )
-            try:
-                with conn.cursor() as cur:
-                    cur.execute("SET SESSION TRANSACTION READ ONLY")
-                    cur.execute(safe_sql, params)
-                    return list(cur.fetchall())
-            finally:
-                conn.close()
 
-        import psycopg
-        from psycopg.rows import dict_row
-
-        with psycopg.connect(dsn, row_factory=dict_row, autocommit=False) as conn:
-            conn.read_only = True
+        safe_sql = check_readonly_sql(sql, dialect="mysql", max_rows=cfg.max_rows)
+        conn = pymysql.connect(
+            host=parsed.host or "127.0.0.1",
+            port=parsed.port or 3306,
+            user=parsed.username or "",
+            password=parsed.password or "",
+            database=(parsed.database or "").lstrip("/") or None,
+            charset="utf8mb4",
+            cursorclass=pymysql.cursors.DictCursor,
+            connect_timeout=10,
+            read_timeout=30,
+            autocommit=True,
+        )
+        try:
             with conn.cursor() as cur:
+                # 叠加数据库会话级只读约束作为第二道防线
+                cur.execute("SET SESSION TRANSACTION READ ONLY")
                 cur.execute(safe_sql, params)
-                rows = list(cur.fetchall())
-            conn.rollback()
-            return rows
+                return list(cur.fetchall())
+        finally:
+            conn.close()
 
     def describe(self) -> list[dict[str, str]]:
+        """返回项目已登记只读数据库的公开名称与说明（不含 DSN 与密钥）。"""
         return [{"name": n, "description": c.description} for n, c in self.project.databases.items()]

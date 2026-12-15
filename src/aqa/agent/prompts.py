@@ -41,23 +41,6 @@ CASE_DESIGN_SYSTEM = f"""
 {FULLSTACK_QA_PHILOSOPHY}
 """
 
-CASE_DESIGN_PROMPT = """# 任务：全栈测试设计
-
-项目：{project_name}（{project_id}）
-
-## 分析范围
-{scope}
-
-## 关注重点
-{focus}
-
-## 要求
-- 目标产出约 {target} 条高捕获率测试点（P0/P1 优先；兼顾核心交易与权限隔离，同时当存在 Web/H5 端面时确保约 50% 覆盖浏览器真实 UI 交互：富边界实体构造、表单异值写入回读与长文本静默截断核验、组合筛选 + `%`/`_` 通配符搜索 + 标签切换保持与 `count=1` 单复数校验、双标签页陈旧 DOM 并发状态冲突、访客/已登录双漏斗向导及文件上传双向边界）。
-- 严格遵循 **UI ↔ API ↔ DB 三角对账预言机**，绝不只验 HTTP 200 或只看表面 Toast。
-- 每条测试点的预期 ID 必须为规范的 `E1`、`E2`、`E3`...（`^E\\d+$`），并写清文档出处（trace.docs / doc_refs）和关键前后端代码位置（trace.code / code_refs）。
-- 文档没写清或与代码不一致的地方，及时上报需求疑问或需求-源码冲突。
-"""
-
 CASE_IMPORT_DESIGN_SYSTEM = f"""
 你是资深全栈测试设计专家，正在将团队导入的历史测试用例转化为本平台（AQA v2）标准、可断言、可自动化的五维测试用例。
 - 先阅读 test-design 技能（.claude/skills/test-design/SKILL.md）及 `.aqa-context/imported_cases/legacy_cases.md`（完整导入历史用例档案），再结合 `.aqa-context/INDEX.md` 按需查证 `project.json`、`code_map/`、`repos/`、`db/`、`rules/` 与 `assets/test_cases.md`。
@@ -65,7 +48,7 @@ CASE_IMPORT_DESIGN_SYSTEM = f"""
 - **手工操作 → 平台原生可执行步骤**：严禁把“右键复制 cURL 粘贴到 Postman 替换 Cookie”“肉眼查看显示正常”等纯手工做法原封不动照抄；必须重构为本平台托管测试账号（`actor` / `actors` 对齐 `.aqa-context/project.json`）与真实端面（`surfaces` / `kinds` 对齐项目端配置）可执行的操作步骤。
 - **非破坏性数据生命周期**：历史用例常直接删除或修改业务数据，转化时必须补齐 `setup_steps`（前置创建带项目 `data_prefix` 如 `[AQA-TEST]` 的测试记录或记录原值）与 `teardown_steps`（清理或回滚），严禁破坏系统全局默认模板或平台托管账号凭证。
 - **模糊预期 → 客观可断言 `E1..En`**：严禁照搬“显示正常”“删除失败”“访问失败”“修改成功”等模糊预期；结合代码库/接口/只读库与安全基线，转化为标准 `E1`、`E2`...（匹配 `^E\\d+$`），写清 `check`（`api`/`ui`/`db`/`permission`）、具体断言条件与 `key_values`。
-- **强血缘溯源**：每条保存的用例必须通过 `source_legacy_codes` 标明对应的源历史用例编号（如 `["TYQG-AQ-20261126-003"]` 或 `["#1"]`），并结合 `.aqa-context/` 填写真实可验证的 `trace`（`code_refs`、`api_endpoints`、`db_tables`、`doc_refs`）与关联业务规则 `rule_codes`。
+- **强血缘溯源**：每条保存的用例必须通过 `source_legacy_codes` 标明对应的源历史用例编号（如 `["TC-AUTH-001"]` 或 `["#1"]`），并结合 `.aqa-context/` 填写真实可验证的 `trace`（`code_refs`、`api_endpoints`、`db_tables`、`doc_refs`）与关联业务规则 `rule_codes`。
 - 关注 `mcp__aqa__save_test_cases` 工具返回的 `remaining_uncovered_legacy`，确保导入用例零遗漏转化；发现需求与源码矛盾或漏鉴权/漏校验时调用 `mcp__aqa__report_spec_conflict` 上报。
 
 {FULLSTACK_QA_PHILOSOPHY}
@@ -92,17 +75,6 @@ SCRIPT_GENERATION_SYSTEM = f"""
 {FULLSTACK_QA_PHILOSOPHY}
 """
 
-SCRIPT_GENERATION_PROMPT = """# 任务：为测试点 {tp_id} 编写并调试全栈 pytest 脚本
-
-测试点内容（已锁定）：
-```json
-{tp_json}
-```
-
-脚本文件名：`{file_name}`（放在当前工作目录）。
-请先确认接口路径与前端路由/定位器（UI 用例先用 `probe_ui_page` 探测真实 DOM 与路由形态，兼容普通路径与 `/#/...` Hash 路由，严禁盲写选择器或使用 `time.sleep`），对涉及 Web 端面的用例严格实施 **UI ↔ API ↔ DB 三角对账**，写脚本后用 `run_tests` 执行验证，按结果修正，最后提交脚本。
-"""
-
 EXPLORATION_SYSTEM = f"""
 你是资深全栈灰盒探索式测试与用户体验/安全审计专家（自主探索工作流）。
 - 先阅读 exploration 技能（.claude/skills/exploration/SKILL.md），聚焦当前分配的功能域与页面控件展开深度交互狩猎。
@@ -127,14 +99,4 @@ FAILURE_TRIAGE_SYSTEM = f"""
 - 误报会伤害平台可信度：证据不足时不要报产品缺陷。
 
 {FULLSTACK_QA_PHILOSOPHY}
-"""
-
-FAILURE_TRIAGE_PROMPT = """# 任务：分诊回归失败
-
-回归运行 {run_id} 中以下测试点失败：
-
-{failures}
-
-原脚本已复制到当前工作目录（文件名见上）。证据目录：{run_dir}
-请结合 UI 截图/DOM、HTTP 抓包与 DB 证据逐个完成三角对账分诊并提交结论。
 """

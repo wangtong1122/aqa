@@ -1,4 +1,4 @@
-"""跨语言联调测试：Python 签发的任务 token + Anthropic 请求 <-> Node Provider Proxy <-> 假 OpenAI 上游 -> Python 计分卡读取用量。"""
+"""跨语言联调测试：Python 签发的任务 token + Anthropic 请求 <-> Node Provider Proxy <-> 假 OpenAI 上游 -> usage.jsonl 落盘校验。"""
 
 from __future__ import annotations
 
@@ -16,9 +16,7 @@ import httpx
 import pytest
 import yaml
 
-from aqa.eval import build_scorecard
 from aqa.secrets import sign_task_token
-from aqa.store import Store
 
 
 def _free_port() -> int:
@@ -67,7 +65,7 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(resp).encode())
 
 
-def test_python_to_node_provider_proxy_interop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_python_to_node_provider_proxy_interop(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     proxy_entry = repo_root / "services" / "provider-proxy" / "dist" / "server.js"
     if not proxy_entry.exists():
@@ -148,21 +146,16 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path, monkeypatch: pyte
         assert _FakeOpenAIHandler.last_auth == "Bearer upstream-real-key"
         assert _FakeOpenAIHandler.last_body["model"] == "GLM-5.1"
 
-        # 4. 校验 Proxy 写入的 usage.jsonl 能被 Python build_scorecard 正确聚合
+        # 4. 校验 Proxy 写入的 usage.jsonl 包含准确的 token 统计
         usage_file = tmp_path / usage_rel
         for _ in range(20):
             if usage_file.exists() and usage_file.stat().st_size > 0:
                 break
             time.sleep(0.05)
-        monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "workspace"))
-        store = Store("finops", root=tmp_path / "workspace")
-        (store.session_dir("TASK-INTEROP") / "summary.json").write_text(
-            json.dumps({"task_id": "TASK-INTEROP", "model": "glm-5.1", "status": "completed", "num_turns": 2, "duration_ms": 1000}),
-            encoding="utf-8",
-        )
-        scores, _ = build_scorecard("finops", usage_log=usage_file)
-        glm = next(s for s in scores if s.model == "glm-5.1")
-        assert glm.input_tokens == 321 and glm.output_tokens == 45 and glm.proxy_requests == 1
+        rows = [json.loads(line) for line in usage_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(rows) == 1
+        rec = rows[0]
+        assert rec["input_tokens"] == 321 and rec["output_tokens"] == 45
     finally:
         proc.terminate()
         proc.wait(timeout=5)

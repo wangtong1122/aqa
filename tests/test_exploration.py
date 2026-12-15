@@ -10,9 +10,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from aqa.config import AuthConfig, EnvironmentConfig, ProjectConfig, RepoConfig
-from aqa.db.seed import seed_demo_projects
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.exploration import BrowserExplorerSession
+from tests.helpers import seed_demo_projects
 
 
 class _MockWebHandler(BaseHTTPRequestHandler):

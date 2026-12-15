@@ -15,10 +15,10 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from aqa.config import Account, AuthConfig, EnvironmentConfig, ProjectConfig, RepoConfig
-from aqa.db.seed import seed_demo_projects
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.ingest.parser import parse_file
 from aqa.runtime.auth import AuthManager
+from tests.helpers import seed_demo_projects
 
 
 class _AuthMockHandler(BaseHTTPRequestHandler):

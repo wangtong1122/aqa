@@ -113,7 +113,7 @@ def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
 
 async def dispatch_task(task_id: str) -> None:
     """控制面统一调度入口：按 AQA_EXECUTION_MODE 派发到 local / docker / kubernetes。"""
-    from aqa.workflows_db import _finish_task
+    from aqa.workflows import finish_task as _finish_task
 
     drv = get_sandbox_driver()
     spec = _build_launch_spec(task_id)
@@ -151,7 +151,7 @@ async def dispatch_task(task_id: str) -> None:
 
 async def cancel_dispatched_task(task_id: str) -> bool:
     """取消运行中的任务并销毁其一次性容器/Job。"""
-    from aqa.workflows_db import _finish_task
+    from aqa.workflows import finish_task as _finish_task
 
     with session_scope() as db:
         row = db.get(AgentTaskRow, task_id)
@@ -168,7 +168,7 @@ async def cancel_dispatched_task(task_id: str) -> bool:
 
 async def execute_task_in_process(task_id: str) -> None:
     """沙箱容器内（或 local 模式下）根据数据库中的 AgentTaskRow 执行具体工作流。"""
-    from aqa.workflows_db import (
+    from aqa.workflows import (
         run_case_design,
         run_case_review,
         run_exploration,

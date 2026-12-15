@@ -21,8 +21,8 @@ from aqa.db.tables import (
     TestRunRow,
     UserRow,
 )
+from aqa.db.utils import next_seq_code as _next_code
 from aqa.sandbox_driver import dispatch_task
-from aqa.workflows_db import _next_code
 
 router = APIRouter(prefix="/projects/{project_id}/versions/{version_id}", tags=["Runs & Defects"])
 

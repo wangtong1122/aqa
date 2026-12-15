@@ -11,7 +11,6 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from aqa.db.seed import seed_demo_projects
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import AgentTaskRow
 from aqa.sandbox_driver import (
@@ -22,7 +21,8 @@ from aqa.sandbox_driver import (
     reset_sandbox_driver,
 )
 from aqa.sandbox_driver.base import EVENT_LINE_PREFIX
-from aqa.workflows_db import db_to_project_config, event_bus
+from aqa.workflows import db_to_project_config, event_bus
+from tests.helpers import seed_demo_projects
 
 
 def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -33,7 +33,7 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_WORKSPACE", str(ws))
     monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
-    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{ws / 'aqa_platform.db'}")
+    monkeypatch.setenv("AQA_DATABASE_URL", "mysql+pymysql://aqa:secret@127.0.0.1:3309/aqa_platform?charset=utf8mb4")
     (tmp_path / "config").mkdir()
     (tmp_path / "skills").mkdir()
 
@@ -44,7 +44,7 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
         project_id="finops",
         workflow="exploration",
         repo_paths=[repo],
-        secret_env={"AQA_TASK_TOKEN_SECRET": "sec-123", "AQA_DB_MAIN_DSN": "postgresql://u:p@127.0.0.1:5439/app"},
+        secret_env={"AQA_TASK_TOKEN_SECRET": "sec-123", "AQA_DB_MAIN_DSN": "mysql+pymysql://u:p@127.0.0.1:3306/app?charset=utf8mb4"},
         proxy_url="http://127.0.0.1:8790",
     )
     cname, cmd = drv.build_command(spec)
@@ -62,8 +62,8 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
     assert "AQA_WORKER_STDOUT_EVENTS=1" in cmd
     assert "AQA_REWRITE_LOCALHOST=host.docker.internal" in cmd
     assert "AQA_PROXY_URL=http://host.docker.internal:8790" in cmd
-    assert "AQA_DATABASE_URL=sqlite:////opt/aqa/workspace/aqa_platform.db" in cmd
-    assert "AQA_DB_MAIN_DSN=postgresql://u:p@host.docker.internal:5439/app" in cmd
+    assert "AQA_DATABASE_URL=mysql+pymysql://aqa:secret@host.docker.internal:3309/aqa_platform?charset=utf8mb4" in cmd
+    assert "AQA_DB_MAIN_DSN=mysql+pymysql://u:p@host.docker.internal:3306/app?charset=utf8mb4" in cmd
     assert cmd[-4:] == ["aqa-v2-sandbox:test", "worker-exec", "--task-id", "task-abc123456789"]
 
 
@@ -275,34 +275,3 @@ def test_runtime_status_and_task_cancel_api(tmp_path: Path, monkeypatch: pytest.
         proj_cfg, _ = db_to_project_config(db, "finops")
         assert all("127.0.0.1" not in u and "localhost" not in u for u in proj_cfg.environment.base_urls.values())
         assert "host.docker.internal" in proj_cfg.environment.allowed_hosts
-
-
-def test_sqlite_disables_wal_in_docker_sandbox_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from sqlalchemy import text
-
-    db_file = tmp_path / "cross_kernel.db"
-    db_url = f"sqlite:///{db_file}"
-
-    # 1. 本地模式默认启用 WAL 提升并发
-    monkeypatch.setenv("AQA_EXECUTION_MODE", "local")
-    monkeypatch.delenv("AQA_SANDBOX", raising=False)
-    reset_engine()
-    eng = init_db(db_url)
-    with eng.connect() as conn:
-        assert str(conn.execute(text("PRAGMA journal_mode")).scalar()).lower() == "wal"
-
-    # 2. Docker 跨容器模式禁用 WAL（改用 DELETE + FULL），避免宿主机↔容器 -shm 共享内存不一致
-    monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
-    reset_engine()
-    eng = init_db(db_url)
-    with eng.connect() as conn:
-        assert str(conn.execute(text("PRAGMA journal_mode")).scalar()).lower() == "delete"
-
-    # 3. 容器内部 AQA_SANDBOX=1 同样禁用 WAL
-    monkeypatch.setenv("AQA_EXECUTION_MODE", "local")
-    monkeypatch.setenv("AQA_SANDBOX", "1")
-    reset_engine()
-    eng = init_db(db_url)
-    with eng.connect() as conn:
-        assert str(conn.execute(text("PRAGMA journal_mode")).scalar()).lower() == "delete"
-    reset_engine()

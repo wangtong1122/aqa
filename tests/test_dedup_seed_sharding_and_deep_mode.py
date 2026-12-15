@@ -9,7 +9,8 @@ import pytest
 import yaml
 from sqlalchemy import select
 
-from aqa import workflows_db
+from aqa import workflows
+from aqa.agent import runner as runner_mod
 from aqa.agent.runner import AgentResult, AgentTask
 from aqa.api.routers.projects import AutopilotTriggerReq
 from aqa.config import (
@@ -34,6 +35,8 @@ from aqa.db.tables import (
 from aqa.sandbox_driver import reset_sandbox_driver
 from aqa.secrets import encrypt_value, generate_master_key
 from aqa.store import Store
+from aqa.workflows import autopilot as wf_autopilot
+from aqa.workflows import defects as wf_defects
 
 
 def _init_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -107,11 +110,11 @@ def test_jsonl_evidence_never_matches_js_and_single_segment_routes_preserved() -
         "/var/storage/proj/v1/explorations/9f2c8b11-session/http.jsonl",
     ]
     for sample in evidence_samples:
-        assert workflows_db._RE_DEFECT_SOURCE_FILE.search(sample) is None
-        assert workflows_db._normalize_source_file_anchor(sample) is None
+        assert wf_defects._RE_DEFECT_SOURCE_FILE.search(sample) is None
+        assert wf_defects._normalize_source_file_anchor(sample) is None
 
     # Legitimate source files still match cleanly
-    anchors_src, _ = workflows_db._extract_defect_root_signature(
+    anchors_src, _ = wf_defects._extract_defect_root_signature(
         title="Order controller fails to validate negative quantity",
         defect_type="functional",
         steps=["POST /api/v1/orders"],
@@ -136,7 +139,7 @@ def test_jsonl_evidence_never_matches_js_and_single_segment_routes_preserved() -
         "http://127.0.0.1:18100/notifications?page=1": "/notifications",
     }
     for raw_route, expected_anchor in route_expectations.items():
-        assert workflows_db._normalize_api_or_route_anchor(raw_route) == expected_anchor
+        assert wf_defects._normalize_api_or_route_anchor(raw_route) == expected_anchor
 
 
 def test_same_session_http_jsonl_never_merges_distinct_routes_or_distinct_symptom_classes(
@@ -220,11 +223,11 @@ def test_same_session_http_jsonl_never_merges_distinct_routes_or_distinct_sympto
             created_ids: list[str] = []
             for idx, (title, dtype, steps, actual) in enumerate(findings, 1):
                 ev_with_url = [*shared_ev, steps[0].split()[1]]
-                anchors, bucket = workflows_db._extract_defect_root_signature(
+                anchors, bucket = wf_defects._extract_defect_root_signature(
                     title, dtype, steps, actual, "", ev_with_url
                 )
                 assert not any("http.js" in a for a in anchors), f"http.jsonl leaked .js anchor: {anchors}"
-                dup = workflows_db._find_cross_stage_duplicate_defect(
+                dup = wf_defects._find_cross_stage_duplicate_defect(
                     db,
                     "dedup-app",
                     "ver-1",
@@ -338,7 +341,7 @@ def test_discover_functional_areas_keeps_root_splits_entity_tabs_and_bans_api_or
         }
     ]
 
-    areas = workflows_db._discover_functional_areas(
+    areas = wf_autopilot._discover_functional_areas(
         code_map=code_map,
         knowledge_docs=knowledge_docs,
         rules=rules,
@@ -376,7 +379,7 @@ def test_discover_functional_areas_keeps_root_splits_entity_tabs_and_bans_api_or
         {"alias": "buyer_std", "role": "USER"},
         {"alias": "platform_admin", "role": "ADMIN"},
     ]
-    missions = workflows_db._plan_exploration_missions(
+    missions = wf_autopilot._plan_exploration_missions(
         "acme-commerce",
         cfg,
         accounts,
@@ -426,7 +429,7 @@ def test_lazy_feature_module_prefixes_and_dash_namespace_routes() -> None:
         {"path": "/#/category/undefined", "label": "UNDEFINED", "is_hash": True, "parent_entity": ""},
         {"path": "/#/category/power-equipment", "label": "Power Equipment", "is_hash": True, "parent_entity": ""},
     ]
-    spa_areas = workflows_db._discover_functional_areas(
+    spa_areas = wf_autopilot._discover_functional_areas(
         code_map=spa_cm,
         knowledge_docs=[],
         rules=[],
@@ -460,7 +463,7 @@ def test_lazy_feature_module_prefixes_and_dash_namespace_routes() -> None:
             ),
         }
     ]
-    dash_areas = workflows_db._discover_functional_areas(
+    dash_areas = wf_autopilot._discover_functional_areas(
         code_map={"frontend_routes": []},
         knowledge_docs=dash_docs,
         rules=[],
@@ -736,10 +739,10 @@ async def test_deep_mode_a11y_propagation_multitab_tools_and_sentinel_autofallba
                 return AgentResult(task_id=task.task_id, status="max_turns", model="test-llm", context_manifest=manifest)
             return AgentResult(task_id=task.task_id, status="completed", model="test-llm", context_manifest=manifest)
 
-        monkeypatch.setattr(workflows_db, "run_agent", _fake_agent_run)
+        monkeypatch.setattr(runner_mod, "run_agent", _fake_agent_run)
 
         # Run standalone session with include_a11y_audit=False
-        await workflows_db.run_exploration(t1_id, es1_id, None, include_a11y_audit=False)
+        await workflows.run_exploration(t1_id, es1_id, None, include_a11y_audit=False)
 
         assert {"browser_open_second_tab", "browser_switch_tab", "browser_close_tab"}.issubset(set(registered_tools))
         assert multitab_calls == [
@@ -769,7 +772,7 @@ async def test_deep_mode_a11y_propagation_multitab_tools_and_sentinel_autofallba
 
         # Now run run_project_autopilot with deep_mode=True and include_a11y_audit=True
         session_inits.clear()
-        await workflows_db.run_project_autopilot(
+        await workflows.run_project_autopilot(
             master_id,
             "deepproj",
             vid,

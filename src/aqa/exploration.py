@@ -16,7 +16,7 @@ import hashlib
 import json
 import os
 import re
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -139,21 +139,8 @@ def get_persona_prompt(persona: str) -> str:
     return PERSONA_PROMPTS.get((persona or "").strip(), PERSONA_PROMPTS["flow_walker"])
 
 
-@contextmanager
-def _acquire_actor_lock(project_id: str, actor: str | None):
-    try:
-        from aqa.runtime.db import actor_session_lock  # type: ignore[attr-defined]
-    except ImportError:
-        actor_session_lock = None
-    if actor_session_lock is not None:
-        with actor_session_lock(project_id, actor):
-            yield
-    else:
-        yield
-
-
-# 向后兼容别名：复用统一增强快照脚本（弹窗优先 + Shadow/iframe + rect + locator_hint）
-SNAPSHOT_JS = ENHANCED_SNAPSHOT_JS
+from aqa.common import is_host_allowed
+from aqa.runtime.db import actor_session_lock as _acquire_actor_lock
 
 
 def _find_chromium_executable(pw: Any | None = None) -> str | None:
@@ -279,11 +266,7 @@ class BrowserExplorerSession:
         self._last_norm_route: str = "/"
 
     def _host_allowed(self, url: str) -> bool:
-        if url.startswith(("data:", "blob:", "about:")):
-            return True
-        host = urlparse(url).hostname or ""
-        allowed = self.project.environment.allowed_hosts
-        return host in allowed or any(host.endswith("." + h) for h in allowed)
+        return is_host_allowed(url, self.project.environment.allowed_hosts, allow_inline_schemes=True)
 
     def _append_http_log(self, entry: dict[str, Any]) -> None:
         self.network_logs.append(entry)

@@ -1,6 +1,6 @@
-"""核心领域模型：测试点（事实来源）、脚本清单、运行结果、分诊与缺陷候选。
+"""核心领域模型：测试点、预期锁定、断言引用与 pytest 运行记录。
 
-PoC 阶段以文件形式持久化（见 store.py），字段与 M1 的数据库表一一对应。
+用于数据库 ORM 行与 AST 守卫、pytest 运行时之间的数据契约校验与编号归一化。
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 
 
 def normalize_expectation_id(raw: Any) -> str:
-    """将大模型常见的预期编号（如 EXP-01 / EXP_1 / exp-2 / E03 / 1）归一化为标准 E1、E2 格式。"""
+    """将大模型常见的预期编号（如 `EXP-01` / `EXP_1` / `E03` / `1`）归一化为标准 `E1`、`E2` 格式。"""
     if raw is None or isinstance(raw, bool):
         raise ValueError("预期编号不能为空")
     s = str(raw).strip()
@@ -36,7 +36,7 @@ def normalize_expectation_id(raw: Any) -> str:
 
 
 def normalize_test_point_id(raw: Any) -> str:
-    """容忍测试点/用例编号的轻微前缀、分隔符或位数差异（如 TC-PROJ-01 / tp_proj_1 -> TP-PROJ-0001）。"""
+    """容忍测试点/用例编号的轻微前缀、分隔符或位数差异（如 `TC-PROJ-01` -> `TP-PROJ-0001`）。"""
     if raw is None or isinstance(raw, bool):
         raise ValueError("测试点编号不能为空")
     s = str(raw).strip()
@@ -65,7 +65,7 @@ def normalize_test_point_id(raw: Any) -> str:
 
 
 def normalize_business_rule_code(raw: Any) -> str:
-    """将业务规则编号（如 BR-1 / br_01 / RULE-02）归一化为标准 BR-0001 格式。"""
+    """将业务规则编号（如 `BR-1` / `br_01` / `RULE-02`）归一化为标准 `BR-0001` 格式。"""
     if raw is None or isinstance(raw, bool):
         return ""
     s = str(raw).strip()
@@ -75,12 +75,12 @@ def normalize_business_rule_code(raw: Any) -> str:
         return s
     m = re.fullmatch(r"^(?:BR|RULE|R)[-_:\s]*(\d+)$", s, flags=re.IGNORECASE)
     if m:
-        num = int(m.group(1))
-        return f"BR-{num:04d}"
+        return f"BR-{int(m.group(1)):04d}"
     return s.upper()
 
 
 def utcnow() -> datetime:
+    """返回精确到秒的 UTC 当前时间。"""
     return datetime.now(UTC).replace(microsecond=0)
 
 
@@ -106,14 +106,14 @@ Priority = Literal["P0", "P1", "P2", "P3"]
 
 
 class Expectation(BaseModel):
-    """一条预期。审核通过后锁定，Agent 无权修改。"""
+    """单条测试预期。审核通过后锁定，Agent 无权修改或削弱。"""
 
     id: str = Field(pattern=r"^E\d+$", description="预期编号，如 E1")
     check: CheckKind
     text: str = Field(min_length=2, description="自然语言描述的预期结果")
     key_values: list[str] = Field(
         default_factory=list,
-        description="断言中必须出现的关键值（如 403、2020）。守护层据此校验脚本断言没有被放宽。",
+        description="断言中必须出现的关键值（如 403、2020），供 AST 守卫校验。",
     )
 
     @field_validator("id", mode="before")
@@ -123,12 +123,16 @@ class Expectation(BaseModel):
 
 
 class Trace(BaseModel):
-    docs: list[str] = Field(default_factory=list, description="文档出处，如 docs/xx.md#3.2")
+    """测试点溯源引用。"""
+
+    docs: list[str] = Field(default_factory=list, description="文档出处")
     code: list[str] = Field(default_factory=list, description="相关代码位置")
     defect: str | None = None
 
 
 class TestPoint(BaseModel):
+    """供 AST 断言守卫与脚本生成使用的标准测试点视图。"""
+
     __test__ = False
     id: str = Field(pattern=r"^TP-[A-Z0-9]+-\d{4,}$")
     project: str
@@ -139,13 +143,13 @@ class TestPoint(BaseModel):
     feature: str = Field(default="", description="所属功能/模块")
     priority: Priority = "P1"
     kinds: list[CheckKind] = Field(default_factory=list)
-    actor: str = Field(description="执行该测试点的账号别名，必须是项目里已登记的账号")
+    actor: str = Field(description="执行该测试点的托管账号别名")
     preconditions: list[str] = Field(default_factory=list)
     steps: list[str] = Field(min_length=1)
     expectations: list[Expectation] = Field(min_length=1)
     trace: Trace = Field(default_factory=Trace)
-    rationale: str = Field(default="", description="为什么要测这个点（风险、文档依据）")
-    created_by: dict[str, str] = Field(default_factory=dict, description="task_id / model / workflow")
+    rationale: str = Field(default="", description="测试依据与风险说明")
+    created_by: dict[str, str] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utcnow)
     reviewed_by: str | None = None
     reviewed_at: datetime | None = None
@@ -166,6 +170,7 @@ class TestPoint(BaseModel):
         return v
 
     def expectation_hash(self) -> str:
+        """计算预期集合的确定性 SHA-256 哈希，用于锁定防篡改。"""
         payload = [e.model_dump(mode="json") for e in sorted(self.expectations, key=lambda e: e.id)]
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -175,21 +180,9 @@ class TestPoint(BaseModel):
         return self.status == TestPointStatus.APPROVED and self.locked_hash is not None
 
 
-class RequirementQuestion(BaseModel):
-    """用例设计阶段产出的“需求疑问”：文档没写清、需 QA 或产品确认的点。"""
-
-    id: str
-    project: str
-    question: str
-    context: str = ""
-    docs: list[str] = Field(default_factory=list)
-    related_test_points: list[str] = Field(default_factory=list)
-    created_by: dict[str, str] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=utcnow)
-    answer: str | None = None
-
-
 class AssertionRef(BaseModel):
+    """AST 守卫从 pytest 脚本中提取的单条 `check()`/`check_ui()` 断言摘要。"""
+
     expectation_id: str
     function: str
     line: int
@@ -197,19 +190,9 @@ class AssertionRef(BaseModel):
     expected: str
 
 
-class ScriptManifest(BaseModel):
-    test_point_id: str
-    test_point_version: int
-    version: int
-    file: str
-    assertions: list[AssertionRef]
-    created_by: dict[str, str] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=utcnow)
-    parent_version: int | None = None
-    change_reason: str | None = None
-
-
 class TriageCategory(str, Enum):
+    """失败根因四分类。"""
+
     PRODUCT_DEFECT = "product_defect"
     SCRIPT_ISSUE = "script_issue"
     ENV_ISSUE = "env_issue"
@@ -217,6 +200,8 @@ class TriageCategory(str, Enum):
 
 
 class TestOutcome(BaseModel):
+    """单条 pytest 用例的执行结果、预期命中明细与清理记录。"""
+
     __test__ = False
     nodeid: str
     test_point_id: str | None = None
@@ -229,6 +214,8 @@ class TestOutcome(BaseModel):
 
 
 class RunRecord(BaseModel):
+    """单次 `run_pytest` 批次的完整运行记录。"""
+
     id: str
     project: str
     kind: Literal["script_trial", "regression", "repro"]
@@ -245,45 +232,3 @@ class RunRecord(BaseModel):
         for o in self.outcomes:
             out[o.outcome] = out.get(o.outcome, 0) + 1
         return out
-
-
-class TriageRecord(BaseModel):
-    id: str
-    project: str
-    run_id: str
-    test_point_id: str
-    category: TriageCategory
-    reasoning: str
-    healed: bool = False
-    healed_script_version: int | None = None
-    defect_id: str | None = None
-    created_by: dict[str, str] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=utcnow)
-
-
-class DefectStatus(str, Enum):
-    PENDING_REPRO = "pending_repro"
-    PENDING_REVIEW = "pending_review"
-    CONFIRMED = "confirmed"
-    REJECTED = "rejected"
-    NOT_REPRODUCED = "not_reproduced"
-
-
-class DefectCandidate(BaseModel):
-    id: str
-    project: str
-    title: str
-    test_point_id: str
-    severity: Literal["critical", "major", "minor", "trivial"] = "major"
-    steps: list[str]
-    expected: str
-    actual: str
-    evidence: list[str] = Field(default_factory=list)
-    source_run_id: str
-    repro_run_ids: list[str] = Field(default_factory=list)
-    repro_passed: int = 0
-    status: DefectStatus = DefectStatus.PENDING_REPRO
-    created_by: dict[str, str] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=utcnow)
-    reviewed_by: str | None = None
-    review_note: str | None = None

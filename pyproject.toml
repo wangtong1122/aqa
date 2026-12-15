@@ -1,36 +1,42 @@
 [project]
 name = "aqa"
 version = "0.1.0"
-description = "AQA v2 — AI 原生测试平台（PoC 阶段）"
+description = "AQA v2 — AI 原生智能测试平台"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "alembic>=1.14",
+    "beautifulsoup4>=4.12",
     "claude-agent-sdk>=0.1.0",
-    "pydantic>=2.7",
-    "pyyaml>=6.0",
-    "typer>=0.12",
-    "rich>=13.7",
-    "httpx>=0.27",
     "cryptography>=42",
-    "sqlglot>=25",
+    "defusedxml>=0.7",
+    "fastapi>=0.115",
+    "httpx>=0.27",
+    "jinja2>=3.1",
+    "jsonpath-ng>=1.6",
+    "markdown>=3.7",
+    "markdown-it-py>=3.0",
+    "openpyxl>=3.1",
+    "pillow>=10.4",
+    "playwright>=1.45",
+    "pwdlib[argon2]>=0.2",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.6",
+    "pyjwt>=2.9",
     "pymysql>=1.1",
-    "psycopg[binary]>=3.1",
+    "pypdf>=5.0",
     "pytest>=8.2",
     "pytest-playwright>=0.5",
-    "playwright>=1.45",
-    "jsonpath-ng>=1.6",
-    "fastapi>=0.115",
-    "uvicorn[standard]>=0.32",
-    "sqlalchemy>=2.0",
-    "python-multipart>=0.0.12",
     "python-docx>=1.1",
-    "openpyxl>=3.1",
-    "pypdf>=5.0",
-    "pillow>=10.4",
-    "beautifulsoup4>=4.12",
-    "pyjwt>=2.9",
-    "jinja2>=3.1",
-    "markdown>=3.7",
+    "python-dotenv>=1.0",
+    "python-multipart>=0.0.12",
+    "pyyaml>=6.0",
+    "rich>=13.7",
+    "sqlalchemy>=2.0",
+    "sqlglot>=25",
+    "sse-starlette>=2.2",
+    "typer>=0.12",
+    "uvicorn[standard]>=0.32",
 ]
 
 [project.scripts]

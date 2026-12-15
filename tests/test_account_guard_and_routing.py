@@ -464,19 +464,12 @@ def test_lifted_runtime_settings_and_exploration_defaults(
 ) -> None:
     for var in (
         "AQA_MAX_TURNS_RULE_EXTRACTION",
-        "AQA_MAX_TURNS_W0",
         "AQA_MAX_TURNS_CASE_DESIGN",
-        "AQA_MAX_TURNS_W1",
         "AQA_MAX_TURNS_CASE_REVIEW",
-        "AQA_MAX_TURNS_W15",
         "AQA_MAX_TURNS_SCRIPT_GENERATION",
-        "AQA_MAX_TURNS_W2",
         "AQA_MAX_TURNS_FAILURE_TRIAGE",
-        "AQA_MAX_TURNS_W3",
         "AQA_MAX_TURNS_EXPLORATION",
-        "AQA_MAX_TURNS_W4",
         "AQA_SCRIPT_MAX_ROUNDS",
-        "AQA_W2_MAX_ROUNDS",
     ):
         monkeypatch.delenv(var, raising=False)
 

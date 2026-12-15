@@ -6,7 +6,7 @@
 
 ## 1. 平台核心能力一览
 
-- **项目管理与多端配置**：支持在线编辑项目、**独立维护多个代码库**（前端仓 + 多个后端微服务仓 + 文档仓，AI 扫描与改动圈选全覆盖）、**配置多个只读测试数据库**（直接填 MySQL/PostgreSQL 地址、端口、库名、用户名和密码，密码加密存库）、绑定多个系统入口（PC 后台 / H5 / 接口服务 / 小程序）、配置**跨端联动关系**（如工作号企管端 → 员工端）、管理多角色测试账号（凭证加密存储，AI 永不可见明文）；**默认采用「AI 自动看页面登录（`ai_auto`）」**——新建项目只需填测试账号/验证码或直接 Token（可选写一句大白话登录说明），无需手填登录接口、密钥或 JSONPath，AI 打开页面自动识别控件登录并抓取 Cookie / Token 供页面与接口测试复用；同时保留 **4 种高级手动接口策略**在折叠高级区按需覆盖。
+- **项目管理与多端配置**：支持在线编辑项目、**独立维护多个代码库**（前端仓 + 多个后端微服务仓 + 文档仓，AI 扫描与改动圈选全覆盖）、**配置多个只读测试数据库**（直接填 MySQL 地址、端口、库名、用户名和密码，密码加密存库）、绑定多个系统入口（PC 后台 / H5 / 接口服务 / 小程序）、配置**跨端联动关系**（如工作号企管端 → 员工端）、管理多角色测试账号（凭证加密存储，AI 永不可见明文）；**默认采用「AI 自动看页面登录（`ai_auto`）」**——新建项目只需填测试账号/验证码或直接 Token（可选写一句大白话登录说明），无需手填登录接口、密钥或 JSONPath，AI 打开页面自动识别控件登录并抓取 Cookie / Token 供页面与接口测试复用；同时保留 **4 种高级手动接口策略**在折叠高级区按需覆盖。
 - **质量驾驶舱（按版本）**：上线质量评估（建议放行 / 有风险需确认 / 暂不建议上线）、质量评分、核心指标卡、多版本缺陷与质量趋势、五维测试覆盖雷达图（功能 / 交互体验 / 规则单元 / 安全权限 / 多端集成）、高风险业务模块 Top 10 与近期测试执行记录。
 - **业务规则与项目知识库**：支持手动维护业务规则（修改后自动把关联旧用例标为「需重新核对」）；支持批量导入历史资料（`doc / docx / xlsx / md / csv / pdf / png / jpg / html`）并让 AI 扫描代码库自动提炼规则——**没有正式需求文档、只有代码库和零散资料也能直接开工**。
 - **需求文档 → 用例生成 → AI 评审 → 执行回归全闭环**：
@@ -28,7 +28,7 @@
 | **Web 控制台（开发模式）** | `http://127.0.0.1:4811` | Vue 3 + Element Plus + ECharts（自动代理 `/api` 到 `:4810`） |
 | **Platform API（含生产静态托管）** | `http://127.0.0.1:4810` | FastAPI + SSE（Swagger 文档：`/api/v1/docs`；构建 `web/dist` 后可直接访问页面） |
 | **模型连接服务（Provider Proxy）** | `http://127.0.0.1:8790` | Node 协议转换代理（复用 `data-agent`，Anthropic ⇄ OpenAI + 苍穹签名 + 用量统计） |
-| **PostgreSQL（Docker Compose）** | `127.0.0.1:5439` | 生产/容器数据库（本机开发不配 `AQA_DATABASE_URL` 时自动使用本地 SQLite） |
+| **MySQL 8.0（平台主库）** | `127.0.0.1:3309` | 平台唯一主数据库（`InnoDB` + `utf8mb4` + `Alembic` 迁移，Docker Compose 一键拉起；单元测试可显式传入 SQLite URL） |
 
 ---
 
@@ -45,8 +45,10 @@ uv run playwright install chromium
 (cd services/provider-proxy && npm install && npm run build)
 (cd web && npm install && npm run build)
 
-# 2. 初始化 .env 与 config/models.yaml，并写入默认平台账号（不写入示范项目）
+# 2. 初始化 .env 与 config/models.yaml，启动 MySQL 8.0 并执行 Alembic 迁移与默认账号初始化
 uv run aqa init
+docker compose up -d mysql
+uv run aqa db upgrade
 uv run aqa seed
 
 # 3. 一键启动模型连接服务 (:8790) + 平台后端 (:4810) + Web 控制台 (:4811)
@@ -74,7 +76,7 @@ uv run aqa sandbox build
 # 2. 在 .env 中设置 AQA_EXECUTION_MODE=docker 并重启平台 API
 # （生产集群设为 AQA_EXECUTION_MODE=kubernetes，详见 deploy/k8s/README.md）
 
-# 如需 Docker Compose 一键拉起 PostgreSQL + 模型代理 + 平台前后端：
+# 如需 Docker Compose 一键拉起 MySQL 8.0 + 模型代理 + 平台前后端：
 docker compose up -d --build
 ```
 
@@ -82,23 +84,26 @@ Kubernetes 双命名空间生产部署清单与说明见 [deploy/k8s/README.md](
 
 ---
 
-## 5. 自测与四模型 PoC 评测命令
+## 5. 自测与常用运维命令
 
 ```bash
-# Python 代码检查与全量单测（含 AI 自动看页面登录、多代码库与多数据库配置、模型 API Key 加密、安全守卫、多格式解析、自主探索、Docker/K8s 沙箱驱动、任务工作台与遥测、Word 导出与跨语言 Proxy 联调）
+# Python 代码检查与全量单测
 uv run ruff check src tests
-uv run pytest -v
+uv run pytest -q
+
+# 数据库迁移（Alembic）
+uv run aqa db upgrade          # 升级到最新版本
+uv run aqa db upgrade --sql    # 离线输出 MySQL 8.0 建表 DDL
+uv run aqa db current          # 查看当前迁移版本
+
+# 环境自检（MySQL / Provider Proxy / SDK / Playwright）
+uv run aqa doctor
 
 # 模型连接服务（Provider Proxy）测试（含加密 API Key 解密与配置热重载）
 (cd services/provider-proxy && npm run typecheck && npm test)
 
 # Vue 3 前端类型检查与生产构建
 (cd web && npm run typecheck && npm run build)
-
-# 测试环境服务器四模型 PoC 对比与盲评 CLI
-uv run aqa eval run-design finops-poc -m glm-5.1 -m glm-5.2 -m minimax-m2.7 -m deepseek-v4-flash --repeats 2
-uv run aqa eval export-review finops
-uv run aqa eval scorecard finops
 ```
 
 ---
@@ -107,7 +112,5 @@ uv run aqa eval scorecard finops
 
 - [架构与功能设计](docs/architecture.md)
 - [系统 AI 功能实现全览指南](docs/ai-capabilities-guide.md)
-- [系统原理与关键代码指南](docs/system-guide.md)
-- [工作流智能体原生上下文挂载升级方案（待实施）](docs/native-context-plan.md)
 - [模型连接服务（Provider Proxy）技术说明](services/provider-proxy/README.md)
 - [Kubernetes 生产部署指南](deploy/k8s/README.md)

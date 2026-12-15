@@ -11,14 +11,19 @@ import csv
 import io
 import json
 import re
-import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from xml.etree.ElementTree import Element
+
+from defusedxml import ElementTree as ET
+from markdown_it import MarkdownIt
 
 from aqa.ingest.parser import _decode_bytes, parse_file
+
+_MD_TABLE_PARSER = MarkdownIt("commonmark").enable("table")
 
 LEGACY_CASE_EXTENSIONS = {
     ".xlsx",
@@ -751,7 +756,7 @@ def _extract_xmind_paths_json(node: dict[str, Any], prefix: list[str], out: list
         _extract_xmind_paths_json(child, cur, out)
 
 
-def _extract_xmind_paths_xml(elem: ET.Element, prefix: list[str], out: list[list[str]]) -> None:
+def _extract_xmind_paths_xml(elem: Element, prefix: list[str], out: list[list[str]]) -> None:
     title_el = next((c for c in elem if c.tag.endswith("title")), None)
     title = (title_el.text or "").strip() if title_el is not None else ""
     cur = [*prefix, title] if title else list(prefix)
@@ -846,22 +851,35 @@ def _parse_xmind_cases(path: Path, display_name: str) -> tuple[list[LegacyCaseIt
 
 
 def _extract_markdown_tables(md_text: str) -> list[list[list[str]]]:
-    """从 Markdown 文本中提取所有管道表格的二维行数组。"""
+    """使用 `markdown-it-py` 从 Markdown 文本中提取所有 GFM 表格（自动忽略代码块内的管道符）。"""
+    tokens = _MD_TABLE_PARSER.parse(md_text or "")
     tables: list[list[list[str]]] = []
-    cur: list[list[str]] = []
-    for raw_ln in md_text.splitlines():
-        ln = raw_ln.strip()
-        if ln.startswith("|") and ln.endswith("|") and ln.count("|") >= 2:
-            cells = [c.strip().replace("\\|", "|") for c in ln[1:-1].split("|")]
-            if all(re.fullmatch(r":?-{2,}:?", c or "---") for c in cells):
-                continue
-            cur.append(cells)
-        else:
-            if len(cur) >= 2:
-                tables.append(cur)
-            cur = []
-    if len(cur) >= 2:
-        tables.append(cur)
+    cur_table: list[list[str]] = []
+    cur_row: list[str] = []
+    in_table = False
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tt = tokens[i].type
+        if tt == "table_open":
+            in_table = True
+            cur_table = []
+        elif tt == "table_close":
+            if len(cur_table) >= 2:
+                tables.append(cur_table)
+            in_table = False
+            cur_table = []
+        elif in_table and tt == "tr_open":
+            cur_row = []
+        elif in_table and tt == "tr_close":
+            cur_table.append(cur_row)
+            cur_row = []
+        elif in_table and tt in ("th_open", "td_open"):
+            cell_text = ""
+            if i + 1 < n and tokens[i + 1].type == "inline":
+                cell_text = (tokens[i + 1].content or "").strip()
+            cur_row.append(cell_text)
+        i += 1
     return tables
 
 

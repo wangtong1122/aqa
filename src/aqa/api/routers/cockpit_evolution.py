@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -12,23 +13,29 @@ from urllib.parse import quote
 
 import httpx
 import yaml
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
-from fastapi.responses import PlainTextResponse, Response, StreamingResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sse_starlette.sse import EventSourceResponse
 
-from aqa.api.deps import assert_project_access, get_current_user, maybe_encrypt, require_qa
+from aqa.api.deps import (
+    assert_project_access,
+    get_current_user,
+    maybe_encrypt,
+    require_qa,
+    resolve_user_from_request,
+)
+from aqa.common import call_proxy_messages, clip_str
 from aqa.config import (
     RuntimeSettings,
     aqa_home,
     config_dir,
     load_models,
-    normalize_routes,
     normalize_workflow,
-    workflow_query_values,
 )
-from aqa.db.session import get_session
+from aqa.db.session import get_session, session_scope
 from aqa.db.tables import (
     AgentTaskRow,
     BusinessRuleRow,
@@ -43,10 +50,11 @@ from aqa.db.tables import (
     UserRow,
     VersionRow,
 )
+from aqa.db.utils import next_seq_code
 from aqa.reports import collect_version_stats, render_report_docx, render_version_report
 from aqa.sandbox_driver import cancel_dispatched_task, dispatch_task, get_sandbox_driver
-from aqa.secrets import decrypt_value, sign_task_token
-from aqa.workflows_db import event_bus, match_case_trace
+from aqa.secrets import decrypt_value
+from aqa.workflows import event_bus, match_case_trace
 
 router = APIRouter(tags=["Cockpit, Evolution, Reports & Models"])
 
@@ -221,9 +229,7 @@ def promote_pattern(
         raise HTTPException(status_code=404, detail="历史避坑记录不存在")
 
     if body.target == "rule":
-        codes = db.scalars(select(BusinessRuleRow.code).where(BusinessRuleRow.project_id == project_id)).all()
-        nums = [int(m.group(1)) for c in codes if (m := re.search(r"(\d+)$", c))]
-        next_code = f"BR-{(max(nums) if nums else 0) + 1:04d}"
+        next_code = next_seq_code(db, BusinessRuleRow, project_id, "BR")
         cat = "permission" if "越权" in pat.defect_type else ("validation" if "校验" in pat.defect_type else "business")
         content = pat.prevention_rule or f"防范「{pat.defect_type}」：{pat.root_cause_pattern or pat.symptom}"
         rule = BusinessRuleRow(
@@ -362,7 +368,7 @@ def generate_report(project_id: str, version_id: str, body: GenerateReportReq, u
     md_text, html_text, stats = render_version_report(db, proj, ver, tpl.template_md if tpl else None)
     rep = TestReportRow(
         project_id=project_id, version_id=version_id, template_id=tpl.id if tpl else None,
-        title=body.title or f"{proj.name} · {ver.name} 版本测试报告",
+        title=clip_str(body.title or f"{proj.name} · {ver.name} 版本测试报告", 256),
         content_md=md_text, content_html=html_text, stats=stats, created_by=user.username,
     )
     db.add(rep)
@@ -562,10 +568,10 @@ def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_qa
             cleaned_models[alias] = entry
         raw["models"] = cleaned_models
 
-    # 仅保留指向有效模型的路由，并将历史代号归一化为语义化键；若无 default 但已配模型，自动把首个模型设为默认兜底
+    # 仅保留指向有效模型的路由；若无 default 但已配模型，自动把首个模型设为默认兜底
     models_dict = raw.get("models") or {}
     valid_aliases = set(models_dict.keys())
-    routes = {k: v for k, v in normalize_routes(body.routes).items() if v in valid_aliases}
+    routes = {normalize_workflow(k): v for k, v in (body.routes or {}).items() if normalize_workflow(k) and v in valid_aliases}
     if "default" not in routes and models_dict:
         routes["default"] = next(iter(models_dict.keys()))
     raw["routes"] = routes
@@ -584,25 +590,24 @@ class ModelPingReq(BaseModel):
 @router.post("/models/test")
 def test_model_connection(body: ModelPingReq, _: UserRow = Depends(require_qa)) -> dict[str, Any]:
     """通过模型连接服务向指定模型发送极简探测请求，验证可用性与响应耗时。"""
-    settings = RuntimeSettings()
-    headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
-    if settings.task_token_secret:
-        tok = sign_task_token(settings.task_token_secret, task_id="ping", project="system", workflow="ping", model=body.model_alias)
-        headers["Authorization"] = f"Bearer {tok}"
     t0 = time.monotonic()
     try:
-        r = httpx.post(
-            f"{settings.proxy_url.rstrip('/')}/v1/messages",
-            headers=headers,
-            json={"model": body.model_alias, "max_tokens": 16, "messages": [{"role": "user", "content": "请回复 OK"}]},
-            timeout=25.0,
+        data = call_proxy_messages(
+            messages=[{"role": "user", "content": "请回复 OK"}],
+            model=body.model_alias,
+            workflow="ping",
+            project_id="system",
+            task_id="ping",
+            max_tokens=16,
+            timeout_s=25.0,
         )
         ms = round((time.monotonic() - t0) * 1000)
-        if r.status_code == 200:
-            blocks = r.json().get("content") or []
-            txt = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
-            return {"ok": True, "status_code": 200, "latency_ms": ms, "preview": txt[:120], "error": ""}
-        return {"ok": False, "status_code": r.status_code, "latency_ms": ms, "preview": "", "error": r.text[:260]}
+        blocks = data.get("content") or []
+        txt = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+        return {"ok": True, "status_code": 200, "latency_ms": ms, "preview": txt[:120], "error": ""}
+    except httpx.HTTPStatusError as exc:
+        ms = round((time.monotonic() - t0) * 1000)
+        return {"ok": False, "status_code": exc.response.status_code, "latency_ms": ms, "preview": "", "error": exc.response.text[:260]}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "status_code": 0, "latency_ms": round((time.monotonic() - t0) * 1000), "preview": "", "error": str(exc)}
 
@@ -664,7 +669,7 @@ def webhook_trigger_run(
     expected = os.environ.get("AQA_WEBHOOK_TOKEN", "").strip()
     if not expected:
         raise HTTPException(status_code=503, detail="服务端尚未配置 AQA_WEBHOOK_TOKEN，无法启用 Webhook 触发")
-    if x_aqa_webhook_token != expected:
+    if not x_aqa_webhook_token or not hmac.compare_digest(x_aqa_webhook_token, expected):
         raise HTTPException(status_code=401, detail="Webhook 密钥校验失败")
     if not db.get(ProjectRow, body.project_id):
         raise HTTPException(status_code=404, detail="项目不存在")
@@ -801,12 +806,7 @@ def list_tasks(
     if scope == "autopilot" and not workflow:
         stmt = stmt.where(AgentTaskRow.workflow == "full_auto")
     if workflow:
-        wfs: list[str] = []
-        for w in workflow.split(","):
-            if w.strip():
-                for candidate in workflow_query_values(w):
-                    if candidate not in wfs:
-                        wfs.append(candidate)
+        wfs = list(dict.fromkeys(normalize_workflow(w) for w in workflow.split(",") if normalize_workflow(w)))
         if len(wfs) == 1:
             stmt = stmt.where(AgentTaskRow.workflow == wfs[0])
         elif wfs:
@@ -826,14 +826,19 @@ def get_task(task_id: str, user: UserRow = Depends(get_current_user), db: Sessio
 
 
 @router.post("/tasks/{task_id}/cancel")
-async def cancel_task(task_id: str, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
+async def cancel_task(task_id: str, request: Request) -> dict:
     """强制终止运行中的任务，并立即销毁其独立 Docker 容器或 K8s Job + 临时 Secret。"""
-    t = db.get(AgentTaskRow, task_id)
-    if not t:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    assert_project_access(db, user, t.project_id)
+    with session_scope() as db:
+        user = resolve_user_from_request(request, db)
+        if user.role not in ("admin", "qa"):
+            raise HTTPException(status_code=403, detail="只读成员无写权限")
+        t = db.get(AgentTaskRow, task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        assert_project_access(db, user, t.project_id)
+        container_ref = t.container_ref
     ok = await cancel_dispatched_task(task_id)
-    return {"cancelled": ok, "task_id": task_id, "container_ref": t.container_ref}
+    return {"cancelled": ok, "task_id": task_id, "container_ref": container_ref}
 
 
 @router.delete("/tasks/{task_id}")
@@ -873,31 +878,39 @@ def cleanup_tasks(
 
 
 @router.get("/events/tasks/{task_id}")
-async def stream_task_events(task_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)):
-    t = db.get(AgentTaskRow, task_id)
-    if not t:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    assert_project_access(db, user, t.project_id)
-    initial_events = list(t.events or [])
-    initial_status = t.status
+async def stream_task_events(task_id: str, request: Request):
+    """通过 SSE（`sse-starlette`）实时推送任务进度事件。
+
+    在短事务内完成鉴权与历史事件快照后立即归还数据库连接，避免长连接 SSE 耗尽 MySQL 连接池。
+    """
+    with session_scope() as db:
+        user = resolve_user_from_request(request, db)
+        t = db.get(AgentTaskRow, task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        assert_project_access(db, user, t.project_id)
+        initial_events = list(t.events or [])
+        initial_status = t.status
 
     async def gen():
         for ev in initial_events:
-            yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+            yield {"data": json.dumps(ev, ensure_ascii=False)}
         if initial_status in ("completed", "failed", "cancelled"):
-            yield f"data: {json.dumps({'type': 'done', 'status': initial_status}, ensure_ascii=False)}\n\n"
+            yield {"data": json.dumps({"type": "done", "status": initial_status}, ensure_ascii=False)}
             return
         q = event_bus.subscribe(f"task:{task_id}")
         try:
             while True:
+                if await request.is_disconnected():
+                    break
                 try:
                     ev = await asyncio.wait_for(q.get(), timeout=20.0)
-                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                    if ev.get("type") == "done":
-                        break
                 except TimeoutError:
-                    yield ": keep-alive\n\n"
+                    continue
+                yield {"data": json.dumps(ev, ensure_ascii=False)}
+                if ev.get("type") == "done":
+                    break
         finally:
             event_bus.unsubscribe(f"task:{task_id}", q)
 
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+    return EventSourceResponse(gen(), ping=20, headers={"Cache-Control": "no-cache"})
