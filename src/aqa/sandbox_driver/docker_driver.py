@@ -189,5 +189,5 @@ class DockerSandboxDriver(SandboxDriver):
             "mode": "docker", "healthy": ok and image_ready, "docker_daemon_ok": ok, "docker_version": version,
             "image": self.cfg.image, "image_ready": image_ready, "active_containers": len(self._active),
             "memory_limit": self.cfg.memory_limit, "cpu_limit": self.cfg.cpu_limit, "timeout_s": self.cfg.timeout_s,
-            "error": err or ("" if image_ready else f"沙箱镜像 {self.cfg.image} 尚未构建，请运行 uv run aqa sandbox build"),
+            "error": err or ("" if image_ready else f"沙箱镜像 {self.cfg.image} 尚未构建，请运行 docker build -f sandbox/Dockerfile -t {self.cfg.image} ."),
         }

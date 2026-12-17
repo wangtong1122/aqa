@@ -161,17 +161,15 @@ onMounted(() => {
 
 const runtimeModeText = computed(() => {
   const mode = runtimeStatus.value?.mode
-  if (mode === 'docker') return '每任务独立 Docker 容器'
   if (mode === 'kubernetes') return '集群独立容器（Kubernetes）'
-  return '本机直接运行（开发调试模式）'
+  return '每任务独立 Docker 容器'
 })
 
 const runtimeActiveCount = computed(() => {
   const rt = runtimeStatus.value
   if (!rt) return 0
-  if (rt.mode === 'docker') return rt.active_containers ?? 0
   if (rt.mode === 'kubernetes') return rt.active_jobs ?? 0
-  return rt.active_tasks ?? 0
+  return rt.active_containers ?? 0
 })
 
 const modelAliases = computed(() => Object.keys(config.value?.models || {}))
@@ -629,12 +627,7 @@ function protocolText(proto: string): string {
               </div>
               <div v-else-if="runtimeStatus.note" class="callout-box callout-info" style="margin-top: 12px">
                 <el-icon style="margin-top: 2px; flex-shrink: 0"><InfoFilled /></el-icon>
-                <div>
-                  当前在本机直接运行（方便调试）。如需启用每任务独立 Docker 容器：先执行
-                  <span class="mono">uv run aqa sandbox build</span>，再在
-                  <span class="mono">.env</span> 中把 <span class="mono">AQA_EXECUTION_MODE</span> 改为
-                  <span class="mono">docker</span> 并重启服务；集群部署则设为 <span class="mono">kubernetes</span>。
-                </div>
+                <div>{{ runtimeStatus.note }}</div>
               </div>
             </section>
 

@@ -192,7 +192,7 @@ def test_task_scope_filtering_delete_and_cleanup_api(tmp_path: Path, monkeypatch
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
     monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'tasks.db'}")
-    monkeypatch.setenv("AQA_EXECUTION_MODE", "local")
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
     reset_sandbox_driver()
     reset_engine()

@@ -268,3 +268,51 @@ def test_sse_stream_task_events_returns_event_stream(tmp_path: Path, monkeypatch
             assert '"status": "completed"' in resp.text
     finally:
         reset_engine()
+
+
+def test_startup_worker_and_session_do_not_auto_run_init_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 API 启动、worker-exec 与懒加载 session 均不会自动调用 init_db 执行建表迁移。"""
+    from fastapi.testclient import TestClient
+    from sqlalchemy.exc import OperationalError
+
+    from aqa import cli as cli_mod
+    from aqa.api.app import create_app
+    from aqa.db import session as db_session
+    from aqa.sandbox_driver import dispatcher
+
+    db_url = f"sqlite:///{tmp_path / 'uninit.db'}"
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_DATABASE_URL", db_url)
+    reset_engine()
+
+    def _forbid_init_db(*_args, **_kwargs):
+        raise AssertionError("init_db 不得在程序启动或懒加载会话时自动执行")
+
+    monkeypatch.setattr(db_session, "init_db", _forbid_init_db)
+    assert not hasattr(cli_mod, "init_db")
+
+    try:
+        # 1. session_scope 仅初始化引擎，不建表
+        with session_scope() as db:
+            tables = db.execute(text("SELECT name FROM sqlite_master WHERE type='table'")).scalars().all()
+            assert tables == []
+
+        # 2. API 启动不自动建表（空库直接因缺少 users 表报错，而非静默迁移）
+        reset_engine()
+        with pytest.raises(OperationalError), TestClient(create_app()):
+            pass
+
+        # 3. worker-exec 启动不自动建表
+        reset_engine()
+        ran: list[str] = []
+
+        async def _fake_exec(task_id: str) -> None:
+            ran.append(task_id)
+
+        monkeypatch.setattr(dispatcher, "execute_task_in_process", _fake_exec)
+        cli_mod.cmd_worker_exec(task_id="task-noop")
+        assert ran == ["task-noop"]
+    finally:
+        reset_engine()

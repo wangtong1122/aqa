@@ -1,9 +1,7 @@
-"""统一任务派发器（local | docker | kubernetes）与沙箱内 worker 执行入口。
+"""统一任务派发器（docker | kubernetes）与沙箱内 worker 执行入口。
 
-控制面所有 6 条工作流（规则提炼 / 用例设计 / 用例评审 / 脚本生成 / 测试执行 / 自主探索）统一调用 `dispatch_task(task_id)`：
-- `local`：在当前控制面直接执行 `execute_task_in_process(task_id)`；
-- `docker` / `kubernetes`：通过对应 `SandboxDriver` 为该任务拉起一个**独立一次性容器 / Job Pod**，
-  容器内执行 `aqa worker-exec --task-id <task_id>`，跑完自动销毁。
+控制面所有工作流统一调用 `dispatch_task(task_id)`，通过对应 `SandboxDriver`
+为该任务拉起一个**独立一次性容器 / Job Pod**，容器内执行 `aqa worker-exec --task-id <task_id>`，跑完自动销毁。
 """
 
 from __future__ import annotations
@@ -12,7 +10,6 @@ import asyncio
 import os
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 from sqlalchemy import select
 
@@ -20,43 +17,9 @@ from aqa.config import RuntimeSettings, normalize_workflow
 from aqa.db.session import session_scope
 from aqa.db.tables import AgentTaskRow, ProjectDatabaseRow, ProjectRow
 from aqa.db.utils import build_database_dsn, collect_project_repos, db_env_key
-from aqa.sandbox_driver.base import SandboxConfig, SandboxDriver, TaskLaunchSpec
+from aqa.sandbox_driver.base import SUPPORTED_EXECUTION_MODES, SandboxConfig, SandboxDriver, TaskLaunchSpec
 from aqa.sandbox_driver.docker_driver import DockerSandboxDriver
 from aqa.sandbox_driver.k8s_driver import KubernetesSandboxDriver
-
-
-class LocalSandboxDriver(SandboxDriver):
-    mode = "local"
-
-    def __init__(self, cfg: SandboxConfig) -> None:
-        self.cfg = cfg
-        self._tasks: dict[str, asyncio.Task[Any]] = {}
-
-    async def run_task(self, spec: TaskLaunchSpec) -> str:
-        t = asyncio.current_task()
-        if t:
-            self._tasks[spec.task_id] = t
-        try:
-            await execute_task_in_process(spec.task_id)
-        finally:
-            self._tasks.pop(spec.task_id, None)
-        return f"local-pid-{os.getpid()}"
-
-    async def cancel_task(self, task_id: str, container_ref: str) -> bool:
-        t = self._tasks.pop(task_id, None)
-        if t and not t.done():
-            t.cancel()
-            return True
-        return False
-
-    def health(self) -> dict[str, Any]:
-        return {
-            "mode": "local", "healthy": True, "image": self.cfg.image,
-            "active_tasks": len(self._tasks), "memory_limit": self.cfg.memory_limit,
-            "cpu_limit": self.cfg.cpu_limit, "timeout_s": self.cfg.timeout_s,
-            "note": "当前为本机进程隔离模式；设置 AQA_EXECUTION_MODE=docker 或 kubernetes 即可启用每任务独立一次性容器",
-        }
-
 
 _driver_singleton: tuple[str, SandboxDriver] | None = None
 
@@ -70,7 +33,7 @@ def get_sandbox_driver(cfg: SandboxConfig | None = None) -> SandboxDriver:
         elif c.mode == "kubernetes":
             drv = KubernetesSandboxDriver(c)
         else:
-            drv = LocalSandboxDriver(c)
+            raise ValueError(f"不支持的沙箱执行模式: {c.mode!r}，仅支持 docker 或 kubernetes")
         _driver_singleton = (c.mode, drv)
     return _driver_singleton[1]
 
@@ -112,7 +75,7 @@ def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
 
 
 async def dispatch_task(task_id: str) -> None:
-    """控制面统一调度入口：按 AQA_EXECUTION_MODE 派发到 local / docker / kubernetes。"""
+    """控制面统一调度入口：按 AQA_EXECUTION_MODE 派发到 docker / kubernetes。"""
     from aqa.workflows import finish_task as _finish_task
 
     drv = get_sandbox_driver()
@@ -121,9 +84,7 @@ async def dispatch_task(task_id: str) -> None:
         row = db.get(AgentTaskRow, task_id)
         if row:
             row.execution_mode = drv.mode
-            if drv.mode == "local":
-                row.container_ref = f"local-pid-{os.getpid()}"
-            elif drv.mode == "docker":
+            if drv.mode == "docker":
                 from aqa.sandbox_driver.docker_driver import _container_name
 
                 row.container_ref = _container_name(task_id)
@@ -157,17 +118,20 @@ async def cancel_dispatched_task(task_id: str) -> bool:
         row = db.get(AgentTaskRow, task_id)
         if not row:
             return False
-        mode = row.execution_mode or SandboxConfig().mode
+        mode = (row.execution_mode or "").strip().lower() or SandboxConfig().mode
         ref = row.container_ref or ""
 
-    drv = get_sandbox_driver(SandboxConfig(mode=mode))
-    stopped = await drv.cancel_task(task_id, ref)
+    if mode in SUPPORTED_EXECUTION_MODES:
+        drv = get_sandbox_driver(SandboxConfig(mode=mode))
+        stopped = await drv.cancel_task(task_id, ref)
+    else:
+        stopped = False
     _finish_task(task_id, "cancelled", {"container_ref": ref, "stopped": stopped}, error="任务已被用户手动终止并清理容器")
     return True
 
 
 async def execute_task_in_process(task_id: str) -> None:
-    """沙箱容器内（或 local 模式下）根据数据库中的 AgentTaskRow 执行具体工作流。"""
+    """沙箱容器内根据数据库中的 AgentTaskRow 执行具体工作流。"""
     from aqa.workflows import (
         run_case_design,
         run_case_review,

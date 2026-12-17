@@ -68,7 +68,7 @@ def _init_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'test_sharding.db'}")
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "k" * 40)
-    monkeypatch.setenv("AQA_EXECUTION_MODE", "local")
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
     load_models.cache_clear()
     reset_sandbox_driver()

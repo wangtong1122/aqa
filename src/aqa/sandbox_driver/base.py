@@ -1,8 +1,7 @@
-"""沙箱执行驱动抽象与公共配置（`local` | `docker` | `kubernetes`）。
+"""沙箱执行驱动抽象与公共配置（`docker` | `kubernetes`）。
 
 每任务独立一次性容器隔离模型：
-- `local`：在当前控制面进程内运行（本地开发与单元测试）；
-- `docker`：每任务拉起一个加固一次性容器（`--rm --read-only --cap-drop=ALL --user 10000:10000`），跑完即毁；
+- `docker`：每任务拉起一个加固一次性容器（`--rm --read-only --cap-drop=ALL --user 10000:10000`），跑完即毁（默认，本地与单机部署使用）；
 - `kubernetes`：在 `aqa-sandbox` 命名空间创建一次性 Secret + Job，受 NetworkPolicy 和 ResourceQuota 约束，跑完自动清理。
 """
 
@@ -19,6 +18,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 沙箱容器 stdout 向控制面转发实时 SSE 事件的行前缀
 EVENT_LINE_PREFIX = "@@AQA_EVENT@@"
+SUPPORTED_EXECUTION_MODES = frozenset({"docker", "kubernetes"})
 
 
 def parse_event_line(line: str) -> dict[str, Any] | None:
@@ -37,7 +37,7 @@ class SandboxConfig(BaseSettings):
 
     model_config = SettingsConfigDict(extra="ignore", populate_by_name=True)
 
-    mode: str = Field(default="local", validation_alias="AQA_EXECUTION_MODE")
+    mode: str = Field(default="docker", validation_alias="AQA_EXECUTION_MODE")
     image: str = Field(default="aqa-v2-sandbox:latest", validation_alias="AQA_SANDBOX_IMAGE")
     memory_limit: str = Field(default="2Gi", validation_alias="AQA_SANDBOX_MEMORY")
     cpu_limit: str = Field(default="2", validation_alias="AQA_SANDBOX_CPU")
@@ -59,7 +59,10 @@ class SandboxConfig(BaseSettings):
     @field_validator("mode", mode="before")
     @classmethod
     def _normalize_mode(cls, value: Any) -> str:
-        return str(value or "local").strip().lower()
+        mode = str(value or "").strip().lower() or "docker"
+        if mode not in SUPPORTED_EXECUTION_MODES:
+            raise ValueError(f"不支持的沙箱执行模式: {mode!r}，仅支持 docker 或 kubernetes")
+        return mode
 
 
 @dataclass

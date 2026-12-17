@@ -1002,9 +1002,9 @@ function statusLabel(status: string): string {
 }
 
 function modeLabel(mode?: string): string {
-  if (mode === 'docker') return '独立 Docker 容器'
   if (mode === 'kubernetes') return '集群独立容器'
-  return '本机进程'
+  if (mode === 'docker' || !mode) return '独立 Docker 容器'
+  return mode
 }
 
 function formatDurationMs(ms?: number): string {
@@ -1132,10 +1132,7 @@ function toggleEventExpand(idx: number) {
 async function handleCancelActive() {
   const t = activeTask.value
   if (!t || t.status !== 'running') return
-  const hint =
-    t.execution_mode === 'docker' || t.execution_mode === 'kubernetes'
-      ? `将立即销毁对应的独立沙箱容器（${t.container_ref || '运行中'}）并清理临时凭据。`
-      : '将立即中断当前正在运行的后台智能体任务。'
+  const hint = `将立即销毁对应的独立沙箱容器（${t.container_ref || '运行中'}）并清理临时凭据。`
   try {
     await ElMessageBox.confirm(hint, '强制终止任务', {
       type: 'warning',

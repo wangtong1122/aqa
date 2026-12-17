@@ -19,7 +19,7 @@ def test_platform_enhancements_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
     monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'enh.db'}")
-    monkeypatch.setenv("AQA_EXECUTION_MODE", "local")
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
     monkeypatch.setenv("AQA_WEBHOOK_TOKEN", "wh-secret-2026")
     # 准备临时 skills 目录供在线编辑测试
@@ -160,9 +160,11 @@ def test_seed_only_creates_accounts_without_demo_projects(tmp_path: Path, monkey
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'clean.db'}")
     reset_engine()
 
-    from aqa.cli import cmd_seed
+    from aqa.db.seed import ensure_defaults
 
-    cmd_seed()
+    init_db()
+    with session_scope() as db:
+        ensure_defaults(db)
 
     from aqa.api.app import create_app
 
@@ -187,6 +189,7 @@ def test_multi_repos_and_structured_multi_databases(tmp_path: Path, monkeypatch:
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'multi.db'}")
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     reset_engine()
+    init_db()
 
     repo_a = tmp_path / "repo-order"
     repo_b = tmp_path / "repo-web"
@@ -344,6 +347,7 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'models_key.db'}")
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     reset_engine()
+    init_db()
 
     from aqa.api.app import create_app
 
@@ -493,6 +497,7 @@ def test_generate_and_review_without_requirement(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'noreq.db'}")
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     reset_engine()
+    init_db()
 
     # 拦截后台异步调度，只验证 API 校验、入库参数与 TestReviewRow 可空外键
     async def _noop_dispatch(_task_id: str) -> None:

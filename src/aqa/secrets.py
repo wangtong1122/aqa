@@ -29,7 +29,7 @@ class SecretError(RuntimeError):
 def _master_key() -> bytes:
     raw = os.environ.get("AQA_SECRET_KEY", "")
     if not raw:
-        raise SecretError("未设置 AQA_SECRET_KEY（base64 编码的 32 字节密钥，可用 `aqa secret gen-key` 生成）")
+        raise SecretError("未设置 AQA_SECRET_KEY（base64 编码的 32 字节密钥，可用 `openssl rand -base64 32` 生成）")
     try:
         key = base64.b64decode(raw)
     except Exception as exc:

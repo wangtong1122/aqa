@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import subprocess
-import sys
 import urllib.request
-from pathlib import Path
 
 from aqa.benchmark import (
     FLOW_VARIANTS,
@@ -64,18 +60,3 @@ def test_blind_scorer_rejects_unverified_timeout_and_wrong_assertion() -> None:
     assert res["mutant_detection_rate"] == 0.0
     assert res["invalid_hits"] == 4
     assert res["clean_false_positives"] == 1
-
-
-def test_benchmark_cli_run(tmp_path: Path) -> None:
-    """CLI `python -m aqa.cli benchmark run` 正常输出并落盘 JSON 报告。"""
-    out_file = tmp_path / "bench.json"
-    proc = subprocess.run(
-        [sys.executable, "-m", "aqa.cli", "benchmark", "run", "--flow", "all", "--out", str(out_file)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr + proc.stdout
-    data = json.loads(out_file.read_text(encoding="utf-8"))
-    assert data["killed_mutants"] == 12
-    assert data["clean_false_positives"] == 0

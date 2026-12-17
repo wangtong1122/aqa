@@ -1,4 +1,4 @@
-"""FastAPI 应用装配：/api/v1 路由、健康检查、生命周期建表与种子初始化、前端静态产物托管。"""
+"""FastAPI 应用装配：/api/v1 路由、健康检查、数据库连接池与种子初始化、前端静态产物托管。"""
 
 from __future__ import annotations
 
@@ -24,14 +24,14 @@ from aqa.api.routers import (
 from aqa.api.version_scope import ensure_all_baselines
 from aqa.config import aqa_home
 from aqa.db.seed import ensure_defaults
-from aqa.db.session import init_db, session_scope
+from aqa.db.session import get_engine, session_scope
 
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    """应用启停生命周期：加载 `.env`、执行 Alembic 迁移并幂等写入默认账号与模板。"""
+    """应用启停生命周期：加载 `.env`、初始化连接池并幂等写入默认账号与基线（不自动执行 DDL 迁移）。"""
     load_dotenv(aqa_home() / ".env", override=False)
-    init_db()
+    get_engine()
     with session_scope() as db:
         ensure_defaults(db)
         ensure_all_baselines(db)

@@ -17,7 +17,7 @@
 - **缺陷中心、历史避坑与版本测试报告**：按版本汇总并筛选缺陷；高频 Bug 可收入**历史避坑库**并一键**转为业务规则**或**加入评审检查清单**；版本测试报告支持自定义模板并导出 **Word（`.docx`）/ PDF 打印 / 网页（HTML）/ Markdown**。
 - **AI 模型、测试规范与账号权限**：在线增删改大模型配置（**支持每个模型独立填写 API Key 以及配置平台共享密钥，AES-256-GCM 加密存储且模型代理自动热加载，无需重启**）并一键**测连通**；**全局默认 + 8 个 AI 环节（规则提炼 / 用例生成 / 用例评审 / 脚本编写 / 失败分析 / 自主探索 / 自动登录 / 原型图识别）可分别指定模型**，发起单次任务时也可临时换模型；在线编辑 5 套 **AI 测试规范（Skills）**（直接粘贴团队自己的用例设计标准即刻生效）；管理员可在线管理团队账号、角色与项目访问权限；提供 `POST /api/v1/webhooks/trigger` 供 CI/提测流水线触发回归。
 - **页面内 AI 任务工作台**：各业务页面内置任务工作台，按页面筛选本页发起的 AI 任务，实时查看智能体推理与工具调用轨迹、实际提示词与上下文、子智能体轮次/耗时/Token 统计，支持取消、删除与批量清理历史任务。
-- **每任务独立一次性容器隔离**：支持 `local`（本机调试）/ `docker`（每任务一次性加固 `--rm` 容器）/ `kubernetes`（`aqa-sandbox` 命名空间一次性 Job + 临时 Secret，跑完即毁）三种模式，控制台实时查看容器运行态并支持**一键强制终止销毁容器**。
+- **每任务独立一次性容器隔离**：支持 `docker`（默认，本地与单机部署，每任务一次性加固 `--rm` 容器）与 `kubernetes`（`aqa-sandbox` 命名空间一次性 Job + 临时 Secret，跑完即毁）两种模式，控制台实时查看容器运行态并支持**一键强制终止销毁容器**。
 
 ---
 
@@ -34,7 +34,7 @@
 
 ## 3. 快速启动（本地开发）
 
-环境要求：Python >= 3.11、`uv`、Node.js >= 20。
+环境要求：Python >= 3.11、`uv`、Node.js >= 20、Docker。
 
 ```bash
 git clone git@github.com:wangtong1122/aqa.git && cd aqa   # 当前开发分支：v2
@@ -45,11 +45,12 @@ uv run playwright install chromium
 (cd services/provider-proxy && npm install && npm run build)
 (cd web && npm install && npm run build)
 
-# 2. 初始化 .env 与 config/models.yaml，启动 MySQL 8.0 并执行 Alembic 迁移与默认账号初始化
-uv run aqa init
+# 2. 复制并配置 .env 与 config/models.yaml（密钥可用 openssl rand -base64 32 生成），启动 MySQL 8.0 并由运维/手动执行迁移 SQL
+cp .env.example .env
+cp config/models.example.yaml config/models.yaml
 docker compose up -d mysql
-uv run aqa db upgrade
-uv run aqa seed
+uv run aqa db sql > init.sql   # 离线导出完整 MySQL 8.0 DDL SQL 后手动执行
+docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .   # 构建本地 Docker 沙箱镜像
 
 # 3. 一键启动模型连接服务 (:8790) + 平台后端 (:4810) + Web 控制台 (:4811)
 ./scripts/platform-ctl.sh start
@@ -65,15 +66,15 @@ uv run aqa seed
 
 ---
 
-## 4. 启用每任务独立容器（Docker / Kubernetes）
+## 4. 每任务独立容器（Docker / Kubernetes）
 
-默认 `.env` 中 `AQA_EXECUTION_MODE=local`（本机进程运行，方便零镜像试用）。切换到**每任务独立一次性容器**：
+默认 `.env` 中 `AQA_EXECUTION_MODE=docker`（本地与单机部署均采用每任务独立一次性加固容器，不再支持 `local` 进程模式）：
 
 ```bash
 # 1. 构建加固执行沙箱镜像（非 root 10000:10000、只读根文件系统、内置 Chromium，无 curl/wget）
-uv run aqa sandbox build
+docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
 
-# 2. 在 .env 中设置 AQA_EXECUTION_MODE=docker 并重启平台 API
+# 2. 本地/单机保持 AQA_EXECUTION_MODE=docker 并启动平台 API
 # （生产集群设为 AQA_EXECUTION_MODE=kubernetes，详见 deploy/k8s/README.md）
 
 # 如需 Docker Compose 一键拉起 MySQL 8.0 + 模型代理 + 平台前后端：
@@ -91,13 +92,12 @@ Kubernetes 双命名空间生产部署清单与说明见 [deploy/k8s/README.md](
 uv run ruff check src tests
 uv run pytest -q
 
-# 数据库迁移（Alembic）
-uv run aqa db upgrade          # 升级到最新版本
-uv run aqa db upgrade --sql    # 离线输出 MySQL 8.0 建表 DDL
-uv run aqa db current          # 查看当前迁移版本
+# 数据库迁移（离线导出 SQL 交由运维手动执行，或直接调用原生 alembic）
+uv run aqa db sql              # 离线输出全量 MySQL 8.0 建表 DDL（不连库）
+uv run aqa db sql 0003:0004    # 离线输出增量迁移 DDL
 
-# 环境自检（MySQL / Provider Proxy / SDK / Playwright）
-uv run aqa doctor
+# 离线加密敏感配置为 enc:v1:...（需设置 AQA_SECRET_KEY）
+uv run aqa secret encrypt "your-api-key"
 
 # 模型连接服务（Provider Proxy）测试（含加密 API Key 解密与配置热重载）
 (cd services/provider-proxy && npm run typecheck && npm test)

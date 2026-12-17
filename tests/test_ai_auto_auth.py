@@ -409,8 +409,8 @@ def test_create_project_defaults_to_ai_auto(tmp_path: Path, monkeypatch: pytest.
     from aqa.api.app import create_app
     from aqa.db import session as db_session
 
-    db_session._engine = None
-    db_session._SessionLocal = None
+    db_session.reset_engine()
+    db_session.init_db()
     with TestClient(create_app()) as client:
         login_r = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"})
         assert login_r.status_code == 200

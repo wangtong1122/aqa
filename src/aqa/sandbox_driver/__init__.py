@@ -1,6 +1,5 @@
 from aqa.sandbox_driver.base import EVENT_LINE_PREFIX, SandboxConfig, SandboxDriver, TaskLaunchSpec
 from aqa.sandbox_driver.dispatcher import (
-    LocalSandboxDriver,
     cancel_dispatched_task,
     dispatch_task,
     execute_task_in_process,
@@ -14,7 +13,6 @@ __all__ = [
     "EVENT_LINE_PREFIX",
     "DockerSandboxDriver",
     "KubernetesSandboxDriver",
-    "LocalSandboxDriver",
     "SandboxConfig",
     "SandboxDriver",
     "TaskLaunchSpec",

@@ -243,7 +243,7 @@ def get_session() -> Generator[Session, None, None]:
     应改用短事务 `session_scope()` 及时归还连接，避免耗尽 MySQL 连接池。
     """
     if _session_factory is None:
-        init_db()
+        get_engine()
     assert _session_factory is not None
     db = _session_factory()
     try:
@@ -256,7 +256,7 @@ def get_session() -> Generator[Session, None, None]:
 def session_scope() -> Generator[Session, None, None]:
     """短事务上下文管理器：正常退出自动 `commit`，异常自动 `rollback` 并关闭会话。"""
     if _session_factory is None:
-        init_db()
+        get_engine()
     assert _session_factory is not None
     db = _session_factory()
     try:

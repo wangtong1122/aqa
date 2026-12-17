@@ -79,7 +79,7 @@ case "${1:-status}" in
     if [ "${AQA_ENABLE_WEB_DEV:-1}" = "1" ] && [ -d "$ROOT_DIR/web/node_modules" ]; then
       start_one web "${NPM_BIN:-npm}" --prefix "$ROOT_DIR/web" run dev -- --host 127.0.0.1 --port 4811
     fi
-    # 等待 API 真正可用（首次启动会做数据库迁移/基线补齐）
+    # 等待 API 真正可用（表结构需提前手动初始化，启动仅做连接池与默认账号/基线补齐）
     for _ in $(seq 1 30); do
       if curl -sS --max-time 1 http://127.0.0.1:4810/api/v1/health >/dev/null 2>&1; then
         break

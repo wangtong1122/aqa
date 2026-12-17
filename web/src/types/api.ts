@@ -1110,7 +1110,7 @@ export interface TaskEventItem {
 }
 
 export interface RuntimeStatusResp {
-  mode: 'local' | 'docker' | 'kubernetes' | string
+  mode: 'docker' | 'kubernetes' | string
   healthy: boolean
   image: string
   image_ready?: boolean
@@ -1261,7 +1261,7 @@ export interface AgentTaskItem {
   workflow: string
   status: 'running' | 'completed' | 'failed' | 'cancelled' | string
   model: string
-  execution_mode?: 'local' | 'docker' | 'kubernetes' | string
+  execution_mode?: 'docker' | 'kubernetes' | string
   container_ref?: string
   payload?: Record<string, unknown>
   result: Record<string, unknown> & {

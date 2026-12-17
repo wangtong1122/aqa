@@ -42,7 +42,7 @@ kubectl -n aqa-control rollout status deploy/aqa-provider-proxy deploy/aqa-api
 
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `AQA_EXECUTION_MODE` | `kubernetes`（K8s 部署） | `local` / `docker` / `kubernetes` |
+| `AQA_EXECUTION_MODE` | `kubernetes`（K8s 部署） | `docker` / `kubernetes` |
 | `AQA_SANDBOX_IMAGE` | `aqa-v2-sandbox:latest` | 每任务一次性沙箱镜像 |
 | `AQA_K8S_SANDBOX_NAMESPACE` | `aqa-sandbox` | 创建一次性 Job 与 Secret 的命名空间 |
 | `AQA_K8S_MODELS_CONFIGMAP` | `aqa-models-config` | 挂载到沙箱 `/opt/aqa/config` 的 ConfigMap 名称 |

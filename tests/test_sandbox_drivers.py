@@ -1,4 +1,4 @@
-"""每任务独立一次性沙箱驱动（Docker / Kubernetes / Local）与运行态/取消接口测试。"""
+"""每任务独立一次性沙箱驱动（Docker / Kubernetes）与运行态/取消接口测试。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
+from aqa import sandbox_driver
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import AgentTaskRow
 from aqa.sandbox_driver import (
@@ -18,6 +20,8 @@ from aqa.sandbox_driver import (
     KubernetesSandboxDriver,
     SandboxConfig,
     TaskLaunchSpec,
+    cancel_dispatched_task,
+    get_sandbox_driver,
     reset_sandbox_driver,
 )
 from aqa.sandbox_driver.base import EVENT_LINE_PREFIX
@@ -211,13 +215,31 @@ async def test_k8s_driver_lifecycle_and_cancel(tmp_path: Path, monkeypatch: pyte
         srv.shutdown()
 
 
-def test_runtime_status_and_task_cancel_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AQA_HOME", str(tmp_path))
-    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
-    monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
-    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'rt.db'}")
+def test_sandbox_config_defaults_to_docker_and_rejects_local(monkeypatch: pytest.MonkeyPatch) -> None:
+    reset_sandbox_driver()
+    assert not hasattr(sandbox_driver, "LocalSandboxDriver")
+
+    monkeypatch.delenv("AQA_EXECUTION_MODE", raising=False)
+    assert SandboxConfig().mode == "docker"
+    assert isinstance(get_sandbox_driver(), DockerSandboxDriver)
+
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "   ")
+    assert SandboxConfig().mode == "docker"
+
+    with pytest.raises(ValidationError, match="仅支持 docker 或 kubernetes"):
+        SandboxConfig(mode="local")
+
     monkeypatch.setenv("AQA_EXECUTION_MODE", "local")
-    monkeypatch.setenv("AQA_SEED_DEMO", "0")
+    reset_sandbox_driver()
+    with pytest.raises(ValidationError, match="仅支持 docker 或 kubernetes"):
+        get_sandbox_driver()
+    reset_sandbox_driver()
+
+
+@pytest.mark.asyncio
+async def test_cancel_legacy_local_task_marks_cancelled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'legacy.db'}")
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
     reset_sandbox_driver()
     reset_engine()
     init_db()
@@ -235,6 +257,67 @@ def test_runtime_status_and_task_cancel_api(tmp_path: Path, monkeypatch: pytest.
         db.flush()
         task_id = task.id
 
+    async def _unexpected_cancel(self: DockerSandboxDriver, tid: str, ref: str) -> bool:
+        raise AssertionError(f"不应调用 Docker cancel_task: {tid} / {ref}")
+
+    monkeypatch.setattr(DockerSandboxDriver, "cancel_task", _unexpected_cancel)
+    assert await cancel_dispatched_task(task_id) is True
+
+    with session_scope() as db:
+        after = db.get(AgentTaskRow, task_id)
+        assert after is not None
+        assert after.status == "cancelled"
+        assert after.result.get("stopped") is False
+
+
+def test_runtime_status_and_task_cancel_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'rt.db'}")
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
+    monkeypatch.setenv("AQA_SEED_DEMO", "0")
+    reset_sandbox_driver()
+    reset_engine()
+    init_db()
+    with session_scope() as db:
+        seed_demo_projects(db)
+        task = AgentTaskRow(
+            project_id="finops",
+            workflow="exploration",
+            status="running",
+            execution_mode="docker",
+            container_ref="aqa-task-test9999",
+            created_by="admin",
+        )
+        db.add(task)
+        db.flush()
+        task_id = task.id
+
+    cancelled_calls: list[tuple[str, str]] = []
+
+    def _fake_health(self: DockerSandboxDriver) -> dict[str, Any]:
+        return {
+            "mode": "docker",
+            "healthy": True,
+            "docker_daemon_ok": True,
+            "docker_version": "27.0.0",
+            "image": self.cfg.image,
+            "image_ready": True,
+            "active_containers": 1,
+            "memory_limit": self.cfg.memory_limit,
+            "cpu_limit": self.cfg.cpu_limit,
+            "timeout_s": self.cfg.timeout_s,
+            "error": "",
+        }
+
+    async def _fake_cancel(self: DockerSandboxDriver, tid: str, ref: str) -> bool:
+        cancelled_calls.append((tid, ref))
+        return True
+
+    monkeypatch.setattr(DockerSandboxDriver, "health", _fake_health)
+    monkeypatch.setattr(DockerSandboxDriver, "cancel_task", _fake_cancel)
+
     from aqa.api.app import create_app
 
     client = TestClient(create_app())
@@ -246,19 +329,20 @@ def test_runtime_status_and_task_cancel_api(tmp_path: Path, monkeypatch: pytest.
     rt = client.get("/api/v1/runtime/status", headers=headers)
     assert rt.status_code == 200
     rt_body = rt.json()
-    assert rt_body["mode"] == "local"
+    assert rt_body["mode"] == "docker"
     assert rt_body["healthy"] is True
     assert rt_body["image"] == "aqa-v2-sandbox:latest"
 
     # 2. 任务列表与详情暴露 execution_mode 与 container_ref
     t_detail = client.get(f"/api/v1/tasks/{task_id}", headers=headers).json()
-    assert t_detail["execution_mode"] == "local"
-    assert t_detail["container_ref"] == "local-pid-9999"
+    assert t_detail["execution_mode"] == "docker"
+    assert t_detail["container_ref"] == "aqa-task-test9999"
 
     # 3. 强制终止任务
     cancel_resp = client.post(f"/api/v1/tasks/{task_id}/cancel", headers=headers)
     assert cancel_resp.status_code == 200
     assert cancel_resp.json()["cancelled"] is True
+    assert cancelled_calls == [(task_id, "aqa-task-test9999")]
 
     after = client.get(f"/api/v1/tasks/{task_id}", headers=headers).json()
     assert after["status"] == "cancelled"
