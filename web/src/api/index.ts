@@ -3,6 +3,7 @@ import type {
   AgentTaskItem,
   AppSurface,
   AuthConfigDto,
+  AutopilotPreviewResp,
   AutopilotTriggerPayload,
   AutopilotTriggerResp,
   BusinessRule,
@@ -12,6 +13,7 @@ import type {
   ChecklistItemDef,
   CockpitData,
   DefectItem,
+  DefectObservationsResp,
   DefectSeverity,
   DefectStatus,
   DiffSelectResp,
@@ -220,6 +222,11 @@ export const projectsApi = {
     }),
 
   // 一键全自动 AI 测试（7 阶段全智能体串联）
+  previewAutopilot: (projectId: string, payload?: AutopilotTriggerPayload) =>
+    request<AutopilotPreviewResp>(`/projects/${projectId}/autopilot/preview`, {
+      method: 'POST',
+      body: payload ?? {},
+    }),
   startAutopilot: (projectId: string, payload?: AutopilotTriggerPayload) =>
     request<AutopilotTriggerResp>(`/projects/${projectId}/autopilot`, {
       method: 'POST',
@@ -595,11 +602,26 @@ export const runsApi = {
       kind: 'requirement' | 'regression'
       requirement_ids?: string[]
       case_ids?: string[]
+      include_regression?: boolean
+      build_id?: string
+      environment?: string
+      manifest_id?: string | null
       auto_diagnose?: boolean
       model?: string | null
     }
   ) =>
-    request<{ run_id: string; task_id: string; case_count: number; status: string }>(
+    request<{
+      run_id: string
+      task_id: string
+      manifest_id?: string
+      scope_id?: string
+      case_count: number
+      planned_count?: number
+      skipped_count?: number
+      missing_scripts?: Array<Record<string, unknown>>
+      stale_scripts?: Array<Record<string, unknown>>
+      status: string
+    }>(
       `/projects/${projectId}/versions/${versionId}/runs`,
       { method: 'POST', body: payload }
     ),
@@ -660,6 +682,23 @@ export const defectsApi = {
       method: 'PATCH',
       body: payload,
     }),
+  observations: (projectId: string, versionId: string, defectId: string) =>
+    request<DefectObservationsResp>(`/projects/${projectId}/versions/${versionId}/defects/${defectId}/observations`),
+  split: (projectId: string, versionId: string, defectId: string, payload: { observation_ids: string[]; title?: string }) =>
+    request<{ source_defect: DefectItem; new_defect: DefectItem }>(
+      `/projects/${projectId}/versions/${versionId}/defects/${defectId}/split`,
+      { method: 'POST', body: payload }
+    ),
+  unmerge: (
+    projectId: string,
+    versionId: string,
+    defectId: string,
+    payload?: { observation_ids?: string[]; source_defect_id?: string }
+  ) =>
+    request<{ source_defect: DefectItem; restored_defects: DefectItem[] }>(
+      `/projects/${projectId}/versions/${versionId}/defects/${defectId}/unmerge`,
+      { method: 'POST', body: payload ?? {} }
+    ),
 }
 
 export const cockpitApi = {
@@ -686,8 +725,8 @@ export const evolutionApi = {
       method: 'POST',
       body: { target },
     }),
-  recordReleaseCheck: (projectId: string, payload: { version_id: string; summary: string }) =>
-    request<{ id: string; decision: string; quality_score: number; summary: string }>(
+  recordReleaseCheck: (projectId: string, payload: { version_id: string; summary: string; manifest_id?: string | null; build_id?: string; environment?: string }) =>
+    request<{ id: string; decision: string; quality_score: number | null; scope_level?: string; manifest_id?: string | null; summary: string }>(
       `/projects/${projectId}/evolution/release-check`,
       { method: 'POST', body: payload }
     ),

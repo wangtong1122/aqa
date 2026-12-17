@@ -424,6 +424,8 @@ class TestScriptRow(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     test_case_id: Mapped[str] = mapped_column(String(36), ForeignKey("test_cases.id", ondelete="CASCADE"), index=True)
     test_case_version: Mapped[int] = mapped_column(Integer, default=1)
+    expected_hash: Mapped[str] = mapped_column(String(128), default="", comment="生成/保存时的用例预期哈希")
+    script_hash: Mapped[str] = mapped_column(String(128), default="", comment="脚本源码 SHA-256")
     kind: Mapped[str] = mapped_column(String(24), default="executable", comment="executable|regression_api")
     version: Mapped[int] = mapped_column(Integer, default=1)
     filename: Mapped[str] = mapped_column(String(200))
@@ -439,6 +441,68 @@ class TestScriptRow(Base):
 # ---------------------------------------------------------------- 执行、缺陷与进化
 
 
+class RunManifestRow(Base):
+    """不可变执行范围与必测清单头表（`id` 即冻结的 `scope_id`）。"""
+
+    __tablename__ = "run_manifests"
+    __table_args__ = _table_args(comment="不可变必测清单")
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(String(64), ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    version_id: Mapped[str] = mapped_column(String(36), ForeignKey("versions.id", ondelete="CASCADE"), index=True)
+    scope_type: Mapped[str] = mapped_column(
+        String(24), default="version", comment="version|requirement|regression|baseline_regression|custom"
+    )
+    scope_level: Mapped[str] = mapped_column(String(16), default="full", comment="full|partial")
+    build_id: Mapped[str] = mapped_column(String(128), default="")
+    environment: Mapped[str] = mapped_column(String(64), default="default")
+    requirement_ids: Mapped[list] = mapped_column(JSON, default=list)
+    include_regression: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(24), default="frozen", comment="frozen|running|completed|blocked|failed")
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+
+class RunManifestItemRow(Base):
+    """必测清单条目快照表（按用例与参数组合键唯一）。"""
+
+    __tablename__ = "run_manifest_items"
+    __table_args__ = _table_args(
+        UniqueConstraint("manifest_id", "test_case_id", "param_key", name="uq_manifest_case_param"),
+        comment="必测清单条目",
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    manifest_id: Mapped[str] = mapped_column(String(36), ForeignKey("run_manifests.id", ondelete="CASCADE"), index=True)
+    test_case_id: Mapped[str] = mapped_column(String(36), ForeignKey("test_cases.id", ondelete="CASCADE"), index=True)
+    requirement_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("requirements.id", ondelete="SET NULL"), nullable=True
+    )
+    requirement_updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    test_case_code: Mapped[str] = mapped_column(String(48), default="")
+    priority: Mapped[str] = mapped_column(String(8), default="P1")
+    case_status: Mapped[str] = mapped_column(String(24), default="in_review")
+    test_case_version: Mapped[int] = mapped_column(Integer, default=1)
+    expected_hash: Mapped[str] = mapped_column(String(128), default="")
+    script_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    script_hash: Mapped[str] = mapped_column(String(128), default="")
+    script_status: Mapped[str] = mapped_column(
+        String(24), default="missing", comment="ready|product_defect|unverified|missing|stale"
+    )
+    param_key: Mapped[str] = mapped_column(String(128), default="default")
+    origin: Mapped[str] = mapped_column(String(24), default="scope", comment="scope|regression|supplemented")
+    is_mandatory: Mapped[bool] = mapped_column(Boolean, default=False)
+    execution_status: Mapped[str] = mapped_column(
+        String(24),
+        default="planned",
+        comment="planned|ready|passed|failed|error|skipped|blocked|stale|unverified",
+    )
+    reason_code: Mapped[str] = mapped_column(String(64), default="")
+    reason_detail: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+
 class TestRunRow(Base):
     """测试执行批次表。"""
 
@@ -448,6 +512,11 @@ class TestRunRow(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     project_id: Mapped[str] = mapped_column(String(64), ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     version_id: Mapped[str] = mapped_column(String(36), ForeignKey("versions.id", ondelete="CASCADE"), index=True)
+    manifest_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("run_manifests.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    build_id: Mapped[str] = mapped_column(String(128), default="")
+    environment: Mapped[str] = mapped_column(String(64), default="default")
     kind: Mapped[str] = mapped_column(String(24), default="requirement", comment="requirement|regression|repro|trial")
     scope: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(24), default="running", comment="queued|running|completed|failed")
@@ -466,9 +535,17 @@ class TestResultRow(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     run_id: Mapped[str] = mapped_column(String(36), ForeignKey("test_runs.id", ondelete="CASCADE"), index=True)
+    manifest_item_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("run_manifest_items.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     test_case_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("test_cases.id", ondelete="SET NULL"), nullable=True, index=True)
     test_case_code: Mapped[str] = mapped_column(String(48), default="")
+    test_case_version: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="执行时的用例版本号")
+    locked_hash: Mapped[str] = mapped_column(String(128), default="", comment="执行时的预期哈希")
     script_version: Mapped[int] = mapped_column(Integer, default=1)
+    script_hash: Mapped[str] = mapped_column(String(128), default="", comment="执行时的脚本 SHA-256")
+    param_key: Mapped[str] = mapped_column(String(128), default="default", comment="参数组合唯一键")
+    is_valid_for_gate: Mapped[bool] = mapped_column(Boolean, default=True, comment="是否可计入发布门禁（需命中必测断言且非试跑）")
     outcome: Mapped[str] = mapped_column(String(16), comment="passed|failed|error|skipped")
     duration_s: Mapped[float] = mapped_column(Float, default=0.0)
     expectation_results: Mapped[list] = mapped_column(JSON, default=list)
@@ -505,6 +582,9 @@ class DefectRow(Base):
     evidence: Mapped[list] = mapped_column(JSON, default=list)
     repro_count: Mapped[int] = mapped_column(Integer, default=0)
     repro_total: Mapped[int] = mapped_column(Integer, default=0)
+    fingerprint: Mapped[str] = mapped_column(String(128), default="", index=True, comment="归一化故障指纹")
+    build_id: Mapped[str] = mapped_column(String(128), default="", comment="发现缺陷的构建标识")
+    related_defect_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list, comment="弱匹配可能相关缺陷 ID 列表")
     source_kind: Mapped[str] = mapped_column(String(24), default="executable")
     created_by: Mapped[dict] = mapped_column(JSON, default=dict)
     confirmed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -512,6 +592,61 @@ class DefectRow(Base):
     review_note: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, onupdate=_now)
+
+
+class DefectObservationRow(Base):
+    """缺陷独立观察与复现尝试记录表（按唯一 `attempt_id` 幂等聚合）。"""
+
+    __tablename__ = "defect_observations"
+    __table_args__ = _table_args(comment="缺陷观察与复现记录")
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    defect_id: Mapped[str] = mapped_column(String(36), ForeignKey("defects.id", ondelete="CASCADE"), index=True)
+    attempt_id: Mapped[str] = mapped_column(String(128), unique=True, index=True, comment="唯一尝试标识")
+    test_case_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("test_cases.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    run_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("test_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    build_id: Mapped[str] = mapped_column(String(128), default="")
+    surface: Mapped[str] = mapped_column(String(48), default="")
+    source_kind: Mapped[str] = mapped_column(String(24), default="executable")
+    outcome: Mapped[str] = mapped_column(
+        String(24), default="failed", comment="failed|passed|error|timeout|skipped|different_assertion"
+    )
+    assertion_id: Mapped[str] = mapped_column(String(64), default="")
+    diff_type: Mapped[str] = mapped_column(String(64), default="")
+    fingerprint: Mapped[str] = mapped_column(String(128), default="", index=True)
+    is_independent_repro: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    matched_primary: Mapped[bool] = mapped_column(Boolean, default=False)
+    title: Mapped[str] = mapped_column(String(300), default="")
+    defect_type: Mapped[str] = mapped_column(String(64), default="")
+    steps: Mapped[list] = mapped_column(JSON, default=list)
+    expected: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
+    actual: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
+    root_cause: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
+    evidence: Mapped[list] = mapped_column(JSON, default=list)
+    merged_from_defect_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_by: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+
+class DefectCaseLinkRow(Base):
+    """缺陷与测试用例多对多关联表。"""
+
+    __tablename__ = "defect_case_links"
+    __table_args__ = _table_args(
+        UniqueConstraint("defect_id", "test_case_id", name="uq_defect_case_link"),
+        comment="缺陷与用例关联",
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    defect_id: Mapped[str] = mapped_column(String(36), ForeignKey("defects.id", ondelete="CASCADE"), index=True)
+    test_case_id: Mapped[str] = mapped_column(String(36), ForeignKey("test_cases.id", ondelete="CASCADE"), index=True)
+    relation: Mapped[str] = mapped_column(String(24), default="primary", comment="primary|linked|split")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
 
 
 class DefectPatternRow(Base):
@@ -542,8 +677,12 @@ class ReleaseDecisionRow(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     project_id: Mapped[str] = mapped_column(String(64), ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     version_id: Mapped[str] = mapped_column(String(36), ForeignKey("versions.id", ondelete="CASCADE"), index=True)
-    decision: Mapped[str] = mapped_column(String(16), comment="ALLOW|WARN|BLOCK")
-    quality_score: Mapped[float] = mapped_column(Float, default=0.0)
+    manifest_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("run_manifests.id", ondelete="SET NULL"), nullable=True
+    )
+    scope_level: Mapped[str] = mapped_column(String(16), default="full", comment="full|partial")
+    decision: Mapped[str] = mapped_column(String(16), comment="ALLOW|WARN|BLOCK|UNASSESSED")
+    quality_score: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     checklist: Mapped[list] = mapped_column(JSON, default=list)
     blocking_defect_ids: Mapped[list] = mapped_column(JSON, default=list)
     summary: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")

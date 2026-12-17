@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -13,13 +15,18 @@ from urllib.parse import urlsplit
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from aqa.common import clip_str
 from aqa.config import ProjectConfig, RuntimeSettings
 from aqa.db.session import session_scope
 from aqa.db.tables import (
+    DefectCaseLinkRow,
+    DefectObservationRow,
     DefectRow,
     TestCaseRow,
+    TestRunRow,
     VersionRow,
 )
+from aqa.models import normalize_expectation_id
 from aqa.security.diff_replay import run_cross_actor_replay
 from aqa.workflows.runtime_bridge import (
     _next_code,
@@ -1044,6 +1051,7 @@ def _merge_into_existing_defect(
     requirement_id: str | None = None,
     test_case_id: str | None = None,
     source_run_id: str | None = None,
+    is_verified: bool = False,
 ) -> DefectRow:
     """将跨阶段命中的同根因缺陷合并升级至已有 DefectRow，保留静/动态双证并记录 merged_sources。"""
     prev_source_kind = existing.source_kind or ""
@@ -1093,7 +1101,7 @@ def _merge_into_existing_defect(
     if prev_source_kind == "spec_conflict" and source_kind and source_kind != "spec_conflict":
         existing.source_kind = source_kind
 
-    if auto_confirm and existing.repro_count > 0 and existing.status == "pending_confirm":
+    if auto_confirm and is_verified and int(existing.repro_count or 0) >= 3 and existing.status == "pending_confirm":
         existing.status = "open"
 
     cb = dict(existing.created_by or {})
@@ -1287,6 +1295,524 @@ def _record_spec_conflict(
     return recorded
 
 
+_RE_ASSERTION_ID = re.compile(r"(?:expectation[_\s-]*id\s*[:=]\s*|\[\s*|\b)(E\d+)(?:\s*\]|\b)", re.IGNORECASE)
+_RE_CJK_CHUNK = re.compile(r"[\u4e00-\u9fff]{2,}")
+_RE_ASCII_TOK = re.compile(r"[a-z0-9_]{2,}")
+
+
+def extract_failed_assertion_id(expectation_results: Any, error_message: str = "") -> str:
+    """提取首个失败的预期断言 ID（如 `E1`），提取不到返回空串。"""
+    if isinstance(expectation_results, list):
+        for item in expectation_results:
+            if isinstance(item, dict) and item.get("passed") is False:
+                rid = item.get("expectation_id") or item.get("id")
+                if rid is not None and str(rid).strip():
+                    try:
+                        return normalize_expectation_id(rid)
+                    except ValueError:
+                        return str(rid).strip().upper()
+    msg = str(error_message or "")
+    m = _RE_ASSERTION_ID.search(msg)
+    if m:
+        return m.group(1).upper()
+    return ""
+
+
+def classify_diff_type(defect_type: str, expected: str, actual: str, error_message: str = "") -> str:
+    """将缺陷现象归一化为粗粒度差异类型，避免不同根因被错误合并。"""
+    blob = f"{defect_type} {expected[:200]} {actual[:400]} {error_message[:400]}".lower()
+    rules: list[tuple[str, tuple[str, ...]]] = [
+        ("authz_bypass", ("越权", "idor", "forbidden", "unauthorized", " 403", " 401", "权限绕过", "未鉴权")),
+        ("server_5xx", ("直抛500", "internal server error", "status 500", "status=500", " 500", " 502", " 503", " 504", "traceback")),
+        ("timeout", ("timed out", "timeout", "超时", "deadline exceeded")),
+        ("blank_or_render", ("空白", "白屏", "blank", "empty page", "打印页", "页面加载失败", "渲染失败")),
+        ("amount_or_calc", ("金额", "折扣", "税额", "单价", "总价", "subtotal", "amount", "price", "计算", "精度")),
+        ("validation", ("参数校验", "validation", " 400", " 422", "invalid param", "非法参数", "必填")),
+        ("state_transition", ("状态流转", "状态机", "state transition", "重复提交", "已取消")),
+        ("ui_layout", ("布局", "错位", "重叠", "溢出", "layout", "overflow", "contrast", "a11y", "交互")),
+        ("data_mismatch", ("数据不一致", "mismatch", "assertionerror", "assert ", "!=", "expected ")),
+    ]
+    for label, kws in rules:
+        if any(kw in blob for kw in kws):
+            return label
+    return "other"
+
+
+def classify_attempt_outcome(raw_outcome: str, error_message: str = "") -> str:
+    """将单次执行/复现结果归一化为 `failed|passed|error|timeout|skipped|different_assertion`。"""
+    raw = str(raw_outcome or "").strip().lower()
+    if raw in ("passed", "skipped", "timeout", "different_assertion"):
+        return raw
+    low = str(error_message or "").lower()
+    is_timeout = any(k in low for k in ("timed out", "timeout", "超时", "deadline exceeded"))
+    if raw == "error":
+        return "timeout" if is_timeout else "error"
+    if raw == "failed":
+        if is_timeout and "assertionerror" not in low:
+            return "timeout"
+        return "failed"
+    return "error"
+
+
+def _defect_tokens(text: str) -> set[str]:
+    low = str(text or "").lower()
+    toks = set(_RE_ASCII_TOK.findall(low))
+    for chunk in _RE_CJK_CHUNK.findall(low):
+        if len(chunk) <= 3:
+            toks.add(chunk)
+        else:
+            for i in range(len(chunk) - 1):
+                toks.add(chunk[i : i + 2])
+    stop = {"the", "and", "for", "with", "error", "failed", "test", "case", "失败", "异常", "错误", "问题", "缺陷", "用例"}
+    return toks - stop
+
+
+def compute_defect_fingerprint(
+    *,
+    surface: str = "",
+    anchors: set[str] | list[str] | None = None,
+    bucket: str = "",
+    assertion_id: str = "",
+    diff_type: str = "",
+    defect_type: str = "",
+    symptom_class: str = "",
+    title: str = "",
+    actual: str = "",
+) -> str:
+    """计算归一化故障指纹（SHA-256 前 40 位）。"""
+    surf = str(surface or "").strip().lower()
+    eff_anchors = sorted(_effective_endpoint_anchors(set(anchors or [])))[:5]
+    if not eff_anchors:
+        eff_anchors = sorted(str(a).strip().lower() for a in (anchors or []) if str(a).strip())[:5]
+    aid = str(assertion_id or "").strip().upper()
+    dt = str(diff_type or "").strip().lower() or "other"
+    sym = str(symptom_class or "").strip().lower()
+    bkt = str(bucket or "").strip().lower() or "general"
+    title_toks: list[str] = []
+    if not eff_anchors and not aid:
+        generic_dt = {"", "其他", "功能/接口缺陷", "需求/源码冲突", "业务缺陷"}
+        dt_part = "" if str(defect_type or "").strip() in generic_dt or dt != "other" else defect_type
+        title_toks = sorted(_defect_tokens(f"{title} {dt_part}"))[:6]
+        if not title_toks:
+            title_toks = [re.sub(r"\s+", " ", f"{title} {actual[:120]}".strip().lower())]
+    payload = json.dumps(
+        {"s": surf, "a": eff_anchors, "b": bkt, "e": aid, "d": dt, "y": sym, "t": title_toks},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:40]
+
+
+def classify_defect_match(
+    existing: DefectRow,
+    *,
+    fingerprint: str,
+    assertion_id: str,
+    diff_type: str,
+    defect_type: str,
+    title: str,
+    actual: str,
+    anchors: set[str],
+    bucket: str,
+    ex_assertion_id: str = "",
+    ex_diff_type: str = "",
+    ex_anchors: set[str] | None = None,
+    ex_bucket: str = "",
+    same_test_case: bool = False,
+) -> str:
+    """判定入库缺陷与已有缺陷的匹配等级：`strong`（合并）/ `weak`（仅关联可能相关）/ `none`（拆分为独立缺陷）。"""
+    in_sym = _classify_defect_symptom_class(title, defect_type, actual)
+    ex_sym = _classify_defect_symptom_class(existing.title or "", existing.defect_type or "", existing.actual or "")
+    if in_sym != ex_sym:
+        return "none"
+
+    ex_dt = ex_diff_type or classify_diff_type(existing.defect_type or "", existing.expected or "", existing.actual or "")
+    ex_aid = ex_assertion_id or extract_failed_assertion_id(None, existing.actual or "")
+
+    # 明确不同的断言 ID：绝不强合并；仅在差异类型一致且非 other 时标为弱匹配
+    if assertion_id and ex_aid and assertion_id != ex_aid:
+        return "weak" if (diff_type != "other" and diff_type == ex_dt) else "none"
+
+    # 明确不同的差异类型（如金额计算错误 vs 打印页空白）：直接拆分为独立缺陷
+    if diff_type != "other" and ex_dt != "other" and diff_type != ex_dt:
+        return "none"
+
+    if fingerprint and (existing.fingerprint or "").strip() and (existing.fingerprint or "").strip() == fingerprint:
+        return "strong"
+
+    in_eff = _effective_endpoint_anchors(anchors)
+    ex_eff = _effective_endpoint_anchors(ex_anchors or set())
+    shared_ep = in_eff & ex_eff
+    in_files = {a for a in anchors if not a.startswith("/") and not _is_shared_infra_file(a)}
+    ex_files = {a for a in (ex_anchors or set()) if not a.startswith("/") and not _is_shared_infra_file(a)}
+    shared_files = in_files & ex_files
+
+    norm_in_t = re.sub(r"\s+", " ", (title or "").strip().lower())
+    norm_ex_t = re.sub(r"\s+", " ", (existing.title or "").strip().lower())
+    tok_overlap = len(_defect_tokens(title) & _defect_tokens(existing.title or ""))
+
+    if same_test_case:
+        if assertion_id and ex_aid and assertion_id == ex_aid:
+            return "strong"
+        # 相同标题且差异类型兼容（排除一方具体一方 other 且正文完全无关）
+        if norm_in_t and norm_in_t == norm_ex_t:
+            if diff_type == ex_dt:
+                return "strong"
+            return "weak"
+        if (shared_ep or shared_files) and bucket == ex_bucket and bucket != "general" and diff_type == ex_dt:
+            return "strong"
+        generic_types = {"", "其他", "功能/接口缺陷"}
+        if (
+            defect_type
+            and defect_type == (existing.defect_type or "")
+            and defect_type not in generic_types
+            and diff_type == ex_dt
+            and diff_type != "other"
+            and tok_overlap >= 1
+        ):
+            return "strong" if tok_overlap >= 2 else "weak"
+        if diff_type != "other" and diff_type == ex_dt and tok_overlap >= 1:
+            return "weak"
+        return "none"
+
+    if shared_ep and bucket == ex_bucket and diff_type == ex_dt:
+        return "weak"
+    return "none"
+
+
+def ensure_defect_case_link(
+    db: Session,
+    defect_id: str,
+    test_case_id: str | None,
+    *,
+    relation: str = "primary",
+) -> None:
+    """幂等写入缺陷与测试用例的 M:N 关联记录。"""
+    if not test_case_id or not defect_id:
+        return
+    if db.get(TestCaseRow, test_case_id) is None:
+        return
+    exists = db.scalar(
+        select(DefectCaseLinkRow).where(
+            DefectCaseLinkRow.defect_id == defect_id,
+            DefectCaseLinkRow.test_case_id == test_case_id,
+        )
+    )
+    if exists is None:
+        db.add(DefectCaseLinkRow(defect_id=defect_id, test_case_id=test_case_id, relation=clip_str(relation, 24, default="primary")))
+        db.flush()
+
+
+def link_related_defects(db: Session, defect_a: DefectRow, defect_b: DefectRow) -> None:
+    """双向写入弱匹配“可能相关”缺陷关联列表。"""
+    if defect_a.id == defect_b.id:
+        return
+    rel_a = list(defect_a.related_defect_ids or [])
+    if defect_b.id not in rel_a:
+        rel_a.append(defect_b.id)
+        defect_a.related_defect_ids = rel_a
+    rel_b = list(defect_b.related_defect_ids or [])
+    if defect_a.id not in rel_b:
+        rel_b.append(defect_a.id)
+        defect_b.related_defect_ids = rel_b
+    db.flush()
+
+
+def record_defect_observation(
+    db: Session,
+    defect: DefectRow,
+    *,
+    attempt_id: str,
+    test_case_id: str | None = None,
+    run_id: str | None = None,
+    build_id: str = "",
+    surface: str = "",
+    source_kind: str = "executable",
+    outcome: str = "failed",
+    assertion_id: str = "",
+    diff_type: str = "",
+    fingerprint: str = "",
+    primary_assertion_id: str = "",
+    is_independent_repro: bool = False,
+    is_verified: bool = False,
+    title: str = "",
+    defect_type: str = "",
+    steps: list[Any] | None = None,
+    expected: str = "",
+    actual: str = "",
+    root_cause: str = "",
+    evidence: list[str] | None = None,
+    merged_from_defect_id: str | None = None,
+    created_by: dict[str, Any] | None = None,
+    matched_primary_override: bool | None = None,
+) -> tuple[DefectObservationRow, bool]:
+    """按唯一 `attempt_id` 幂等落库缺陷观察/复现尝试记录，重复 `attempt_id` 不重复计数。"""
+    aid_key = clip_str(attempt_id, 128) or f"att:{uuid.uuid4().hex}"
+    existing = db.scalar(select(DefectObservationRow).where(DefectObservationRow.attempt_id == aid_key))
+    if existing is not None:
+        return existing, False
+
+    norm_outcome = classify_attempt_outcome(outcome, actual)
+    norm_aid = str(assertion_id or "").strip().upper()
+    norm_primary_aid = str(primary_assertion_id or "").strip().upper()
+    norm_fp = str(fingerprint or "").strip()
+    norm_build = clip_str(build_id, 128)
+
+    if matched_primary_override is not None:
+        matched_primary = bool(matched_primary_override) and norm_outcome == "failed"
+    else:
+        matched_primary = norm_outcome == "failed"
+        if matched_primary and (defect.build_id or "").strip() and norm_build and (defect.build_id or "").strip() != norm_build:
+            matched_primary = False
+        if matched_primary and norm_primary_aid and norm_aid and norm_aid != norm_primary_aid:
+            matched_primary = False
+            norm_outcome = "different_assertion"
+        elif (
+            matched_primary
+            and (defect.fingerprint or "").strip()
+            and norm_fp
+            and (defect.fingerprint or "").strip() != norm_fp
+            and not (norm_primary_aid and norm_aid and norm_aid == norm_primary_aid)
+        ):
+            matched_primary = False
+
+    safe_run_id = run_id if (run_id and db.get(TestRunRow, run_id) is not None) else None
+    safe_tc_id = test_case_id if (test_case_id and db.get(TestCaseRow, test_case_id) is not None) else None
+
+    obs = DefectObservationRow(
+        defect_id=defect.id,
+        attempt_id=aid_key,
+        test_case_id=safe_tc_id,
+        run_id=safe_run_id,
+        build_id=norm_build,
+        surface=clip_str(surface, 48),
+        source_kind=clip_str(source_kind, 24, default="executable"),
+        outcome=clip_str(norm_outcome, 24, default="failed"),
+        assertion_id=clip_str(norm_aid, 64),
+        diff_type=clip_str(diff_type, 64),
+        fingerprint=clip_str(norm_fp, 128),
+        is_independent_repro=bool(is_independent_repro),
+        is_verified=bool(is_verified),
+        matched_primary=bool(matched_primary),
+        title=clip_str(title, 300),
+        defect_type=clip_str(defect_type, 64),
+        steps=list(steps or []),
+        expected=str(expected or ""),
+        actual=str(actual or "")[:4000],
+        root_cause=str(root_cause or "")[:4000],
+        evidence=list(evidence or []),
+        merged_from_defect_id=merged_from_defect_id,
+        created_by=dict(created_by or {}),
+    )
+    db.add(obs)
+    db.flush()
+    return obs, True
+
+
+def recompute_defect_repro(db: Session, defect: DefectRow, *, auto_confirm: bool = False) -> dict[str, Any]:
+    """根据 `defect_observations` 中唯一 `attempt_id` 聚合复现次数；仅 3 次已验证命中（含 ≥2 次独立复现）可自动转 `open`。"""
+    obs = list(
+        db.scalars(
+            select(DefectObservationRow)
+            .where(DefectObservationRow.defect_id == defect.id)
+            .order_by(DefectObservationRow.created_at.asc(), DefectObservationRow.id.asc())
+        ).all()
+    )
+    verified_obs = [o for o in obs if o.is_verified]
+    verified_hits = sum(1 for o in verified_obs if o.matched_primary and o.outcome == "failed")
+    indep_hits = sum(1 for o in verified_obs if o.matched_primary and o.outcome == "failed" and o.is_independent_repro)
+
+    if verified_obs:
+        defect.repro_count = verified_hits
+        defect.repro_total = len(verified_obs)
+    elif obs:
+        failed_unv = sum(1 for o in obs if o.outcome == "failed")
+        defect.repro_count = min(1, failed_unv)
+        defect.repro_total = max(1, len(obs))
+    else:
+        defect.repro_count = 0
+        defect.repro_total = 0
+
+    if auto_confirm and defect.status == "pending_confirm" and verified_hits >= 3 and indep_hits >= 2:
+        defect.status = "open"
+        if not defect.confirmed_by:
+            defect.confirmed_by = "auto_repro"
+    elif defect.status == "open" and defect.confirmed_by == "auto_repro" and (verified_hits < 3 or indep_hits < 2):
+        defect.status = "pending_confirm"
+        defect.confirmed_by = None
+
+    cb = dict(defect.created_by or {})
+    cb["verified_hits"] = verified_hits
+    cb["independent_repro_hits"] = indep_hits
+    cb["observation_count"] = len(obs)
+    cb["flaky"] = bool(verified_obs and 0 < verified_hits < len(verified_obs))
+    defect.created_by = cb
+    db.flush()
+    return {
+        "verified_hits": verified_hits,
+        "independent_repro_hits": indep_hits,
+        "verified_total": len(verified_obs),
+        "observation_count": len(obs),
+        "flaky": cb["flaky"],
+    }
+
+
+def _sync_defect_evidence_and_links(db: Session, defect: DefectRow, obs_list: list[DefectObservationRow]) -> None:
+    ev: list[str] = []
+    tc_ids: set[str] = set()
+    for o in obs_list:
+        for e in o.evidence or []:
+            if e and e not in ev:
+                ev.append(e)
+        if o.test_case_id:
+            tc_ids.add(o.test_case_id)
+    defect.evidence = ev
+    existing_links = list(
+        db.scalars(select(DefectCaseLinkRow).where(DefectCaseLinkRow.defect_id == defect.id)).all()
+    )
+    for lk in existing_links:
+        if lk.test_case_id not in tc_ids:
+            db.delete(lk)
+    for tcid in tc_ids:
+        ensure_defect_case_link(db, defect.id, tcid, relation="linked")
+    if defect.test_case_id and tc_ids and defect.test_case_id not in tc_ids or not defect.test_case_id and tc_ids:
+        defect.test_case_id = next(iter(sorted(tc_ids)))
+    db.flush()
+
+
+def split_defect(
+    db: Session,
+    defect_id: str,
+    observation_ids: list[str],
+    *,
+    title: str | None = None,
+    user: str = "",
+) -> DefectRow:
+    """将指定观察记录从原缺陷拆分出一条独立的新缺陷，并重算两侧复现统计与用例关联。"""
+    src = db.get(DefectRow, defect_id)
+    if src is None:
+        raise KeyError("缺陷不存在")
+    req_ids = list(dict.fromkeys(str(x).strip() for x in (observation_ids or []) if str(x).strip()))
+    if not req_ids:
+        raise ValueError("请至少选择一条观察记录进行拆分")
+    all_obs = list(
+        db.scalars(
+            select(DefectObservationRow)
+            .where(DefectObservationRow.defect_id == defect_id)
+            .order_by(DefectObservationRow.created_at.asc(), DefectObservationRow.id.asc())
+        ).all()
+    )
+    req_set = set(req_ids)
+    selected = [o for o in all_obs if o.id in req_set]
+    remaining = [o for o in all_obs if o.id not in req_set]
+    if not selected:
+        raise ValueError("未找到匹配的观察记录")
+    if not remaining:
+        raise ValueError("至少需保留一条观察记录在原缺陷中，无法将全部记录拆空")
+
+    first = selected[0]
+    dcode = _next_code(db, DefectRow, src.project_id, "DEF")
+    new_def = DefectRow(
+        code=dcode,
+        project_id=src.project_id,
+        version_id=src.version_id,
+        requirement_id=src.requirement_id,
+        test_case_id=first.test_case_id or src.test_case_id,
+        source_run_id=first.run_id,
+        title=clip_str(title or first.title or src.title, 300),
+        severity=src.severity,
+        defect_type=clip_str(first.defect_type or src.defect_type, 64, default="其他"),
+        status="pending_confirm",
+        steps=list(first.steps or src.steps or []),
+        expected=first.expected or src.expected or "",
+        actual=(first.actual or src.actual or "")[:1200],
+        root_cause=first.root_cause or src.root_cause or "",
+        evidence=[],
+        repro_count=0,
+        repro_total=0,
+        fingerprint=first.fingerprint or "",
+        build_id=first.build_id or src.build_id or "",
+        related_defect_ids=[],
+        source_kind=first.source_kind or src.source_kind or "executable",
+        created_by={"split_from_defect_id": src.id, "split_by": user},
+    )
+    db.add(new_def)
+    db.flush()
+
+    for o in selected:
+        o.defect_id = new_def.id
+        if o.merged_from_defect_id == src.id:
+            o.merged_from_defect_id = None
+    db.flush()
+
+    _sync_defect_evidence_and_links(db, src, remaining)
+    _sync_defect_evidence_and_links(db, new_def, selected)
+    recompute_defect_repro(db, src, auto_confirm=False)
+    recompute_defect_repro(db, new_def, auto_confirm=False)
+    return new_def
+
+
+def unmerge_defect(
+    db: Session,
+    defect_id: str,
+    *,
+    observation_ids: list[str] | None = None,
+    source_defect_id: str | None = None,
+    user: str = "",
+) -> list[DefectRow]:
+    """撤销误合并：将曾被归并进来的观察记录按来源拆回独立缺陷。"""
+    src = db.get(DefectRow, defect_id)
+    if src is None:
+        raise KeyError("缺陷不存在")
+    all_obs = list(
+        db.scalars(
+            select(DefectObservationRow)
+            .where(DefectObservationRow.defect_id == defect_id)
+            .order_by(DefectObservationRow.created_at.asc(), DefectObservationRow.id.asc())
+        ).all()
+    )
+    if len(all_obs) <= 1:
+        raise ValueError("当前缺陷仅有一条观察记录，没有可撤销合并的条目")
+
+    if observation_ids:
+        sel_set = {str(x).strip() for x in observation_ids if str(x).strip()}
+        targets = [o for o in all_obs if o.id in sel_set]
+    elif source_defect_id:
+        targets = [o for o in all_obs if o.merged_from_defect_id == source_defect_id]
+    else:
+        targets = [o for o in all_obs if o.merged_from_defect_id is not None]
+        if not targets:
+            anchor_fp = (all_obs[0].fingerprint or src.fingerprint or "").strip()
+            anchor_tc = all_obs[0].test_case_id
+            targets = [
+                o
+                for o in all_obs[1:]
+                if (o.fingerprint and anchor_fp and o.fingerprint != anchor_fp)
+                or (o.test_case_id and anchor_tc and o.test_case_id != anchor_tc)
+            ]
+        if not targets:
+            targets = [all_obs[-1]]
+
+    if not targets or len(targets) >= len(all_obs):
+        raise ValueError("没有可安全撤销合并的观察记录（至少需保留一条主观察记录）")
+
+    groups: dict[str, list[str]] = {}
+    for o in targets:
+        gkey = o.merged_from_defect_id or o.fingerprint or o.test_case_id or o.id
+        groups.setdefault(gkey, []).append(o.id)
+
+    created: list[DefectRow] = []
+    for oids in groups.values():
+        nd = split_defect(db, defect_id, oids, user=user)
+        cb = dict(nd.created_by or {})
+        cb["unmerged_from_defect_id"] = defect_id
+        nd.created_by = cb
+        db.flush()
+        created.append(nd)
+    return created
+
+
 def _upsert_case_defect(
     db: Session,
     *,
@@ -1309,39 +1835,114 @@ def _upsert_case_defect(
     created_by: dict[str, Any],
     source_run_id: str | None = None,
     trace: dict[str, Any] | None = None,
+    attempt_id: str | None = None,
+    attempts: list[dict[str, Any]] | None = None,
+    build_id: str = "",
+    surface: str = "",
+    assertion_id: str = "",
+    diff_type: str = "",
+    fingerprint: str = "",
+    is_verified: bool = False,
+    expectation_results: Any = None,
 ) -> tuple[DefectRow, bool]:
-    """跨阶段 3-in-1 根因缺陷去重合并：优先按 (project_id, version_id, test_case_id) 精确匹配，其次按根因签名跨阶段归并升级。"""
-    existing = (
-        db.scalar(
+    """跨阶段指纹级缺陷去重合并：强匹配合并并保留观察记录，弱匹配仅双向关联，不匹配拆分为独立缺陷。"""
+    resolved_trace = trace
+    tc_row = db.get(TestCaseRow, test_case_id) if test_case_id else None
+    if resolved_trace is None and tc_row and isinstance(tc_row.trace, dict):
+        resolved_trace = tc_row.trace
+    norm_surface = surface or (str((tc_row.surfaces or [""])[0]) if tc_row and tc_row.surfaces else "")
+    norm_title = re.sub(r"\s+", " ", (title or "").strip().lower())
+    anchors, bucket = _extract_defect_root_signature(
+        title, defect_type, steps, actual, root_cause, evidence, trace=resolved_trace
+    )
+    aid = str(assertion_id or "").strip().upper() or extract_failed_assertion_id(expectation_results, actual)
+    dt = str(diff_type or "").strip().lower() or classify_diff_type(defect_type, expected, actual)
+    sym = _classify_defect_symptom_class(title, defect_type, actual)
+    fp = str(fingerprint or "").strip() or compute_defect_fingerprint(
+        surface=norm_surface,
+        anchors=anchors,
+        bucket=bucket,
+        assertion_id=aid,
+        diff_type=dt,
+        defect_type=defect_type,
+        symptom_class=sym,
+        title=title,
+        actual=actual,
+    )
+
+    # 候选集：同用例 / 关联表同用例 / 同指纹
+    cand_map: dict[str, DefectRow] = {}
+    base_cands = list(
+        db.scalars(
             select(DefectRow)
             .where(
                 DefectRow.project_id == project_id,
                 DefectRow.version_id == version_id,
-                DefectRow.test_case_id == test_case_id,
                 DefectRow.status.notin_(("closed", "rejected_fp")),
             )
             .order_by(DefectRow.created_at.desc())
-        )
-        if test_case_id
-        else None
+        ).all()
     )
-    if existing is None:
-        resolved_trace = trace
-        if resolved_trace is None and test_case_id:
-            tc_row = db.get(TestCaseRow, test_case_id)
-            if tc_row and isinstance(tc_row.trace, dict):
-                resolved_trace = tc_row.trace
-        norm_title = re.sub(r"\s+", " ", (title or "").strip().lower())
-        anchors, bucket = _extract_defect_root_signature(
-            title,
-            defect_type,
-            steps,
-            actual,
-            root_cause,
-            evidence,
-            trace=resolved_trace,
+    linked_defect_ids: set[str] = set()
+    if test_case_id:
+        linked_defect_ids = set(
+            db.scalars(
+                select(DefectCaseLinkRow.defect_id).where(DefectCaseLinkRow.test_case_id == test_case_id)
+            ).all()
         )
-        existing = _find_cross_stage_duplicate_defect(
+    same_case_cands: list[DefectRow] = []
+    other_fp_cands: list[DefectRow] = []
+    for row in base_cands:
+        cand_map[row.id] = row
+        if test_case_id and (row.test_case_id == test_case_id or row.id in linked_defect_ids):
+            same_case_cands.append(row)
+        elif fp and (row.fingerprint or "").strip() == fp:
+            other_fp_cands.append(row)
+
+    obs_aid_by_defect: dict[str, str] = {}
+    check_ids = [r.id for r in [*same_case_cands, *other_fp_cands]]
+    if check_ids:
+        for ob in db.scalars(
+            select(DefectObservationRow)
+            .where(DefectObservationRow.defect_id.in_(check_ids), DefectObservationRow.assertion_id != "")
+            .order_by(DefectObservationRow.created_at.asc())
+        ).all():
+            obs_aid_by_defect.setdefault(ob.defect_id, ob.assertion_id)
+
+    existing: DefectRow | None = None
+    weak_matches: list[DefectRow] = []
+    for cand in [*same_case_cands, *other_fp_cands]:
+        ex_anchors, ex_bucket = _extract_defect_root_signature(
+            cand.title or "",
+            cand.defect_type or "",
+            list(cand.steps or []),
+            cand.actual or "",
+            cand.root_cause or "",
+            list(cand.evidence or []),
+            trace=resolved_trace if cand.test_case_id == test_case_id else None,
+        )
+        grade = classify_defect_match(
+            cand,
+            fingerprint=fp,
+            assertion_id=aid,
+            diff_type=dt,
+            defect_type=defect_type,
+            title=title,
+            actual=actual,
+            anchors=anchors,
+            bucket=bucket,
+            ex_assertion_id=obs_aid_by_defect.get(cand.id, ""),
+            ex_anchors=ex_anchors,
+            ex_bucket=ex_bucket,
+            same_test_case=cand in same_case_cands,
+        )
+        if grade == "strong" and existing is None:
+            existing = cand
+        elif grade == "weak":
+            weak_matches.append(cand)
+
+    if existing is None:
+        cross = _find_cross_stage_duplicate_defect(
             db,
             project_id,
             version_id,
@@ -1352,54 +1953,154 @@ def _upsert_case_defect(
             incoming_defect_type=defect_type,
             incoming_actual=actual,
         )
+        if cross is not None:
+            is_spec_vs_dynamic = (cross.source_kind == "spec_conflict") != (source_kind == "spec_conflict")
+            ex_dt = classify_diff_type(cross.defect_type or "", cross.expected or "", cross.actual or "")
+            ex_aid = obs_aid_by_defect.get(cross.id) or extract_failed_assertion_id(None, cross.actual or "")
+            diff_conflict = (not is_spec_vs_dynamic) and dt != "other" and ex_dt != "other" and dt != ex_dt
+            aid_conflict = bool(aid and ex_aid and aid != ex_aid)
+            if not diff_conflict and not aid_conflict:
+                existing = cross
+            elif not diff_conflict and cross not in weak_matches:
+                weak_matches.append(cross)
 
+    is_new = False
     if existing is not None:
         _merge_into_existing_defect(
             existing,
             severity=severity,
             defect_type=defect_type,
-            auto_confirm=auto_confirm,
+            auto_confirm=False,
             steps=steps,
             expected=expected,
             actual=actual,
             root_cause=root_cause,
             evidence=evidence,
-            repro_count=repro_count,
-            repro_total=repro_total,
+            repro_count=0,
+            repro_total=0,
             source_kind=source_kind,
             created_by=created_by,
             requirement_id=requirement_id,
             test_case_id=test_case_id or None,
             source_run_id=source_run_id,
+            is_verified=False,
         )
+        if not (existing.fingerprint or "").strip():
+            existing.fingerprint = fp
+        if not (existing.build_id or "").strip() and build_id:
+            existing.build_id = clip_str(build_id, 128)
+        target = existing
+    else:
+        dcode = _next_code(db, DefectRow, project_id, "DEF")
+        target = DefectRow(
+            code=dcode,
+            project_id=project_id,
+            version_id=version_id,
+            requirement_id=requirement_id,
+            test_case_id=test_case_id or None,
+            source_run_id=source_run_id,
+            title=title[:300],
+            severity=severity,
+            defect_type=defect_type[:64],
+            status="pending_confirm",
+            steps=steps,
+            expected=expected,
+            actual=actual[:1200],
+            root_cause=root_cause,
+            evidence=list(evidence or []),
+            repro_count=0,
+            repro_total=0,
+            fingerprint=fp,
+            build_id=clip_str(build_id, 128),
+            related_defect_ids=[],
+            source_kind=source_kind,
+            created_by=dict(created_by or {}),
+        )
+        db.add(target)
         db.flush()
-        return existing, False
+        is_new = True
 
-    dcode = _next_code(db, DefectRow, project_id, "DEF")
-    row = DefectRow(
-        code=dcode,
-        project_id=project_id,
-        version_id=version_id,
-        requirement_id=requirement_id,
-        test_case_id=test_case_id or None,
-        source_run_id=source_run_id,
-        title=title[:300],
-        severity=severity,
-        defect_type=defect_type[:64],
-        status="open" if auto_confirm else "pending_confirm",
-        steps=steps,
-        expected=expected,
-        actual=actual[:1200],
-        root_cause=root_cause,
-        evidence=list(evidence or []),
-        repro_count=repro_count,
-        repro_total=repro_total,
-        source_kind=source_kind,
-        created_by=dict(created_by or {}),
-    )
-    db.add(row)
-    db.flush()
-    return row, True
+    for wm in weak_matches:
+        if wm.id != target.id:
+            link_related_defects(db, target, wm)
+    ensure_defect_case_link(db, target.id, test_case_id or None, relation="primary" if is_new else "linked")
+
+    merged_marker = (f"src:{source_kind}:{fp[:12]}"[:36]) if (not is_new) else None
+    target_primary_aid = obs_aid_by_defect.get(target.id, "") or aid
+    if attempts is not None:
+        for att in attempts:
+            if not isinstance(att, dict):
+                continue
+            att_out = str(att.get("outcome") or "failed")
+            att_build = str(att.get("build_id") or build_id).strip()
+            att_aid = str(att.get("assertion_id") or aid).strip().upper()
+            mp_override = att.get("matched_primary")
+            if (
+                mp_override is None
+                and not is_new
+                and classify_attempt_outcome(att_out, str(att.get("actual") or actual)) == "failed"
+                and (not (target.build_id or "").strip() or not att_build or (target.build_id or "").strip() == att_build)
+                and (not target_primary_aid or not att_aid or att_aid == target_primary_aid)
+                and (not att.get("fingerprint") or str(att["fingerprint"]).strip() == (target.fingerprint or "").strip())
+            ):
+                mp_override = True
+            record_defect_observation(
+                db,
+                target,
+                attempt_id=str(att.get("attempt_id") or f"upsert:{source_kind}:{uuid.uuid4().hex}"),
+                test_case_id=test_case_id or None,
+                run_id=att.get("run_id") or source_run_id,
+                build_id=att_build,
+                surface=str(att.get("surface") or norm_surface),
+                source_kind=str(att.get("source_kind") or source_kind),
+                outcome=att_out,
+                assertion_id=att_aid,
+                diff_type=str(att.get("diff_type") or dt),
+                fingerprint=str(att.get("fingerprint") or fp),
+                primary_assertion_id=target_primary_aid,
+                is_independent_repro=bool(att.get("is_independent_repro", False)),
+                is_verified=bool(att.get("is_verified", is_verified)),
+                title=str(att.get("title") or title),
+                defect_type=str(att.get("defect_type") or defect_type),
+                steps=att.get("steps") if isinstance(att.get("steps"), list) else steps,
+                expected=str(att.get("expected") or expected),
+                actual=str(att.get("actual") or actual),
+                root_cause=str(att.get("root_cause") or root_cause),
+                evidence=att.get("evidence") if isinstance(att.get("evidence"), list) else evidence,
+                merged_from_defect_id=att.get("merged_from_defect_id") or merged_marker,
+                created_by=created_by,
+                matched_primary_override=mp_override,
+            )
+    else:
+        record_defect_observation(
+            db,
+            target,
+            attempt_id=attempt_id or f"upsert:{source_kind}:{target.id}:{uuid.uuid4().hex}",
+            test_case_id=test_case_id or None,
+            run_id=source_run_id,
+            build_id=build_id,
+            surface=norm_surface,
+            source_kind=source_kind,
+            outcome="failed",
+            assertion_id=aid,
+            diff_type=dt,
+            fingerprint=fp,
+            primary_assertion_id=aid,
+            is_independent_repro=False,
+            is_verified=is_verified,
+            title=title,
+            defect_type=defect_type,
+            steps=steps,
+            expected=expected,
+            actual=actual,
+            root_cause=root_cause,
+            evidence=evidence,
+            merged_from_defect_id=merged_marker,
+            created_by=created_by,
+        )
+
+    recompute_defect_repro(db, target, auto_confirm=auto_confirm)
+    return target, is_new
 
 
 async def _auto_record_auth_replay_defects(
@@ -1484,24 +2185,59 @@ async def _auto_record_auth_replay_defects(
                 incoming_defect_type="越权放行",
                 incoming_actual=f"{url_path} {factual}",
             )
+            fp_ar = compute_defect_fingerprint(
+                anchors=anchors,
+                bucket=bucket,
+                diff_type="authz_bypass",
+                defect_type="越权放行",
+                symptom_class=_classify_defect_symptom_class(ftitle, "越权放行", factual),
+                title=ftitle,
+                actual=factual,
+            )
+            rc_ar = max(1, int(finding.get("repro_count") or 1))
+            rt_ar = max(rc_ar, int(finding.get("repro_total") or 1))
             if dup is not None:
                 _merge_into_existing_defect(
                     dup,
                     severity=finding["severity"],
                     defect_type="越权放行",
-                    auto_confirm=auto_confirm,
+                    auto_confirm=False,
                     steps=fsteps,
                     expected=fexpected,
                     actual=factual,
                     root_cause=froot_cause,
                     evidence=fevidence,
-                    repro_count=int(finding["repro_count"]),
-                    repro_total=int(finding["repro_total"]),
+                    repro_count=0,
+                    repro_total=0,
                     source_kind="auth_replay",
                     created_by=source_meta,
                     requirement_id=requirement_id,
                 )
-                db.flush()
+                if not (dup.fingerprint or "").strip():
+                    dup.fingerprint = fp_ar
+                for idx_a in range(1, rt_ar + 1):
+                    record_defect_observation(
+                        db,
+                        dup,
+                        attempt_id=f"auth_replay:{task_id}:{fp_ar[:16]}:att:{idx_a}",
+                        run_id=(source_meta or {}).get("run_id"),
+                        source_kind="auth_replay",
+                        outcome="failed" if idx_a <= rc_ar else "passed",
+                        diff_type="authz_bypass",
+                        fingerprint=fp_ar,
+                        is_independent_repro=(idx_a > 1),
+                        is_verified=True,
+                        title=ftitle,
+                        defect_type="越权放行",
+                        steps=fsteps,
+                        expected=fexpected,
+                        actual=factual,
+                        root_cause=froot_cause,
+                        evidence=fevidence,
+                        merged_from_defect_id=f"src:auth_replay:{fp_ar[:12]}"[:36],
+                        created_by=source_meta,
+                    )
+                recompute_defect_repro(db, dup, auto_confirm=auto_confirm)
                 events_to_emit.append(("defect_updated", dup.code, ftitle))
                 continue
 
@@ -1514,19 +2250,43 @@ async def _auto_record_auth_replay_defects(
                 title=ftitle[:300],
                 severity=finding["severity"],
                 defect_type="越权放行",
-                status="open" if auto_confirm else "pending_confirm",
+                status="pending_confirm",
                 steps=fsteps,
                 expected=fexpected,
                 actual=factual,
                 root_cause=froot_cause,
                 evidence=fevidence,
-                repro_count=finding["repro_count"],
-                repro_total=finding["repro_total"],
+                repro_count=0,
+                repro_total=0,
+                fingerprint=fp_ar,
+                related_defect_ids=[],
                 source_kind="auth_replay",
                 created_by=dict(source_meta or {}),
             )
             db.add(d)
             db.flush()
+            for idx_a in range(1, rt_ar + 1):
+                record_defect_observation(
+                    db,
+                    d,
+                    attempt_id=f"auth_replay:{task_id}:{fp_ar[:16]}:att:{idx_a}",
+                    run_id=(source_meta or {}).get("run_id"),
+                    source_kind="auth_replay",
+                    outcome="failed" if idx_a <= rc_ar else "passed",
+                    diff_type="authz_bypass",
+                    fingerprint=fp_ar,
+                    is_independent_repro=(idx_a > 1),
+                    is_verified=True,
+                    title=ftitle,
+                    defect_type="越权放行",
+                    steps=fsteps,
+                    expected=fexpected,
+                    actual=factual,
+                    root_cause=froot_cause,
+                    evidence=fevidence,
+                    created_by=source_meta,
+                )
+            recompute_defect_repro(db, d, auto_confirm=auto_confirm)
             created.append((d.id, d.code))
             events_to_emit.append(("defect_created", dcode, ftitle))
 

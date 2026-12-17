@@ -142,7 +142,9 @@ async function submitDecision() {
     })
     decisionDialog.value = false
     await loadEvolution()
-    ElMessage.success(`已保存本次上线结论（评分 ${res.quality_score}）`)
+    ElMessage.success(
+      `已保存本次上线结论（评分 ${res.quality_score !== null && res.quality_score !== undefined ? res.quality_score : '未评估'}）`
+    )
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '保存上线结论失败')
   } finally {
@@ -189,6 +191,7 @@ const scoreAndFpOption = computed<EChartsOption | null>(() => {
         type: 'line',
         symbol: 'circle',
         symbolSize: 8,
+        connectNulls: false,
         lineStyle: { width: 2.5, color: '#165dff' },
         itemStyle: { color: '#165dff' },
         data: list.map((t) => t.quality_score),
@@ -337,11 +340,16 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
                 <p style="margin: 4px 0 0; font-size: 13px; color: var(--text)">{{ data.current_gate.summary }}</p>
               </div>
               <div style="display: flex; align-items: center; gap: 10px">
-                <span class="status-pill" :class="GATE_DECISION_MAP[data.current_gate.decision]?.pill || 'pill-primary'">
+                <span class="status-pill" :class="GATE_DECISION_MAP[data.current_gate.decision]?.pill || 'pill-muted'">
                   {{ GATE_DECISION_MAP[data.current_gate.decision]?.label || data.current_gate.decision }}
                 </span>
+                <span v-if="data.current_gate.scope_level === 'partial'" class="status-pill pill-warning">局部结论</span>
                 <span class="num" style="font-size: 18px; font-weight: 700; color: var(--text-strong)">
-                  {{ data.current_gate.quality_score }} / 100
+                  {{
+                    data.current_gate.quality_score !== null && data.current_gate.quality_score !== undefined
+                      ? `${data.current_gate.quality_score} / 100`
+                      : '未评估'
+                  }}
                 </span>
                 <el-button type="primary" size="small" :icon="Stamp" @click="openDecisionDialog">记录本次结论</el-button>
               </div>
@@ -377,7 +385,11 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
               </template>
             </el-table-column>
             <el-table-column label="质量评分" width="96" align="right">
-              <template #default="{ row }"><span class="num" style="font-weight: 600">{{ row.quality_score }}</span></template>
+              <template #default="{ row }">
+                <span class="num" style="font-weight: 600">
+                  {{ row.quality_score !== null && row.quality_score !== undefined ? row.quality_score : '未评估' }}
+                </span>
+              </template>
             </el-table-column>
             <el-table-column label="阻断缺陷数" width="106" align="right">
               <template #default="{ row }"><span class="num">{{ row.blocking_defect_ids.length }}</span></template>
@@ -408,7 +420,13 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
             <el-table-column prop="version_name" label="版本" width="140">
               <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.version_name }}</span></template>
             </el-table-column>
-            <el-table-column prop="quality_score" label="质量评分" width="110" align="right" />
+            <el-table-column label="质量评分" width="110" align="right">
+              <template #default="{ row }">
+                <span class="num">
+                  {{ row.quality_score !== null && row.quality_score !== undefined ? row.quality_score : '-' }}
+                </span>
+              </template>
+            </el-table-column>
             <el-table-column prop="cases_approved" label="已生效用例数" width="130" align="right" />
             <el-table-column prop="regression_total" label="核心回归数" width="130" align="right" />
             <el-table-column prop="defects_total" label="有效缺陷数" width="120" align="right" />

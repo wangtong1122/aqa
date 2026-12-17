@@ -580,6 +580,9 @@ export interface TestRunSummary {
   id: string
   project_id: string
   version_id: string
+  manifest_id?: string | null
+  build_id?: string
+  environment?: string
   kind: 'requirement' | 'regression'
   scope: Record<string, unknown>
   status: string
@@ -618,7 +621,13 @@ export interface TestResultDetail {
   id: string
   test_case_id: string | null
   test_case_code: string
+  test_case_version?: number | null
+  locked_hash?: string
   script_version?: number
+  script_hash?: string
+  param_key?: string
+  manifest_item_id?: string | null
+  is_valid_for_gate?: boolean
   outcome: 'passed' | 'failed' | 'error' | 'skipped' | string
   duration_s: number
   expectation_results: ExpectationResultItem[]
@@ -637,6 +646,51 @@ export interface TestRunDetail extends TestRunSummary {
 export type DefectSeverity = 'critical' | 'major' | 'minor' | 'trivial'
 export type DefectStatus = 'pending_confirm' | 'open' | 'closed' | 'rejected_fp'
 
+export interface RelatedDefectBrief {
+  id: string
+  code: string
+  title: string
+  status: DefectStatus | string
+  severity: DefectSeverity | string
+}
+
+export interface DefectObservationItem {
+  id: string
+  defect_id: string
+  attempt_id: string
+  test_case_id: string | null
+  test_case_code: string
+  run_id: string | null
+  build_id: string
+  surface: string
+  source_kind: string
+  outcome: 'failed' | 'passed' | 'error' | 'timeout' | 'skipped' | 'different_assertion' | string
+  assertion_id: string
+  diff_type: string
+  fingerprint: string
+  is_independent_repro: boolean
+  is_verified: boolean
+  matched_primary: boolean
+  title: string
+  defect_type: string
+  actual: string
+  evidence: string[]
+  merged_from_defect_id: string | null
+  created_at: string | null
+}
+
+export interface DefectObservationsResp {
+  defect_id: string
+  defect_code: string
+  items: DefectObservationItem[]
+  linked_cases: Array<{
+    test_case_id: string
+    code: string
+    title: string
+    relation: string
+  }>
+}
+
 export interface DefectItem {
   id: string
   code: string
@@ -646,6 +700,12 @@ export interface DefectItem {
   test_case_id: string | null
   test_case_code: string
   test_case_title: string
+  linked_case_ids?: string[]
+  observation_count?: number
+  fingerprint?: string
+  build_id?: string
+  related_defect_ids?: string[]
+  related_defects?: RelatedDefectBrief[]
   source_run_id: string | null
   title: string
   severity: DefectSeverity
@@ -668,18 +728,62 @@ export interface DefectItem {
 
 // ---- 驾驶舱、进化中心、报告、模型与任务
 
+export type GateDecision = 'ALLOW' | 'WARN' | 'BLOCK' | 'UNASSESSED'
+
 export interface GateChecklistItem {
   key: string
   label: string
+  severity?: 'block' | 'warn' | 'info' | string
   passed: boolean
   detail: string
 }
 
+export interface GateCaseBrief {
+  id: string
+  code: string
+  title: string
+  priority: string
+  status: string
+  version: number
+  reason_code: string
+  detail: string
+}
+
+export interface GateReasonItem {
+  code: string
+  label: string
+  count?: number
+  cases?: string[]
+}
+
+export interface GateP0Summary {
+  total: number
+  executed: number
+  passed: number
+  unexecuted_count: number
+  stale_count: number
+  failed_count: number
+  unexecuted_ids: string[]
+  stale_ids: string[]
+  failed_ids: string[]
+}
+
 export interface ReleaseGate {
-  decision: 'ALLOW' | 'WARN' | 'BLOCK'
-  quality_score: number
+  decision: GateDecision
+  decision_cn?: string
+  scope_level?: 'full' | 'partial'
+  manifest_id?: string | null
+  quality_score: number | null
+  evidence_sufficient?: boolean
   checklist: GateChecklistItem[]
+  blocking_reasons?: GateReasonItem[]
+  warning_reasons?: GateReasonItem[]
   blocking_defect_ids: string[]
+  p0_summary?: GateP0Summary
+  unexecuted_p0?: GateCaseBrief[]
+  stale_p0?: GateCaseBrief[]
+  failed_p0?: GateCaseBrief[]
+  counts?: Record<string, number>
   summary: string
 }
 
@@ -691,10 +795,26 @@ export interface VersionStats {
   cases_in_review: number
   cases_rule_changed: number
   regression_total: number
+  exec_executed?: number
+  exec_passed?: number
+  exec_total?: number
+  exec_stale?: number
+  exec_coverage?: string
   exec_pass_rate: string
+  reg_executed?: number
+  reg_passed?: number
+  reg_total?: number
+  reg_stale?: number
+  reg_coverage?: string
   reg_pass_rate: string
   exec_pass_rate_num: number | null
   reg_pass_rate_num: number | null
+  p0_summary?: GateP0Summary
+  counts?: Record<string, number>
+  scope_level?: 'full' | 'partial'
+  manifest_id?: string | null
+  build_id?: string
+  environment?: string
   defects_total: number
   defects_open: number
   defects_closed: number
@@ -728,8 +848,8 @@ export interface RiskHotspot {
 export interface VersionTrendPoint {
   version_id: string
   version_name: string
-  quality_score: number
-  decision: 'ALLOW' | 'WARN' | 'BLOCK'
+  quality_score: number | null
+  decision: GateDecision
   defects_total: number
   defects_open: number
   critical: number
@@ -780,8 +900,10 @@ export interface ReleaseDecisionRecord {
   id: string
   version_id: string
   version_name: string
-  decision: 'ALLOW' | 'WARN' | 'BLOCK'
-  quality_score: number
+  manifest_id?: string | null
+  scope_level?: 'full' | 'partial'
+  decision: GateDecision
+  quality_score: number | null
   checklist: GateChecklistItem[]
   blocking_defect_ids: string[]
   summary: string
@@ -791,7 +913,7 @@ export interface ReleaseDecisionRecord {
 
 export interface EvolutionTrendPoint {
   version_name: string
-  quality_score: number
+  quality_score: number | null
   defects_total: number
   fp_rate: number | null
   cases_approved: number
@@ -899,6 +1021,9 @@ export interface AutopilotStageItem {
 export interface AutopilotTriggerPayload {
   version_id?: string | null
   requirement_ids?: string[]
+  include_regression?: boolean
+  build_id?: string
+  environment?: string
   dimensions?: CaseDimension[]
   target_cases?: number
   custom_prompt?: string
@@ -920,6 +1045,52 @@ export interface AutopilotTriggerResp {
   version_id: string
   version_name: string
   status: string
+}
+
+export interface AutopilotPreviewItem {
+  test_case_id: string
+  code: string
+  title: string
+  priority: string
+  status: string
+  version: number
+  requirement_id: string | null
+  requirement_title: string
+  origin: 'scope' | 'regression' | string
+  is_mandatory: boolean
+  script_status: 'ready' | 'product_defect' | 'unverified' | 'missing' | 'stale' | string
+  script_version: number | null
+  reason_code: string
+  reason_detail: string
+}
+
+export interface AutopilotPreviewResp {
+  valid: boolean
+  invalid_requirement_ids: string[]
+  version_id: string
+  version_name: string
+  scope_type: string
+  scope_level: 'full' | 'partial'
+  build_id: string
+  environment: string
+  requirement_ids: string[]
+  requirements: Array<{ id: string; code: string; title: string }>
+  include_regression: boolean
+  counts: {
+    total: number
+    scope_cases: number
+    regression_extra: number
+    approved: number
+    pending_review: number
+    p0_total: number
+    script_ready: number
+    script_unverified: number
+    script_missing: number
+    script_stale: number
+  }
+  missing_scripts: Array<Record<string, unknown>>
+  stale_scripts: Array<Record<string, unknown>>
+  items: AutopilotPreviewItem[]
 }
 
 export interface SubAgentTelemetry {

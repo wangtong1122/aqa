@@ -1411,6 +1411,11 @@ def test_upsert_case_defect_deduplicates_across_stages(
                 repro_total=2,
                 source_kind="executable",
                 created_by={"workflow": "script_generation"},
+                is_verified=True,
+                attempts=[
+                    {"attempt_id": "dd-att-1", "outcome": "failed", "is_verified": True, "is_independent_repro": False},
+                    {"attempt_id": "dd-att-2", "outcome": "failed", "is_verified": True, "is_independent_repro": True},
+                ],
             )
             d2, new2 = _upsert_case_defect(
                 db,
@@ -1432,6 +1437,12 @@ def test_upsert_case_defect_deduplicates_across_stages(
                 repro_total=3,
                 source_kind="executable",
                 created_by={"workflow": "test_execution"},
+                is_verified=True,
+                attempts=[
+                    {"attempt_id": "dd-att-1", "outcome": "failed", "is_verified": True, "is_independent_repro": False},
+                    {"attempt_id": "dd-att-2", "outcome": "failed", "is_verified": True, "is_independent_repro": True},
+                    {"attempt_id": "dd-att-3", "outcome": "failed", "is_verified": True, "is_independent_repro": True},
+                ],
             )
             assert new1 is True
             assert new2 is False

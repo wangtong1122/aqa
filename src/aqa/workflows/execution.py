@@ -19,6 +19,8 @@ from aqa.db.session import session_scope
 from aqa.db.tables import (
     DefectRow,
     ProjectRow,
+    RunManifestItemRow,
+    RunManifestRow,
     TestCaseRow,
     TestResultRow,
     TestRunRow,
@@ -30,6 +32,17 @@ from aqa.models import (
     AssertionRef,
     normalize_expectation_id,
 )
+from aqa.quality_gates import (
+    check_result_assertions_complete,
+    compute_script_hash,
+    create_run_manifest,
+    effective_expected_hash,
+    extract_param_key,
+    has_cleanup_failure,
+    refresh_manifest_summary,
+    register_manifest_item,
+    select_executable_scripts,
+)
 from aqa.runtime.db import actor_session_lock
 from aqa.runtime.trace_dissector import dissect_trace_zip
 from aqa.store import Store
@@ -37,6 +50,9 @@ from aqa.workflows.defects import (
     _auto_record_auth_replay_defects,
     _collect_failure_trace_and_invariants,
     _upsert_case_defect,
+    classify_attempt_outcome,
+    classify_diff_type,
+    extract_failed_assertion_id,
 )
 from aqa.workflows.runtime_bridge import (
     ALL_BUILTIN_TOOLS,
@@ -75,15 +91,23 @@ async def run_test_execution(
             if not proj:
                 raise KeyError("项目不存在")
             auto_confirm = proj.auto_confirm_repro_defect
-            raw_cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(case_ids))).all()
+            run_row = db.get(TestRunRow, run_id)
+            manifest_id: str | None = run_row.manifest_id if run_row else None
+            build_id = str((run_row.build_id if run_row else "") or "").strip()
+            environment = str((run_row.environment if run_row else "") or "default").strip() or "default"
+            triggered_by = str((run_row.triggered_by if run_row else "") or "").strip()
+
+            raw_cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(case_ids))).all() if case_ids else []
             cases: list[TestCaseRow] = []
             case_by_code: dict[str, TestCaseRow] = {}
-            script_map: dict[str, TestScriptRow] = {}
             exec_skip_warns: list[tuple[str, dict[str, Any]]] = []
             for c in raw_cases:
                 try:
                     tp_c = _case_to_test_point(c)
-                    c.expectations = [e.model_dump(mode="json") for e in tp_c.expectations]
+                    if c.status != "approved" or not all(
+                        isinstance(e, dict) and str(e.get("id") or "").strip() for e in (c.expectations or [])
+                    ):
+                        c.expectations = [e.model_dump(mode="json") for e in tp_c.expectations]
                 except Exception as exc:  # noqa: BLE001
                     exec_skip_warns.append(
                         (
@@ -96,17 +120,62 @@ async def run_test_execution(
                 case_by_code[c.code] = c
                 if tp_c.id != c.code:
                     case_by_code.setdefault(tp_c.id, c)
-                sc = db.scalars(
-                    select(TestScriptRow).where(TestScriptRow.test_case_id == c.id).order_by(TestScriptRow.version.desc())
-                ).first()
-                if sc and (sc.filename or "").strip() and sc.source_code is not None:
-                    script_map[c.id] = sc
+
+            preferred_kind = "regression_api" if run_kind == "regression" else None
+            sel = select_executable_scripts(db, cases, preferred_kind=preferred_kind)
+            script_map: dict[str, TestScriptRow] = dict(sel.runnable)
+            missing_dicts = [i.to_dict() for i in sel.missing]
+            stale_dicts = [i.to_dict() for i in sel.stale]
+            blocked_case_ids = {i.case_id for i in [*sel.missing, *sel.stale]}
+
+            manifest_row: RunManifestRow | None = db.get(RunManifestRow, manifest_id) if manifest_id else None
+            if manifest_row is None and cases:
+                manifest_row, m_items = create_run_manifest(
+                    db,
+                    project_id=project_id,
+                    version_id=version_id,
+                    cases=cases,
+                    selection=sel,
+                    scope_type="regression" if run_kind == "regression" else "custom",
+                    scope_level="partial",
+                    build_id=build_id,
+                    environment=environment,
+                    created_by=triggered_by,
+                    preferred_kind=preferred_kind,
+                )
+                manifest_id = manifest_row.id
+                if run_row:
+                    run_row.manifest_id = manifest_id
+            elif manifest_row is not None:
+                m_items = list(
+                    db.scalars(select(RunManifestItemRow).where(RunManifestItemRow.manifest_id == manifest_row.id)).all()
+                )
+            else:
+                m_items = []
+
+            if manifest_row is not None and m_items:
+                for mit in m_items:
+                    if mit.test_case_id in blocked_case_ids:
+                        s_st, _, r_c, r_d = sel.script_status_for(mit.test_case_id)
+                        mit.script_status = s_st
+                        mit.execution_status = "blocked"
+                        mit.reason_code = r_c
+                        mit.reason_detail = r_d
+                refresh_manifest_summary(db, manifest_row, items=m_items)
 
             if not script_map:
-                run_row = db.get(TestRunRow, run_id)
+                if manifest_row is not None:
+                    manifest_row.status = "blocked"
                 if run_row:
                     run_row.status = "failed"
-                    run_row.summary = {"total": 0, "error": 1, "note": "所选测试用例尚未生成可执行脚本"}
+                    run_row.summary = {
+                        "total": 0,
+                        "error": 0,
+                        "blocked": len(blocked_case_ids),
+                        "missing_scripts": missing_dicts,
+                        "stale_scripts": stale_dicts,
+                        "note": "所选用例均无匹配当前版本与预期哈希的可执行脚本",
+                    }
                     run_row.finished_at = datetime.now(UTC)
             else:
                 cfg, extra_env = db_to_project_config(db, project_id)
@@ -115,7 +184,23 @@ async def run_test_execution(
             emit_task_event(task_id, "case_conversion_warning", warn_msg, warn_data)
 
         if not script_map:
-            _finish_task(task_id, "failed", {}, error="所选测试用例尚未生成可执行脚本，请先点击“生成脚本”")
+            detail_parts = []
+            if missing_dicts:
+                detail_parts.append(f"缺失脚本 {len(missing_dicts)} 条")
+            if stale_dicts:
+                detail_parts.append(f"过期脚本 {len(stale_dicts)} 条")
+            suffix = f"（{'，'.join(detail_parts)}）" if detail_parts else ""
+            _finish_task(
+                task_id,
+                "failed",
+                {
+                    "run_id": run_id,
+                    "manifest_id": manifest_id,
+                    "missing_scripts": missing_dicts,
+                    "stale_scripts": stale_dicts,
+                },
+                error=f"所选测试用例暂无匹配当前版本与预期哈希的可执行脚本{suffix}，请先重新生成脚本",
+            )
             return
 
         involved_actors = sorted({c.actor or "" for c in cases if c.id in script_map})
@@ -135,19 +220,88 @@ async def run_test_execution(
             emit_task_event(task_id, "executing", f"正在沙箱执行 {len(files)} 个脚本文件…")
             exec_rec = await asyncio.to_thread(_exec_main_batch, files)
 
-        # 写入每条用例的执行详情（短事务提交后再派发进度事件，避免长占数据库连接）
+        # 写入每条用例的执行详情（按 (test_case_id, param_key) 独立落库并对账冻结清单）
         failed_results: list[tuple[TestResultRow, TestCaseRow, TestScriptRow]] = []
-        seen_failed_case_ids: set[str] = set()
+        seen_failed_keys: set[tuple[str, str]] = set()
         result_events: list[str] = []
+        not_collected: list[dict[str, Any]] = []
+        outcomes_per_case: dict[str, int] = {}
+        outcome_pkeys_per_case: dict[str, set[str]] = {}
+        for o in exec_rec.outcomes:
+            tc_tmp = case_by_code.get(o.test_point_id or "")
+            if tc_tmp:
+                outcomes_per_case[tc_tmp.id] = outcomes_per_case.get(tc_tmp.id, 0) + 1
+        for o in exec_rec.outcomes:
+            tc_tmp = case_by_code.get(o.test_point_id or "")
+            if tc_tmp:
+                pk_tmp = extract_param_key(getattr(o, "nodeid", None), multiple_outcomes=outcomes_per_case[tc_tmp.id] > 1)
+                outcome_pkeys_per_case.setdefault(tc_tmp.id, set()).add(pk_tmp)
+
+        touched_pairs: set[tuple[str, str]] = set()
+        invalid_passed_count = 0
         with session_scope() as db:
+            m_row = db.get(RunManifestRow, manifest_id) if manifest_id else None
+            m_by_pair: dict[tuple[str, str], RunManifestItemRow] = {}
+            if m_row is not None:
+                for mit in db.scalars(
+                    select(RunManifestItemRow).where(RunManifestItemRow.manifest_id == m_row.id)
+                ).all():
+                    m_by_pair[(mit.test_case_id, mit.param_key)] = mit
+
             for o in exec_rec.outcomes:
                 tc = case_by_code.get(o.test_point_id or "")
                 sc = script_map.get(tc.id) if tc else None
+                pk = (
+                    extract_param_key(getattr(o, "nodeid", None), multiple_outcomes=outcomes_per_case.get(tc.id, 0) > 1)
+                    if tc
+                    else "default"
+                )
+                is_valid = True
+                missing_a_ids: list[str] = []
+                a_reason = ""
+                if tc is not None:
+                    is_valid, missing_a_ids, a_reason = check_result_assertions_complete(
+                        tc,
+                        str(o.outcome or ""),
+                        o.expectation_results,
+                        verification_status=str((sc.verification_status if sc else "passed") or "passed"),
+                        strict_empty=True,
+                    )
+                    if o.outcome == "passed" and not is_valid:
+                        invalid_passed_count += 1
+
+                m_item: RunManifestItemRow | None = None
+                if m_row is not None and tc is not None:
+                    m_item = m_by_pair.get((tc.id, pk))
+                    if m_item is None and pk != "default":
+                        default_item = m_by_pair.get((tc.id, "default"))
+                        if (
+                            default_item is not None
+                            and (tc.id, "default") not in touched_pairs
+                            and "default" not in outcome_pkeys_per_case.get(tc.id, set())
+                            and default_item.execution_status in ("planned", "ready", "unverified")
+                        ):
+                            default_item.param_key = pk
+                            db.flush()
+                            del m_by_pair[(tc.id, "default")]
+                            m_by_pair[(tc.id, pk)] = default_item
+                            m_item = default_item
+                    if m_item is None:
+                        m_item = register_manifest_item(db, m_row, tc, origin="scope", param_key=pk)
+                        m_by_pair[(tc.id, pk)] = m_item
+                    touched_pairs.add((tc.id, pk))
+
                 res_row = TestResultRow(
                     run_id=run_id,
                     test_case_id=tc.id if tc else None,
+                    manifest_item_id=m_item.id if m_item is not None else None,
                     test_case_code=o.test_point_id or "",
+                    test_case_version=int(tc.version or 1) if tc is not None else None,
+                    locked_hash=effective_expected_hash(tc) if tc is not None else "",
                     script_version=sc.version if sc else 1,
+                    script_hash=(sc.script_hash or compute_script_hash(sc.source_code)) if sc is not None else "",
+                    param_key=pk,
+                    is_valid_for_gate=is_valid,
                     outcome=o.outcome,
                     duration_s=o.duration_s,
                     expectation_results=o.expectation_results,
@@ -157,15 +311,80 @@ async def run_test_execution(
                 )
                 db.add(res_row)
                 db.flush()
-                result_events.append(f"{res_row.test_case_code} -> {res_row.outcome} ({res_row.duration_s}s)")
-                if o.outcome != "passed" and tc and sc and tc.id not in seen_failed_case_ids:
-                    seen_failed_case_ids.add(tc.id)
+
+                if m_item is not None:
+                    if sc is not None:
+                        m_item.script_version = int(sc.version or 1)
+                        m_item.script_hash = sc.script_hash or compute_script_hash(sc.source_code)
+                    if o.outcome == "passed":
+                        if is_valid:
+                            m_item.execution_status = "passed"
+                            if has_cleanup_failure(o.cleanup_results):
+                                m_item.reason_code = "CLEANUP_FAILED"
+                                m_item.reason_detail = "用例执行通过，但清理步骤存在失败"
+                            else:
+                                m_item.reason_code = ""
+                                m_item.reason_detail = ""
+                        else:
+                            m_item.execution_status = "unverified" if a_reason == "SCRIPT_UNVERIFIED" else "blocked"
+                            m_item.reason_code = a_reason or "MISSING_ASSERTIONS"
+                            m_item.reason_detail = (
+                                f"缺少必测断言 {', '.join(missing_a_ids)}"
+                                if missing_a_ids
+                                else ("试跑脚本结果不计入门禁" if a_reason == "SCRIPT_UNVERIFIED" else "断言校验未通过")
+                            )
+                    elif o.outcome == "failed":
+                        m_item.execution_status = "failed"
+                        m_item.reason_code = "ASSERTION_FAILED"
+                        m_item.reason_detail = (o.message or "")[:500]
+                    elif o.outcome == "error":
+                        m_item.execution_status = "error"
+                        m_item.reason_code = "EXECUTION_ERROR"
+                        m_item.reason_detail = (o.message or "")[:500]
+                    elif o.outcome == "skipped":
+                        m_item.execution_status = "skipped"
+                        m_item.reason_code = "SKIPPED"
+                        m_item.reason_detail = (o.message or "")[:500]
+
+                pk_tag = f"[{pk}]" if pk != "default" else ""
+                result_events.append(f"{res_row.test_case_code}{pk_tag} -> {res_row.outcome} ({res_row.duration_s}s)")
+                if o.outcome != "passed" and tc and sc and (tc.id, pk) not in seen_failed_keys:
+                    seen_failed_keys.add((tc.id, pk))
                     failed_results.append((res_row, tc, sc))
+
+            if m_row is not None:
+                for (cid, pk), mit in m_by_pair.items():
+                    if cid in script_map and (cid, pk) not in touched_pairs and mit.execution_status in ("planned", "ready", "unverified"):
+                        mit.execution_status = "blocked"
+                        mit.reason_code = "NOT_COLLECTED"
+                        mit.reason_detail = "脚本未被 pytest 收集或执行中途异常中断，未产生结果"
+                        not_collected.append(
+                            {
+                                "case_id": cid,
+                                "case_code": mit.test_case_code,
+                                "param_key": pk,
+                                "reason_code": "NOT_COLLECTED",
+                            }
+                        )
+                m_sum = refresh_manifest_summary(db, m_row, items=list(m_by_pair.values()))
+                m_row.status = (
+                    "partial"
+                    if (m_sum.get("blocked", 0) > 0 or not_collected or missing_dicts or stale_dicts)
+                    else "completed"
+                )
 
             run_row = db.get(TestRunRow, run_id)
             if run_row:
                 run_row.status = "completed"
-                run_row.summary = {"total": len(exec_rec.outcomes), **exec_rec.summary}
+                run_row.summary = {
+                    "total": len(exec_rec.outcomes),
+                    **exec_rec.summary,
+                    "blocked": len(blocked_case_ids) + len(not_collected),
+                    "invalid_passed": invalid_passed_count,
+                    **({"missing_scripts": missing_dicts} if missing_dicts else {}),
+                    **({"stale_scripts": stale_dicts} if stale_dicts else {}),
+                    **({"not_collected": not_collected} if not_collected else {}),
+                }
                 run_row.finished_at = datetime.now(UTC)
 
         for msg in result_events:
@@ -185,13 +404,32 @@ async def run_test_execution(
             item: tuple[TestResultRow, TestCaseRow, TestScriptRow],
         ) -> tuple[str | None, tuple[str, AgentResult] | None]:
             res_row, tc, sc = item
+            pk_res = str(getattr(res_row, "param_key", "") or "default").strip() or "default"
             merged_evidence: list[str] = list(res_row.evidence or [])
             run_tag_main = f"run:{exec_rec.id}"
             if run_tag_main not in merged_evidence:
                 merged_evidence.append(run_tag_main)
 
+            primary_aid = extract_failed_assertion_id(res_row.expectation_results, res_row.error_message or "")
+            primary_dt = classify_diff_type("", "", res_row.error_message or "")
+            primary_outcome = classify_attempt_outcome(res_row.outcome, res_row.error_message or "")
+            primary_att_id = f"run:{run_id}:exec:{exec_rec.id}:case:{tc.id}:pk:{pk_res}:att:1"
+            primary_attempt: dict[str, Any] = {
+                "attempt_id": primary_att_id,
+                "run_id": run_id,
+                "build_id": build_id,
+                "outcome": primary_outcome,
+                "assertion_id": primary_aid,
+                "diff_type": primary_dt,
+                "is_independent_repro": False,
+                "is_verified": True,
+                "evidence": list(merged_evidence),
+                "actual": (res_row.error_message or "")[:1200],
+            }
+
             # 快通道：阶段 5 双跑已验证为 product_defect 且本次属于干净的断言失败（非 error 异常崩溃），直接复用根因并关联已有缺陷单
-            if sc.verification_status == "product_defect" and res_row.outcome == "failed":
+            # AQA-04: 严禁使用 max(2, ...) 保底或跳过 3 次独立复现门禁，仅写入本次单次已验证观察记录
+            if sc.verification_status == "product_defect" and primary_outcome == "failed":
                 fast_defect_code: str | None = None
                 with session_scope() as db2:
                     existing_def = db2.scalar(
@@ -230,11 +468,17 @@ async def run_test_execution(
                             actual=res_row.error_message[:1200],
                             root_cause=rc_fast,
                             evidence=merged_evidence,
-                            repro_count=max(2, int(existing_def.repro_count or 0) if existing_def else 2),
-                            repro_total=max(2, int(existing_def.repro_total or 0) if existing_def else 2),
+                            repro_count=1,
+                            repro_total=1,
                             source_kind="regression" if run_kind == "regression" else "executable",
                             created_by={"task_id": task_id, "workflow": "test_execution", "model": model or ""},
                             trace=tc.trace if isinstance(tc.trace, dict) else None,
+                            attempts=[primary_attempt],
+                            build_id=build_id,
+                            assertion_id=primary_aid,
+                            diff_type=primary_dt,
+                            is_verified=True,
+                            expectation_results=res_row.expectation_results,
                         )
                         r_db = db2.get(TestResultRow, res_row.id)
                         if r_db:
@@ -265,14 +509,16 @@ async def run_test_execution(
                     return fast_defect_code, None
 
             async with triage_sem:
-                repro_count = 1
+                repro_count = 1 if primary_outcome == "failed" else 0
                 repro_total = 1 + repro_times
                 evidence_dirs: dict[str, Path] = {exec_rec.id: main_run_dir}
+                attempts_list: list[dict[str, Any]] = [primary_attempt]
                 repro_summaries: list[dict[str, Any]] = [
                     {
                         "run_id": exec_rec.id,
                         "attempt": 1,
-                        "outcome": res_row.outcome,
+                        "outcome": primary_outcome,
+                        "assertion_id": primary_aid,
                         "error_message": (res_row.error_message or "")[:1200],
                     }
                 ]
@@ -292,26 +538,62 @@ async def run_test_execution(
                             task_id=task_id,
                         )
                     evidence_dirs[r_rec.id] = Store(project_id).run_dir(r_rec.id)
-                    r_out = next(
-                        (o for o in (r_rec.outcomes or []) if o.test_point_id == tc.code),
-                        r_rec.outcomes[0] if r_rec.outcomes else None,
-                    )
-                    r_outcome = r_out.outcome if r_out else ("passed" if r_rec.exit_code == 0 else "error")
-                    if r_outcome != "passed":
+                    r_cands = [o for o in (r_rec.outcomes or []) if o.test_point_id == tc.code]
+                    if len(r_cands) > 1 and pk_res != "default":
+                        r_out = next(
+                            (o for o in r_cands if extract_param_key(getattr(o, "nodeid", None), multiple_outcomes=True) == pk_res),
+                            r_cands[0],
+                        )
+                    elif r_cands:
+                        r_out = r_cands[0]
+                    else:
+                        r_out = r_rec.outcomes[0] if r_rec.outcomes else None
+                    raw_out = r_out.outcome if r_out else ("passed" if r_rec.exit_code == 0 else "error")
+                    r_msg = (r_out.message if r_out else "") or ""
+                    r_outcome = classify_attempt_outcome(raw_out, r_msg)
+                    r_aid = extract_failed_assertion_id(r_out.expectation_results if r_out else None, r_msg)
+                    r_dt = classify_diff_type("", "", r_msg) if r_outcome == "failed" else ""
+                    if r_outcome == "failed" and (
+                        (primary_aid and r_aid and r_aid != primary_aid)
+                        or (not primary_aid and primary_dt != "other" and r_dt not in ("", "other") and r_dt != primary_dt)
+                    ):
+                        r_outcome = "different_assertion"
+                    if r_outcome == "failed":
                         repro_count += 1
+                    att_ev: list[str] = []
                     if r_out and r_out.evidence:
                         for ev_p in r_out.evidence:
+                            if ev_p not in att_ev:
+                                att_ev.append(ev_p)
                             if ev_p not in merged_evidence:
                                 merged_evidence.append(ev_p)
                     run_tag = f"run:{r_rec.id}"
+                    if run_tag not in att_ev:
+                        att_ev.append(run_tag)
                     if run_tag not in merged_evidence:
                         merged_evidence.append(run_tag)
+                    attempts_list.append(
+                        {
+                            "attempt_id": f"run:{run_id}:repro:{r_rec.id}:case:{tc.id}:pk:{pk_res}:att:{attempt}",
+                            "run_id": run_id,
+                            "build_id": build_id,
+                            "outcome": r_outcome,
+                            "assertion_id": r_aid,
+                            "diff_type": r_dt or primary_dt,
+                            "is_independent_repro": True,
+                            "is_verified": True,
+                            "evidence": att_ev,
+                            "actual": r_msg[:1200],
+                            "matched_primary": (r_outcome == "failed"),
+                        }
+                    )
                     repro_summaries.append(
                         {
                             "run_id": r_rec.id,
                             "attempt": attempt,
                             "outcome": r_outcome,
-                            "error_message": (r_out.message if r_out else "")[:1200],
+                            "assertion_id": r_aid,
+                            "error_message": r_msg[:1200],
                         }
                     )
 
@@ -395,6 +677,16 @@ async def run_test_execution(
                             source_kind="regression" if run_kind == "regression" else "executable",
                             created_by={"task_id": task_id, "workflow": "test_execution", "model": model or ""},
                             trace=tc.trace if isinstance(tc.trace, dict) else None,
+                            attempts=attempts_list,
+                            build_id=build_id,
+                            assertion_id=primary_aid,
+                            diff_type=(
+                                classify_diff_type(defect_type, _safe_format_expectations_text(tc.expectations), res_row.error_message[:1200])
+                                if defect_type != "其他"
+                                else primary_dt
+                            ),
+                            is_verified=True,
+                            expectation_results=res_row.expectation_results,
                         )
                         defect_code_out = defect.code
                         if is_new:
@@ -463,9 +755,13 @@ async def run_test_execution(
 
         finish_payload: dict[str, Any] = {
             "run_id": run_id,
+            "manifest_id": manifest_id,
             "failed": len(failed_results),
             "defects": created_defects,
             "auth_replay_defects": len(replay_created),
+            "missing_scripts": missing_dicts,
+            "stale_scripts": stale_dicts,
+            "not_collected": not_collected,
         }
         if diag_runs:
             finish_payload["agent_telemetry"] = _build_agent_telemetry(diag_runs, ["triage", "pytest-script"])
@@ -715,6 +1011,8 @@ async def _ai_diagnose_failure(
                     TestScriptRow(
                         test_case_id=tc.id,
                         test_case_version=tc.version,
+                        expected_hash=effective_expected_hash(tc),
+                        script_hash=compute_script_hash(healed_src),
                         kind=sc.kind,
                         version=ver,
                         filename=sc.filename,

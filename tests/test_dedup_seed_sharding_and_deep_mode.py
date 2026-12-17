@@ -726,6 +726,20 @@ async def test_deep_mode_a11y_propagation_multitab_tools_and_sentinel_autofallba
                     }
                 )
                 return AgentResult(task_id=task.task_id, status="completed", model="test-llm", context_manifest=manifest)
+            if task.workflow == "case_review":
+                import json as _json
+
+                rev_in = _json.loads((work / ".aqa-context" / "review_input.json").read_text(encoding="utf-8"))
+                await tools["submit_review"](
+                    {
+                        "summary": "all pass",
+                        "items": [
+                            {"test_case_id": c["id"], "verdict": "pass", "issues": []}
+                            for c in (rev_in.get("cases") or [])
+                        ],
+                    }
+                )
+                return AgentResult(task_id=task.task_id, status="completed", model="test-llm", context_manifest=manifest)
             if task.workflow == "exploration":
                 registered_tools[:] = sorted(tools)
                 if not multitab_calls:
@@ -778,7 +792,7 @@ async def test_deep_mode_a11y_propagation_multitab_tools_and_sentinel_autofallba
             vid,
             {
                 "run_rule_extraction": False,
-                "run_case_review": False,
+                "run_case_review": True,
                 "run_script_and_execute": False,
                 "run_exploration": True,
                 "deep_mode": True,

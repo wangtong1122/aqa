@@ -24,7 +24,13 @@ from aqa.guard.assertions import analyze_script, verify_runtime_execution
 from aqa.models import (
     TestPoint,
 )
-from aqa.workflows.defects import _upsert_case_defect
+from aqa.quality_gates import compute_script_hash, effective_expected_hash
+from aqa.workflows.defects import (
+    _upsert_case_defect,
+    classify_attempt_outcome,
+    classify_diff_type,
+    extract_failed_assertion_id,
+)
 from aqa.workflows.runtime_bridge import (
     ALL_BUILTIN_TOOLS,
     _build_agent_telemetry,
@@ -347,6 +353,8 @@ async def run_script_generation(
                         row = TestScriptRow(
                             test_case_id=_tc.id,
                             test_case_version=_tc.version,
+                            expected_hash=effective_expected_hash(_tc),
+                            script_hash=compute_script_hash(src),
                             kind=script_kind,
                             version=ver,
                             filename=_fn,
@@ -387,27 +395,66 @@ async def run_script_generation(
 
                     repro_times = max(0, int(getattr(settings, "repro_times", 2)))
                     runs_all = [run1]
-                    repro_count = 1
-                    repro_total = 1 + repro_times
                     for _ in range(repro_times):
                         rr, _ = await _exec_fn(src, "repro")
                         runs_all.append(rr)
-                        rr_fail, _ = _is_assertion_failure_run(rr)
-                        if rr_fail or any(o.outcome != "passed" for o in (rr.outcomes or [])):
-                            repro_count += 1
 
+                    def _first_fail_out(rr: Any) -> Any:
+                        outs = rr.outcomes or []
+                        return next((o for o in outs if o.outcome == "failed"), outs[0] if outs else None)
+
+                    p_out = _first_fail_out(run1)
+                    p_msg = (p_out.message if p_out else "") or ""
+                    p_aid = extract_failed_assertion_id(p_out.expectation_results if p_out else None, p_msg)
+                    p_dt = classify_diff_type("", "", p_msg)
+                    repro_count = 0
+                    repro_total = len(runs_all)
+                    script_attempts: list[dict[str, Any]] = []
                     merged_evidence: list[str] = []
                     first_err_msg = ""
-                    for rr in runs_all:
+                    for idx_r, rr in enumerate(runs_all, 1):
+                        ro = _first_fail_out(rr)
+                        rmsg = (ro.message if ro else "") or ""
+                        if not first_err_msg and rmsg:
+                            first_err_msg = rmsg
+                        raw_o = ro.outcome if ro else ("passed" if getattr(rr, "exit_code", 1) == 0 else "error")
+                        norm_o = classify_attempt_outcome(raw_o, rmsg)
+                        raid = extract_failed_assertion_id(ro.expectation_results if ro else None, rmsg)
+                        rdt = classify_diff_type("", "", rmsg) if norm_o == "failed" else ""
+                        if norm_o == "failed" and (
+                            (p_aid and raid and raid != p_aid)
+                            or (not p_aid and p_dt != "other" and rdt not in ("", "other") and rdt != p_dt)
+                        ):
+                            norm_o = "different_assertion"
+                        if norm_o == "failed":
+                            repro_count += 1
+                        att_ev: list[str] = []
                         for o in rr.outcomes or []:
                             if not first_err_msg and o.message:
                                 first_err_msg = o.message
                             for ev in o.evidence or []:
+                                if ev not in att_ev:
+                                    att_ev.append(ev)
                                 if ev not in merged_evidence:
                                     merged_evidence.append(ev)
                         run_tag = f"run:{rr.id}"
+                        if run_tag not in att_ev:
+                            att_ev.append(run_tag)
                         if run_tag not in merged_evidence:
                             merged_evidence.append(run_tag)
+                        script_attempts.append(
+                            {
+                                "attempt_id": f"script:{task_id}:case:{_tc.id}:run:{rr.id}:att:{idx_r}",
+                                "outcome": norm_o,
+                                "assertion_id": raid or (p_aid if idx_r == 1 else ""),
+                                "diff_type": rdt or p_dt,
+                                "is_independent_repro": idx_r > 1,
+                                "is_verified": True,
+                                "evidence": att_ev,
+                                "actual": rmsg[:1200],
+                                "matched_primary": (norm_o == "failed"),
+                            }
+                        )
 
                     ver_note = (args.get("verification_note") or "").strip() or f"实跑命中产品缺陷（复现 {repro_count}/{repro_total}）"
                     defect_in = args.get("defect") if isinstance(args.get("defect"), dict) else {}
@@ -424,6 +471,8 @@ async def run_script_generation(
                         row = TestScriptRow(
                             test_case_id=_tc.id,
                             test_case_version=_tc.version,
+                            expected_hash=effective_expected_hash(_tc),
+                            script_hash=compute_script_hash(src),
                             kind=script_kind,
                             version=ver,
                             filename=_fn,
@@ -455,6 +504,11 @@ async def run_script_generation(
                             source_kind="regression" if script_kind == "regression_api" else "executable",
                             created_by={"task_id": task_id, "workflow": "script_generation", "model": alias},
                             trace=_tc.trace if isinstance(_tc.trace, dict) else None,
+                            attempts=script_attempts,
+                            assertion_id=p_aid,
+                            diff_type=p_dt,
+                            is_verified=True,
+                            expectation_results=p_out.expectation_results if p_out else None,
                         )
                         dcode = defect_row.code
 
@@ -495,6 +549,8 @@ async def run_script_generation(
                     row = TestScriptRow(
                         test_case_id=_tc.id,
                         test_case_version=_tc.version,
+                        expected_hash=effective_expected_hash(_tc),
+                        script_hash=compute_script_hash(src),
                         kind=script_kind,
                         version=ver,
                         filename=_fn,

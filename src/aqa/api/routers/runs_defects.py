@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
@@ -17,9 +17,13 @@ from aqa.api.version_scope import assert_writable_version, scope_contains, versi
 from aqa.db.session import get_session
 from aqa.db.tables import (
     AgentTaskRow,
+    DefectCaseLinkRow,
+    DefectObservationRow,
     DefectPatternRow,
     DefectRow,
     RequirementRow,
+    RunManifestItemRow,
+    RunManifestRow,
     TestCaseRow,
     TestResultRow,
     TestRunRow,
@@ -28,7 +32,14 @@ from aqa.db.tables import (
 )
 from aqa.db.utils import next_seq_code as _next_code
 from aqa.export_xlsx import build_defects_xlsx, defect_to_export_row, export_options
+from aqa.quality_gates import (
+    create_run_manifest,
+    refresh_manifest_summary,
+    resolve_scope_requirements,
+    select_executable_scripts,
+)
 from aqa.sandbox_driver import dispatch_task
+from aqa.workflows.defects import split_defect, unmerge_defect
 
 router = APIRouter(prefix="/projects/{project_id}/versions/{version_id}", tags=["Runs & Defects"])
 
@@ -49,6 +60,10 @@ class RunTriggerReq(BaseModel):
     kind: str = Field(default="requirement", pattern="^(requirement|regression)$")
     requirement_ids: list[str] = Field(default_factory=list)
     case_ids: list[str] = Field(default_factory=list)
+    include_regression: bool = False
+    build_id: str = ""
+    environment: str = "default"
+    manifest_id: str | None = None
     auto_diagnose: bool = True
     model: str | None = None
 
@@ -95,18 +110,47 @@ def _safe_xlsx_filename(raw: str, fallback: str) -> str:
 def _run_view(r: TestRunRow) -> dict[str, Any]:
     return {
         "id": r.id, "project_id": r.project_id, "version_id": r.version_id, "kind": r.kind,
+        "manifest_id": r.manifest_id, "build_id": r.build_id or "", "environment": r.environment or "default",
         "scope": r.scope or {}, "status": r.status, "model": r.model, "summary": r.summary or {},
         "triggered_by": r.triggered_by, "started_at": r.started_at.isoformat(),
         "finished_at": r.finished_at.isoformat() if r.finished_at else None,
     }
 
 
+class DefectSplitReq(BaseModel):
+    observation_ids: list[str] = Field(min_length=1)
+    title: str | None = Field(default=None, max_length=300)
+
+
+class DefectUnmergeReq(BaseModel):
+    observation_ids: list[str] | None = None
+    source_defect_id: str | None = None
+
+
 def _defect_view(db: Session, d: DefectRow) -> dict[str, Any]:
     tc = db.get(TestCaseRow, d.test_case_id) if d.test_case_id else None
+    link_rows = db.scalars(
+        select(DefectCaseLinkRow).where(DefectCaseLinkRow.defect_id == d.id).order_by(DefectCaseLinkRow.created_at)
+    ).all()
+    linked_case_ids = list(dict.fromkeys([lk.test_case_id for lk in link_rows] + ([d.test_case_id] if d.test_case_id else [])))
+    obs_count = int(
+        db.scalar(
+            select(func.count()).select_from(DefectObservationRow).where(DefectObservationRow.defect_id == d.id)
+        )
+        or 0
+    )
+    rel_ids = [str(x) for x in (d.related_defect_ids or []) if str(x)]
+    related_briefs: list[dict[str, Any]] = []
+    if rel_ids:
+        for rd in db.scalars(select(DefectRow).where(DefectRow.id.in_(rel_ids))).all():
+            related_briefs.append({"id": rd.id, "code": rd.code, "title": rd.title, "status": rd.status, "severity": rd.severity})
     return {
         "id": d.id, "code": d.code, "project_id": d.project_id, "version_id": d.version_id,
         "requirement_id": d.requirement_id, "test_case_id": d.test_case_id,
         "test_case_code": tc.code if tc else "", "test_case_title": tc.title if tc else "",
+        "linked_case_ids": linked_case_ids, "observation_count": obs_count,
+        "fingerprint": d.fingerprint or "", "build_id": d.build_id or "",
+        "related_defect_ids": rel_ids, "related_defects": related_briefs,
         "source_run_id": d.source_run_id, "title": d.title, "severity": d.severity,
         "defect_type": d.defect_type, "status": d.status, "steps": d.steps or [],
         "expected": d.expected, "actual": d.actual, "root_cause": d.root_cause,
@@ -138,40 +182,145 @@ def trigger_run(
     """触发单需求/多需求可执行用例运行，或版本全量 P0/P1 回归用例运行。"""
     assert_project_access(db, user, project_id)
     assert_writable_version(db, project_id, version_id)
-    if body.case_ids:
-        case_ids = list(body.case_ids)
-    elif body.kind == "regression":
-        case_ids = list(
-            db.scalars(
-                select(TestCaseRow.id).where(
-                    TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id, TestCaseRow.in_regression.is_(True)
-                )
-            ).all()
-        )
-    elif body.requirement_ids:
-        case_ids = list(
-            db.scalars(
-                select(TestCaseRow.id).where(
-                    TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id,
-                    TestCaseRow.requirement_id.in_(body.requirement_ids), TestCaseRow.status == "approved",
-                )
-            ).all()
-        )
-    else:
-        case_ids = list(
-            db.scalars(
-                select(TestCaseRow.id).where(
-                    TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id, TestCaseRow.status == "approved"
-                )
-            ).all()
-        )
+    req_filter = list(dict.fromkeys(str(r).strip() for r in (body.requirement_ids or []) if str(r).strip()))
+    if req_filter and not body.case_ids:
+        _, invalid_reqs = resolve_scope_requirements(db, project_id, version_id, req_filter)
+        if invalid_reqs:
+            raise HTTPException(
+                status_code=400,
+                detail={"message": f"显式选择的需求不存在或不属于当前版本: {', '.join(invalid_reqs)}", "invalid_requirement_ids": invalid_reqs},
+            )
 
-    if not case_ids:
+    if body.case_ids:
+        uniq_cids = list(dict.fromkeys(body.case_ids))
+        cases = list(
+            db.scalars(
+                select(TestCaseRow)
+                .where(TestCaseRow.project_id == project_id, TestCaseRow.id.in_(uniq_cids))
+                .order_by(TestCaseRow.priority, TestCaseRow.code)
+            ).all()
+        )
+        scope_type, scope_level = ("regression" if body.kind == "regression" else "custom"), "partial"
+    elif body.kind == "regression":
+        cases = list(
+            db.scalars(
+                select(TestCaseRow)
+                .where(
+                    TestCaseRow.project_id == project_id,
+                    TestCaseRow.version_id == version_id,
+                    TestCaseRow.in_regression.is_(True),
+                    TestCaseRow.status.notin_(("rejected", "deprecated")),
+                )
+                .order_by(TestCaseRow.priority, TestCaseRow.code)
+            ).all()
+        )
+        scope_type, scope_level = "regression", "full"
+    elif req_filter:
+        cases = list(
+            db.scalars(
+                select(TestCaseRow)
+                .where(
+                    TestCaseRow.project_id == project_id,
+                    TestCaseRow.version_id == version_id,
+                    TestCaseRow.requirement_id.in_(req_filter),
+                    TestCaseRow.status == "approved",
+                )
+                .order_by(TestCaseRow.priority, TestCaseRow.code)
+            ).all()
+        )
+        scope_type, scope_level = "requirement", "partial"
+    else:
+        cases = list(
+            db.scalars(
+                select(TestCaseRow)
+                .where(
+                    TestCaseRow.project_id == project_id,
+                    TestCaseRow.version_id == version_id,
+                    TestCaseRow.status == "approved",
+                )
+                .order_by(TestCaseRow.priority, TestCaseRow.code)
+            ).all()
+        )
+        scope_type, scope_level = "version", "full"
+
+    origin_map: dict[str, str] = {c.id: "scope" for c in cases}
+    if body.include_regression and (req_filter or body.case_ids):
+        for rc in db.scalars(
+            select(TestCaseRow)
+            .where(
+                TestCaseRow.project_id == project_id,
+                TestCaseRow.version_id == version_id,
+                TestCaseRow.status == "approved",
+                TestCaseRow.in_regression.is_(True),
+            )
+            .order_by(TestCaseRow.priority, TestCaseRow.code)
+        ).all():
+            if rc.id not in origin_map:
+                origin_map[rc.id] = "regression"
+                cases.append(rc)
+
+    if not cases:
         raise HTTPException(status_code=400, detail="没有符合条件的已锁定测试用例可执行")
 
+    preferred_kind = "regression_api" if body.kind == "regression" else None
+    sel = select_executable_scripts(db, cases, preferred_kind=preferred_kind)
+    missing_dicts = [i.to_dict() for i in sel.missing]
+    stale_dicts = [i.to_dict() for i in sel.stale]
+    if not sel.runnable:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "所选用例均无匹配当前版本与预期哈希的可执行脚本",
+                "missing_scripts": missing_dicts,
+                "stale_scripts": stale_dicts,
+            },
+        )
+
+    build_id = (body.build_id or "").strip()[:128]
+    environment = (body.environment or "default").strip()[:64] or "default"
+    manifest: RunManifestRow | None = None
+    if body.manifest_id:
+        cand = db.get(RunManifestRow, body.manifest_id)
+        if cand and cand.project_id == project_id and cand.version_id == version_id:
+            manifest = cand
+    blocked_ids = {i.case_id for i in [*sel.missing, *sel.stale]}
+    if manifest is None:
+        manifest, m_items = create_run_manifest(
+            db,
+            project_id=project_id,
+            version_id=version_id,
+            cases=cases,
+            selection=sel,
+            scope_type=scope_type,
+            scope_level=scope_level,
+            requirement_ids=req_filter,
+            include_regression=body.include_regression,
+            origin_by_case_id=origin_map,
+            build_id=build_id,
+            environment=environment,
+            created_by=user.username,
+            preferred_kind=preferred_kind,
+        )
+    else:
+        m_items = list(db.scalars(select(RunManifestItemRow).where(RunManifestItemRow.manifest_id == manifest.id)).all())
+    for mit in m_items:
+        if mit.test_case_id in blocked_ids:
+            mit.execution_status = "blocked"
+    refresh_manifest_summary(db, manifest, items=m_items)
+
+    case_ids = [c.id for c in cases if c.id in sel.runnable]
     run = TestRunRow(
-        project_id=project_id, version_id=version_id, kind=body.kind,
-        scope={"requirement_ids": body.requirement_ids, "case_ids": case_ids},
+        project_id=project_id, version_id=version_id, manifest_id=manifest.id,
+        build_id=build_id, environment=environment, kind=body.kind,
+        scope={
+            "requirement_ids": req_filter,
+            "case_ids": case_ids,
+            "planned_case_ids": [c.id for c in cases],
+            "include_regression": body.include_regression,
+            "manifest_id": manifest.id,
+            "missing_scripts": missing_dicts,
+            "stale_scripts": stale_dicts,
+        },
         status="running", model=body.model or "", triggered_by=user.username,
     )
     db.add(run)
@@ -179,13 +328,30 @@ def trigger_run(
     task = AgentTaskRow(
         project_id=project_id, version_id=version_id, workflow="test_execution", status="running",
         model=body.model or "",
-        payload={"run_id": run.id, "case_ids": case_ids, "kind": body.kind, "auto_diagnose": body.auto_diagnose},
+        payload={
+            "run_id": run.id,
+            "case_ids": case_ids,
+            "kind": body.kind,
+            "auto_diagnose": body.auto_diagnose,
+            "manifest_id": manifest.id,
+        },
         created_by=user.username,
     )
     db.add(task)
     db.commit()
     bg.add_task(asyncio.run, dispatch_task(task.id))
-    return {"run_id": run.id, "task_id": task.id, "case_count": len(case_ids), "status": "running"}
+    return {
+        "run_id": run.id,
+        "task_id": task.id,
+        "manifest_id": manifest.id,
+        "scope_id": manifest.id,
+        "case_count": len(case_ids),
+        "planned_count": len(cases),
+        "skipped_count": len(blocked_ids),
+        "missing_scripts": missing_dicts,
+        "stale_scripts": stale_dicts,
+        "status": "running",
+    }
 
 
 @router.get("/runs/{run_id}")
@@ -201,7 +367,11 @@ def get_run_detail(project_id: str, version_id: str, run_id: str, user: UserRow 
         "results": [
             {
                 "id": x.id, "test_case_id": x.test_case_id, "test_case_code": x.test_case_code,
-                "script_version": x.script_version, "outcome": x.outcome, "duration_s": x.duration_s,
+                "script_version": x.script_version, "test_case_version": x.test_case_version,
+                "locked_hash": x.locked_hash or "", "script_hash": x.script_hash or "",
+                "param_key": x.param_key or "default", "manifest_item_id": x.manifest_item_id,
+                "is_valid_for_gate": bool(x.is_valid_for_gate),
+                "outcome": x.outcome, "duration_s": x.duration_s,
                 "expectation_results": x.expectation_results or [], "cleanup_results": x.cleanup_results or [],
                 "evidence": x.evidence or [], "error_message": x.error_message,
                 "diagnosis_category": x.diagnosis_category, "diagnosis_reasoning": x.diagnosis_reasoning,
@@ -330,7 +500,6 @@ def create_defect(project_id: str, version_id: str, body: DefectCreateIn, user: 
     db.commit()
     return _defect_view(db, d)
 
-
 @router.patch("/defects/{defect_id}")
 def update_defect(
     project_id: str, version_id: str, defect_id: str, body: DefectStatusReq,
@@ -376,3 +545,135 @@ def update_defect(
             )
     db.commit()
     return _defect_view(db, d)
+
+
+@router.get("/defects/{defect_id}/observations")
+def list_defect_observations(
+    project_id: str,
+    version_id: str,
+    defect_id: str,
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """查询缺陷下的独立观察/复现尝试记录及关联用例。"""
+    assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
+    d = db.get(DefectRow, defect_id)
+    if not d or d.project_id != project_id or not scope_contains(scope, d.version_id):
+        raise HTTPException(status_code=404, detail="缺陷不存在")
+    obs = db.scalars(
+        select(DefectObservationRow)
+        .where(DefectObservationRow.defect_id == d.id)
+        .order_by(DefectObservationRow.created_at.asc(), DefectObservationRow.id.asc())
+    ).all()
+    links = db.scalars(
+        select(DefectCaseLinkRow).where(DefectCaseLinkRow.defect_id == d.id).order_by(DefectCaseLinkRow.created_at)
+    ).all()
+    tc_ids = list({o.test_case_id for o in obs if o.test_case_id} | {lk.test_case_id for lk in links})
+    tc_map = {
+        c.id: c for c in db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(tc_ids))).all()
+    } if tc_ids else {}
+    return {
+        "defect_id": d.id,
+        "defect_code": d.code,
+        "items": [
+            {
+                "id": o.id,
+                "defect_id": o.defect_id,
+                "attempt_id": o.attempt_id,
+                "test_case_id": o.test_case_id,
+                "test_case_code": tc_map[o.test_case_id].code if o.test_case_id in tc_map else "",
+                "run_id": o.run_id,
+                "build_id": o.build_id or "",
+                "surface": o.surface or "",
+                "source_kind": o.source_kind,
+                "outcome": o.outcome,
+                "assertion_id": o.assertion_id or "",
+                "diff_type": o.diff_type or "",
+                "fingerprint": o.fingerprint or "",
+                "is_independent_repro": bool(o.is_independent_repro),
+                "is_verified": bool(o.is_verified),
+                "matched_primary": bool(o.matched_primary),
+                "title": o.title or "",
+                "defect_type": o.defect_type or "",
+                "actual": o.actual or "",
+                "evidence": o.evidence or [],
+                "merged_from_defect_id": o.merged_from_defect_id,
+                "created_at": o.created_at.isoformat() if o.created_at else None,
+            }
+            for o in obs
+        ],
+        "linked_cases": [
+            {
+                "test_case_id": lk.test_case_id,
+                "code": tc_map[lk.test_case_id].code if lk.test_case_id in tc_map else "",
+                "title": tc_map[lk.test_case_id].title if lk.test_case_id in tc_map else "",
+                "relation": lk.relation,
+            }
+            for lk in links
+        ],
+    }
+
+
+@router.post("/defects/{defect_id}/split")
+def split_defect_endpoint(
+    project_id: str,
+    version_id: str,
+    defect_id: str,
+    body: DefectSplitReq,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """将指定观察记录拆分为一条独立缺陷。"""
+    assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
+    d = db.get(DefectRow, defect_id)
+    if not d or d.project_id != project_id or not scope_contains(scope, d.version_id):
+        raise HTTPException(status_code=404, detail="缺陷不存在")
+    try:
+        new_def = split_defect(db, d.id, body.observation_ids, title=body.title, user=user.username)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    db.refresh(d)
+    db.refresh(new_def)
+    return {"source_defect": _defect_view(db, d), "new_defect": _defect_view(db, new_def)}
+
+
+@router.post("/defects/{defect_id}/unmerge")
+def unmerge_defect_endpoint(
+    project_id: str,
+    version_id: str,
+    defect_id: str,
+    body: DefectUnmergeReq,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """撤销误合并，将被归并的观察记录还原为独立缺陷。"""
+    assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
+    d = db.get(DefectRow, defect_id)
+    if not d or d.project_id != project_id or not scope_contains(scope, d.version_id):
+        raise HTTPException(status_code=404, detail="缺陷不存在")
+    try:
+        restored = unmerge_defect(
+            db,
+            d.id,
+            observation_ids=body.observation_ids,
+            source_defect_id=body.source_defect_id,
+            user=user.username,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    db.refresh(d)
+    for rd in restored:
+        db.refresh(rd)
+    return {
+        "source_defect": _defect_view(db, d),
+        "restored_defects": [_defect_view(db, rd) for rd in restored],
+    }

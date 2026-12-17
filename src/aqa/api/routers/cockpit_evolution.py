@@ -45,6 +45,7 @@ from aqa.db.tables import (
     ReleaseDecisionRow,
     ReportTemplateRow,
     ReviewChecklistRow,
+    RunManifestRow,
     TestCaseRow,
     TestReportRow,
     TestRunRow,
@@ -52,6 +53,12 @@ from aqa.db.tables import (
     VersionRow,
 )
 from aqa.db.utils import next_seq_code
+from aqa.quality_gates import (
+    create_run_manifest,
+    manifest_to_view,
+    refresh_manifest_summary,
+    select_executable_scripts,
+)
 from aqa.reports import collect_version_stats, render_report_docx, render_version_report
 from aqa.sandbox_driver import cancel_dispatched_task, dispatch_task, get_sandbox_driver
 from aqa.secrets import decrypt_value
@@ -63,10 +70,30 @@ router = APIRouter(tags=["Cockpit, Evolution, Reports & Models"])
 # ---------------------------------------------------------------- 质量驾驶舱（按版本）
 
 
+@router.get("/projects/{project_id}/manifests/{manifest_id}")
+def get_run_manifest(
+    project_id: str,
+    manifest_id: str,
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """查询指定不可变必测清单及条目明细。"""
+    assert_project_access(db, user, project_id)
+    m = db.get(RunManifestRow, manifest_id)
+    if not m or m.project_id != project_id:
+        raise HTTPException(status_code=404, detail="必测清单不存在")
+    return manifest_to_view(db, m)
+
+
 @router.get("/projects/{project_id}/cockpit")
 def get_cockpit(
-    project_id: str, version_id: str | None = None,
-    user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+    project_id: str,
+    version_id: str | None = None,
+    manifest_id: str | None = None,
+    build_id: str | None = None,
+    environment: str | None = None,
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
 ) -> dict[str, Any]:
     proj = assert_project_access(db, user, project_id)
     versions = db.scalars(
@@ -77,7 +104,14 @@ def get_cockpit(
     if not versions:
         return {"project": {"id": proj.id, "name": proj.name}, "version": None, "versions": []}
     target_v = next((v for v in versions if v.id == version_id), versions[0])
-    ctx = collect_version_stats(db, project_id, target_v.id)
+    ctx = collect_version_stats(
+        db,
+        project_id,
+        target_v.id,
+        manifest_id=manifest_id,
+        build_id=build_id,
+        environment=environment,
+    )
     cases = ctx["cases"]
     latest = ctx["latest_result_by_case"]
 
@@ -166,6 +200,9 @@ class PatternIn(BaseModel):
 
 class ReleaseDecisionIn(BaseModel):
     version_id: str
+    manifest_id: str | None = None
+    build_id: str | None = None
+    environment: str | None = None
     summary: str = ""
 
 
@@ -206,6 +243,7 @@ def get_evolution(project_id: str, version_id: str | None = None,
         "current_gate": current_gate,
         "decisions": [
             {"id": d.id, "version_id": d.version_id, "version_name": v_name.get(d.version_id, ""),
+             "manifest_id": d.manifest_id, "scope_level": d.scope_level or "full",
              "decision": d.decision, "quality_score": d.quality_score, "checklist": d.checklist or [],
              "blocking_defect_ids": d.blocking_defect_ids or [], "summary": d.summary,
              "created_by": d.created_by, "created_at": d.created_at.isoformat()}
@@ -291,15 +329,36 @@ def record_release_decision(project_id: str, body: ReleaseDecisionIn, user: User
     v = db.get(VersionRow, body.version_id)
     if not v or v.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
-    gate = collect_version_stats(db, project_id, v.id)["gate"]
+    gate = collect_version_stats(
+        db,
+        project_id,
+        v.id,
+        manifest_id=body.manifest_id,
+        build_id=body.build_id,
+        environment=body.environment,
+    )["gate"]
     row = ReleaseDecisionRow(
-        project_id=project_id, version_id=v.id, decision=gate["decision"], quality_score=gate["quality_score"],
-        checklist=gate["checklist"], blocking_defect_ids=gate["blocking_defect_ids"],
-        summary=body.summary or gate["summary"], created_by=user.username,
+        project_id=project_id,
+        version_id=v.id,
+        manifest_id=gate.get("manifest_id"),
+        scope_level=gate.get("scope_level") or "full",
+        decision=gate["decision"],
+        quality_score=gate["quality_score"],
+        checklist=gate["checklist"],
+        blocking_defect_ids=gate["blocking_defect_ids"],
+        summary=body.summary or gate["summary"],
+        created_by=user.username,
     )
     db.add(row)
     db.commit()
-    return {"id": row.id, "decision": row.decision, "quality_score": row.quality_score, "summary": row.summary}
+    return {
+        "id": row.id,
+        "decision": row.decision,
+        "scope_level": row.scope_level,
+        "manifest_id": row.manifest_id,
+        "quality_score": row.quality_score,
+        "summary": row.summary,
+    }
 
 
 # ---------------------------------------------------------------- 测试报告模板与版本报告
@@ -315,6 +374,9 @@ class ReportTemplateIn(BaseModel):
 class GenerateReportReq(BaseModel):
     template_id: str | None = None
     title: str = ""
+    manifest_id: str | None = None
+    build_id: str | None = None
+    environment: str | None = None
 
 
 @router.get("/projects/{project_id}/report-templates")
@@ -376,7 +438,15 @@ def generate_report(project_id: str, version_id: str, body: GenerateReportReq, u
         .where((ReportTemplateRow.project_id == project_id) | (ReportTemplateRow.project_id.is_(None)))
         .order_by(ReportTemplateRow.project_id.desc(), ReportTemplateRow.is_default.desc())
     )
-    md_text, html_text, stats = render_version_report(db, proj, ver, tpl.template_md if tpl else None)
+    md_text, html_text, stats = render_version_report(
+        db,
+        proj,
+        ver,
+        tpl.template_md if tpl else None,
+        manifest_id=body.manifest_id,
+        build_id=body.build_id,
+        environment=body.environment,
+    )
     rep = TestReportRow(
         project_id=project_id, version_id=version_id, template_id=tpl.id if tpl else None,
         title=clip_str(body.title or f"{proj.name} · {ver.name} 版本测试报告", 256),
@@ -667,6 +737,8 @@ class WebhookTriggerReq(BaseModel):
     version_id: str | None = None
     kind: str = Field(default="regression", pattern="^(regression|requirement)$")
     changed_files: list[str] = Field(default_factory=list)
+    build_id: str = ""
+    environment: str = "default"
     triggered_by: str = "ci-webhook"
 
 
@@ -720,22 +792,86 @@ def webhook_trigger_run(
     if not case_ids:
         raise HTTPException(status_code=400, detail="当前版本暂无可执行的回归用例")
 
+    cand_map = {c.id: c for c in candidates}
+    selected_cases = [cand_map[cid] for cid in case_ids if cid in cand_map]
+    preferred_kind = "regression_api" if body.kind == "regression" else None
+    sel = select_executable_scripts(db, selected_cases, preferred_kind=preferred_kind)
+    missing_dicts = [i.to_dict() for i in sel.missing]
+    stale_dicts = [i.to_dict() for i in sel.stale]
+    if not sel.runnable:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "所选 CI 回归用例均无匹配当前版本与预期哈希的可执行脚本",
+                "missing_scripts": missing_dicts,
+                "stale_scripts": stale_dicts,
+            },
+        )
+    build_id = (body.build_id or "").strip()[:128]
+    environment = (body.environment or "default").strip()[:64] or "default"
+    manifest, m_items = create_run_manifest(
+        db,
+        project_id=body.project_id,
+        version_id=ver.id,
+        cases=selected_cases,
+        selection=sel,
+        scope_type="regression" if body.kind == "regression" else "version",
+        scope_level="partial" if body.changed_files else "full",
+        build_id=build_id,
+        environment=environment,
+        created_by=body.triggered_by,
+        preferred_kind=preferred_kind,
+    )
+    blocked_ids = {i.case_id for i in [*sel.missing, *sel.stale]}
+    for mit in m_items:
+        if mit.test_case_id in blocked_ids:
+            mit.execution_status = "blocked"
+    refresh_manifest_summary(db, manifest, items=m_items)
+    runnable_ids = [c.id for c in selected_cases if c.id in sel.runnable]
+
     run = TestRunRow(
-        project_id=body.project_id, version_id=ver.id, kind=body.kind,
-        scope={"case_ids": case_ids, "changed_files": body.changed_files, "source": "webhook"},
+        project_id=body.project_id, version_id=ver.id, manifest_id=manifest.id,
+        build_id=build_id, environment=environment, kind=body.kind,
+        scope={
+            "case_ids": runnable_ids,
+            "planned_case_ids": case_ids,
+            "changed_files": body.changed_files,
+            "manifest_id": manifest.id,
+            "missing_scripts": missing_dicts,
+            "stale_scripts": stale_dicts,
+            "source": "webhook",
+        },
         status="running", model="", triggered_by=body.triggered_by,
     )
     db.add(run)
     db.flush()
     task = AgentTaskRow(
         project_id=body.project_id, version_id=ver.id, workflow="test_execution", status="running", model="",
-        payload={"run_id": run.id, "case_ids": case_ids, "kind": body.kind, "auto_diagnose": True},
+        payload={
+            "run_id": run.id,
+            "case_ids": runnable_ids,
+            "kind": body.kind,
+            "auto_diagnose": True,
+            "manifest_id": manifest.id,
+        },
         created_by=body.triggered_by,
     )
     db.add(task)
     db.commit()
     bg.add_task(asyncio.run, dispatch_task(task.id))
-    return {"run_id": run.id, "task_id": task.id, "version_id": ver.id, "case_count": len(case_ids), "status": "running"}
+    return {
+        "run_id": run.id,
+        "task_id": task.id,
+        "manifest_id": manifest.id,
+        "scope_id": manifest.id,
+        "version_id": ver.id,
+        "case_count": len(runnable_ids),
+        "planned_count": len(selected_cases),
+        "skipped_count": len(blocked_ids),
+        "missing_scripts": missing_dicts,
+        "stale_scripts": stale_dicts,
+        "status": "running",
+    }
 
 
 @router.get("/runtime/status")

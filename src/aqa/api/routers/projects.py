@@ -38,6 +38,7 @@ from aqa.db.tables import (
     VersionRow,
 )
 from aqa.db.utils import collect_project_repos, normalize_local_path
+from aqa.quality_gates import preview_execution_scope, resolve_scope_requirements
 from aqa.runtime.db import ReadonlyDB
 from aqa.sandbox_driver import dispatch_task
 from aqa.workflows import db_to_project_config
@@ -140,6 +141,9 @@ class ContextRefreshReq(BaseModel):
 class AutopilotTriggerReq(BaseModel):
     version_id: str | None = None
     requirement_ids: list[str] = Field(default_factory=list)
+    include_regression: bool = False
+    build_id: str = ""
+    environment: str = "default"
     dimensions: list[str] = Field(default_factory=lambda: ["functional", "ux", "unit", "security", "integration"])
     # 0 表示不设固定条数，由需求/模块复杂度自动决定
     target_cases: int = Field(default=0, ge=0, le=300)
@@ -354,6 +358,55 @@ def refresh_project_context(
     )
 
 
+@router.post("/{project_id}/autopilot/preview")
+def preview_project_autopilot(
+    project_id: str,
+    body: AutopilotTriggerReq | None = None,
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """只读预览全自动 AI 测试的范围、必测用例与脚本就绪状态。"""
+    assert_project_access(db, user, project_id)
+    req = body or AutopilotTriggerReq()
+    req_version_id = (req.version_id or "").strip() or None
+    if req_version_id:
+        ver = db.get(VersionRow, req_version_id)
+        if not ver or ver.project_id != project_id:
+            raise HTTPException(status_code=404, detail="版本不存在")
+    else:
+        ver = db.scalar(
+            select(VersionRow)
+            .where(
+                VersionRow.project_id == project_id,
+                VersionRow.status == "active",
+                VersionRow.is_baseline.is_(False),
+            )
+            .order_by(VersionRow.created_at.desc())
+        )
+        if not ver:
+            raise HTTPException(status_code=400, detail="当前项目还没有可用的子版本")
+    preview = preview_execution_scope(
+        db,
+        project_id,
+        ver.id,
+        requirement_ids=req.requirement_ids,
+        include_regression=req.include_regression,
+        kind="regression" if req.script_kind == "regression_api" else "requirement",
+        build_id=req.build_id,
+        environment=req.environment,
+        is_baseline=bool(getattr(ver, "is_baseline", False)),
+    )
+    if not preview["valid"]:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": f"显式选择的需求不存在或不属于当前版本: {', '.join(preview['invalid_requirement_ids'])}",
+                "invalid_requirement_ids": preview["invalid_requirement_ids"],
+            },
+        )
+    return {"version_id": ver.id, "version_name": ver.name, **preview}
+
+
 @router.post("/{project_id}/autopilot")
 def start_project_autopilot(
     project_id: str,
@@ -401,6 +454,18 @@ def start_project_autopilot(
             raise HTTPException(
                 status_code=400,
                 detail="当前项目还没有可用的子版本，请先在版本目录新建子版本（如 S.2.40.1、20261216迭代）后再启动全自动测试。",
+            )
+
+    # 2b. 校验显式 requirement_ids（存在性及归属当前版本）
+    if req.requirement_ids:
+        _, invalid_reqs = resolve_scope_requirements(db, project_id, ver.id, req.requirement_ids)
+        if invalid_reqs:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "message": f"显式选择的需求不存在或不属于当前版本: {', '.join(invalid_reqs)}",
+                    "invalid_requirement_ids": invalid_reqs,
+                },
             )
 
     # 3. 并发保护：默认禁止同一项目并发执行多个全自动流水线

@@ -345,6 +345,12 @@ def test_unrelated_spec_conflicts_never_merge_while_same_endpoint_unifies(
                 repro_total=3,
                 source_kind="executable",
                 created_by={"workflow": "script_generation", "model": "glm-5.2"},
+                is_verified=True,
+                attempts=[
+                    {"attempt_id": "iso-s6-att-1", "outcome": "failed", "is_verified": True, "is_independent_repro": False},
+                    {"attempt_id": "iso-s6-att-2", "outcome": "failed", "is_verified": True, "is_independent_repro": True},
+                    {"attempt_id": "iso-s6-att-3", "outcome": "failed", "is_verified": True, "is_independent_repro": True},
+                ],
             )
             assert is_new_exec is False
             assert d_exec.id == r_checkout_neg["defect_id"]
@@ -507,6 +513,12 @@ def test_cross_stage_three_in_one_defect_unification(tmp_path: Path, monkeypatch
                 repro_total=3,
                 source_kind="executable",
                 created_by={"workflow": "script_generation", "model": "glm-5.2"},
+                is_verified=True,
+                attempts=[
+                    {"attempt_id": "unify-s6-att-1", "outcome": "failed", "is_verified": True, "is_independent_repro": False},
+                    {"attempt_id": "unify-s6-att-2", "outcome": "failed", "is_verified": True, "is_independent_repro": True},
+                    {"attempt_id": "unify-s6-att-3", "outcome": "failed", "is_verified": True, "is_independent_repro": True},
+                ],
             )
             assert is_new_s5 is False
             assert d_s5.id == spec_defect_id

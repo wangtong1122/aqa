@@ -167,7 +167,7 @@ function startNewTemplate() {
   tplForm.description = ''
   tplForm.template_md =
     templates.value[0]?.template_md ||
-    `# {{ project.name }} · {{ version.name }} 版本测试报告\n\n> 生成时间：{{ generated_at }} | 结论：**{{ gate.decision }}**（评分 {{ gate.quality_score }}）\n\n## 1. 测试概览\n\n- 纳入需求：{{ stats.requirements }}\n- 已锁定用例：{{ stats.cases_approved }} / {{ stats.cases_total }}\n- 回归通过率：{{ stats.reg_pass_rate }}\n- 未修复缺陷：{{ stats.defects_open }}\n`
+    `# {{ project.name }} · {{ version.name }} 版本测试报告\n\n> 生成时间：{{ generated_at }} | 结论：**{{ gate.decision_cn or gate.decision }}**（{% if gate.quality_score is not none %}评分 {{ gate.quality_score }}{% else %}评分未评估{% endif %}{% if gate.scope_level == "partial" %} · 局部结论{% endif %}）\n\n## 1. 测试概览\n\n- 纳入需求：{{ stats.requirements }}\n- 已锁定用例：{{ stats.cases_approved }} / {{ stats.cases_total }}\n- 回归通过率：{{ stats.reg_pass_rate }}\n- 未修复缺陷：{{ stats.defects_open }}\n`
   tplForm.is_default = false
 }
 
@@ -255,8 +255,9 @@ async function saveTemplate() {
                 class="status-pill"
                 :class="GATE_DECISION_MAP[rep.stats.gate.decision]?.pill || 'pill-muted'"
               >
-                {{ GATE_DECISION_MAP[rep.stats.gate.decision]?.label || rep.stats.gate.decision }} · {{ rep.stats.gate.quality_score }}
+                {{ GATE_DECISION_MAP[rep.stats.gate.decision]?.label || rep.stats.gate.decision }} · {{ rep.stats.gate.quality_score !== null && rep.stats.gate.quality_score !== undefined ? rep.stats.gate.quality_score : '未评估' }}
               </span>
+              <span v-if="rep.stats?.gate?.scope_level === 'partial'" class="status-pill pill-warning">局部</span>
               <span class="num">{{ formatTime(rep.created_at) }}</span>
             </div>
             <div class="report-item-by">生成人：{{ rep.created_by }}</div>
@@ -296,9 +297,20 @@ async function saveTemplate() {
               <span class="r-kpi-label">上线评估</span>
               <span
                 class="status-pill"
-                :class="GATE_DECISION_MAP[activeReport.stats.gate?.decision || 'ALLOW']?.pill || 'pill-primary'"
+                :class="GATE_DECISION_MAP[activeReport.stats.gate?.decision || 'UNASSESSED']?.pill || 'pill-muted'"
               >
-                {{ GATE_DECISION_MAP[activeReport.stats.gate?.decision || 'ALLOW']?.label || '-' }}（{{ activeReport.stats.gate?.quality_score ?? '-' }} 分）
+                {{ GATE_DECISION_MAP[activeReport.stats.gate?.decision || 'UNASSESSED']?.label || '未评估' }}（{{
+                  activeReport.stats.gate?.quality_score !== null && activeReport.stats.gate?.quality_score !== undefined
+                    ? `${activeReport.stats.gate.quality_score} 分`
+                    : '未评估'
+                }}）
+              </span>
+              <span
+                v-if="activeReport.stats.gate?.scope_level === 'partial'"
+                class="status-pill pill-warning"
+                style="margin-top: 4px"
+              >
+                局部结论
               </span>
             </div>
             <div class="r-kpi">
@@ -306,8 +318,11 @@ async function saveTemplate() {
               <strong class="num">{{ activeReport.stats.stats.cases_approved }} / {{ activeReport.stats.stats.cases_total }}</strong>
             </div>
             <div class="r-kpi">
-              <span class="r-kpi-label">回归通过率</span>
-              <strong class="num">{{ activeReport.stats.stats.reg_pass_rate }}</strong>
+              <span class="r-kpi-label">回归执行 / 通过率</span>
+              <strong class="num">
+                {{ activeReport.stats.stats.reg_coverage ? `${activeReport.stats.stats.reg_coverage} · ` : ''
+                }}{{ activeReport.stats.stats.reg_pass_rate }}
+              </strong>
             </div>
             <div class="r-kpi">
               <span class="r-kpi-label">未修复缺陷</span>

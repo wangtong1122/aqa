@@ -16,10 +16,18 @@ import {
 import { defectsApi, requirementsApi, testCasesApi } from '@/api'
 import type { ExportColumnOption } from '@/api'
 import { useAppStore } from '@/stores/app'
-import type { DefectItem, DefectSeverity, DefectStatus, RequirementItem, TestCaseItem } from '@/types/api'
+import type {
+  DefectItem,
+  DefectObservationItem,
+  DefectSeverity,
+  DefectStatus,
+  RequirementItem,
+  TestCaseItem,
+} from '@/types/api'
 import {
   DEFECT_SOURCE_LABELS,
   DEFECT_STATUS_MAP,
+  OBSERVATION_OUTCOME_MAP,
   SEVERITY_MAP,
   formatTime,
 } from '@/utils/labels'
@@ -256,12 +264,86 @@ const detailDrawer = ref(false)
 const activeDefect = ref<DefectItem | null>(null)
 const drawerReviewNote = ref('')
 const drawerRecordPattern = ref(false)
+const observationsLoading = ref(false)
+const observations = ref<DefectObservationItem[]>([])
+const linkedCases = ref<Array<{ test_case_id: string; code: string; title: string; relation: string }>>([])
+const selectedObservationIds = ref<string[]>([])
+const splitTitle = ref('')
+const splitting = ref(false)
+const unmerging = ref(false)
+
+async function loadObservations(defectId: string) {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  observationsLoading.value = true
+  selectedObservationIds.value = []
+  splitTitle.value = ''
+  try {
+    const res = await defectsApi.observations(store.activeProjectId, store.activeVersionId, defectId)
+    observations.value = res.items || []
+    linkedCases.value = res.linked_cases || []
+  } catch {
+    observations.value = []
+    linkedCases.value = []
+  } finally {
+    observationsLoading.value = false
+  }
+}
 
 function openDetail(row: DefectItem) {
   activeDefect.value = row
   drawerReviewNote.value = row.review_note || ''
   drawerRecordPattern.value = false
   detailDrawer.value = true
+  void loadObservations(row.id)
+}
+
+function openRelatedDefect(relatedId: string) {
+  const found = defects.value.find((d) => d.id === relatedId)
+  if (found) {
+    openDetail(found)
+  } else {
+    ElMessage.info('该相关缺陷不在当前筛选列表中，请重置筛选后查看')
+  }
+}
+
+async function handleSplitObservations() {
+  if (!store.activeProjectId || !store.activeVersionId || !activeDefect.value) return
+  if (!selectedObservationIds.value.length) {
+    ElMessage.warning('请先勾选需要拆分的观察记录')
+    return
+  }
+  splitting.value = true
+  try {
+    const res = await defectsApi.split(store.activeProjectId, store.activeVersionId, activeDefect.value.id, {
+      observation_ids: [...selectedObservationIds.value],
+      title: splitTitle.value.trim() || undefined,
+    })
+    activeDefect.value = res.source_defect
+    await Promise.all([loadDefects(), loadObservations(res.source_defect.id)])
+    ElMessage.success(`已拆分出新缺陷 ${res.new_defect.code}`)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '拆分缺陷失败')
+  } finally {
+    splitting.value = false
+  }
+}
+
+async function handleUnmergeDefect() {
+  if (!store.activeProjectId || !store.activeVersionId || !activeDefect.value) return
+  unmerging.value = true
+  try {
+    const res = await defectsApi.unmerge(store.activeProjectId, store.activeVersionId, activeDefect.value.id, {
+      observation_ids: selectedObservationIds.value.length ? [...selectedObservationIds.value] : undefined,
+    })
+    activeDefect.value = res.source_defect
+    await Promise.all([loadDefects(), loadObservations(res.source_defect.id)])
+    const codes = res.restored_defects.map((d) => d.code).join('、')
+    ElMessage.success(`已撤销合并，还原为 ${codes}`)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '撤销合并失败')
+  } finally {
+    unmerging.value = false
+  }
 }
 
 function goCase(caseId: string | null) {
@@ -584,6 +666,37 @@ async function submitCreate() {
             来源：{{ DEFECT_SOURCE_LABELS[activeDefect.source_kind] || activeDefect.source_kind }} · 复现次数：{{
               activeDefect.repro_count
             }}/{{ activeDefect.repro_total || 1 }} · 创建于 {{ formatTime(activeDefect.created_at) }}
+            <template v-if="activeDefect.build_id"> · 构建 {{ activeDefect.build_id }}</template>
+            <template v-if="activeDefect.fingerprint"> · 指纹 {{ activeDefect.fingerprint.slice(0, 12) }}</template>
+          </div>
+          <div v-if="linkedCases.length > 1" style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; font-size: 12px">
+            <span style="color: var(--text-muted)">关联用例：</span>
+            <el-button
+              v-for="lc in linkedCases"
+              :key="lc.test_case_id"
+              size="small"
+              link
+              type="primary"
+              class="mono"
+              @click="goCase(lc.test_case_id)"
+            >
+              {{ lc.code || lc.test_case_id.slice(0, 8) }}
+            </el-button>
+          </div>
+          <div
+            v-if="activeDefect.related_defects && activeDefect.related_defects.length"
+            style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; font-size: 12px"
+          >
+            <span style="color: var(--warning, #b54708); font-weight: 500">可能相关缺陷：</span>
+            <el-button
+              v-for="rd in activeDefect.related_defects"
+              :key="rd.id"
+              size="small"
+              plain
+              @click="openRelatedDefect(rd.id)"
+            >
+              {{ rd.code }} · {{ rd.title.slice(0, 28) }}
+            </el-button>
           </div>
         </div>
 
@@ -614,6 +727,72 @@ async function submitCreate() {
         <div v-if="activeDefect.evidence?.length" class="sub-box">
           <div class="section-cap">现场抓包与截图证据（已脱敏，{{ activeDefect.evidence.length }} 项）</div>
           <pre class="evidence-pre">{{ JSON.stringify(activeDefect.evidence, null, 2) }}</pre>
+        </div>
+
+        <div class="sub-box" v-loading="observationsLoading">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px">
+            <div class="section-cap" style="margin-bottom: 0">观察与独立复现记录（{{ observations.length }} 条）</div>
+            <div v-if="observations.length > 1" style="display: flex; gap: 6px; align-items: center">
+              <el-input
+                v-model="splitTitle"
+                size="small"
+                placeholder="新缺陷标题（可选）"
+                style="width: 170px"
+                clearable
+              />
+              <el-button
+                size="small"
+                type="warning"
+                plain
+                :disabled="!selectedObservationIds.length || selectedObservationIds.length >= observations.length"
+                :loading="splitting"
+                @click="handleSplitObservations"
+              >
+                拆分为新缺陷
+              </el-button>
+              <el-button size="small" plain :loading="unmerging" @click="handleUnmergeDefect">
+                撤销合并
+              </el-button>
+            </div>
+          </div>
+          <el-table
+            v-if="observations.length"
+            :data="observations"
+            size="small"
+            border
+            @selection-change="(rows: DefectObservationItem[]) => (selectedObservationIds = rows.map((r) => r.id))"
+          >
+            <el-table-column type="selection" width="38" />
+            <el-table-column label="结果" width="98" align="center">
+              <template #default="{ row }">
+                <span class="status-pill" :class="OBSERVATION_OUTCOME_MAP[row.outcome]?.pill || 'pill-muted'">
+                  {{ OBSERVATION_OUTCOME_MAP[row.outcome]?.label || row.outcome }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="断言 / 标记" min-width="150">
+              <template #default="{ row }">
+                <div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center">
+                  <span v-if="row.assertion_id" class="mono" style="font-weight: 600">{{ row.assertion_id }}</span>
+                  <el-tag size="small" :type="row.is_verified ? 'success' : 'info'" effect="plain">
+                    {{ row.is_verified ? '已验证' : '未验证' }}
+                  </el-tag>
+                  <el-tag v-if="row.is_independent_repro" size="small" type="primary" effect="plain">独立复现</el-tag>
+                </div>
+                <div class="mono" style="font-size: 11px; color: var(--text-muted); margin-top: 2px" :title="row.attempt_id">
+                  {{ row.attempt_id.slice(0, 32) }}
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="用例 / 证据" width="110">
+              <template #default="{ row }">
+                <div class="mono" style="font-size: 12px">{{ row.test_case_code || '-' }}</div>
+                <div class="num" style="font-size: 11px; color: var(--text-muted)">证据 {{ row.evidence?.length || 0 }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column prop="actual" label="实际现象" min-width="160" show-overflow-tooltip />
+          </el-table>
+          <div v-else class="muted-note">暂无结构化观察记录（历史缺陷或手动录入）</div>
         </div>
 
         <div class="sub-box">

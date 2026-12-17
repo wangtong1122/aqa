@@ -890,6 +890,19 @@ async def test_autopilot_stage4_lock_fault_isolation_and_stage7_area_sessions(
                     }
                 )
                 assert not res.get("is_error"), res
+            elif task.workflow == "case_review":
+                import json as _json
+
+                rev_in = _json.loads((work / ".aqa-context" / "review_input.json").read_text(encoding="utf-8"))
+                await tools["submit_review"](
+                    {
+                        "summary": "valid cases pass",
+                        "items": [
+                            {"test_case_id": c["id"], "verdict": "pass", "issues": []}
+                            for c in (rev_in.get("cases") or [])
+                        ],
+                    }
+                )
             return AgentResult(task_id=task.task_id, status="completed", model="glm-5.1", context_manifest=manifest)
 
         async def _fake_run_exploration(exp_task_id: str, session_id: str, model: str | None) -> None:
@@ -910,7 +923,7 @@ async def test_autopilot_stage4_lock_fault_isolation_and_stage7_area_sessions(
             vid,
             {
                 "run_rule_extraction": False,
-                "run_case_review": False,
+                "run_case_review": True,
                 "run_script_and_execute": False,
                 "run_exploration": True,
                 "exploration_personas": ["flow_walker", "security_auditor"],

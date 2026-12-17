@@ -22,6 +22,7 @@ from aqa.db.tables import (
     TestCaseRow,
     TestReviewRow,
 )
+from aqa.quality_gates import compute_expected_hash
 from aqa.workflows.runtime_bridge import (
     _EXPECTATION_ITEM_SCHEMA,
     _MUTABLE_CASE_FIELDS,
@@ -69,7 +70,13 @@ def _make_submit_review_tool(
     review_saved: dict[str, Any],
     legacy_to_req_id: dict[str, str] | None = None,
     allow_missing_instantiation: bool = True,
+    allowed_case_ids: set[str] | list[str] | None = None,
 ) -> Any:
+    allowed_set = (
+        {str(x).strip() for x in allowed_case_ids if str(x).strip()}
+        if allowed_case_ids is not None
+        else None
+    )
     _missing_scenario_schema = {
         "type": "object",
         "description": "漏测场景结构化定义（开启 auto_fix 或红蓝对抗阶段将自动实例化为待评审测试用例）",
@@ -167,6 +174,13 @@ def _make_submit_review_tool(
         rejected = 0
         supplemented_ids: list[str] = []
         supplemented_items: list[dict[str, str]] = []
+        ignored_out_of_scope: list[str] = []
+        reviewed_case_ids: list[str] = []
+        passed_case_ids: list[str] = []
+        revised_case_ids: list[str] = []
+        needs_revision_case_ids: list[str] = []
+        rejected_case_ids: list[str] = []
+        reviewed_hashes: dict[str, str] = {}
 
         with session_scope() as db2:
             rev = TestReviewRow(
@@ -198,6 +212,10 @@ def _make_submit_review_tool(
                     )
                 if not tc or tc.project_id != project_id:
                     continue
+                if allowed_set is not None and tc.id not in allowed_set:
+                    if tc.id not in ignored_out_of_scope:
+                        ignored_out_of_scope.append(tc.id)
+                    continue
 
                 verdict = str(item.get("verdict") or "pass")
                 tc.review_feedback = {
@@ -207,6 +225,7 @@ def _make_submit_review_tool(
                     "suggestion": item.get("suggestion", ""),
                 }
 
+                changed_any = False
                 if auto_fix and tc.status != "approved":
                     if verdict == "reject":
                         tc.status = "rejected"
@@ -220,7 +239,6 @@ def _make_submit_review_tool(
                         if "expectations" in revised and revised["expectations"] is not None:
                             with contextlib.suppress(Exception):
                                 _, revised["expectations"] = _repair_case_expectations_in_memory(revised["expectations"])
-                        changed_any = False
                         for k in _MUTABLE_CASE_FIELDS:
                             if k not in revised or revised[k] is None:
                                 continue
@@ -242,6 +260,22 @@ def _make_submit_review_tool(
                             tc.regression_kind = "ui" if revised["kinds"] == ["ui"] else "api"
                         if changed_any:
                             updated += 1
+
+                if tc.id not in reviewed_case_ids:
+                    reviewed_case_ids.append(tc.id)
+                if verdict == "pass":
+                    if tc.id not in passed_case_ids:
+                        passed_case_ids.append(tc.id)
+                    reviewed_hashes[tc.id] = compute_expected_hash(tc.expectations)
+                elif verdict == "needs_revision":
+                    if changed_any:
+                        if tc.id not in revised_case_ids:
+                            revised_case_ids.append(tc.id)
+                        reviewed_hashes[tc.id] = compute_expected_hash(tc.expectations)
+                    elif tc.id not in needs_revision_case_ids:
+                        needs_revision_case_ids.append(tc.id)
+                elif verdict == "reject" and tc.id not in rejected_case_ids:
+                    rejected_case_ids.append(tc.id)
 
             if auto_fix and allow_missing_instantiation and raw_missing:
                 for ms in raw_missing:
@@ -327,14 +361,35 @@ def _make_submit_review_tool(
                     supplemented_ids.append(new_row.id)
                     supplemented_items.append({"id": new_row.id, "code": code, "title": title})
 
+            prev_passed = list(review_saved.get("passed_case_ids") or [])
+            prev_revised = list(review_saved.get("revised_case_ids") or [])
+            prev_needs = list(review_saved.get("needs_revision_case_ids") or [])
+            prev_rejected = list(review_saved.get("rejected_case_ids") or [])
+            prev_reviewed = list(review_saved.get("reviewed_case_ids") or [])
+            prev_supp = list(review_saved.get("supplemented_case_ids") or [])
+            prev_ignored = list(review_saved.get("ignored_out_of_scope") or [])
+            prev_hashes = dict(review_saved.get("reviewed_hashes") or {})
+            prev_hashes.update(reviewed_hashes)
+            merged_passed = list(dict.fromkeys([*prev_passed, *passed_case_ids]))
+            merged_revised = list(dict.fromkeys([*prev_revised, *revised_case_ids]))
+            merged_rejected = list(dict.fromkeys([*prev_rejected, *rejected_case_ids]))
+            resolved_set = set(merged_passed) | set(merged_revised) | set(merged_rejected)
+            merged_needs = [x for x in dict.fromkeys([*prev_needs, *needs_revision_case_ids]) if x not in resolved_set]
             review_saved.update(
                 {
                     "review_id": rev.id,
-                    "auto_fixed": updated,
-                    "rejected": rejected,
-                    "supplemented_case_ids": supplemented_ids,
+                    "auto_fixed": int(review_saved.get("auto_fixed") or 0) + updated,
+                    "rejected": int(review_saved.get("rejected") or 0) + rejected,
+                    "supplemented_case_ids": list(dict.fromkeys([*prev_supp, *supplemented_ids])),
                     "supplemented": supplemented_items,
                     "missing": len(raw_missing),
+                    "reviewed_case_ids": list(dict.fromkeys([*prev_reviewed, *reviewed_case_ids])),
+                    "passed_case_ids": merged_passed,
+                    "revised_case_ids": merged_revised,
+                    "needs_revision_case_ids": merged_needs,
+                    "rejected_case_ids": merged_rejected,
+                    "reviewed_hashes": prev_hashes,
+                    "ignored_out_of_scope": list(dict.fromkeys([*prev_ignored, *ignored_out_of_scope])),
                 }
             )
 
@@ -358,6 +413,7 @@ async def run_case_review(
     auto_fix: bool,
     model: str | None,
     case_ids: list[str] | None = None,
+    allowed_case_ids: set[str] | list[str] | None = None,
 ) -> None:
     emit_task_event(task_id, "started", "开始 AI 源码+真库级用例评审")
     try:
@@ -373,15 +429,19 @@ async def run_case_review(
                     (ReviewChecklistRow.project_id == project_id) | (ReviewChecklistRow.project_id.is_(None))
                 ).order_by(ReviewChecklistRow.project_id.desc(), ReviewChecklistRow.is_default.desc())
             )
-            if case_ids:
-                cases = db.scalars(
-                    select(TestCaseRow).where(
-                        TestCaseRow.project_id == project_id,
-                        TestCaseRow.version_id == version_id,
-                        TestCaseRow.id.in_(case_ids),
-                        TestCaseRow.status != "deprecated",
-                    )
-                ).all()
+            if case_ids is not None:
+                cases = (
+                    db.scalars(
+                        select(TestCaseRow).where(
+                            TestCaseRow.project_id == project_id,
+                            TestCaseRow.version_id == version_id,
+                            TestCaseRow.id.in_(case_ids),
+                            TestCaseRow.status != "deprecated",
+                        )
+                    ).all()
+                    if case_ids
+                    else []
+                )
             elif requirement_id:
                 cases = db.scalars(
                     select(TestCaseRow).where(TestCaseRow.requirement_id == requirement_id, TestCaseRow.status != "deprecated")
@@ -485,6 +545,11 @@ async def run_case_review(
             extra_files={"review_input.json": review_input},
             spec_conflicts=spec_conflicts,
         )
+        effective_allowed: set[str] | None = None
+        if allowed_case_ids is not None:
+            effective_allowed = {str(x).strip() for x in allowed_case_ids if str(x).strip()}
+        elif case_ids is not None:
+            effective_allowed = {str(x).strip() for x in case_ids if str(x).strip()}
         submit_review_tool = _make_submit_review_tool(
             task_id=task_id,
             project_id=project_id,
@@ -501,6 +566,7 @@ async def run_case_review(
             existing_repo_paths=existing_repo_paths,
             ctx_state=ctx_state,
             review_saved=review_saved,
+            allowed_case_ids=effective_allowed,
         )
 
         auto_fix_hint = (

@@ -51,6 +51,13 @@ from aqa.ingest.legacy_cases import (
     parse_legacy_cases_files,
     render_legacy_cases_markdown,
 )
+from aqa.quality_gates import (
+    compute_script_hash,
+    create_run_manifest,
+    effective_expected_hash,
+    refresh_manifest_summary,
+    select_executable_scripts,
+)
 from aqa.sandbox_driver import dispatch_task
 from aqa.workflows import expectation_hash, match_case_trace
 from aqa.workflows.runtime_bridge import _case_to_test_point
@@ -145,6 +152,8 @@ class BaselineRegressionRunReq(BaseModel):
     case_ids: list[str] = Field(default_factory=list)
     auto_diagnose: bool = True
     model: str | None = None
+    build_id: str = ""
+    environment: str = "default"
 
 
 class TestCaseExportReq(BaseModel):
@@ -858,7 +867,11 @@ def inherit_regression_cases(
         if prev_script:
             db.add(
                 TestScriptRow(
-                    test_case_id=new_tc.id, test_case_version=new_tc.version, kind=prev_script.kind, version=1,
+                    test_case_id=new_tc.id,
+                    test_case_version=prev_script.test_case_version,
+                    expected_hash=prev_script.expected_hash or effective_expected_hash(old),
+                    script_hash=prev_script.script_hash or compute_script_hash(prev_script.source_code),
+                    kind=prev_script.kind, version=1,
                     filename=prev_script.filename, source_code=prev_script.source_code, assertions=prev_script.assertions,
                     verification_status=prev_script.verification_status or "passed",
                     verification_note=prev_script.verification_note or "",
@@ -1183,15 +1196,58 @@ def run_baseline_regression(
     )
     if body.case_ids:
         stmt = stmt.where(TestCaseRow.id.in_(list(dict.fromkeys(body.case_ids))))
-    cases = db.scalars(stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all()
+    cases = list(db.scalars(stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all())
     if not cases:
         raise HTTPException(status_code=400, detail="基线核心回归池为空，请先从子版本 P0 用例中手动加入")
-    case_ids = [c.id for c in cases]
+    sel = select_executable_scripts(db, cases, preferred_kind="regression_api")
+    missing_dicts = [i.to_dict() for i in sel.missing]
+    stale_dicts = [i.to_dict() for i in sel.stale]
+    if not sel.runnable:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "基线核心回归池中暂无匹配当前版本与预期哈希的可执行脚本",
+                "missing_scripts": missing_dicts,
+                "stale_scripts": stale_dicts,
+            },
+        )
+    build_id = (body.build_id or "").strip()[:128]
+    environment = (body.environment or "default").strip()[:64] or "default"
+    manifest, m_items = create_run_manifest(
+        db,
+        project_id=project_id,
+        version_id=baseline.id,
+        cases=cases,
+        selection=sel,
+        scope_type="baseline_regression",
+        scope_level="partial" if body.case_ids else "full",
+        build_id=build_id,
+        environment=environment,
+        created_by=user.username,
+        is_baseline=True,
+        preferred_kind="regression_api",
+    )
+    blocked_ids = {i.case_id for i in [*sel.missing, *sel.stale]}
+    for mit in m_items:
+        if mit.test_case_id in blocked_ids:
+            mit.execution_status = "blocked"
+    refresh_manifest_summary(db, manifest, items=m_items)
+    case_ids = [c.id for c in cases if c.id in sel.runnable]
     run = TestRunRow(
         project_id=project_id,
         version_id=baseline.id,
+        manifest_id=manifest.id,
+        build_id=build_id,
+        environment=environment,
         kind="regression",
-        scope={"case_ids": case_ids, "baseline_regression": True},
+        scope={
+            "case_ids": case_ids,
+            "planned_case_ids": [c.id for c in cases],
+            "baseline_regression": True,
+            "manifest_id": manifest.id,
+            "missing_scripts": missing_dicts,
+            "stale_scripts": stale_dicts,
+        },
         status="running",
         model=(body.model or "").strip(),
         triggered_by=user.username,
@@ -1209,6 +1265,7 @@ def run_baseline_regression(
             "case_ids": case_ids,
             "kind": "regression",
             "auto_diagnose": body.auto_diagnose,
+            "manifest_id": manifest.id,
         },
         created_by=user.username,
     )
@@ -1218,7 +1275,13 @@ def run_baseline_regression(
     return {
         "run_id": run.id,
         "task_id": task.id,
+        "manifest_id": manifest.id,
+        "scope_id": manifest.id,
         "case_count": len(case_ids),
+        "planned_count": len(cases),
+        "skipped_count": len(blocked_ids),
+        "missing_scripts": missing_dicts,
+        "stale_scripts": stale_dicts,
         "baseline_version_id": baseline.id,
         "status": "running",
     }
@@ -1270,7 +1333,10 @@ def save_manual_script(
         raise HTTPException(status_code=422, detail={"message": "断言守卫未通过", "errors": analysis.errors})
     prev = db.scalars(select(TestScriptRow.version).where(TestScriptRow.test_case_id == tc.id).order_by(TestScriptRow.version.desc())).first()
     row = TestScriptRow(
-        test_case_id=tc.id, test_case_version=tc.version, kind=body.kind, version=(prev or 0) + 1,
+        test_case_id=tc.id, test_case_version=tc.version,
+        expected_hash=effective_expected_hash(tc),
+        script_hash=compute_script_hash(body.source_code),
+        kind=body.kind, version=(prev or 0) + 1,
         filename=body.filename, source_code=body.source_code, assertions=[a.model_dump() for a in analysis.assertions],
         verification_status="unverified", verification_note="人工手动编辑保存，待执行验证",
         change_reason=body.change_reason, created_by={"user": user.username},

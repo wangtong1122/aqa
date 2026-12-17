@@ -36,6 +36,7 @@ from aqa.db.utils import (
 from aqa.execution import format_run_for_agent
 from aqa.exploration import PERSONA_PROMPTS
 from aqa.guard.assertions import analyze_script, verify_runtime_execution
+from aqa.quality_gates import compute_script_hash, effective_expected_hash
 from aqa.runtime.db import actor_session_lock
 from aqa.workflows.defects import (
     _auto_record_auth_replay_defects,
@@ -46,6 +47,10 @@ from aqa.workflows.defects import (
     _find_cross_stage_duplicate_defect,
     _merge_into_existing_defect,
     _normalize_api_or_route_anchor,
+    classify_diff_type,
+    compute_defect_fingerprint,
+    recompute_defect_repro,
+    record_defect_observation,
 )
 from aqa.workflows.runtime_bridge import (
     _EXPECTATION_ITEM_SCHEMA,
@@ -451,6 +456,17 @@ def _auto_persist_hard_sentinel_defects(
             if dup is not None:
                 continue
 
+            # AQA-04: 单次硬哨兵发现禁止直接 auto_confirm，先以 pending_confirm + 未独立复现观察落库
+            sent_dt = classify_diff_type(info["defect_type"], info["expected"], info["actual"])
+            sent_fp = compute_defect_fingerprint(
+                anchors=anchors,
+                bucket=bucket,
+                diff_type=sent_dt,
+                defect_type=info["defect_type"],
+                symptom_class=in_sym,
+                title=info["title"],
+                actual=info["actual"],
+            )
             dcode = _next_code(db, DefectRow, project_id, "DEF")
             d = DefectRow(
                 code=dcode,
@@ -460,7 +476,7 @@ def _auto_persist_hard_sentinel_defects(
                 title=info["title"],
                 severity=info["severity"],
                 defect_type=info["defect_type"],
-                status="open" if auto_confirm else "pending_confirm",
+                status="pending_confirm",
                 steps=steps_list,
                 expected=info["expected"],
                 actual=info["actual"],
@@ -468,6 +484,8 @@ def _auto_persist_hard_sentinel_defects(
                 evidence=ev_list,
                 repro_count=1,
                 repro_total=1,
+                fingerprint=sent_fp,
+                related_defect_ids=[],
                 source_kind="exploration",
                 created_by={
                     "task_id": task_id,
@@ -479,6 +497,25 @@ def _auto_persist_hard_sentinel_defects(
             )
             db.add(d)
             db.flush()
+            record_defect_observation(
+                db,
+                d,
+                attempt_id=f"exp:{session_id}:sentinel:{len(created_ids)}:{sent_fp[:16]}",
+                source_kind="exploration",
+                outcome="failed",
+                diff_type=sent_dt,
+                fingerprint=sent_fp,
+                is_independent_repro=False,
+                is_verified=False,
+                title=info["title"],
+                defect_type=info["defect_type"],
+                steps=steps_list,
+                expected=info["expected"],
+                actual=info["actual"],
+                root_cause=d.root_cause,
+                evidence=ev_list,
+                created_by=dict(d.created_by or {}),
+            )
             created_ids.append(d.id)
             if d.id not in defect_ids:
                 defect_ids.append(d.id)
@@ -1043,8 +1080,11 @@ async def run_exploration(
                 if s_ev and s_ev not in ev:
                     ev.append(s_ev)
 
-            repro_c = max(1, int(args.get("repro_count") or 1))
-            repro_t = max(repro_c, int(args.get("repro_total") or 1))
+            # AQA-04: 不信任 LLM 自报 repro_count 用于自动转 open，记录为单次未验证观察，保持 pending_confirm 等待独立复现
+            raw_llm_repro_c = max(1, int(args.get("repro_count") or 1))
+            raw_llm_repro_t = max(raw_llm_repro_c, int(args.get("repro_total") or 1))
+            repro_c = 1
+            repro_t = 1
             finding_steps = args.get("steps") or [f"探索步骤 {len(browser_session.steps)}"]
             finding_title = str(args["title"]).strip()[:300]
             finding_sev = str(args["severity"]).strip().lower()
@@ -1065,6 +1105,25 @@ async def run_exploration(
                 finding_rc,
                 anchor_evidence,
             )
+            finding_dt = classify_diff_type(finding_type, finding_expected, finding_actual)
+            finding_fp = compute_defect_fingerprint(
+                anchors=anchors,
+                bucket=bucket,
+                diff_type=finding_dt,
+                defect_type=finding_type,
+                symptom_class=_classify_defect_symptom_class(finding_title, finding_type, finding_actual),
+                title=finding_title,
+                actual=finding_actual,
+            )
+            finding_meta = {
+                "task_id": task_id,
+                "workflow": "exploration",
+                "model": alias,
+                "session_id": session_id,
+                "llm_reported_repro_count": raw_llm_repro_c,
+                "llm_reported_repro_total": raw_llm_repro_t,
+            }
+            finding_att_id = f"exp:{session_id}:finding:{len(browser_session.steps)}:{len(defect_ids)}:{finding_fp[:16]}"
             merged_flag = False
             ev_count = len(ev)
             with session_scope() as db2:
@@ -1084,19 +1143,42 @@ async def run_exploration(
                         dup,
                         severity=finding_sev,
                         defect_type=finding_type,
-                        auto_confirm=auto_confirm,
+                        auto_confirm=False,
                         steps=finding_steps,
                         expected=finding_expected,
                         actual=finding_actual,
                         root_cause=finding_rc,
                         evidence=ev,
-                        repro_count=repro_c,
-                        repro_total=repro_t,
+                        repro_count=0,
+                        repro_total=0,
                         source_kind="exploration",
-                        created_by={"task_id": task_id, "workflow": "exploration", "model": alias, "session_id": session_id},
+                        created_by=finding_meta,
                         requirement_id=req_id,
+                        is_verified=False,
                     )
-                    db2.flush()
+                    if not (dup.fingerprint or "").strip():
+                        dup.fingerprint = finding_fp
+                    record_defect_observation(
+                        db2,
+                        dup,
+                        attempt_id=finding_att_id,
+                        source_kind="exploration",
+                        outcome="failed",
+                        diff_type=finding_dt,
+                        fingerprint=finding_fp,
+                        is_independent_repro=False,
+                        is_verified=False,
+                        title=finding_title,
+                        defect_type=finding_type,
+                        steps=finding_steps,
+                        expected=finding_expected,
+                        actual=finding_actual,
+                        root_cause=finding_rc,
+                        evidence=ev,
+                        merged_from_defect_id=f"src:exp:{finding_fp[:12]}"[:36],
+                        created_by=finding_meta,
+                    )
+                    recompute_defect_repro(db2, dup, auto_confirm=False)
                     dcode = dup.code
                     ev_count = len(dup.evidence or [])
                     merged_flag = True
@@ -1112,7 +1194,7 @@ async def run_exploration(
                         title=finding_title,
                         severity=finding_sev,
                         defect_type=finding_type,
-                        status="open" if auto_confirm else "pending_confirm",
+                        status="pending_confirm",
                         steps=finding_steps,
                         expected=finding_expected,
                         actual=finding_actual,
@@ -1120,11 +1202,32 @@ async def run_exploration(
                         evidence=ev,
                         repro_count=repro_c,
                         repro_total=repro_t,
+                        fingerprint=finding_fp,
+                        related_defect_ids=[],
                         source_kind="exploration",
-                        created_by={"task_id": task_id, "workflow": "exploration", "model": alias, "session_id": session_id},
+                        created_by=finding_meta,
                     )
                     db2.add(d)
                     db2.flush()
+                    record_defect_observation(
+                        db2,
+                        d,
+                        attempt_id=finding_att_id,
+                        source_kind="exploration",
+                        outcome="failed",
+                        diff_type=finding_dt,
+                        fingerprint=finding_fp,
+                        is_independent_repro=False,
+                        is_verified=False,
+                        title=finding_title,
+                        defect_type=finding_type,
+                        steps=finding_steps,
+                        expected=finding_expected,
+                        actual=finding_actual,
+                        root_cause=finding_rc,
+                        evidence=ev,
+                        created_by=finding_meta,
+                    )
                     defect_ids.append(d.id)
                 row = db2.get(ExplorationSessionRow, session_id)
                 if row:
@@ -1232,6 +1335,8 @@ async def run_exploration(
                         TestScriptRow(
                             test_case_id=tc.id,
                             test_case_version=tc.version,
+                            expected_hash=effective_expected_hash(tc),
+                            script_hash=compute_script_hash(script_code),
                             kind="regression_api" if kinds_val == ["api"] else "executable",
                             version=1,
                             filename=f"test_{code.lower().replace('-', '_')}.py",

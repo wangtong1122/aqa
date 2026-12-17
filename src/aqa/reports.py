@@ -25,15 +25,26 @@ from aqa.db.tables import (
     DefectRow,
     ProjectRow,
     RequirementRow,
+    RunManifestItemRow,
+    RunManifestRow,
     TestCaseRow,
     TestResultRow,
     TestRunRow,
     VersionRow,
 )
+from aqa.quality_gates import DECISION_CN, evaluate_release_gate, is_baseline_version_row
+
+__all__ = [
+    "DECISION_CN",
+    "DEFAULT_REPORT_TEMPLATE",
+    "collect_version_stats",
+    "render_report_docx",
+    "render_version_report",
+]
 
 DEFAULT_REPORT_TEMPLATE = """# {{ project.name }} · {{ version.name }} 版本测试报告
 
-> 生成时间：{{ generated_at }} | 上线质量评估：**{{ gate.decision_cn }}**（质量评分 {{ gate.quality_score }} / 100）
+> 生成时间：{{ generated_at }} | 上线质量评估：**{{ gate.decision_cn }}**（{% if gate.quality_score is not none %}质量评分 {{ gate.quality_score }} / 100{% else %}质量评分：未评估{% endif %}{% if gate.scope_level == "partial" %} · 局部范围结论{% endif %}）
 
 ## 1. 版本测试结论与上线建议
 
@@ -54,8 +65,9 @@ DEFAULT_REPORT_TEMPLATE = """# {{ project.name }} · {{ version.name }} 版本�
 | 生效业务规则数 | {{ stats.active_rules }} |
 | 测试用例总数（已通过生效 / 待评审） | {{ stats.cases_total }}（{{ stats.cases_approved }} / {{ stats.cases_in_review }}） |
 | 回归用例数（P0 / P1 接口自动化） | {{ stats.regression_total }} |
-| 最新可执行用例通过率 | {{ stats.exec_pass_rate }} |
-| 最新回归用例通过率 | {{ stats.reg_pass_rate }} |
+| P0 必测用例（已执行 / 总数，通过） | {{ stats.p0_summary.executed }} / {{ stats.p0_summary.total }}（通过 {{ stats.p0_summary.passed }}） |
+| 最新可执行用例执行覆盖 / 通过率 | {{ stats.exec_coverage }} · {{ stats.exec_pass_rate }} |
+| 最新回归用例执行覆盖 / 通过率 | {{ stats.reg_coverage }} · {{ stats.reg_pass_rate }} |
 | 缺陷总数（致命 / 严重 / 一般 / 提示） | {{ stats.defects_total }}（{{ stats.sev.critical }} / {{ stats.sev.major }} / {{ stats.sev.minor }} / {{ stats.sev.trivial }}） |
 | 未修复缺陷 / 已关闭缺陷 / 误报率 | {{ stats.defects_open }} / {{ stats.defects_closed }} / {{ stats.fp_rate }} |
 
@@ -92,17 +104,34 @@ DEFAULT_REPORT_TEMPLATE = """# {{ project.name }} · {{ version.name }} 版本�
 
 SEVERITY_CN = {"critical": "致命", "major": "严重", "minor": "一般", "trivial": "提示"}
 STATUS_CN = {"pending_confirm": "待确认", "open": "未修复", "closed": "已关闭", "rejected_fp": "误报驳回"}
-DECISION_CN = {"ALLOW": "建议放行", "WARN": "有风险需确认", "BLOCK": "暂不建议上线"}
 
 _SANDBOX_JINJA = SandboxedEnvironment(autoescape=False)
 _MD_PARSER = MarkdownIt("commonmark").enable("table")
 
 
-def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict[str, Any]:
-    """汇总指定版本的需求、用例、最新执行结果、缺陷分布与上线门禁评估结论。"""
-    target = db.get(VersionRow, version_id)
-    # 基线版本：聚合项目下所有子版本；普通版本：只看当前版本
-    is_baseline = bool(target and target.project_id == project_id and getattr(target, "is_baseline", False))
+def collect_version_stats(
+    db: Session,
+    project_id: str,
+    version_id: str,
+    *,
+    manifest_id: str | None = None,
+    build_id: str | None = None,
+    environment: str | None = None,
+) -> dict[str, Any]:
+    """汇总指定版本（或指定不可变必测清单/构建）的需求、用例、最新有效执行结果、缺陷分布与上线门禁评估结论。"""
+    is_baseline = is_baseline_version_row(db, project_id, version_id)
+
+    manifest: RunManifestRow | None = None
+    manifest_items: list[RunManifestItemRow] = []
+    if manifest_id:
+        cand_m = db.get(RunManifestRow, manifest_id)
+        if cand_m and cand_m.project_id == project_id:
+            manifest = cand_m
+            manifest_items = list(
+                db.scalars(
+                    select(RunManifestItemRow).where(RunManifestItemRow.manifest_id == manifest.id)
+                ).all()
+            )
 
     req_stmt = select(RequirementRow).where(RequirementRow.project_id == project_id)
     case_stmt = select(TestCaseRow).where(TestCaseRow.project_id == project_id)
@@ -114,48 +143,87 @@ def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict
         defect_stmt = defect_stmt.where(DefectRow.version_id == version_id)
         run_stmt = run_stmt.where(TestRunRow.version_id == version_id)
 
-    reqs = db.scalars(req_stmt).all()
-    cases = db.scalars(case_stmt).all()
-    defects = db.scalars(defect_stmt).all()
-    runs = db.scalars(run_stmt.order_by(TestRunRow.started_at.desc())).all()
+    if manifest is not None:
+        run_stmt = run_stmt.where(TestRunRow.manifest_id == manifest.id)
+    else:
+        if build_id and str(build_id).strip():
+            run_stmt = run_stmt.where(TestRunRow.build_id == str(build_id).strip())
+        if environment and str(environment).strip():
+            run_stmt = run_stmt.where(TestRunRow.environment == str(environment).strip())
+
+    reqs = list(db.scalars(req_stmt).all())
+    cases = list(db.scalars(case_stmt).all())
+    defects = list(db.scalars(defect_stmt).all())
+    runs = list(db.scalars(run_stmt.order_by(TestRunRow.started_at.desc(), TestRunRow.id.desc())).all())
     active_rules = db.scalars(
         select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")
     ).all()
 
     case_by_id = {c.id: c for c in cases}
+    if manifest_items:
+        extra_cids = [it.test_case_id for it in manifest_items if it.test_case_id and it.test_case_id not in case_by_id]
+        if extra_cids:
+            for extra_c in db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(extra_cids))).all():
+                cases.append(extra_c)
+                case_by_id[extra_c.id] = extra_c
 
-    # 按 test_case_id 取最近一次执行结果
-    latest_result_by_case: dict[str, TestResultRow] = {}
+    results: list[TestResultRow] = []
     if runs:
         run_ids = [r.id for r in runs]
-        results = db.scalars(
-            select(TestResultRow).where(TestResultRow.run_id.in_(run_ids)).order_by(TestResultRow.created_at.desc())
-        ).all()
-        for res in results:
-            if res.test_case_id and res.test_case_id not in latest_result_by_case:
-                latest_result_by_case[res.test_case_id] = res
+        results = list(
+            db.scalars(
+                select(TestResultRow)
+                .where(TestResultRow.run_id.in_(run_ids))
+                .order_by(TestResultRow.created_at.desc(), TestResultRow.id.desc())
+            ).all()
+        )
 
-    def _rate(subset: list[TestCaseRow]) -> tuple[float | None, int, int]:
-        executed = [latest_result_by_case[c.id] for c in subset if c.id in latest_result_by_case]
-        if not executed:
-            return None, 0, 0
-        passed = sum(1 for r in executed if r.outcome == "passed")
-        return passed / len(executed), passed, len(executed)
+    # 按 (test_case_id, param_key) 取最新结果，再按严重度优先聚合到 latest_result_by_case（避免后跑成功参数覆盖先跑失败参数）
+    latest_by_pair: dict[tuple[str, str], TestResultRow] = {}
+    for res in results:
+        if not res.test_case_id:
+            continue
+        pk = str(getattr(res, "param_key", "") or "default").strip() or "default"
+        pair = (res.test_case_id, pk)
+        if pair not in latest_by_pair:
+            latest_by_pair[pair] = res
 
-    approved = [c for c in cases if c.status == "approved"]
-    # 基线核心回归池使用 baseline_regression；子版本兼容旧的 in_regression
+    outcome_rank = {"failed": 0, "error": 1, "skipped": 2, "passed": 3}
+    latest_result_by_case: dict[str, TestResultRow] = {}
+    for (cid, _pk), res in latest_by_pair.items():
+        prev = latest_result_by_case.get(cid)
+        if prev is None or outcome_rank.get(str(res.outcome), 9) < outcome_rank.get(str(prev.outcome), 9):
+            latest_result_by_case[cid] = res
+
+    # 局部清单范围只统计清单内关联需求与缺陷
+    scoped_cases = cases
+    scoped_reqs = reqs
+    scoped_defects = defects
+    if manifest is not None and manifest.scope_level == "partial":
+        m_req_ids = set(manifest.requirement_ids or [])
+        m_case_ids = {it.test_case_id for it in manifest_items}
+        if m_req_ids:
+            scoped_reqs = [r for r in reqs if r.id in m_req_ids]
+        scoped_cases = [case_by_id[cid] for cid in dict.fromkeys(it.test_case_id for it in manifest_items) if cid in case_by_id]
+        scoped_defects = [
+            d for d in defects
+            if (d.test_case_id and d.test_case_id in m_case_ids)
+            or (d.requirement_id and d.requirement_id in m_req_ids)
+        ]
+
+    approved = [c for c in scoped_cases if c.status == "approved"]
+
     def _in_regression(c: TestCaseRow) -> bool:
         return bool(getattr(c, "baseline_regression", False)) if is_baseline else bool(c.in_regression)
 
-    regression = [c for c in cases if _in_regression(c)]
-    exec_rate, exec_pass, exec_ran = _rate(approved)
-    reg_rate, reg_pass, reg_ran = _rate(regression)
+    regression = [c for c in scoped_cases if _in_regression(c)]
+    rule_changed_cases = [c for c in scoped_cases if c.status == "rule_changed"]
 
-    valid_defects = [d for d in defects if d.status != "rejected_fp"]
+    valid_defects = [d for d in scoped_defects if d.status != "rejected_fp"]
     open_defects = [d for d in valid_defects if d.status in ("open", "pending_confirm")]
     closed_defects = [d for d in valid_defects if d.status == "closed"]
-    rejected_fp = [d for d in defects if d.status == "rejected_fp"]
-    confirmed_total = len([d for d in defects if d.status in ("open", "closed")])
+    rejected_fp = [d for d in scoped_defects if d.status == "rejected_fp"]
+    confirmed_total = len([d for d in scoped_defects if d.status in ("open", "closed")])
     fp_den = confirmed_total + len(rejected_fp)
     fp_rate = (len(rejected_fp) / fp_den) if fp_den else None
 
@@ -165,47 +233,25 @@ def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict
     for d in valid_defects:
         by_type[d.defect_type] = by_type.get(d.defect_type, 0) + 1
 
-    rule_changed_cases = [c for c in cases if c.status == "rule_changed"]
-    checklist = [
-        {"key": "no_critical_open", "label": "无未修复致命缺陷", "passed": open_sev["critical"] == 0,
-         "detail": f"未修复致命缺陷 {open_sev['critical']} 个"},
-        {"key": "no_major_open", "label": "无未修复严重缺陷", "passed": open_sev["major"] == 0,
-         "detail": f"未修复严重缺陷 {open_sev['major']} 个"},
-        {"key": "reg_pass_rate", "label": "P0/P1 回归用例通过率 ≥ 95%",
-         "passed": (reg_rate is not None and reg_rate >= 0.95) or len(regression) == 0,
-         "detail": f"{reg_rate:.1%} ({reg_pass}/{reg_ran})" if reg_rate is not None else f"待执行（回归池 {len(regression)} 条）"},
-        {"key": "no_rule_changed", "label": "无业务规则变更后未复审用例", "passed": len(rule_changed_cases) == 0,
-         "detail": f"待复审 {len(rule_changed_cases)} 条"},
-        {"key": "fp_rate", "label": "AI 误报率 < 20%", "passed": fp_rate is None or fp_rate < 0.20,
-         "detail": f"{fp_rate:.1%}" if fp_rate is not None else "暂无误报统计"},
-    ]
-
-    blocking_ids = [d.id for d in open_defects if d.severity in ("critical", "major")]
-    if open_sev["critical"] > 0 or (reg_rate is not None and reg_rate < 0.85):
-        decision = "BLOCK"
-    elif open_sev["major"] > 0 or len(rule_changed_cases) > 0 or (reg_rate is not None and reg_rate < 0.95):
-        decision = "WARN"
-    else:
-        decision = "ALLOW"
-
-    score = 100.0
-    score -= open_sev["critical"] * 35.0
-    score -= open_sev["major"] * 15.0
-    score -= open_sev["minor"] * 4.0
-    score -= len(rule_changed_cases) * 3.0
-    if reg_rate is not None:
-        score -= (1.0 - reg_rate) * 40.0
-    quality_score = round(max(0.0, min(100.0, score)), 1)
-
-    summary_map = {
-        "ALLOW": f"本版本质量达标（评分 {quality_score}），无阻断级未修复缺陷，建议放行发布。",
-        "WARN": f"本版本存在风险项（未修复严重缺陷 {open_sev['major']} 个、规则变更待复审 {len(rule_changed_cases)} 条），建议评估确认后有条件发布。",
-        "BLOCK": f"本版本存在阻断项（未修复致命缺陷 {open_sev['critical']} 个），不建议发布，请先修复并完成 P0/P1 回归。",
-    }
+    gate_eval = evaluate_release_gate(
+        db,
+        cases=scoped_cases,
+        results=results,
+        open_defects=open_defects,
+        fp_rate=fp_rate,
+        is_baseline=is_baseline,
+        manifest=manifest,
+        manifest_items=manifest_items or None,
+    )
+    exec_stats = gate_eval["exec_stats"]
+    reg_stats = gate_eval["reg_stats"]
+    exec_rate = exec_stats["pass_rate"]
+    reg_rate = reg_stats["pass_rate"]
+    gate = gate_eval["gate"]
 
     req_rows = []
-    for r in reqs:
-        rc = [c for c in cases if c.requirement_id == r.id]
+    for r in scoped_reqs:
+        rc = [c for c in scoped_cases if c.requirement_id == r.id]
         rd = [d for d in open_defects if d.requirement_id == r.id]
         req_rows.append(
             {
@@ -234,19 +280,45 @@ def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict
         for d in valid_defects
     ]
 
+    exec_cov_str = f"已执行 {exec_stats['executed']}/{exec_stats['total']}"
+    reg_cov_str = f"已执行 {reg_stats['executed']}/{reg_stats['total']}"
     return {
         "stats": {
-            "requirements": len(reqs),
+            "requirements": len(scoped_reqs),
             "active_rules": len(active_rules),
-            "cases_total": len(cases),
+            "cases_total": len(scoped_cases),
             "cases_approved": len(approved),
-            "cases_in_review": sum(1 for c in cases if c.status in ("in_review", "draft")),
+            "cases_in_review": sum(1 for c in scoped_cases if c.status in ("in_review", "draft")),
             "cases_rule_changed": len(rule_changed_cases),
             "regression_total": len(regression),
-            "exec_pass_rate": f"{exec_rate:.1%} ({exec_pass}/{exec_ran})" if exec_rate is not None else "待执行",
-            "reg_pass_rate": f"{reg_rate:.1%} ({reg_pass}/{reg_ran})" if reg_rate is not None else "待执行",
+            "exec_executed": exec_stats["executed"],
+            "exec_passed": exec_stats["passed"],
+            "exec_total": exec_stats["total"],
+            "exec_stale": exec_stats["stale"],
+            "exec_coverage": exec_cov_str,
+            "exec_pass_rate": (
+                f"{exec_rate:.1%} ({exec_stats['passed']}/{exec_stats['executed']})"
+                if exec_rate is not None
+                else "待执行"
+            ),
+            "reg_executed": reg_stats["executed"],
+            "reg_passed": reg_stats["passed"],
+            "reg_total": reg_stats["total"],
+            "reg_stale": reg_stats["stale"],
+            "reg_coverage": reg_cov_str,
+            "reg_pass_rate": (
+                f"{reg_rate:.1%} ({reg_stats['passed']}/{reg_stats['executed']})"
+                if reg_rate is not None
+                else "待执行"
+            ),
             "exec_pass_rate_num": round(exec_rate * 100, 1) if exec_rate is not None else None,
             "reg_pass_rate_num": round(reg_rate * 100, 1) if reg_rate is not None else None,
+            "counts": gate_eval["counts"],
+            "p0_summary": gate_eval["p0_summary"],
+            "scope_level": gate["scope_level"],
+            "manifest_id": gate["manifest_id"],
+            "build_id": str(build_id or (manifest.build_id if manifest else "") or ""),
+            "environment": str(environment or (manifest.environment if manifest else "") or ""),
             "defects_total": len(valid_defects),
             "defects_open": len(open_defects),
             "defects_closed": len(closed_defects),
@@ -257,27 +329,35 @@ def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict
             "open_sev": open_sev,
             "by_type": by_type,
         },
-        "gate": {
-            "decision": decision,
-            "decision_cn": DECISION_CN.get(decision, decision),
-            "quality_score": quality_score,
-            "checklist": checklist,
-            "blocking_defect_ids": blocking_ids,
-            "summary": summary_map[decision],
-        },
+        "gate": gate,
         "requirements": req_rows,
         "defects": defect_views,
-        "cases": cases,
+        "cases": scoped_cases,
         "runs": runs,
         "latest_result_by_case": latest_result_by_case,
+        "manifest": manifest,
     }
 
 
 def render_version_report(
-    db: Session, project: ProjectRow, version: VersionRow, template_md: str | None = None
+    db: Session,
+    project: ProjectRow,
+    version: VersionRow,
+    template_md: str | None = None,
+    *,
+    manifest_id: str | None = None,
+    build_id: str | None = None,
+    environment: str | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     """使用沙箱化 Jinja2 渲染版本测试报告，返回 `(content_md, content_html, stats_payload)`。"""
-    ctx = collect_version_stats(db, project.id, version.id)
+    ctx = collect_version_stats(
+        db,
+        project.id,
+        version.id,
+        manifest_id=manifest_id,
+        build_id=build_id,
+        environment=environment,
+    )
     now_str = datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
     tpl = _SANDBOX_JINJA.from_string(template_md or DEFAULT_REPORT_TEMPLATE)
     content_md = tpl.render(

@@ -151,6 +151,24 @@ export const GATE_DECISION_MAP: Record<string, { label: string; pill: string; bo
   ALLOW: { label: '建议放行', pill: 'pill-success', boxClass: 'callout-success' },
   WARN: { label: '有风险需确认', pill: 'pill-warning', boxClass: 'callout-warning' },
   BLOCK: { label: '暂不建议上线', pill: 'pill-danger', boxClass: 'callout-danger' },
+  UNASSESSED: { label: '未评估', pill: 'pill-muted', boxClass: 'callout-info' },
+}
+
+export const OBSERVATION_OUTCOME_MAP: Record<string, { label: string; pill: string }> = {
+  failed: { label: '命中失败', pill: 'pill-danger' },
+  passed: { label: '已通过', pill: 'pill-success' },
+  error: { label: '执行异常', pill: 'pill-warning' },
+  timeout: { label: '超时', pill: 'pill-warning' },
+  skipped: { label: '已跳过', pill: 'pill-muted' },
+  different_assertion: { label: '命中不同断言', pill: 'pill-primary' },
+}
+
+export const SCRIPT_STATUS_MAP: Record<string, { label: string; pill: string }> = {
+  ready: { label: '就绪', pill: 'pill-success' },
+  product_defect: { label: '已知缺陷脚本', pill: 'pill-warning' },
+  unverified: { label: '待验证试跑', pill: 'pill-primary' },
+  missing: { label: '缺失脚本', pill: 'pill-danger' },
+  stale: { label: '版本/哈希过期', pill: 'pill-danger' },
 }
 
 export const ROUTE_KEY_LABELS: Record<string, { label: string; desc: string }> = {

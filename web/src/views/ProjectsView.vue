@@ -22,6 +22,7 @@ import { useAppStore } from '@/stores/app'
 import type {
   AppSurface,
   AuthConfigDto,
+  AutopilotPreviewResp,
   AutopilotTriggerPayload,
   CaseDimension,
   ProjectAccount,
@@ -36,6 +37,7 @@ import type {
 } from '@/types/api'
 import {
   DIMENSION_OPTIONS,
+  SCRIPT_STATUS_MAP,
   SURFACE_KIND_OPTIONS,
   VERSION_STATUS_MAP,
   authStrategyLabel,
@@ -1221,10 +1223,15 @@ const availableModels = ref<string[]>([])
 const loadingAutopilotReqs = ref(false)
 const autopilotRequirements = ref<RequirementItem[]>([])
 const autopilotReqSearch = ref('')
+const previewingAutopilot = ref(false)
+const autopilotPreview = ref<AutopilotPreviewResp | null>(null)
 let autopilotReqSeq = 0
 const autopilotForm = reactive({
   version_id: '' as string,
   requirement_ids: [] as string[],
+  include_regression: false,
+  build_id: '',
+  environment: 'default',
   dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
   target_cases: 0,
   script_kind: 'executable' as 'executable' | 'regression_api',
@@ -1353,7 +1360,11 @@ async function openAutopilotDialog() {
   const matchActive = versions.some((v) => v.id === store.activeVersionId)
   autopilotForm.version_id = matchActive ? store.activeVersionId : ''
   autopilotForm.requirement_ids = []
+  autopilotForm.include_regression = false
+  autopilotForm.build_id = ''
+  autopilotForm.environment = 'default'
   autopilotReqSearch.value = ''
+  autopilotPreview.value = null
   autopilotForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
   autopilotForm.target_cases = 0
   autopilotForm.script_kind = 'executable'
@@ -1377,6 +1388,25 @@ async function openAutopilotDialog() {
   }
 }
 
+async function handlePreviewAutopilot() {
+  if (!detail.value) return
+  previewingAutopilot.value = true
+  try {
+    autopilotPreview.value = await projectsApi.previewAutopilot(detail.value.id, {
+      version_id: autopilotForm.version_id || null,
+      requirement_ids: [...autopilotForm.requirement_ids],
+      include_regression: autopilotForm.include_regression,
+      build_id: autopilotForm.build_id.trim(),
+      environment: autopilotForm.environment.trim() || 'default',
+      script_kind: autopilotForm.script_kind,
+    })
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '预览执行范围失败')
+  } finally {
+    previewingAutopilot.value = false
+  }
+}
+
 async function triggerAutopilotRequest(force = false) {
   if (!detail.value) return
   const dims: CaseDimension[] = autopilotForm.dimensions.length
@@ -1388,6 +1418,9 @@ async function triggerAutopilotRequest(force = false) {
   } = {
     version_id: autopilotForm.version_id || null,
     requirement_ids: [...autopilotForm.requirement_ids],
+    include_regression: autopilotForm.include_regression,
+    build_id: autopilotForm.build_id.trim(),
+    environment: autopilotForm.environment.trim() || 'default',
     dimensions: dims,
     target_cases: autopilotForm.target_cases,
     custom_prompt: autopilotForm.custom_prompt.trim(),
@@ -1574,7 +1607,7 @@ watch(
                         <el-input-number v-model="basicForm.timeout_s" :min="5" :max="120" style="width: 130px" />
                         <el-switch
                           v-model="basicForm.auto_confirm_repro_defect"
-                          active-text="复现 2 次自动转未修复"
+                          active-text="首次观察后，再独立复现 2 次（共 3 次命中同一断言）自动转未修复"
                           inactive-text="先入待确认队列"
                         />
                       </div>
@@ -2465,7 +2498,7 @@ watch(
             </div>
           </div>
 
-          <el-form-item label="补充测试重点提示（可选）" style="margin-top: 12px; margin-bottom: 0">
+            <el-form-item label="补充测试重点提示（可选）" style="margin-top: 12px; margin-bottom: 12px">
             <el-input
               v-model="autopilotForm.custom_prompt"
               type="textarea"
@@ -2473,6 +2506,57 @@ watch(
               placeholder="例如：重点覆盖订单支付回调幂等性、跨租户越权访问以及核心导出接口边界条件"
             />
           </el-form-item>
+
+          <!-- 范围隔离、构建元数据与启动前预览 -->
+          <div class="two-col" style="margin-top: 8px">
+            <el-form-item label="构建标识 / Commit（build_id，可选）">
+              <el-input v-model="autopilotForm.build_id" placeholder="例如 v2.4.1-abc1234" clearable />
+            </el-form-item>
+            <el-form-item label="目标测试环境（environment）">
+              <el-input v-model="autopilotForm.environment" placeholder="例如 default / staging" clearable />
+            </el-form-item>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px">
+            <el-checkbox
+              v-model="autopilotForm.include_regression"
+              :disabled="autopilotForm.requirement_ids.length === 0"
+            >
+              仅跑指定需求时，额外纳入本版本已生效核心回归用例
+            </el-checkbox>
+            <el-button size="small" plain type="primary" :loading="previewingAutopilot" @click="handlePreviewAutopilot">
+              预览范围与必测清单
+            </el-button>
+          </div>
+          <div
+            v-if="autopilotPreview"
+            style="padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-subtle, #f8fafc); margin-bottom: 6px"
+          >
+            <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; margin-bottom: 8px">
+              <span class="status-pill" :class="autopilotPreview.scope_level === 'partial' ? 'pill-warning' : 'pill-primary'">
+                {{ autopilotPreview.scope_level === 'partial' ? '局部范围' : '全版本范围' }}
+              </span>
+              <span class="num">总计 {{ autopilotPreview.counts.total }} 条（范围 {{ autopilotPreview.counts.scope_cases }} · 回归 {{ autopilotPreview.counts.regression_extra }}）</span>
+              <span class="num">P0 {{ autopilotPreview.counts.p0_total }} 条</span>
+              <span class="num">已锁定 {{ autopilotPreview.counts.approved }} / 待审 {{ autopilotPreview.counts.pending_review }}</span>
+              <span class="num">脚本就绪 {{ autopilotPreview.counts.script_ready }} · 缺失 {{ autopilotPreview.counts.script_missing }} · 过期 {{ autopilotPreview.counts.script_stale }}</span>
+            </div>
+            <el-table v-if="autopilotPreview.items.length" :data="autopilotPreview.items.slice(0, 30)" size="small" border max-height="200">
+              <el-table-column prop="code" label="用例" width="110" />
+              <el-table-column prop="priority" label="级别" width="60" align="center" />
+              <el-table-column prop="title" label="标题" min-width="180" show-overflow-tooltip />
+              <el-table-column label="来源" width="76" align="center">
+                <template #default="{ row }">{{ row.origin === 'regression' ? '回归' : '范围' }}</template>
+              </el-table-column>
+              <el-table-column label="脚本状态" width="120" align="center">
+                <template #default="{ row }">
+                  <span class="status-pill" :class="SCRIPT_STATUS_MAP[row.script_status]?.pill || 'pill-muted'">
+                    {{ SCRIPT_STATUS_MAP[row.script_status]?.label || row.script_status }}
+                  </span>
+                </template>
+              </el-table-column>
+            </el-table>
+            <div v-else style="font-size: 12px; color: var(--text-muted)">当前范围内尚无存量用例（启动后将在 Stage 3 自动设计）。</div>
+          </div>
         </el-form>
       </template>
 

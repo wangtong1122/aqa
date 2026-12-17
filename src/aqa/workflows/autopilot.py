@@ -34,6 +34,8 @@ from aqa.db.tables import (
     ProjectRow,
     ReportTemplateRow,
     RequirementRow,
+    RunManifestItemRow,
+    RunManifestRow,
     SurfaceContractRow,
     TestCaseRow,
     TestReportRow,
@@ -45,6 +47,16 @@ from aqa.db.utils import (
     collect_project_repos,
 )
 from aqa.exploration import PERSONA_PROMPTS
+from aqa.quality_gates import (
+    compute_expected_hash,
+    compute_script_hash,
+    create_run_manifest,
+    effective_expected_hash,
+    refresh_manifest_summary,
+    register_manifest_item,
+    resolve_scope_requirements,
+    select_executable_scripts,
+)
 from aqa.reports import render_version_report
 from aqa.runtime.auth import AuthManager
 from aqa.workflows import design as _wf_design
@@ -1848,6 +1860,14 @@ async def run_full_auto_pipeline(
     resolved_version_id = ""
     version_name = ""
     master_alias = model or ""
+    manifest_id: str | None = None
+    scope_level = "full"
+    req_filter = list(dict.fromkeys(str(r).strip() for r in (options.get("requirement_ids") or []) if str(r).strip()))
+    include_regression = bool(options.get("include_regression", False))
+    build_id = str(options.get("build_id") or "").strip()[:128]
+    environment = str(options.get("environment") or "default").strip()[:64] or "default"
+    scope_case_ids: set[str] = set()
+    regression_extra_ids: list[str] = []
 
     def _stages_snapshot() -> list[dict[str, Any]]:
         return [dict(item, metrics=dict(item.get("metrics") or {})) for item in stages]
@@ -1970,6 +1990,89 @@ async def run_full_auto_pipeline(
             if master_row and not master_row.version_id:
                 master_row.version_id = resolved_version_id
 
+            # AQA-02: 显式 requirement_ids 严格校验；无效/越界 ID 立即终止
+            invalid_reqs: list[str] = []
+            scope_error = ""
+            if req_filter:
+                valid_reqs, invalid_reqs = resolve_scope_requirements(db, project_id, resolved_version_id, req_filter)
+                if invalid_reqs or not valid_reqs:
+                    scope_error = f"显式选择的需求不存在或不属于当前版本: {', '.join(invalid_reqs or req_filter)}"
+
+            # 冻结本次运行的不可变 scope / 必测清单（AQA-01 / AQA-02）
+            if not scope_error:
+                init_stmt = select(TestCaseRow).where(
+                    TestCaseRow.project_id == project_id,
+                    TestCaseRow.version_id == resolved_version_id,
+                    TestCaseRow.status.notin_(("rejected", "deprecated")),
+                )
+                if req_filter:
+                    init_stmt = init_stmt.where(TestCaseRow.requirement_id.in_(req_filter))
+                initial_scope_cases = list(db.scalars(init_stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all())
+                scope_case_ids = {c.id for c in initial_scope_cases}
+                origin_map: dict[str, str] = {c.id: "scope" for c in initial_scope_cases}
+                initial_manifest_cases = list(initial_scope_cases)
+                if req_filter and include_regression:
+                    reg_rows = db.scalars(
+                        select(TestCaseRow)
+                        .where(
+                            TestCaseRow.project_id == project_id,
+                            TestCaseRow.version_id == resolved_version_id,
+                            TestCaseRow.status == "approved",
+                            TestCaseRow.in_regression.is_(True),
+                        )
+                        .order_by(TestCaseRow.priority, TestCaseRow.code)
+                    ).all()
+                    for rc in reg_rows:
+                        if rc.id not in origin_map:
+                            origin_map[rc.id] = "regression"
+                            initial_manifest_cases.append(rc)
+                            regression_extra_ids.append(rc.id)
+                scope_type = "requirement" if req_filter else "version"
+                scope_level = "partial" if req_filter else "full"
+                manifest_row, _ = create_run_manifest(
+                    db,
+                    project_id=project_id,
+                    version_id=resolved_version_id,
+                    cases=initial_manifest_cases,
+                    scope_type=scope_type,
+                    scope_level=scope_level,
+                    requirement_ids=req_filter,
+                    include_regression=include_regression,
+                    origin_by_case_id=origin_map,
+                    build_id=build_id,
+                    environment=environment,
+                    created_by=created_by,
+                )
+                manifest_id = manifest_row.id
+                if master_row:
+                    cur_m = dict(master_row.result or {})
+                    cur_m.update(
+                        {
+                            "manifest_id": manifest_id,
+                            "scope_id": manifest_id,
+                            "scope_level": scope_level,
+                            "build_id": build_id,
+                            "environment": environment,
+                        }
+                    )
+                    master_row.result = cur_m
+
+        if scope_error:
+            _finish_task(
+                task_id,
+                "failed",
+                {
+                    "version_id": resolved_version_id,
+                    "version_name": version_name,
+                    "scope_level": "partial",
+                    "invalid_requirement_ids": invalid_reqs,
+                    "stages": _stages_snapshot(),
+                    "child_task_ids": child_task_ids,
+                },
+                error=scope_error,
+            )
+            return
+
         master_alias = load_models().model_for("full_auto", model)
         _set_task_model(task_id, master_alias)
 
@@ -2068,7 +2171,6 @@ async def run_full_auto_pipeline(
         target_cases = int(options.get("target_cases") or options.get("target") or 0)
         max_shards = max(1, min(20, int(options.get("max_shards") or 6)))
         custom_prompt = str(options.get("custom_prompt") or "").strip()
-        req_filter = [str(r).strip() for r in (options.get("requirement_ids") or []) if str(r).strip()]
 
         with session_scope() as db:
             req_stmt = select(RequirementRow).where(
@@ -2130,7 +2232,7 @@ async def run_full_auto_pipeline(
                         stage3_created_ids.append(cid)
                 if d_status != "completed":
                     stage3_errors.append(f"{req_title}: {d_err or d_status}")
-        else:
+        elif not req_filter:
             auto_prompt = custom_prompt or _AUTOPILOT_DEFAULT_PROMPT
             picked_shards: list[dict[str, Any]] = []
             stateful_flows: list[dict[str, Any]] = []
@@ -2326,31 +2428,70 @@ async def run_full_auto_pipeline(
             },
         )
 
-        # ---- Stage 4: 全版本综合评审修订与自动锁定
-        _update_stage(3, "running", "正在汇总版本待评审用例并执行综合评审修订与自动锁定…")
+        # 将 Stage 3 新生成的归属当前范围用例登记到冻结清单
+        if manifest_id and stage3_created_ids:
+            with session_scope() as db:
+                m_row = db.get(RunManifestRow, manifest_id)
+                if m_row:
+                    created_rows = db.scalars(
+                        select(TestCaseRow).where(
+                            TestCaseRow.project_id == project_id,
+                            TestCaseRow.version_id == resolved_version_id,
+                            TestCaseRow.id.in_(stage3_created_ids),
+                        )
+                    ).all()
+                    req_filter_set = set(req_filter)
+                    for tc_new in created_rows:
+                        if req_filter_set and tc_new.requirement_id not in req_filter_set:
+                            continue
+                        scope_case_ids.add(tc_new.id)
+                        register_manifest_item(db, m_row, tc_new, origin="scope")
+                    refresh_manifest_summary(db, m_row)
+        elif not req_filter and stage3_created_ids:
+            scope_case_ids.update(stage3_created_ids)
+
+        # ---- Stage 4: 范围内综合评审修订与受控自动锁定
+        _update_stage(3, "running", "正在汇总当前范围待评审用例并执行综合评审修订与受控锁定…")
         with session_scope() as db:
-            candidate_cases = db.scalars(
-                select(TestCaseRow).where(
-                    TestCaseRow.project_id == project_id,
-                    TestCaseRow.version_id == resolved_version_id,
-                    TestCaseRow.status.in_(["in_review", "draft", "rule_changed"]),
-                )
-            ).all()
+            if scope_case_ids:
+                candidate_cases = db.scalars(
+                    select(TestCaseRow).where(
+                        TestCaseRow.project_id == project_id,
+                        TestCaseRow.version_id == resolved_version_id,
+                        TestCaseRow.id.in_(list(scope_case_ids)),
+                        TestCaseRow.status.in_(["in_review", "draft", "rule_changed"]),
+                    )
+                ).all()
+            elif not req_filter:
+                candidate_cases = db.scalars(
+                    select(TestCaseRow).where(
+                        TestCaseRow.project_id == project_id,
+                        TestCaseRow.version_id == resolved_version_id,
+                        TestCaseRow.status.in_(["in_review", "draft", "rule_changed"]),
+                    )
+                ).all()
+                scope_case_ids.update(c.id for c in candidate_cases)
+            else:
+                candidate_cases = []
             candidate_ids = [c.id for c in candidate_cases]
 
         review_child_id: str | None = None
         review_warning = ""
         review_metrics: dict[str, Any] = {"candidates": len(candidate_ids)}
-        if options.get("run_case_review", True) and candidate_ids:
+        rv_status = "skipped"
+        rv_res: dict[str, Any] = {}
+        review_enabled = bool(options.get("run_case_review", True))
+        review_req_id = req_filter[0] if len(req_filter) == 1 else None
+        if review_enabled and candidate_ids:
             review_child_id = _create_child_task(
                 "case_review",
-                {"requirement_id": None, "checklist_id": None, "auto_fix": True, "case_ids": candidate_ids},
+                {"requirement_id": review_req_id, "checklist_id": None, "auto_fix": True, "case_ids": candidate_ids},
                 created_by,
             )
             _update_stage(
                 3,
                 "running",
-                f"正在对 {len(candidate_ids)} 条待审用例开展全版本综合评审、自动修订与补漏…",
+                f"正在对 {len(candidate_ids)} 条待审用例开展综合评审、自动修订与补漏…",
                 child_task_id=review_child_id,
             )
             rv_status, rv_res, rv_err = await _run_child_stage(
@@ -2362,7 +2503,7 @@ async def run_full_auto_pipeline(
                     review_child_id,
                     project_id,
                     resolved_version_id,
-                    None,
+                    review_req_id,
                     None,
                     True,
                     model,
@@ -2372,29 +2513,82 @@ async def run_full_auto_pipeline(
                 project_id=project_id,
                 version_id=resolved_version_id,
             )
+            supplemented_ids_s4 = [str(x) for x in (rv_res.get("supplemented_case_ids") or []) if str(x)]
             review_metrics.update(
                 {
                     "auto_fixed": int(rv_res.get("auto_fixed") or 0),
                     "rejected": int(rv_res.get("rejected") or 0),
-                    "supplemented": len(rv_res.get("supplemented_case_ids") or []),
+                    "supplemented": len(supplemented_ids_s4),
+                    "passed": len(rv_res.get("passed_case_ids") or []),
+                    "revised": len(rv_res.get("revised_case_ids") or []),
+                    "needs_revision": len(rv_res.get("needs_revision_case_ids") or []),
                 }
             )
+            if manifest_id and supplemented_ids_s4:
+                with session_scope() as db:
+                    m_row = db.get(RunManifestRow, manifest_id)
+                    if m_row:
+                        for sc_row in db.scalars(
+                            select(TestCaseRow).where(
+                                TestCaseRow.project_id == project_id,
+                                TestCaseRow.id.in_(supplemented_ids_s4),
+                            )
+                        ).all():
+                            scope_case_ids.add(sc_row.id)
+                            register_manifest_item(db, m_row, sc_row, origin="supplemented")
+                        refresh_manifest_summary(db, m_row)
             if rv_status != "completed":
                 review_warning = rv_err or rv_status
 
+        # AQA-02: 仅当评审开启、子任务 completed，且条目显式 pass 或 needs_revision+revised 生效、预期有效且哈希一致时才自动锁定
+        review_completed = review_enabled and rv_status == "completed"
+        supplemented_set = {str(x) for x in (rv_res.get("supplemented_case_ids") or []) if str(x)}
+        eligible_ids: set[str] = set()
+        reviewed_hashes: dict[str, str] = {}
+        if review_completed:
+            eligible_ids = (
+                {str(x) for x in (rv_res.get("passed_case_ids") or []) if str(x)}
+                | {str(x) for x in (rv_res.get("revised_case_ids") or []) if str(x)}
+            ) - supplemented_set
+            reviewed_hashes = {str(k): str(v) for k, v in (rv_res.get("reviewed_hashes") or {}).items() if v}
+        elif not review_enabled and candidate_ids:
+            review_warning = "已关闭 AI 用例评审，待审用例保持 in_review，不自动锁定"
+
         now = datetime.now(UTC)
         newly_approved_ids: list[str] = []
+        unapproved_case_ids: list[str] = []
         regression_added_ids: list[str] = []
         lock_skip_warns: list[tuple[str, dict[str, Any]]] = []
+        scope_exec_ids = scope_case_ids | set(regression_extra_ids)
         with session_scope() as db:
-            to_lock = db.scalars(
-                select(TestCaseRow).where(
-                    TestCaseRow.project_id == project_id,
-                    TestCaseRow.version_id == resolved_version_id,
-                    TestCaseRow.status.in_(["in_review", "draft", "rule_changed"]),
-                )
-            ).all()
+            to_lock = (
+                db.scalars(
+                    select(TestCaseRow).where(
+                        TestCaseRow.project_id == project_id,
+                        TestCaseRow.version_id == resolved_version_id,
+                        TestCaseRow.id.in_(candidate_ids),
+                        TestCaseRow.status.in_(["in_review", "draft", "rule_changed"]),
+                    )
+                ).all()
+                if candidate_ids
+                else []
+            )
+            m_items_by_case: dict[str, list[RunManifestItemRow]] = defaultdict(list)
+            if manifest_id and candidate_ids:
+                for mit in db.scalars(
+                    select(RunManifestItemRow).where(
+                        RunManifestItemRow.manifest_id == manifest_id,
+                        RunManifestItemRow.test_case_id.in_(candidate_ids),
+                    )
+                ).all():
+                    m_items_by_case[mit.test_case_id].append(mit)
+
             for tc in to_lock:
+                if tc.id not in eligible_ids:
+                    if tc.status == "draft":
+                        tc.status = "in_review"
+                    unapproved_case_ids.append(tc.id)
+                    continue
                 try:
                     tp_lock = _case_to_test_point(tc)
                     norm_exps_lock = [e.model_dump(mode="json") for e in tp_lock.expectations]
@@ -2405,7 +2599,32 @@ async def run_full_auto_pipeline(
                             {"case_id": getattr(tc, "id", None), "case_code": getattr(tc, "code", ""), "error": f"{type(exc).__name__}: {exc}"},
                         )
                     )
+                    if tc.status == "draft":
+                        tc.status = "in_review"
+                    unapproved_case_ids.append(tc.id)
                     continue
+                if not norm_exps_lock:
+                    if tc.status == "draft":
+                        tc.status = "in_review"
+                    unapproved_case_ids.append(tc.id)
+                    continue
+                if tc.id in reviewed_hashes:
+                    rv_h = reviewed_hashes[tc.id]
+                    if rv_h not in (
+                        compute_expected_hash(norm_exps_lock),
+                        compute_expected_hash(tc.expectations),
+                        expectation_hash(norm_exps_lock),
+                    ):
+                        lock_skip_warns.append(
+                            (
+                                f"用例 {tc.code} 预期内容在评审后发生变化，已阻止自动锁定",
+                                {"case_id": tc.id, "case_code": tc.code},
+                            )
+                        )
+                        if tc.status == "draft":
+                            tc.status = "in_review"
+                        unapproved_case_ids.append(tc.id)
+                        continue
                 tc.expectations = norm_exps_lock
                 tc.status = "approved"
                 tc.locked_hash = expectation_hash(norm_exps_lock)
@@ -2415,22 +2634,35 @@ async def run_full_auto_pipeline(
                     tc.in_regression = True
                     regression_added_ids.append(tc.id)
                 newly_approved_ids.append(tc.id)
+                for mit in m_items_by_case.get(tc.id) or []:
+                    mit.case_status = "approved"
+                    mit.expected_hash = effective_expected_hash(tc)
+                    mit.test_case_version = int(tc.version or 1)
             db.flush()
-            approved_all = db.scalars(
-                select(TestCaseRow).where(
-                    TestCaseRow.project_id == project_id,
-                    TestCaseRow.version_id == resolved_version_id,
-                    TestCaseRow.status == "approved",
-                )
-            ).all()
+            app_stmt = select(TestCaseRow).where(
+                TestCaseRow.project_id == project_id,
+                TestCaseRow.version_id == resolved_version_id,
+                TestCaseRow.status == "approved",
+            )
+            if scope_exec_ids or req_filter:
+                app_stmt = app_stmt.where(TestCaseRow.id.in_(list(scope_exec_ids) or ["__none__"]))
+            approved_all = db.scalars(app_stmt).all()
+            if not req_filter:
+                scope_case_ids.update(c.id for c in approved_all)
+                scope_exec_ids = scope_case_ids | set(regression_extra_ids)
             total_approved = len(approved_all)
             total_regression = sum(1 for c in approved_all if c.in_regression)
 
         for warn_msg, warn_data in lock_skip_warns:
             emit_task_event(task_id, "case_conversion_warning", warn_msg, warn_data)
 
+        review_metrics["unapproved_case_ids"] = unapproved_case_ids
+        review_metrics["unapproved"] = len(unapproved_case_ids)
+
         if total_approved == 0:
-            err_msg = "当前版本经设计与评审后无有效可锁定的测试用例（0 条通过），流水线已提前终止"
+            err_msg = "当前范围经设计与评审后无有效可锁定的测试用例（0 条通过），流水线已提前终止"
+            if review_warning:
+                err_msg = f"{err_msg}（{review_warning[:140]}）"
             _update_stage(
                 3,
                 "failed",
@@ -2446,6 +2678,11 @@ async def run_full_auto_pipeline(
                 {
                     "version_id": resolved_version_id,
                     "version_name": version_name,
+                    "manifest_id": manifest_id,
+                    "scope_id": manifest_id,
+                    "scope_level": scope_level,
+                    "build_id": build_id,
+                    "environment": environment,
                     "stages": _stages_snapshot(),
                     "child_task_ids": child_task_ids,
                     "counts": counts,
@@ -2459,9 +2696,11 @@ async def run_full_auto_pipeline(
             )
             return
 
-        stage4_status = "warning" if review_warning else "completed"
+        stage4_status = "warning" if (review_warning or unapproved_case_ids) else "completed"
         stage4_summary = (
-            f"已自动审核锁定 {len(newly_approved_ids)} 条用例（版本累计生效 {total_approved} 条，P0/P1 回归池 {total_regression} 条）"
+            f"已自动审核锁定 {len(newly_approved_ids)} 条用例（范围内生效 {total_approved} 条，P0/P1 回归池 {total_regression} 条"
+            + (f"，未通过/待人工复核 {len(unapproved_case_ids)} 条" if unapproved_case_ids else "")
+            + "）"
             + (f"；评审告警：{review_warning[:120]}" if review_warning else "")
         )
         _update_stage(
@@ -2479,33 +2718,27 @@ async def run_full_auto_pipeline(
 
         # ---- Stage 5: 自动化脚本生成与双跑幂等验证
         script_kind = str(options.get("script_kind") or "executable")
+        preferred_script_kind = "regression_api" if script_kind == "regression_api" else None
         if options.get("run_script_and_execute", True):
             with session_scope() as db:
-                approved_cases = db.scalars(
-                    select(TestCaseRow)
-                    .where(
-                        TestCaseRow.project_id == project_id,
-                        TestCaseRow.version_id == resolved_version_id,
-                        TestCaseRow.status == "approved",
-                    )
-                    .order_by(TestCaseRow.code)
-                ).all()
-                approved_ids = [c.id for c in approved_cases]
-                existing_scripts = (
-                    db.scalars(select(TestScriptRow).where(TestScriptRow.test_case_id.in_(approved_ids))).all()
-                    if approved_ids
-                    else []
+                s5_stmt = select(TestCaseRow).where(
+                    TestCaseRow.project_id == project_id,
+                    TestCaseRow.version_id == resolved_version_id,
+                    TestCaseRow.status == "approved",
                 )
-                covered_pairs = {(s.test_case_id, s.test_case_version) for s in existing_scripts}
-                missing_script_ids = [c.id for c in approved_cases if (c.id, c.version) not in covered_pairs]
-                case_ids_for_script = missing_script_ids if missing_script_ids else ([] if existing_scripts else approved_ids)
+                if scope_exec_ids or req_filter:
+                    s5_stmt = s5_stmt.where(TestCaseRow.id.in_(list(scope_exec_ids) or ["__none__"]))
+                approved_cases = list(db.scalars(s5_stmt.order_by(TestCaseRow.code)).all())
+                approved_ids = [c.id for c in approved_cases]
+                sel5 = select_executable_scripts(db, approved_cases, preferred_kind=preferred_script_kind)
+                case_ids_for_script = [i.case_id for i in [*sel5.missing, *sel5.stale]]
 
             if not case_ids_for_script:
                 _update_stage(
                     4,
                     "skipped",
-                    f"全部 {len(approved_ids)} 条已锁定用例均已有对应版本的自动化脚本，已跳过重复生成",
-                    metrics={"target_cases": 0, "existing_scripts": len(existing_scripts)},
+                    f"全部 {len(approved_ids)} 条范围内已锁定用例均已有匹配版本与预期哈希的自动化脚本，已跳过重复生成",
+                    metrics={"target_cases": 0, "ready_scripts": len(sel5.runnable)},
                 )
             else:
                 sg_child_id = _create_child_task(
@@ -2562,37 +2795,64 @@ async def run_full_auto_pipeline(
         # ---- Stage 6: 沙箱测试执行与失败根因自愈诊断
         if options.get("run_script_and_execute", True):
             with session_scope() as db:
-                approved_cases = db.scalars(
-                    select(TestCaseRow)
-                    .where(
-                        TestCaseRow.project_id == project_id,
-                        TestCaseRow.version_id == resolved_version_id,
-                        TestCaseRow.status == "approved",
-                    )
-                    .order_by(TestCaseRow.code)
-                ).all()
-                approved_ids = [c.id for c in approved_cases]
-                scripted_case_ids = (
-                    set(db.scalars(select(TestScriptRow.test_case_id).where(TestScriptRow.test_case_id.in_(approved_ids))).all())
-                    if approved_ids
-                    else set()
+                s6_stmt = select(TestCaseRow).where(
+                    TestCaseRow.project_id == project_id,
+                    TestCaseRow.version_id == resolved_version_id,
+                    TestCaseRow.status == "approved",
                 )
-                exec_case_ids = [c.id for c in approved_cases if c.id in scripted_case_ids]
+                if scope_exec_ids or req_filter:
+                    s6_stmt = s6_stmt.where(TestCaseRow.id.in_(list(scope_exec_ids) or ["__none__"]))
+                approved_cases = list(db.scalars(s6_stmt.order_by(TestCaseRow.code)).all())
+                sel6 = select_executable_scripts(db, approved_cases)
+                exec_case_ids = [c.id for c in approved_cases if c.id in sel6.runnable]
+                missing_s6 = [i.to_dict() for i in sel6.missing]
+                stale_s6 = [i.to_dict() for i in sel6.stale]
+                if manifest_id:
+                    m_row = db.get(RunManifestRow, manifest_id)
+                    if m_row:
+                        for mit in db.scalars(
+                            select(RunManifestItemRow).where(RunManifestItemRow.manifest_id == manifest_id)
+                        ).all():
+                            if mit.test_case_id in sel6.runnable:
+                                sc_sel = sel6.runnable[mit.test_case_id]
+                                s_st, _, r_c, r_d = sel6.script_status_for(mit.test_case_id)
+                                mit.script_status = s_st
+                                mit.script_version = int(sc_sel.version or 1)
+                                mit.script_hash = sc_sel.script_hash or compute_script_hash(sc_sel.source_code)
+                                mit.execution_status = "unverified" if s_st == "unverified" else "ready"
+                                mit.reason_code = r_c
+                                mit.reason_detail = r_d
+                            elif mit.test_case_id in {i.case_id for i in sel6.missing} | {i.case_id for i in sel6.stale}:
+                                s_st, _, r_c, r_d = sel6.script_status_for(mit.test_case_id)
+                                mit.script_status = s_st
+                                mit.execution_status = "blocked"
+                                mit.reason_code = r_c
+                                mit.reason_detail = r_d
+                        refresh_manifest_summary(db, m_row)
 
             if not exec_case_ids:
                 _update_stage(
                     5,
                     "warning",
-                    "当前版本暂无可执行脚本，已跳过沙箱测试执行",
-                    metrics={"executable_cases": 0},
+                    f"当前范围暂无匹配版本的可执行脚本（缺失 {len(missing_s6)}、过期 {len(stale_s6)}），已跳过沙箱测试执行",
+                    metrics={"executable_cases": 0, "missing_scripts": missing_s6, "stale_scripts": stale_s6},
                 )
             else:
                 with session_scope() as db:
                     run_row = TestRunRow(
                         project_id=project_id,
                         version_id=resolved_version_id,
+                        manifest_id=manifest_id,
+                        build_id=build_id,
+                        environment=environment,
                         kind="requirement",
-                        scope={"case_ids": exec_case_ids, "source": "full_auto"},
+                        scope={
+                            "case_ids": exec_case_ids,
+                            "source": "full_auto",
+                            "manifest_id": manifest_id,
+                            "requirement_ids": req_filter,
+                            "include_regression": include_regression,
+                        },
                         status="running",
                         model=model or "",
                         triggered_by=created_by,
@@ -2607,6 +2867,7 @@ async def run_full_auto_pipeline(
                         "case_ids": exec_case_ids,
                         "kind": "requirement",
                         "auto_diagnose": True,
+                        "manifest_id": manifest_id,
                     },
                     created_by,
                 )
@@ -2615,7 +2876,12 @@ async def run_full_auto_pipeline(
                     "running",
                     f"正在沙箱执行 {len(exec_case_ids)} 条自动化脚本并对失败项执行隔离复现与根因自愈诊断…",
                     child_task_id=exec_child_id,
-                    metrics={"run_id": run_id, "executable_cases": len(exec_case_ids)},
+                    metrics={
+                        "run_id": run_id,
+                        "executable_cases": len(exec_case_ids),
+                        "missing_scripts": missing_s6,
+                        "stale_scripts": stale_s6,
+                    },
                 )
                 ex_status, ex_res, ex_err = await _run_child_stage(
                     task_id,
@@ -2643,14 +2909,17 @@ async def run_full_auto_pipeline(
                 if ex_status == "completed":
                     _update_stage(
                         5,
-                        "completed",
+                        "warning" if (missing_s6 or stale_s6) else "completed",
                         f"沙箱执行完成：总计 {run_summary.get('total', len(exec_case_ids))} 条，"
                         f"通过 {run_summary.get('passed', 0)}、失败 {run_summary.get('failed', 0)}、异常 {run_summary.get('error', 0)}"
+                        + (f"（脚本缺失 {len(missing_s6)}、过期阻断 {len(stale_s6)}）" if (missing_s6 or stale_s6) else "")
                         + (f"，自动沉淀缺陷 {len(defects_from_run)} 个" if defects_from_run else ""),
                         child_task_id=exec_child_id,
                         metrics={
                             "run_id": run_id,
                             "executable_cases": len(exec_case_ids),
+                            "missing_scripts": missing_s6,
+                            "stale_scripts": stale_s6,
                             "summary": run_summary,
                             "defects": defects_from_run,
                         },
@@ -2661,7 +2930,13 @@ async def run_full_auto_pipeline(
                         "warning",
                         f"沙箱执行阶段出现告警：{ex_err[:180]}",
                         child_task_id=exec_child_id,
-                        metrics={"run_id": run_id, "executable_cases": len(exec_case_ids), "error": ex_err},
+                        metrics={
+                            "run_id": run_id,
+                            "executable_cases": len(exec_case_ids),
+                            "missing_scripts": missing_s6,
+                            "stale_scripts": stale_s6,
+                            "error": ex_err,
+                        },
                     )
         else:
             _update_stage(5, "skipped", "已按配置跳过沙箱测试执行与根因诊断")
@@ -2986,7 +3261,15 @@ async def run_full_auto_pipeline(
                         .where((ReportTemplateRow.project_id == project_id) | (ReportTemplateRow.project_id.is_(None)))
                         .order_by(ReportTemplateRow.project_id.desc(), ReportTemplateRow.is_default.desc())
                     )
-                    md_text, html_text, stats = render_version_report(db, proj, ver, tpl.template_md if tpl else None)
+                    md_text, html_text, stats = render_version_report(
+                        db,
+                        proj,
+                        ver,
+                        tpl.template_md if tpl else None,
+                        manifest_id=manifest_id if req_filter else None,
+                        build_id=build_id or None,
+                        environment=environment or None,
+                    )
                     rep = TestReportRow(
                         project_id=project_id,
                         version_id=resolved_version_id,
@@ -3004,17 +3287,19 @@ async def run_full_auto_pipeline(
                     report_quality_score = gate_info.get("quality_score")
                     report_gate_decision = str(gate_info.get("decision") or "")
             if report_id:
+                score_display = "未评估" if report_quality_score is None else str(report_quality_score)
                 emit_task_event(
                     task_id,
                     "report_generated",
-                    f"已自动生成版本测试报告（评分 {report_quality_score} / 门禁 {report_gate_decision}）",
+                    f"已自动生成版本测试报告（评分 {score_display} / 门禁 {report_gate_decision}）",
                     {
                         "report_id": report_id,
                         "quality_score": report_quality_score,
                         "gate_decision": report_gate_decision,
+                        "scope_level": scope_level,
                     },
                 )
-                report_note = f"已生成版本测试报告（质量评分 {report_quality_score}，门禁 {report_gate_decision}）"
+                report_note = f"已生成版本测试报告（质量评分 {score_display}，门禁 {report_gate_decision}）"
         else:
             report_note = "已按配置跳过版本测试报告生成"
 
@@ -3058,9 +3343,21 @@ async def run_full_auto_pipeline(
             },
             "updated_at": datetime.now(UTC).isoformat(),
         }
+        if manifest_id:
+            with session_scope() as db:
+                m_fin = db.get(RunManifestRow, manifest_id)
+                if m_fin:
+                    m_sum = refresh_manifest_summary(db, m_fin)
+                    m_fin.status = "partial" if (m_sum.get("blocked", 0) > 0 or m_sum.get("missing_script", 0) > 0 or m_sum.get("stale_script", 0) > 0) else "completed"
+
         final_result: dict[str, Any] = {
             "version_id": resolved_version_id,
             "version_name": version_name,
+            "manifest_id": manifest_id,
+            "scope_id": manifest_id,
+            "scope_level": scope_level,
+            "build_id": build_id,
+            "environment": environment,
             "stages": _stages_snapshot(),
             "child_task_ids": child_task_ids,
             "counts": counts,
@@ -3090,6 +3387,11 @@ async def run_full_auto_pipeline(
             {
                 "version_id": resolved_version_id,
                 "version_name": version_name,
+                "manifest_id": manifest_id,
+                "scope_id": manifest_id,
+                "scope_level": scope_level,
+                "build_id": build_id,
+                "environment": environment,
                 "stages": _stages_snapshot(),
                 "child_task_ids": child_task_ids,
                 "counts": counts,

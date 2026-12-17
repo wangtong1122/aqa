@@ -61,9 +61,16 @@ watch(
 )
 
 const gateMeta = computed(() => {
-  const decision = data.value?.gate?.decision || 'ALLOW'
-  return GATE_DECISION_MAP[decision] || GATE_DECISION_MAP.ALLOW
+  const decision = data.value?.gate?.decision || 'UNASSESSED'
+  return GATE_DECISION_MAP[decision] || GATE_DECISION_MAP.UNASSESSED
 })
+
+const hasQualityScore = computed(() => {
+  const s = data.value?.gate?.quality_score
+  return typeof s === 'number' && !Number.isNaN(s)
+})
+
+const qualityScoreText = computed(() => (hasQualityScore.value ? String(data.value?.gate?.quality_score) : '未评估'))
 
 const totalTokens = computed(() => {
   const u = data.value?.usage
@@ -72,7 +79,8 @@ const totalTokens = computed(() => {
 })
 
 const scoreColor = computed(() => {
-  const s = data.value?.gate?.quality_score ?? 100
+  if (!hasQualityScore.value) return '#667085'
+  const s = Number(data.value?.gate?.quality_score ?? 0)
   if (s >= 85) return '#0b7a5c'
   if (s >= 65) return '#b54708'
   return '#c4322b'
@@ -81,6 +89,7 @@ const scoreColor = computed(() => {
 const RING_RADIUS = 38
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 const scoreRingDashoffset = computed(() => {
+  if (!hasQualityScore.value) return RING_CIRCUMFERENCE
   const score = Math.max(0, Math.min(100, Number(data.value?.gate?.quality_score ?? 0)))
   return RING_CIRCUMFERENCE * (1 - score / 100)
 })
@@ -156,6 +165,7 @@ const trendOption = computed<EChartsOption | null>(() => {
         symbol: 'circle',
         symbolSize: 8,
         smooth: false,
+        connectNulls: false,
         lineStyle: { width: 2.5, color: '#165dff' },
         itemStyle: { color: '#165dff' },
         data: list.map((x) => x.quality_score),
@@ -167,6 +177,7 @@ const trendOption = computed<EChartsOption | null>(() => {
         symbol: 'diamond',
         symbolSize: 8,
         smooth: false,
+        connectNulls: false,
         lineStyle: { width: 2, type: 'dashed', color: '#0b7a5c' },
         itemStyle: { color: '#0b7a5c' },
         data: list.map((x) => x.reg_pass_rate),
@@ -274,7 +285,9 @@ async function submitRecordDecision() {
       summary: decisionSummary.value.trim(),
     })
     decisionDialog.value = false
-    ElMessage.success(`已记录本次上线结论（评分 ${res.quality_score}）`)
+    ElMessage.success(
+      `已记录本次上线结论（评分 ${res.quality_score !== null && res.quality_score !== undefined ? res.quality_score : '未评估'}）`
+    )
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '记录上线结论失败')
   } finally {
@@ -326,7 +339,7 @@ function handleRunRowClick(row: { id: string }) {
           <div
             class="score-ring"
             role="img"
-            :aria-label="`版本质量评分 ${data.gate.quality_score} 分`"
+            :aria-label="hasQualityScore ? `版本质量评分 ${data.gate.quality_score} 分` : '版本质量评分 未评估'"
           >
             <svg class="score-ring-svg" viewBox="0 0 92 92" aria-hidden="true">
               <circle class="score-ring-track" cx="46" cy="46" :r="RING_RADIUS" />
@@ -341,7 +354,9 @@ function handleRunRowClick(row: { id: string }) {
               />
             </svg>
             <div class="score-ring-center">
-              <div class="score-num num" :style="{ color: scoreColor }">{{ data.gate.quality_score }}</div>
+              <div class="score-num num" :style="{ color: scoreColor, fontSize: hasQualityScore ? '24px' : '15px' }">
+                {{ qualityScoreText }}
+              </div>
               <div class="score-caption">质量评分</div>
             </div>
           </div>
@@ -352,6 +367,7 @@ function handleRunRowClick(row: { id: string }) {
                 <span class="status-dot" />
                 {{ gateMeta.label }}
               </span>
+              <span v-if="data.gate.scope_level === 'partial'" class="status-pill pill-warning">局部结论</span>
               <span class="gate-ver mono">{{ data.project.name }} · {{ data.version?.name }}</span>
             </div>
             <p class="gate-summary">{{ data.gate.summary }}</p>
@@ -369,6 +385,41 @@ function handleRunRowClick(row: { id: string }) {
                 </el-icon>
                 <span>{{ item.label }}</span>
                 <span class="check-detail num">{{ item.detail }}</span>
+              </div>
+            </div>
+
+            <div
+              v-if="
+                (data.gate.blocking_reasons && data.gate.blocking_reasons.length) ||
+                (data.gate.unexecuted_p0 && data.gate.unexecuted_p0.length) ||
+                (data.gate.stale_p0 && data.gate.stale_p0.length) ||
+                (data.gate.failed_p0 && data.gate.failed_p0.length)
+              "
+              class="gate-evidence-gap"
+            >
+              <div v-if="data.gate.blocking_reasons?.length" class="gap-row">
+                <span class="gap-title">阻断原因：</span>
+                <span v-for="r in data.gate.blocking_reasons" :key="r.code" class="gap-chip gap-chip--danger">
+                  {{ r.label }}
+                </span>
+              </div>
+              <div v-if="data.gate.failed_p0?.length" class="gap-row">
+                <span class="gap-title">失败 P0（{{ data.gate.failed_p0.length }}）：</span>
+                <span v-for="c in data.gate.failed_p0.slice(0, 8)" :key="c.id" class="gap-chip mono" :title="c.detail">
+                  {{ c.code }} {{ c.title }}
+                </span>
+              </div>
+              <div v-if="data.gate.stale_p0?.length" class="gap-row">
+                <span class="gap-title">过期 P0（{{ data.gate.stale_p0.length }}）：</span>
+                <span v-for="c in data.gate.stale_p0.slice(0, 8)" :key="c.id" class="gap-chip mono" :title="c.detail">
+                  {{ c.code }} {{ c.title }}
+                </span>
+              </div>
+              <div v-if="data.gate.unexecuted_p0?.length" class="gap-row">
+                <span class="gap-title">未执行/未审批 P0（{{ data.gate.unexecuted_p0.length }}）：</span>
+                <span v-for="c in data.gate.unexecuted_p0.slice(0, 8)" :key="c.id" class="gap-chip mono" :title="c.detail">
+                  {{ c.code }} {{ c.title }}
+                </span>
               </div>
             </div>
           </div>
@@ -412,7 +463,14 @@ function handleRunRowClick(row: { id: string }) {
               <el-icon><WarningFilled /></el-icon>
               规则已变需核对 {{ data.stats.cases_rule_changed }} 条
             </button>
-            <span v-else>待评审 {{ data.stats.cases_in_review }} 条 · 规则一致</span>
+            <span v-else class="num">
+              待评审 {{ data.stats.cases_in_review }} 条
+              <template v-if="data.stats.p0_summary && data.stats.p0_summary.total > 0">
+                · P0 执行 {{ data.stats.p0_summary.executed }}/{{ data.stats.p0_summary.total }}，通过
+                {{ data.stats.p0_summary.passed }}/{{ data.stats.p0_summary.executed }}
+              </template>
+              <template v-else-if="data.stats.exec_coverage"> · {{ data.stats.exec_coverage }}</template>
+            </span>
           </div>
         </div>
 
@@ -421,10 +479,22 @@ function handleRunRowClick(row: { id: string }) {
             <span>核心回归通过率</span>
             <el-icon class="kpi-arrow"><ArrowRight /></el-icon>
           </div>
-          <div class="kpi-value num" :style="{ color: (data.stats.reg_pass_rate_num ?? 100) >= 95 ? 'var(--success)' : 'var(--warning)' }">
+          <div
+            class="kpi-value num"
+            :style="{
+              color:
+                data.stats.reg_pass_rate_num === null
+                  ? 'var(--text-muted)'
+                  : data.stats.reg_pass_rate_num >= 95
+                    ? 'var(--success)'
+                    : 'var(--warning)',
+            }"
+          >
             {{ data.stats.reg_pass_rate_num !== null ? `${data.stats.reg_pass_rate_num}%` : '待执行' }}
           </div>
-          <div class="kpi-sub">P0/P1 回归 {{ data.stats.regression_total }} 条 · {{ data.stats.reg_pass_rate }}</div>
+          <div class="kpi-sub num">
+            {{ data.stats.reg_coverage || `回归 ${data.stats.regression_total} 条` }} · 通过 {{ data.stats.reg_pass_rate }}
+          </div>
         </button>
 
         <button type="button" class="kpi-card kpi-card--interactive" @click="router.push('/defects?status=open')">
@@ -556,7 +626,7 @@ function handleRunRowClick(row: { id: string }) {
     <el-dialog v-model="decisionDialog" title="记录本版本上线结论" width="520px" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="当前评估结论">
-          <span class="status-pill" :class="gateMeta.pill">{{ gateMeta.label }} · 评分 {{ data?.gate?.quality_score }}</span>
+          <span class="status-pill" :class="gateMeta.pill">{{ gateMeta.label }} · 评分 {{ qualityScoreText }}</span>
         </el-form-item>
         <el-form-item label="决策意见与放行备注">
           <el-input v-model="decisionSummary" type="textarea" :rows="4" placeholder="可补充发布评估结论、豁免说明或阻断修复要求" />
@@ -756,5 +826,42 @@ function handleRunRowClick(row: { id: string }) {
 .panel-note {
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.gate-evidence-gap {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--danger-soft, #fef3f2);
+  border: 1px solid var(--danger-border, #fecdca);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.gap-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.gap-title {
+  font-weight: 600;
+  color: var(--danger, #b42318);
+}
+
+.gap-chip {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #fff;
+  border: 1px solid #fecdca;
+  color: #344054;
+}
+
+.gap-chip--danger {
+  color: #b42318;
+  font-weight: 500;
 }
 </style>
