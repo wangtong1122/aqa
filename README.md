@@ -118,3 +118,5 @@ uv run aqa secret encrypt "your-api-key"
 - [知识库文档分片全量生成与覆盖率台账](docs/kb-doc-sharding-coverage.md)
 - [模型连接服务（Provider Proxy）技术说明](services/provider-proxy/README.md)
 - [Kubernetes 生产部署指南](deploy/k8s/README.md)
+- [核心测试模块功能、流程与智能体指南](docs/core-testing-modules.md)
+- [核心测试技能（Skills）与提示词设计手册](docs/core-testing-skills-and-prompts.md)
