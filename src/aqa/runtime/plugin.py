@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import time
@@ -27,6 +28,43 @@ from aqa.runtime.ui_perception import (
 
 _outcomes: dict[str, dict[str, Any]] = {}
 _open_pages: list[Any] = []
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _video_recording_enabled() -> bool:
+    return os.environ.get("AQA_RECORD_VIDEO", "1") == "1" and os.environ.get("AQA_DISABLE_VIDEO", "0") != "1"
+
+
+def _load_artifacts_meta(run_dir: Path) -> dict[str, Any]:
+    fp = run_dir / "artifacts_meta.json"
+    if fp.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    return {
+        "video_enabled": _video_recording_enabled(),
+        "video_disabled_by_env": os.environ.get("AQA_DISABLE_VIDEO", "0") == "1",
+        "trace_enabled": True,
+        "videos": [],
+        "traces": [],
+        "save_errors": [],
+        "expired": False,
+    }
+
+
+def _save_artifacts_meta(run_dir: Path, meta: dict[str, Any]) -> None:
+    with contextlib.suppress(OSError):
+        (run_dir / "artifacts_meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
 
 
 def _ctx() -> RunContext:
@@ -155,20 +193,28 @@ def page_as(request: pytest.FixtureRequest, _auth: AuthManager) -> Callable[...,
     """page_as("pm_lin", base="web") -> 已登录的 Playwright Page；page_as(None) -> 未登录页面。"""
     browser = request.getfixturevalue("browser")
     ctx = _ctx()
-    contexts: list[Any] = []
+    run_dir = Path(ctx.run_dir)
+    video_enabled = _video_recording_enabled()
+    ctx_records: list[dict[str, Any]] = []
     page_observers: list[tuple[Any, PassivePageObserver, str]] = []
 
     def factory(alias: str | None = None, base: str = "web", path: str = "") -> Any:
         env = ctx.project.environment
         is_h5 = "h5" in base.lower()
         viewport = {"width": 390, "height": 844} if is_h5 else {"width": 1440, "height": 900}
-        bctx = browser.new_context(
-            base_url=env.base_urls.get(base),
-            viewport=viewport,
-            is_mobile=is_h5,
-            locale="zh-CN",
-            ignore_https_errors=True,
-        )
+        ctx_kwargs: dict[str, Any] = {
+            "base_url": env.base_urls.get(base),
+            "viewport": viewport,
+            "is_mobile": is_h5,
+            "locale": "zh-CN",
+            "ignore_https_errors": True,
+        }
+        if video_enabled:
+            vid_dir = run_dir / "videos"
+            vid_dir.mkdir(parents=True, exist_ok=True)
+            ctx_kwargs["record_video_dir"] = str(vid_dir)
+            ctx_kwargs["record_video_size"] = dict(viewport)
+        bctx = browser.new_context(**ctx_kwargs)
 
         def _route(route: Any) -> None:
             req = route.request
@@ -191,9 +237,17 @@ def page_as(request: pytest.FixtureRequest, _auth: AuthManager) -> Callable[...,
 
         bctx.route("**/*", _route)
         bctx.tracing.start(screenshots=True, snapshots=True, sources=True)
-        contexts.append(bctx)
         page = bctx.new_page()
         page.set_default_timeout(15000)
+        ctx_records.append(
+            {
+                "bctx": bctx,
+                "surface": base,
+                "actor": alias or "",
+                "page": page,
+                "nodeid": ctx.current.nodeid if ctx.current is not None else request.node.nodeid,
+            }
+        )
         obs = attach_passive_observers(
             page,
             host_allowed=_host_allowed,
@@ -248,14 +302,90 @@ def page_as(request: pytest.FixtureRequest, _auth: AuthManager) -> Callable[...,
         except Exception as exc:  # noqa: BLE001
             ctx.append_jsonl("plugin_errors", {"stage": "frontend_invariants", "error": str(exc)})
 
-    for bctx in contexts:
-        try:
-            trace = ctx.evidence_path("trace", ".zip")
-            bctx.tracing.stop(path=str(trace))
-            ctx.add_evidence(trace)
-        except Exception as exc:  # noqa: BLE001
-            ctx.append_jsonl("plugin_errors", {"stage": "trace_stop", "error": str(exc)})
-        bctx.close()
+    if ctx_records:
+        ameta = _load_artifacts_meta(run_dir)
+        ameta["video_enabled"] = video_enabled
+        for rec in ctx_records:
+            bctx = rec["bctx"]
+            page = rec["page"]
+            nodeid = str(rec.get("nodeid") or "")
+            vid_handle = None
+            with contextlib.suppress(Exception):
+                vid_handle = getattr(page, "video", None)
+            try:
+                trace = ctx.evidence_path("trace", ".zip")
+                bctx.tracing.stop(path=str(trace))
+                ctx.add_evidence(trace)
+                if trace.is_file():
+                    ameta["traces"].append(
+                        {
+                            "name": trace.name,
+                            "rel_path": str(trace.relative_to(run_dir)),
+                            "surface": rec["surface"],
+                            "actor": rec["actor"],
+                            "nodeid": nodeid,
+                            "status": "available",
+                            "size_bytes": trace.stat().st_size,
+                            "sha256": _file_sha256(trace),
+                        }
+                    )
+            except Exception as exc:  # noqa: BLE001
+                msg = f"trace_stop: {type(exc).__name__}: {exc}"
+                ameta["save_errors"].append(msg)
+                ctx.append_jsonl("plugin_errors", {"stage": "trace_stop", "error": str(exc)})
+            with contextlib.suppress(Exception):
+                bctx.close()
+            if vid_handle is not None:
+                try:
+                    vp = Path(str(vid_handle.path()))
+                except Exception as exc:  # noqa: BLE001
+                    ameta["save_errors"].append(f"video_path: {type(exc).__name__}: {exc}")
+                    continue
+                if not vp.is_file():
+                    ameta["videos"].append({"name": vp.name, "nodeid": nodeid, "status": "missing"})
+                    continue
+                try:
+                    rel_vp = str(vp.relative_to(run_dir))
+                except ValueError:
+                    rel_vp = vp.name
+                node_outcome = str(_outcomes.get(nodeid, {}).get("outcome") or "") if nodeid else ""
+                is_failed = node_outcome in ("failed", "error") or (
+                    not node_outcome and any(v.get("outcome") in ("failed", "error") for v in _outcomes.values())
+                )
+                if is_failed:
+                    with contextlib.suppress(Exception):
+                        ctx.add_evidence(vp)
+                    if nodeid and nodeid in _outcomes:
+                        ev_arr = _outcomes[nodeid].setdefault("evidence", [])
+                        if str(vp) not in ev_arr:
+                            ev_arr.append(str(vp))
+                    ameta["videos"].append(
+                        {
+                            "name": vp.name,
+                            "rel_path": rel_vp,
+                            "surface": rec["surface"],
+                            "actor": rec["actor"],
+                            "nodeid": nodeid,
+                            "status": "available",
+                            "size_bytes": vp.stat().st_size,
+                            "sha256": _file_sha256(vp),
+                        }
+                    )
+                else:
+                    try:
+                        vp.unlink()
+                        ameta["videos"].append(
+                            {
+                                "name": vp.name,
+                                "rel_path": rel_vp,
+                                "nodeid": nodeid,
+                                "status": "pruned",
+                                "reason": "passed_run_pruned",
+                            }
+                        )
+                    except OSError as exc:
+                        ameta["save_errors"].append(f"video_prune({vp.name}): {exc}")
+        _save_artifacts_meta(run_dir, ameta)
     _open_pages.clear()
 
 

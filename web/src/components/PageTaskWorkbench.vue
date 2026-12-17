@@ -509,10 +509,27 @@ const autopilotReportMeta = computed(() => {
     }
   }
   const reportId = activeTask.value?.result?.report_id
-  if (reportId) {
-    return { reportId: String(reportId), qualityScore: null, gateDecision: '', gateMeta: null }
+  const resGate = String(activeTask.value?.result?.gate_decision || '')
+  const resScore = typeof activeTask.value?.result?.quality_score === 'number' ? activeTask.value.result.quality_score : null
+  if (reportId || resGate) {
+    return {
+      reportId: String(reportId || ''),
+      qualityScore: resScore,
+      gateDecision: resGate,
+      gateMeta: resGate ? GATE_DECISION_MAP[resGate] || null : null,
+    }
   }
   return null
+})
+
+const autopilotScopeMeta = computed(() => {
+  if (!isFullAutoTask.value || !activeTask.value) return null
+  const res = activeTask.value.result
+  const sc = res?.scope_completion
+  const isPartial = res?.scope_level === 'partial'
+  const ttfr = typeof res?.ttfr_ms === 'number' ? res.ttfr_ms : null
+  const exhausted = Boolean(res?.budget_exhausted)
+  return { sc, isPartial, ttfr, exhausted }
 })
 
 function autopilotStageMeta(status?: AutopilotStageStatus | string): { label: string; pill: string; cardClass: string } {
@@ -1374,14 +1391,60 @@ async function handleCleanupFinished() {
                   {{ autopilotProgress.doneCount }} / {{ autopilotProgress.total }} 阶段
                 </span>
                 <span
+                  class="status-pill"
+                  :class="
+                    activeTask.status === 'completed'
+                      ? 'pill-primary'
+                      : activeTask.status === 'failed'
+                        ? 'pill-danger'
+                        : activeTask.status === 'cancelled'
+                          ? 'pill-muted'
+                          : 'pill-warning'
+                  "
+                >
+                  运行：{{
+                    activeTask.status === 'completed'
+                      ? '已结束'
+                      : activeTask.status === 'failed'
+                        ? '异常终止'
+                        : activeTask.status === 'cancelled'
+                          ? '已取消'
+                          : '运行中'
+                  }}
+                </span>
+                <span
+                  v-if="autopilotScopeMeta?.sc && autopilotScopeMeta.sc.planned > 0"
+                  class="status-pill num"
+                  :class="autopilotScopeMeta.sc.blocked > 0 ? 'pill-warning' : 'pill-success'"
+                >
+                  范围：{{ autopilotScopeMeta.sc.executed }}/{{ autopilotScopeMeta.sc.planned }}
+                  <template v-if="autopilotScopeMeta.sc.blocked > 0"> · 阻塞 {{ autopilotScopeMeta.sc.blocked }}</template>
+                  <template v-if="autopilotScopeMeta.isPartial"> · 局部</template>
+                </span>
+                <span
+                  v-else-if="autopilotScopeMeta?.isPartial"
+                  class="status-pill pill-warning"
+                >
+                  范围：局部
+                </span>
+                <span
                   v-if="autopilotReportMeta?.gateMeta"
                   class="status-pill"
                   :class="autopilotReportMeta.gateMeta.pill"
                 >
-                  {{ autopilotReportMeta.gateMeta.label }}
+                  结论：{{ autopilotReportMeta.gateMeta.label }}
                   <template v-if="autopilotReportMeta.qualityScore !== null">
                     · 评分 {{ autopilotReportMeta.qualityScore }}
                   </template>
+                </span>
+                <span v-else-if="activeTask.status === 'completed'" class="status-pill pill-muted">
+                  结论：未评估
+                </span>
+                <span v-if="autopilotScopeMeta?.ttfr !== null && autopilotScopeMeta?.ttfr !== undefined" class="status-pill pill-muted num">
+                  TTFR {{ (autopilotScopeMeta.ttfr / 1000).toFixed(1) }}s
+                </span>
+                <span v-if="autopilotScopeMeta?.exhausted" class="status-pill pill-warning">
+                  已达时间预算
                 </span>
               </div>
               <div class="autopilot-pipeline-sub">

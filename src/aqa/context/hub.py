@@ -926,6 +926,10 @@ def build_coverage_ledger(
     test_cases: list[dict[str, Any]],
     visited_urls: list[str] | None = None,
     db_schemas: list[dict[str, Any]] | None = None,
+    *,
+    runtime_hits: set[tuple[str, str]] | None = None,
+    asserted_hits: set[tuple[str, str]] | None = None,
+    passed_hits: set[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """计算全仓后端接口与前端路由的覆盖率账本，按业务模块聚合未覆盖分片与高危线索。"""
     covered_method_paths: set[tuple[str, str]] = set()
@@ -967,6 +971,17 @@ def build_coverage_ledger(
     for u in visited_urls or []:
         visited_norm.add(_normalize_cov_path(str(u)))
 
+    norm_runtime: set[tuple[str, str]] = {(str(m).upper(), _normalize_cov_path(str(p))) for m, p in (runtime_hits or set())}
+    norm_asserted: set[tuple[str, str]] = {(str(m).upper(), _normalize_cov_path(str(p))) for m, p in (asserted_hits or set())}
+    norm_passed: set[tuple[str, str]] = {(str(m).upper(), _normalize_cov_path(str(p))) for m, p in (passed_hits or set())}
+    runtime_paths_any = {p for _, p in norm_runtime}
+    asserted_paths_any = {p for _, p in norm_asserted}
+    passed_paths_any = {p for _, p in norm_passed}
+
+    def _hit_in(key: tuple[str, str], exact_set: set[tuple[str, str]], any_paths: set[str]) -> bool:
+        m, np_ = key
+        return (key in exact_set) or ((m == "ANY" or ("ANY", np_) in exact_set) and np_ in any_paths)
+
     # 去重归一化后端接口并按模块分桶
     unique_apis: dict[tuple[str, str], dict[str, Any]] = {}
     for ep in backend_apis or []:
@@ -977,6 +992,15 @@ def build_coverage_ledger(
         np = _normalize_cov_path(raw_path)
         key = (method, np)
         if key not in unique_apis:
+            design_mentioned = (
+                (key in covered_method_paths)
+                or (("ANY", np) in covered_method_paths)
+                or (method == "ANY" and np in covered_paths_any_method)
+                or (np in covered_paths_any_method and all(p != np for _, p in covered_method_paths))
+            )
+            rt_hit = _hit_in(key, norm_runtime, runtime_paths_any)
+            as_hit = _hit_in(key, norm_asserted, asserted_paths_any)
+            ps_hit = _hit_in(key, norm_passed, passed_paths_any)
             unique_apis[key] = {
                 "method": method,
                 "path": raw_path,
@@ -984,7 +1008,11 @@ def build_coverage_ledger(
                 "file": str(ep.get("file") or ""),
                 "line": int(ep.get("line") or 0),
                 "auth": list(ep.get("auth") or []),
-                "covered": (key in covered_method_paths) or (method == "ANY" and np in covered_paths_any_method),
+                "covered": design_mentioned,
+                "design_mentioned": design_mentioned,
+                "runtime_visited": rt_hit,
+                "assertion_hit": as_hit,
+                "assertion_passed": ps_hit,
             }
 
     # 将风险线索映射到模块与接口
@@ -1088,6 +1116,20 @@ def build_coverage_ledger(
 
     total_apis = len(unique_apis)
     covered_apis_cnt = sum(1 for it in unique_apis.values() if it["covered"])
+    runtime_visited_cnt = sum(1 for it in unique_apis.values() if it.get("runtime_visited"))
+    assertion_hit_cnt = sum(1 for it in unique_apis.values() if it.get("assertion_hit"))
+    assertion_passed_cnt = sum(1 for it in unique_apis.values() if it.get("assertion_passed"))
+    layered_api_coverage = {
+        "total": total_apis,
+        "design_mentioned": covered_apis_cnt,
+        "runtime_visited": runtime_visited_cnt,
+        "assertion_hit": assertion_hit_cnt,
+        "assertion_passed": assertion_passed_cnt,
+        "design_pct": round((covered_apis_cnt / total_apis) * 100, 1) if total_apis else 0.0,
+        "runtime_pct": round((runtime_visited_cnt / total_apis) * 100, 1) if total_apis else 0.0,
+        "assertion_hit_pct": round((assertion_hit_cnt / total_apis) * 100, 1) if total_apis else 0.0,
+        "assertion_passed_pct": round((assertion_passed_cnt / total_apis) * 100, 1) if total_apis else 0.0,
+    }
     total_fe = len(unique_fe)
     covered_fe_cnt = total_fe - len(uncovered_fe)
 
@@ -1101,6 +1143,8 @@ def build_coverage_ledger(
         "total_apis": total_apis,
         "covered_apis_count": covered_apis_cnt,
         "api_coverage_pct": round((covered_apis_cnt / total_apis) * 100, 1) if total_apis else 0.0,
+        "layered_api_coverage": layered_api_coverage,
+        "apis": list(unique_apis.values()),
         "total_frontend_routes": total_fe,
         "covered_frontend_routes_count": covered_fe_cnt,
         "frontend_coverage_pct": round((covered_fe_cnt / total_fe) * 100, 1) if total_fe else 0.0,
@@ -1112,15 +1156,27 @@ def build_coverage_ledger(
 
 def _render_coverage_ledger_md(ledger: dict[str, Any]) -> str:
     stateful_flows = ledger.get("stateful_flows") or []
+    layered = ledger.get("layered_api_coverage") or {}
     lines = [
         "# 全仓接口与前端路由覆盖率账本（Coverage Ledger）\n",
-        f"- 后端接口覆盖：**{ledger['covered_apis_count']} / {ledger['total_apis']}**（{ledger['api_coverage_pct']}%）",
-        f"- 前端路由覆盖：**{ledger['covered_frontend_routes_count']} / {ledger['total_frontend_routes']}**（{ledger['frontend_coverage_pct']}%）",
-        f"- 合成跨接口状态机/交易蓝图：**{len(stateful_flows)}** 条\n",
-        "## 按业务模块分片（按未覆盖高危线索优先排序）\n",
-        "| 模块分片 | 接口总数 | 已覆盖 | 未覆盖 | 未覆盖风险线索 | 未覆盖接口样例 |",
-        "| --- | --- | --- | --- | --- | --- |",
+        f"- 后端接口覆盖（设计提及）：**{ledger['covered_apis_count']} / {ledger['total_apis']}**（{ledger['api_coverage_pct']}%）",
     ]
+    if layered and layered.get("total"):
+        lines.append(
+            f"- 后端接口 4 层覆盖：设计提及 **{layered['design_mentioned']}/{layered['total']}**（{layered['design_pct']}%） · "
+            f"真实访问 **{layered['runtime_visited']}/{layered['total']}**（{layered['runtime_pct']}%） · "
+            f"断言命中 **{layered['assertion_hit']}/{layered['total']}**（{layered['assertion_hit_pct']}%） · "
+            f"断言通过 **{layered['assertion_passed']}/{layered['total']}**（{layered['assertion_passed_pct']}%）"
+        )
+    lines.extend(
+        [
+            f"- 前端路由覆盖：**{ledger['covered_frontend_routes_count']} / {ledger['total_frontend_routes']}**（{ledger['frontend_coverage_pct']}%）",
+            f"- 合成跨接口状态机/交易蓝图：**{len(stateful_flows)}** 条\n",
+            "## 按业务模块分片（按未覆盖高危线索优先排序）\n",
+            "| 模块分片 | 接口总数 | 已覆盖 | 未覆盖 | 未覆盖风险线索 | 未覆盖接口样例 |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    )
     shards = ledger.get("shards") or []
     for s in shards:
         samples = ", ".join(f"`{e['method']} {e['path']}`" for e in (s.get("uncovered_endpoints") or [])[:6]) or "-"
@@ -1927,8 +1983,9 @@ class ProjectContextHub:
         project_id: str,
         db_names: list[str] | None = None,
         refresh_code_map: bool = True,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """强制刷新项目的 code_map 语义图谱与只读数据库深层画像缓存，并返回最新状态。"""
+        """预热或强制刷新项目的 code_map 语义图谱与只读数据库深层画像缓存，并返回最新状态。"""
         with session_scope() as db:
             cfg, dsn_overrides, repos_info = _build_project_config_and_env(db, project_id)
 
@@ -1941,7 +1998,7 @@ class ProjectContextHub:
                 project_id=project_id,
                 base_urls=cfg.environment.base_urls,
                 allowed_hosts=cfg.environment.allowed_hosts,
-                force_refresh=True,
+                force_refresh=bool(force_refresh),
             )
 
         db_cache_root = workspace_root() / "context_cache" / project_id / "db"
@@ -1950,15 +2007,26 @@ class ProjectContextHub:
             dsn_overrides=dsn_overrides,
             out_dir=db_cache_root,
             project_id=project_id,
-            force_refresh=True,
+            force_refresh=bool(force_refresh),
             db_filter=db_names,
         )
 
         with session_scope() as db:
             status = cls.inspect_project_context_status(db, project_id)
 
+        cm_cache_hit = bool(
+            (not force_refresh)
+            and code_map_refreshed
+            and (
+                code_map_refreshed.get("cache_hits")
+                or code_map_refreshed.get("from_cache")
+                or code_map_refreshed.get("cached")
+            )
+        )
         status["refreshed"] = {
             "code_map": bool(refresh_code_map),
+            "force_refresh": bool(force_refresh),
+            "cache_hit": cm_cache_hit,
             "backend_apis_count": code_map_refreshed["backend_apis_count"] if code_map_refreshed else status["code_map"]["backend_apis_count"],
             "frontend_routes_count": code_map_refreshed["frontend_routes_count"] if code_map_refreshed else status["code_map"]["frontend_routes_count"],
             "databases": [d.get("name", "") for d in db_results],

@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from aqa.common import extract_business_error
 from aqa.config import ProjectConfig
 from aqa.guard.hooks import PROTECTED_PATH_PATTERNS
 from aqa.runtime.auth import AuthManager, _detect_managed_account_mutation, check_managed_account_mutation
@@ -167,6 +169,54 @@ def _find_chromium_executable(pw: Any | None = None) -> str | None:
     return None
 
 
+class AmbiguousLocatorError(LookupError):
+    """定位器命中多个元素时抛出，携带精简候选列表（禁止静默 `.first` 误点）。"""
+
+    def __init__(self, message: str, candidates: list[dict[str, Any]] | None = None) -> None:
+        super().__init__(message)
+        self.candidates: list[dict[str, Any]] = list(candidates or [])
+
+
+class StaleSnapshotRefError(RuntimeError):
+    """引用了过期 `snapshot_version` 或已切换标签/身份/页面前的编号时抛出。"""
+
+
+def verify_business_effect(
+    *,
+    toast_seen: bool = False,
+    api_status: int | None = None,
+    api_biz_ok: bool | None = None,
+    reload_verified: bool | None = None,
+    db_verified: bool | None = None,
+) -> tuple[str, str]:
+    """区分操作后真实业务效果：`passed` / `failed` / `unverified`（仅提示或 HTTP 200 无回读不计通过）。"""
+    if reload_verified is False:
+        return "failed", "刷新回读未确认预期业务变更（可能提示成功但刷新丢失）"
+    if db_verified is False:
+        return "failed", "数据库回读校验失败，实际落库状态与预期不符"
+    if api_biz_ok is False:
+        return "failed", "接口响应携带业务错误码（业务拒绝）"
+    if api_status is not None and api_status >= 400:
+        return "failed", f"接口返回异常 HTTP 状态码 {api_status}"
+    if reload_verified is True:
+        return "passed", "刷新页面后已回读确认预期变更持久化"
+    if db_verified is True:
+        return "passed", "数据库回读已确认预期变更生效"
+    if api_status is not None and 200 <= api_status < 300 and api_biz_ok is True:
+        return "passed", f"接口返回 HTTP {api_status} 且响应体业务校验通过"
+    if toast_seen or (api_status is not None and 200 <= api_status < 300):
+        return "unverified", "仅观察到前端提示或 HTTP 200 状态码，尚未完成响应体业务校验或刷新/库表回读"
+    return "unverified", "缺少接口响应或回读证据，无法确认业务效果"
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 @dataclass
 class StepEvent:
     step: int
@@ -183,6 +233,7 @@ class StepEvent:
     business_errors: list[dict[str, Any]] = field(default_factory=list)
     ui_anomalies: list[dict[str, Any]] = field(default_factory=list)
     note: str = ""
+    timings_ms: dict[str, float] = field(default_factory=dict)
     ts: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def to_dict(self) -> dict[str, Any]:
@@ -201,6 +252,7 @@ class StepEvent:
             "business_errors": self.business_errors,
             "ui_anomalies": self.ui_anomalies,
             "note": self.note,
+            "timings_ms": self.timings_ms,
             "ts": self.ts,
         }
 
@@ -219,6 +271,9 @@ class BrowserExplorerSession:
         persona: str | None = None,
         auto_responsive_probe: bool = True,
         include_a11y: bool = False,
+        snapshot_mode: str = "delta",
+        record_video: bool = False,
+        record_trace: bool = True,
     ) -> None:
         self.project = project
         self.surface_code = surface_code
@@ -229,6 +284,25 @@ class BrowserExplorerSession:
         self.persona = persona
         self.auto_responsive_probe = auto_responsive_probe
         self.include_a11y = bool(include_a11y)
+        self.snapshot_mode = "full" if snapshot_mode == "full" else "delta"
+        self.record_video = bool(record_video) and os.environ.get("AQA_DISABLE_VIDEO", "0") != "1"
+        self.record_trace = bool(record_trace)
+        self.artifacts_meta: dict[str, Any] = {
+            "video_enabled": self.record_video,
+            "video_disabled_by_env": os.environ.get("AQA_DISABLE_VIDEO", "0") == "1",
+            "trace_enabled": self.record_trace,
+            "videos": [],
+            "traces": [],
+            "save_errors": [],
+            "expired": False,
+        }
+        self._traced_contexts: dict[int, tuple[str, int]] = {}
+        self._trace_seq: int = 0
+        self._recorded_video_paths: list[Path] = []
+        self._snapshot_version: int = 0
+        self._snapshot_meta: dict[str, Any] = {}
+        self._prev_snapshot_state: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._inflight_short_reqs: set[int] = set()
 
         self._pw: Any = None
         self._browser: Any = None
@@ -296,11 +370,42 @@ class BrowserExplorerSession:
             self.goto(base_url, record_step=False)
         return self.snapshot(action="start", target=f"{actor or 'anonymous'}@{self.surface_code}{start_path}")
 
+    def _finalize_context_trace(self, ctx: Any) -> None:
+        info = self._traced_contexts.pop(id(ctx), None)
+        if info is None or not self.record_trace:
+            return
+        actor_label, seq = info
+        safe_actor = re.sub(r"[^A-Za-z0-9_-]+", "_", actor_label or "anon").strip("_") or "anon"
+        traces_dir = self.screenshot_dir / "traces"
+        traces_dir.mkdir(parents=True, exist_ok=True)
+        out_path = traces_dir / f"trace-{safe_actor}-{seq}.zip"
+        try:
+            ctx.tracing.stop(path=str(out_path))
+            if out_path.is_file():
+                rel = str(out_path.relative_to(self.screenshot_dir))
+                self.artifacts_meta["traces"].append(
+                    {
+                        "name": out_path.name,
+                        "rel_path": rel,
+                        "actor": actor_label or "",
+                        "status": "available",
+                        "size_bytes": out_path.stat().st_size,
+                        "sha256": _file_sha256(out_path),
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.artifacts_meta["save_errors"].append(f"trace({out_path.name}): {type(exc).__name__}: {exc}")
+
     def _close_all_tabs_and_contexts(self) -> None:
         seen_ctxs: list[Any] = []
+        videos: list[Any] = []
         for entry in list(self._tabs):
             pg = entry.get("page")
             if pg is not None:
+                with suppress(Exception):
+                    vid = getattr(pg, "video", None)
+                    if vid is not None:
+                        videos.append(vid)
                 with suppress(Exception):
                     pg.close()
             ctx = entry.get("context")
@@ -309,12 +414,20 @@ class BrowserExplorerSession:
         if self._context is not None and self._context not in seen_ctxs:
             seen_ctxs.append(self._context)
         for ctx in seen_ctxs:
+            self._finalize_context_trace(ctx)
+        for ctx in seen_ctxs:
             with suppress(Exception):
                 ctx.close()
+        for vid in videos:
+            with suppress(Exception):
+                vp = Path(str(vid.path()))
+                if vp not in self._recorded_video_paths:
+                    self._recorded_video_paths.append(vp)
         self._tabs.clear()
         self._active_tab_index = 0
         self._context = None
         self._page = None
+        self._inflight_short_reqs.clear()
 
     def _create_browser_context(self, *, actor: str | None, surface_code: str) -> Any:
         base_url = self.project.environment.base_urls.get(surface_code) or next(
@@ -325,9 +438,28 @@ class BrowserExplorerSession:
         is_h5 = "h5" in surface_code.lower()
         viewport = {"width": 390, "height": 844} if is_h5 else {"width": 1440, "height": 900}
         self._default_viewport = dict(viewport)
-        ctx = self._browser.new_context(
-            base_url=clean_base, viewport=viewport, is_mobile=is_h5, locale="zh-CN", ignore_https_errors=True
-        )
+        ctx_kwargs: dict[str, Any] = {
+            "base_url": clean_base,
+            "viewport": viewport,
+            "is_mobile": is_h5,
+            "locale": "zh-CN",
+            "ignore_https_errors": True,
+        }
+        if self.record_video:
+            vid_dir = self.screenshot_dir / "videos"
+            vid_dir.mkdir(parents=True, exist_ok=True)
+            ctx_kwargs["record_video_dir"] = str(vid_dir)
+            ctx_kwargs["record_video_size"] = dict(viewport)
+        ctx = self._browser.new_context(**ctx_kwargs)
+        if self.record_trace:
+            try:
+                tracing = getattr(ctx, "tracing", None)
+                if tracing is not None:
+                    tracing.start(screenshots=True, snapshots=True, sources=False)
+                    self._trace_seq += 1
+                    self._traced_contexts[id(ctx)] = (actor or "", self._trace_seq)
+            except Exception as exc:  # noqa: BLE001
+                self.artifacts_meta["save_errors"].append(f"trace_start: {type(exc).__name__}: {exc}")
 
         def _on_route(route: Any) -> None:
             req = route.request
@@ -380,6 +512,22 @@ class BrowserExplorerSession:
                     dialog.dismiss()
 
         page.on("dialog", _on_dialog)
+
+        def _on_req(req: Any) -> None:
+            with suppress(Exception):
+                if getattr(req, "resource_type", "") in ("xhr", "fetch"):
+                    hdrs = getattr(req, "headers", None) or {}
+                    accept_hdr = str(hdrs.get("accept") or "").lower()
+                    if "text/event-stream" not in accept_hdr:
+                        self._inflight_short_reqs.add(id(req))
+
+        def _on_req_done(req: Any) -> None:
+            self._inflight_short_reqs.discard(id(req))
+
+        with suppress(Exception):
+            page.on("request", _on_req)
+            page.on("requestfinished", _on_req_done)
+            page.on("requestfailed", _on_req_done)
 
         def _on_http_entry(entry: dict[str, Any]) -> None:
             enriched = {
@@ -589,6 +737,101 @@ class BrowserExplorerSession:
         """`check_responsive_layout` 的工具同名入口。"""
         return self.check_responsive_layout(width=width, height=height, record_step=record_step)
 
+    def wait_for_condition(
+        self,
+        *,
+        selector: str | None = None,
+        text: str | None = None,
+        url_contains: str | None = None,
+        timeout_ms: int = 8000,
+        poll_ms: int = 120,
+    ) -> dict[str, Any]:
+        """按显式条件轮询等待，超时返回结构化判断依据（而非静默忽略）。"""
+        assert self._page is not None
+        t0 = time.monotonic()
+        cap_s = max(0.05, float(timeout_ms) / 1000.0)
+        step_ms = max(20, min(int(poll_ms or 120), 500))
+        while True:
+            ok = True
+            unmet: list[str] = []
+            cur_url = str(getattr(self._page, "url", "") or "")
+            if url_contains and url_contains not in cur_url:
+                ok = False
+                unmet.append(f"url 不包含 {url_contains!r}")
+            if selector:
+                try:
+                    if not self._page.locator(selector).first.is_visible(timeout=80):
+                        ok = False
+                        unmet.append(f"选择器不可见 {selector!r}")
+                except Exception:  # noqa: BLE001
+                    ok = False
+                    unmet.append(f"选择器未出现 {selector!r}")
+            if text:
+                try:
+                    if self._page.get_by_text(text, exact=False).count() == 0:
+                        ok = False
+                        unmet.append(f"页面未出现文本 {text!r}")
+                except Exception:  # noqa: BLE001
+                    ok = False
+                    unmet.append(f"文本查询失败 {text!r}")
+            elapsed = round((time.monotonic() - t0) * 1000.0, 1)
+            if ok:
+                return {"ok": True, "timed_out": False, "elapsed_ms": elapsed, "url": cur_url}
+            if (time.monotonic() - t0) >= cap_s:
+                return {
+                    "ok": False,
+                    "timed_out": True,
+                    "elapsed_ms": elapsed,
+                    "reason": "；".join(unmet) or "等待条件超时",
+                    "last_url": cur_url,
+                    "pending_requests": len(self._inflight_short_reqs),
+                }
+            self._page.wait_for_timeout(step_ms)
+
+    def _wait_after_action(
+        self,
+        action: str,
+        *,
+        wait_url: str | None = None,
+        wait_selector: str | None = None,
+        wait_text: str | None = None,
+        wait_timeout_ms: int = 8000,
+    ) -> dict[str, Any]:
+        """按动作类型执行确定性短等待，彻底移除无条件的 3.5s networkidle 阻塞。"""
+        assert self._page is not None
+        t0 = time.monotonic()
+        if wait_url or wait_selector or wait_text:
+            cond = self.wait_for_condition(
+                selector=wait_selector,
+                text=wait_text,
+                url_contains=wait_url,
+                timeout_ms=wait_timeout_ms,
+            )
+            return cond
+
+        if action in ("fill", "hover", "press", "scroll"):
+            with suppress(Exception):
+                self._page.wait_for_timeout(30)
+        elif action in ("click", "click_xy", "select_option", "upload_file"):
+            with suppress(Exception):
+                self._page.wait_for_load_state("domcontentloaded", timeout=3000)
+            with suppress(Exception):
+                self._page.wait_for_timeout(60)
+            # 仅在存在非 SSE 短 XHR/Fetch 时做有界短等（最多 300ms），绝不因长连接卡死
+            deadline = time.monotonic() + 0.30
+            while self._inflight_short_reqs and time.monotonic() < deadline:
+                with suppress(Exception):
+                    self._page.wait_for_timeout(30)
+        elif action in ("goto", "reload", "back"):
+            with suppress(Exception):
+                self._page.wait_for_load_state("domcontentloaded", timeout=5000)
+            with suppress(Exception):
+                self._page.wait_for_timeout(40)
+        else:
+            with suppress(Exception):
+                self._page.wait_for_load_state("domcontentloaded", timeout=3000)
+        return {"ok": True, "timed_out": False, "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1)}
+
     def snapshot(
         self,
         *,
@@ -600,12 +843,24 @@ class BrowserExplorerSession:
         element_limit: int = 400,
         extra_sentinel_anomalies: list[dict[str, Any]] | None = None,
         force_surface_anomalies: bool = False,
+        force_full: bool = False,
+        skip_wait: bool = False,
+        wait_url: str | None = None,
+        wait_selector: str | None = None,
+        wait_text: str | None = None,
+        action_timings_ms: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         assert self._page is not None
-        if action in ("click", "click_xy", "press", "fill", "select_option", "hover", "upload_file"):
-            self._page.wait_for_timeout(250)
-        with suppress(Exception):
-            self._page.wait_for_load_state("networkidle", timeout=3500)
+        snap_t0 = time.monotonic()
+        wait_t0 = time.monotonic()
+        if not skip_wait:
+            self._wait_after_action(
+                action,
+                wait_url=wait_url,
+                wait_selector=wait_selector,
+                wait_text=wait_text,
+            )
+        wait_ms = round((time.monotonic() - wait_t0) * 1000.0, 1)
 
         is_h5 = "h5" in self.surface_code.lower()
         pre_url = str(getattr(self._page, "url", "") or "")
@@ -725,6 +980,27 @@ class BrowserExplorerSession:
         )
         effective_note = "\n".join(part for part in (note, sentinel_block, coach_block) if part)
 
+        self._snapshot_version += 1
+        snap_ver = self._snapshot_version
+        self._snapshot_meta = {
+            "version": snap_ver,
+            "url": url,
+            "norm_route": norm_route,
+            "active_tab": self._active_tab_index,
+            "actor": self._current_actor,
+        }
+
+        timings = dict(action_timings_ms or {})
+        timings.setdefault("locate", 0.0)
+        timings.setdefault("action", 0.0)
+        timings["wait"] = round(float(timings.get("wait", 0.0)) + wait_ms, 1)
+        snap_ms = round((time.monotonic() - snap_t0) * 1000.0 - wait_ms, 1)
+        timings["snapshot"] = max(0.0, snap_ms)
+        timings["total"] = round(
+            float(timings["locate"]) + float(timings["action"]) + float(timings["wait"]) + float(timings["snapshot"]),
+            1,
+        )
+
         ev = StepEvent(
             step=step_no,
             action=action,
@@ -740,13 +1016,14 @@ class BrowserExplorerSession:
             business_errors=b_errs[:20],
             ui_anomalies=ui_anomalies[:30],
             note=effective_note,
+            timings_ms=timings,
         )
         self.steps.append(ev)
 
         offset = max(0, int(element_offset or 0))
         limit = max(1, min(int(element_limit or 400), 600))
-        elem_lines = []
-        for e in self._last_elements[offset : offset + limit]:
+
+        def _fmt_elem(e: dict[str, Any]) -> str:
             label = e.get("text") or e.get("placeholder") or e.get("aria_label") or e.get("href") or ""
             if not label and e.get("tag") in ("canvas", "svg") and isinstance(e.get("rect"), dict):
                 rect = e["rect"]
@@ -756,10 +1033,87 @@ class BrowserExplorerSession:
             extra = f" type={e['type']}" if e.get("type") else ""
             modal_tag = "[modal] " if e.get("in_modal") else ""
             dis = " [disabled]" if e.get("disabled") else ""
-            elem_lines.append(f"[{e['idx']}] {modal_tag}<{e['tag']}{extra}> {label}{dis}")
+            return f"[{e['idx']}] {modal_tag}<{e['tag']}{extra}> {label}{dis}"
+
+        def _elem_key(e: dict[str, Any]) -> tuple[Any, ...]:
+            return (
+                str(e.get("tag") or ""),
+                str(e.get("role") or ""),
+                str(e.get("type") or ""),
+                str(e.get("text") or "")[:80],
+                str(e.get("placeholder") or "")[:80],
+                str(e.get("aria_label") or "")[:80],
+                str(e.get("name") or "")[:60],
+                str(e.get("id") or "")[:60],
+                bool(e.get("in_modal")),
+            )
+
+        def _elem_val(e: dict[str, Any]) -> tuple[Any, ...]:
+            return (bool(e.get("disabled")), str(e.get("value") or "")[:120], bool(e.get("checked")))
+
+        sliced_elems = self._last_elements[offset : offset + limit]
+        elem_lines = [_fmt_elem(e) for e in sliced_elems]
+        cur_body_excerpt = data.get("bodyText", "")[:4500]
+        state_key = (self._active_tab_index, norm_route, self._current_actor or "")
+        prev_state = self._prev_snapshot_state.get(state_key)
+        cur_sig_map: dict[tuple[Any, ...], tuple[tuple[Any, ...], str, dict[str, Any]]] = {}
+        for e, ln in zip(sliced_elems, elem_lines, strict=False):
+            ek = _elem_key(e)
+            if ek in cur_sig_map:
+                ek = (*ek, int(e.get("idx") or 0))
+            cur_sig_map[ek] = (_elem_val(e), ln, e)
+
+        full_trigger_actions = {
+            "start",
+            "goto",
+            "reload",
+            "back",
+            "switch_tab",
+            "switch_actor",
+            "open_second_tab",
+            "close_tab",
+        }
+        want_full = (
+            bool(force_full)
+            or self.snapshot_mode == "full"
+            or action in full_trigger_actions
+            or prev_state is None
+            or bool(scope_selector)
+            or offset > 0
+        )
+        added_lines: list[str] = []
+        removed_lines: list[str] = []
+        changed_lines: list[str] = []
+        modal_lines: list[str] = [ln for e, ln in zip(sliced_elems, elem_lines, strict=False) if e.get("in_modal")]
+        base_ver: int | None = None
+        if not want_full and prev_state is not None:
+            prev_map: dict[tuple[Any, ...], tuple[tuple[Any, ...], str]] = prev_state["elements"]
+            base_ver = int(prev_state["version"])
+            for ek, (ev_val, ln, _e) in cur_sig_map.items():
+                if ek not in prev_map:
+                    added_lines.append(ln)
+                elif prev_map[ek][0] != ev_val:
+                    changed_lines.append(ln)
+            for ek, (_ev_val, ln) in prev_map.items():
+                if ek not in cur_sig_map:
+                    removed_lines.append(ln)
+            denom = max(1, len(prev_map), len(cur_sig_map))
+            change_ratio = (len(added_lines) + len(removed_lines) + len(changed_lines)) / denom
+            if change_ratio > 0.6:
+                want_full = True
+
+        self._prev_snapshot_state[state_key] = {
+            "version": snap_ver,
+            "elements": {ek: (ev_val, ln) for ek, (ev_val, ln, _e) in cur_sig_map.items()},
+            "body_excerpt": cur_body_excerpt,
+            "aria_snapshot": aria_excerpt,
+        }
 
         out: dict[str, Any] = {
             "step": step_no,
+            "snapshot_version": snap_ver,
+            "snapshot_mode": "full" if want_full else "delta",
+            "timings_ms": timings,
             "remaining_steps": max(0, self.max_steps - step_no),
             "actor": self._current_actor,
             "tab_actor": self._current_actor,
@@ -786,6 +1140,32 @@ class BrowserExplorerSession:
             out["qa_oracles_guide"] = (
                 get_persona_prompt(self.persona) if self.persona else CORE_QA_ORACLES_GUIDE
             )
+
+        sent_elems = elem_lines
+        sent_aria = aria_excerpt
+        sent_body = cur_body_excerpt
+        if not want_full and prev_state is not None:
+            delta_combined = list(dict.fromkeys([*modal_lines, *added_lines, *changed_lines]))
+            sent_elems = delta_combined
+            aria_unchanged = prev_state.get("aria_snapshot") == aria_excerpt
+            body_unchanged = prev_state.get("body_excerpt") == cur_body_excerpt
+            sent_aria = "" if aria_unchanged else aria_excerpt
+            sent_body = "" if body_unchanged else cur_body_excerpt
+            full_chars = len("\n".join(elem_lines)) + len(aria_excerpt) + len(cur_body_excerpt)
+            sent_chars = len("\n".join(sent_elems)) + len(sent_aria) + len(sent_body)
+            out["base_snapshot_version"] = base_ver
+            out["added_elements"] = added_lines
+            out["removed_elements"] = removed_lines
+            out["changed_elements"] = changed_lines
+            out["modal_elements"] = modal_lines
+            out["aria_snapshot_unchanged"] = aria_unchanged
+            out["body_excerpt_unchanged"] = body_unchanged
+            out["delta_stats"] = {
+                "full_chars": full_chars,
+                "sent_chars": sent_chars,
+                "saved_pct": round(((full_chars - sent_chars) / full_chars) * 100.0, 1) if full_chars > 0 else 0.0,
+            }
+
         out.update(
             {
                 "has_active_modal": bool(data.get("has_active_modal")),
@@ -802,9 +1182,9 @@ class BrowserExplorerSession:
                 "ui_anomalies": ui_anomalies[:30],
                 "recent_api_responses": api_resps[-20:],
                 "dialogs": dialogs[:10],
-                "interactive_elements": elem_lines,
-                "aria_snapshot": aria_excerpt,
-                "body_excerpt": data.get("bodyText", "")[:4500],
+                "interactive_elements": sent_elems,
+                "aria_snapshot": sent_aria,
+                "body_excerpt": sent_body,
                 "screenshot": shot_name,
                 "som_screenshot": som_name,
             }
@@ -837,37 +1217,199 @@ class BrowserExplorerSession:
         self._page.goto(resolved, wait_until="domcontentloaded", timeout=15000)
         return self.snapshot(action="goto", target=resolved) if record_step else {}
 
-    def _resolve_locator(self, target: str) -> tuple[Any, str]:
+    def _inspect_locator_candidates(self, loc: Any, *, limit: int = 10) -> list[dict[str, Any]]:
+        """提取最多 10 条候选元素的精简信息（所属行、容器、可见性），供歧义消歧。"""
+        candidates: list[dict[str, Any]] = []
+        cnt = 0
+        with suppress(Exception):
+            cnt = int(loc.count())
+        for i in range(min(cnt, limit)):
+            item = loc.nth(i)
+            info: dict[str, Any] = {"index": i}
+            with suppress(Exception):
+                meta = item.evaluate(
+                    """el => {
+                        const txt = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim();
+                        const row = el.closest ? el.closest('tr, [role="row"], .el-table__row, .ant-table-row, li') : null;
+                        const rowTxt = row ? (row.innerText || row.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120) : '';
+                        const inModal = Boolean(el.closest && el.closest('[role="dialog"], .el-dialog, .ant-modal, [aria-modal="true"]'));
+                        const st = window.getComputedStyle(el);
+                        const r = el.getBoundingClientRect();
+                        const visible = Boolean(st && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0);
+                        return {
+                            tag: (el.tagName || '').toLowerCase(),
+                            role: el.getAttribute ? (el.getAttribute('role') || '') : '',
+                            text: txt.slice(0, 80),
+                            row_text: rowTxt,
+                            in_modal: inModal,
+                            visible,
+                        };
+                    }"""
+                )
+                if isinstance(meta, dict):
+                    info.update(meta)
+            candidates.append(info)
+        return candidates
+
+    def _resolve_locator(
+        self,
+        target: str = "",
+        *,
+        scope: str | None = None,
+        row_key: str | None = None,
+        role: str | None = None,
+        name: str | None = None,
+        label: str | None = None,
+        test_id: str | None = None,
+        frame: str | None = None,
+        exact: bool = False,
+        snapshot_version: int | None = None,
+        strict: bool = True,
+    ) -> tuple[Any, str]:
         assert self._page is not None
-        raw = target.strip()
-        # 支持 "[12]" 或 "12" 按 snapshot 编号点击/填写
-        m = re.match(r"^\[?(\d+)\]?$", raw)
-        if m:
-            idx = int(m.group(1))
-            label = ""
+        raw = str(target or "").strip()
+        if snapshot_version is not None and int(snapshot_version) != self._snapshot_version:
+            raise StaleSnapshotRefError(
+                f"快照引用已过期：请求 snapshot_version={snapshot_version}，当前为 {self._snapshot_version}，请先重新获取快照"
+            )
+
+        m_idx = re.match(r"^\[?(\d+)\]?$", raw) if raw else None
+        if m_idx and self._snapshot_meta:
+            cur_url = str(getattr(self._page, "url", "") or "")
+            if (
+                self._snapshot_meta.get("active_tab") != self._active_tab_index
+                or self._snapshot_meta.get("actor") != self._current_actor
+                or (self._snapshot_meta.get("url") and cur_url and self._snapshot_meta.get("url") != cur_url)
+            ):
+                raise StaleSnapshotRefError(
+                    f"快照编号 {raw} 已因切换标签/身份或页面跳转失效（当前版本 {self._snapshot_version}），请先重新获取快照"
+                )
+
+        root: Any = self._page.frame_locator(frame) if frame else self._page
+        if scope:
+            s_clean = scope.strip()
+            if s_clean.lower() == "modal":
+                modal_loc = root.locator('[role="dialog"], .el-dialog, .ant-modal, [aria-modal="true"]')
+                if modal_loc.count() == 0:
+                    raise LookupError("当前页面未找到可见弹窗容器（scope='modal'）")
+                root = modal_loc.last
+            else:
+                root = root.locator(s_clean)
+
+        if row_key:
+            rk = str(row_key).strip()
+            row_loc = root.locator('tr, [role="row"], .el-table__row, .ant-table-row, li').filter(has_text=rk)
+            rc = int(row_loc.count())
+            if rc == 0:
+                raise LookupError(f"未找到包含 row_key={rk!r} 的表格行/列表项，请刷新快照确认")
+            if rc > 1 and strict:
+                cands = self._inspect_locator_candidates(row_loc, limit=10)
+                raise AmbiguousLocatorError(
+                    f"row_key={rk!r} 命中 {rc} 行，请提供更精确的 row_key 或 scope",
+                    candidates=cands,
+                )
+            root = row_loc.first
+
+        desc = raw or name or label or test_id or role or ""
+        if test_id:
+            loc = root.get_by_test_id(test_id)
+            desc = f"test_id={test_id}"
+        elif role:
+            loc = root.get_by_role(role, name=name, exact=exact) if name is not None else root.get_by_role(role)
+            desc = f"role={role}" + (f" name={name}" if name else "")
+        elif label:
+            loc = root.get_by_label(label, exact=exact)
+            desc = f"label={label}"
+        elif m_idx:
+            idx = int(m_idx.group(1))
+            found_label = ""
             for e in self._last_elements:
                 if e.get("idx") == idx:
-                    label = e.get("text") or e.get("placeholder") or ""
+                    found_label = e.get("text") or e.get("placeholder") or ""
                     break
-            return self._page.locator(f'[data-aqa-idx="{idx}"]').first, label or raw
-        if raw.startswith(("css=", "xpath=", "#", ".", "[")):
-            loc = self._page.locator(raw.removeprefix("css=")).first
-            return loc, raw
-        return self._page.get_by_text(raw, exact=False).first, raw
+            loc = root.locator(f'[data-aqa-idx="{idx}"]')
+            desc = found_label or raw
+        elif raw.startswith(("css=", "xpath=", "#", ".", "[")):
+            loc = root.locator(raw.removeprefix("css="))
+        elif raw:
+            loc = root.get_by_text(raw, exact=exact)
+        else:
+            raise ValueError("必须提供 target、role、label 或 test_id 中的至少一项定位条件")
 
-    def click(self, target: str) -> dict[str, Any]:
-        self._check_budget()
-        loc, label = self._resolve_locator(target)
-        # 危险按钮守卫：点击前检查按钮文本
+        if not strict:
+            return loc.first, desc
+
+        cnt = int(loc.count())
+        if cnt == 0:
+            raise LookupError(f"未找到目标元素（{desc}），请刷新快照后重试或补充 scope/row_key")
+        if cnt > 1:
+            cands = self._inspect_locator_candidates(loc, limit=10)
+            raise AmbiguousLocatorError(
+                f"定位目标（{desc}）命中 {cnt} 个候选元素，已禁止静默点击首个元素；请补充 row_key/scope/role/name/test_id 或快照编号消歧",
+                candidates=cands,
+            )
+        return loc.first, desc
+
+    def _check_dangerous_click(self, loc: Any, label: str) -> str:
         text_for_guard = label
         with suppress(Exception):
             inner = loc.inner_text(timeout=1500).strip()
             if inner:
                 text_for_guard = f"{label} {inner}"
         if not self.allow_destructive and DANGEROUS_CLICK_RE.search(text_for_guard):
-            raise PermissionError(f"安全护栏已拦截高危破坏性按钮「{text_for_guard.strip()[:40]}」（如需点击请在探索配置中显式放开）")
-        loc.click(timeout=8000)
-        return self.snapshot(action="click", target=f"{target} ({text_for_guard.strip()[:30]})")
+            raise PermissionError(
+                f"安全护栏已拦截高危破坏性按钮「{text_for_guard.strip()[:40]}」（如需点击请在探索配置中显式放开）"
+            )
+        return text_for_guard
+
+    def click(
+        self,
+        target: str = "",
+        *,
+        scope: str | None = None,
+        row_key: str | None = None,
+        role: str | None = None,
+        name: str | None = None,
+        label: str | None = None,
+        test_id: str | None = None,
+        exact: bool = False,
+        snapshot_version: int | None = None,
+        wait_response_url: str | None = None,
+        wait_selector: str | None = None,
+        wait_url: str | None = None,
+        wait_text: str | None = None,
+    ) -> dict[str, Any]:
+        self._check_budget()
+        assert self._page is not None
+        t_loc = time.monotonic()
+        loc, desc = self._resolve_locator(
+            target,
+            scope=scope,
+            row_key=row_key,
+            role=role,
+            name=name,
+            label=label,
+            test_id=test_id,
+            exact=exact,
+            snapshot_version=snapshot_version,
+        )
+        locate_ms = round((time.monotonic() - t_loc) * 1000.0, 1)
+        text_for_guard = self._check_dangerous_click(loc, desc)
+        t_act = time.monotonic()
+        if wait_response_url:
+            with self._page.expect_response(lambda r: wait_response_url in r.url, timeout=10000):
+                loc.click(timeout=8000)
+        else:
+            loc.click(timeout=8000)
+        action_ms = round((time.monotonic() - t_act) * 1000.0, 1)
+        return self.snapshot(
+            action="click",
+            target=f"{target or desc} ({text_for_guard.strip()[:30]})",
+            wait_selector=wait_selector,
+            wait_url=wait_url,
+            wait_text=wait_text,
+            action_timings_ms={"locate": locate_ms, "action": action_ms},
+        )
 
     def click_xy(self, x: int, y: int) -> dict[str, Any]:
         """坐标点击兜底：适用于 Canvas/SVG/图标/无文本元素，仍受危险按钮守卫保护。"""
@@ -903,17 +1445,74 @@ class BrowserExplorerSession:
         self._page.mouse.click(float(xi), float(yi))
         return self.snapshot(action="click_xy", target=f"({xi},{yi})")
 
-    def fill(self, target: str, value: str) -> dict[str, Any]:
+    def fill(
+        self,
+        target: str = "",
+        value: str = "",
+        *,
+        scope: str | None = None,
+        row_key: str | None = None,
+        role: str | None = None,
+        name: str | None = None,
+        label: str | None = None,
+        test_id: str | None = None,
+        exact: bool = False,
+        snapshot_version: int | None = None,
+    ) -> dict[str, Any]:
         self._check_budget()
-        loc, label = self._resolve_locator(target)
+        t_loc = time.monotonic()
+        loc, desc = self._resolve_locator(
+            target,
+            scope=scope,
+            row_key=row_key,
+            role=role,
+            name=name,
+            label=label,
+            test_id=test_id,
+            exact=exact,
+            snapshot_version=snapshot_version,
+        )
+        locate_ms = round((time.monotonic() - t_loc) * 1000.0, 1)
+        t_act = time.monotonic()
         loc.fill(value, timeout=8000)
-        return self.snapshot(action="fill", target=f"{label}={value[:30]}")
+        action_ms = round((time.monotonic() - t_act) * 1000.0, 1)
+        return self.snapshot(
+            action="fill",
+            target=f"{desc}={value[:30]}",
+            action_timings_ms={"locate": locate_ms, "action": action_ms},
+        )
 
-    def select_option(self, target: str, value: str) -> dict[str, Any]:
+    def select_option(
+        self,
+        target: str = "",
+        value: str = "",
+        *,
+        scope: str | None = None,
+        row_key: str | None = None,
+        role: str | None = None,
+        name: str | None = None,
+        label: str | None = None,
+        test_id: str | None = None,
+        exact: bool = False,
+        snapshot_version: int | None = None,
+    ) -> dict[str, Any]:
         """选择下拉框选项：兼容原生 <select> 以及 Element Plus / Ant Design / 通用下拉组件。"""
         self._check_budget()
         assert self._page is not None
-        loc, label = self._resolve_locator(target)
+        t_loc = time.monotonic()
+        loc, desc = self._resolve_locator(
+            target,
+            scope=scope,
+            row_key=row_key,
+            role=role,
+            name=name,
+            label=label,
+            test_id=test_id,
+            exact=exact,
+            snapshot_version=snapshot_version,
+        )
+        locate_ms = round((time.monotonic() - t_loc) * 1000.0, 1)
+        t_act = time.monotonic()
         tag = ""
         with suppress(Exception):
             tag = str(loc.evaluate("el => el.tagName.toLowerCase()") or "")
@@ -924,7 +1523,7 @@ class BrowserExplorerSession:
                 loc.select_option(value=value, timeout=5000)
         else:
             loc.click(timeout=6000)
-            self._page.wait_for_timeout(250)
+            self._page.wait_for_timeout(150)
             picked = False
             for opt_sel in (
                 ".el-select-dropdown__item",
@@ -939,14 +1538,49 @@ class BrowserExplorerSession:
                     break
             if not picked:
                 self._page.get_by_text(value, exact=False).last.click(timeout=5000)
-        return self.snapshot(action="select_option", target=f"{label}={value[:40]}")
+        action_ms = round((time.monotonic() - t_act) * 1000.0, 1)
+        return self.snapshot(
+            action="select_option",
+            target=f"{desc}={value[:40]}",
+            action_timings_ms={"locate": locate_ms, "action": action_ms},
+        )
 
-    def hover(self, target: str) -> dict[str, Any]:
+    def hover(
+        self,
+        target: str = "",
+        *,
+        scope: str | None = None,
+        row_key: str | None = None,
+        role: str | None = None,
+        name: str | None = None,
+        label: str | None = None,
+        test_id: str | None = None,
+        exact: bool = False,
+        snapshot_version: int | None = None,
+    ) -> dict[str, Any]:
         """悬停指定元素以触发下拉菜单、Tooltip 或隐藏操作按钮。"""
         self._check_budget()
-        loc, label = self._resolve_locator(target)
+        t_loc = time.monotonic()
+        loc, desc = self._resolve_locator(
+            target,
+            scope=scope,
+            row_key=row_key,
+            role=role,
+            name=name,
+            label=label,
+            test_id=test_id,
+            exact=exact,
+            snapshot_version=snapshot_version,
+        )
+        locate_ms = round((time.monotonic() - t_loc) * 1000.0, 1)
+        t_act = time.monotonic()
         loc.hover(timeout=8000)
-        return self.snapshot(action="hover", target=f"{target} ({label[:30]})")
+        action_ms = round((time.monotonic() - t_act) * 1000.0, 1)
+        return self.snapshot(
+            action="hover",
+            target=f"{target or desc} ({desc[:30]})",
+            action_timings_ms={"locate": locate_ms, "action": action_ms},
+        )
 
     def upload_file(self, target: str, file_path: str) -> dict[str, Any]:
         """向文件上传控件注入允许读取的本地测试文件（拦截受保护路径）。"""
@@ -1170,9 +1804,376 @@ class BrowserExplorerSession:
         snap["tab_actor"] = self._current_actor
         return snap
 
-    def close(self) -> None:
+    def run_steps(
+        self,
+        steps: list[dict[str, Any]],
+        *,
+        stop_on_error: bool = True,
+        flow_id: str = "",
+        snapshot_version: int | None = None,
+        fixtures: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """按白名单批量执行浏览器步骤（上限 25 步），遇异常/歧义/业务错误/断言失败立即停止且绝不重试写操作。"""
+        assert self._page is not None
+        if not isinstance(steps, list) or not steps:
+            raise ValueError("steps 必须是非空列表")
+        if len(steps) > 25:
+            raise ValueError(f"单次批量执行最多支持 25 步，当前传入 {len(steps)} 步")
+
+        allowed_actions = {
+            "click",
+            "fill",
+            "select_option",
+            "hover",
+            "press",
+            "goto",
+            "wait_for",
+            "assert_visible",
+            "assert_text",
+            "assert_api",
+            "reload_and_check",
+        }
+        if snapshot_version is not None and int(snapshot_version) != self._snapshot_version:
+            raise StaleSnapshotRefError(
+                f"批量执行快照引用已过期：请求 snapshot_version={snapshot_version}，当前为 {self._snapshot_version}"
+            )
+
+        def _resolve_value(step: dict[str, Any]) -> str:
+            vref = str(step.get("value_ref") or "").strip()
+            if vref:
+                if not isinstance(fixtures, dict):
+                    raise KeyError(f"未提供 fixtures，无法解析 value_ref={vref!r}")
+                cur: Any = fixtures
+                for part in vref.split("."):
+                    if isinstance(cur, dict) and part in cur:
+                        cur = cur[part]
+                    else:
+                        raise KeyError(f"fixtures 中缺少路径 {vref!r}")
+                return str(cur)
+            return str(step.get("value") if step.get("value") is not None else "")
+
+        def _get_json_path(obj: Any, path: str) -> Any:
+            cur = obj
+            for part in path.split("."):
+                if isinstance(cur, dict) and part in cur:
+                    cur = cur[part]
+                elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+                    cur = cur[int(part)]
+                else:
+                    return None
+            return cur
+
+        def _loc_kwargs(step: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "scope": step.get("scope"),
+                "row_key": step.get("row_key"),
+                "role": step.get("role"),
+                "name": step.get("name"),
+                "label": step.get("label"),
+                "test_id": step.get("test_id"),
+                "frame": step.get("frame"),
+                "exact": bool(step.get("exact", False)),
+            }
+
+        results: list[dict[str, Any]] = []
+        captured_responses: list[dict[str, Any]] = []
+        last_confirmed: dict[str, Any] = {"url": str(self._page.url or ""), "snapshot_version": self._snapshot_version}
+        stopped_at: int | None = None
+        stop_reason = ""
+        error_code = ""
+        stop_candidates: list[dict[str, Any]] = []
+        net_cursor = len(self.network_logs)
+
+        for idx, raw_step in enumerate(steps):
+            self._check_budget()
+            if not isinstance(raw_step, dict):
+                stopped_at, stop_reason, error_code = idx, "步骤必须是对象", "INVALID_STEP"
+                break
+            act = str(raw_step.get("action") or "").strip()
+            if act not in allowed_actions:
+                stopped_at, stop_reason, error_code = idx, f"不支持的批量动作：{act}", "DISALLOWED_ACTION"
+                break
+            step_t0 = time.monotonic()
+            dlg_before = len(self._pending_dialogs)
+            net_before = len(self.network_logs)
+            step_res: dict[str, Any] = {"index": idx, "action": act, "status": "passed"}
+            try:
+                target = str(raw_step.get("target") or raw_step.get("selector") or "")
+                lk = _loc_kwargs(raw_step)
+                if act == "goto":
+                    resolved = self._normalize_goto_target(str(raw_step.get("path") or raw_step.get("url") or target))
+                    if resolved.startswith(("http://", "https://")) and not self._host_allowed(resolved):
+                        raise PermissionError(f"出口白名单禁止访问外部地址：{resolved}")
+                    self._page.goto(resolved, wait_until="domcontentloaded", timeout=15000)
+                elif act == "fill":
+                    loc, _ = self._resolve_locator(target, **lk)
+                    loc.fill(_resolve_value(raw_step), timeout=8000)
+                    self._wait_after_action("fill")
+                elif act == "hover":
+                    loc, _ = self._resolve_locator(target, **lk)
+                    loc.hover(timeout=8000)
+                    self._wait_after_action("hover")
+                elif act == "press":
+                    self._page.keyboard.press(str(raw_step.get("key") or raw_step.get("value") or target))
+                    self._wait_after_action("press")
+                elif act == "select_option":
+                    val = _resolve_value(raw_step)
+                    loc, _ = self._resolve_locator(target, **lk)
+                    tag = str(loc.evaluate("el => el.tagName.toLowerCase()") or "")
+                    if tag == "select":
+                        try:
+                            loc.select_option(label=val, timeout=5000)
+                        except Exception:  # noqa: BLE001
+                            loc.select_option(value=val, timeout=5000)
+                    else:
+                        loc.click(timeout=6000)
+                        self._page.wait_for_timeout(120)
+                        self._page.get_by_text(val, exact=False).last.click(timeout=5000)
+                    self._wait_after_action("select_option")
+                elif act == "click":
+                    loc, desc = self._resolve_locator(target, **lk)
+                    self._check_dangerous_click(loc, desc)
+                    w_url = str(raw_step.get("wait_response_url") or "").strip()
+                    if w_url:
+                        with self._page.expect_response(lambda r, pat=w_url: pat in r.url, timeout=int(raw_step.get("timeout_ms") or 10000)) as ri:
+                            loc.click(timeout=8000)
+                        resp = ri.value
+                        body_obj: Any = None
+                        with suppress(Exception):
+                            body_obj = resp.json()
+                        if body_obj is None:
+                            with suppress(Exception):
+                                body_obj = resp.text()[:2000]
+                        rec = {
+                            "url": resp.url,
+                            "method": resp.request.method,
+                            "status": resp.status,
+                            "body": body_obj,
+                            "business_error": extract_business_error(body_obj) if isinstance(body_obj, dict) else None,
+                        }
+                        captured_responses.append(rec)
+                        step_res["response"] = {"url": rec["url"], "status": rec["status"], "business_error": rec["business_error"]}
+                    else:
+                        loc.click(timeout=8000)
+                    self._wait_after_action(
+                        "click",
+                        wait_url=raw_step.get("wait_url"),
+                        wait_selector=raw_step.get("wait_selector"),
+                        wait_text=raw_step.get("wait_text"),
+                        wait_timeout_ms=int(raw_step.get("timeout_ms") or 8000),
+                    )
+                elif act == "wait_for":
+                    cond = self.wait_for_condition(
+                        selector=raw_step.get("selector") or (target if target.startswith(("#", ".", "[")) else None),
+                        text=raw_step.get("text"),
+                        url_contains=raw_step.get("url_contains"),
+                        timeout_ms=int(raw_step.get("timeout_ms") or 8000),
+                    )
+                    step_res["wait_result"] = cond
+                    if not cond.get("ok"):
+                        raise TimeoutError(str(cond.get("reason") or "wait_for 超时"))
+                elif act == "assert_visible":
+                    loc, desc = self._resolve_locator(target, **lk)
+                    if not loc.is_visible(timeout=int(raw_step.get("timeout_ms") or 3000)):
+                        raise AssertionError(f"元素不可见：{desc}")
+                elif act == "assert_text":
+                    expected_txt = str(raw_step.get("expect_text") or raw_step.get("text") or _resolve_value(raw_step))
+                    if target or lk["row_key"] or lk["role"] or lk["test_id"] or lk["label"]:
+                        loc, desc = self._resolve_locator(target, **lk)
+                        actual_txt = loc.inner_text(timeout=3000)
+                    else:
+                        desc = "page.body"
+                        actual_txt = str(self._page.evaluate("() => document.body ? document.body.innerText : ''") or "")
+                    if expected_txt not in actual_txt:
+                        raise AssertionError(f"文本断言失败（{desc}）：预期包含 {expected_txt!r}，实际为 {actual_txt[:200]!r}")
+                elif act == "assert_api":
+                    url_pat = str(raw_step.get("url_contains") or raw_step.get("url") or "").strip()
+                    exp_status = int(raw_step.get("expected_status", 200))
+                    matched: dict[str, Any] | None = None
+                    for rec in reversed(captured_responses):
+                        if not url_pat or url_pat in str(rec.get("url") or ""):
+                            matched = rec
+                            break
+                    if matched is None:
+                        for entry in reversed(self.network_logs[net_cursor:]):
+                            if not url_pat or url_pat in str(entry.get("url") or ""):
+                                matched = {
+                                    "url": entry.get("url"),
+                                    "status": entry.get("status"),
+                                    "body": entry.get("response_body"),
+                                    "business_error": entry.get("business_error"),
+                                }
+                                break
+                    if matched is None:
+                        raise AssertionError(f"assert_api 未捕获匹配 {url_pat!r} 的响应")
+                    st_code = int(matched.get("status") or 0)
+                    if st_code != exp_status:
+                        raise AssertionError(f"assert_api 状态码不符：预期 {exp_status}，实际 {st_code}（{matched.get('url')}）")
+                    body_val = matched.get("body")
+                    biz_err = matched.get("business_error") or (extract_business_error(body_val) if isinstance(body_val, dict) else None)
+                    allow_biz_err = bool(raw_step.get("allow_business_error", False))
+                    if biz_err and not allow_biz_err:
+                        raise AssertionError(f"assert_api 拦截到 HTTP {st_code} 业务错误：{biz_err}")
+                    exp_contains = raw_step.get("expect_contains")
+                    if exp_contains is not None:
+                        raw_body_s = json.dumps(body_val, ensure_ascii=False) if isinstance(body_val, (dict, list)) else str(body_val or "")
+                        if str(exp_contains) not in raw_body_s:
+                            raise AssertionError(f"assert_api 响应体未包含 {exp_contains!r}")
+                    json_eq = raw_step.get("json_equals")
+                    if isinstance(json_eq, dict):
+                        for jp, jv in json_eq.items():
+                            got = _get_json_path(body_val, str(jp))
+                            if got != jv:
+                                raise AssertionError(f"assert_api 字段 {jp!r} 不符：预期 {jv!r}，实际 {got!r}")
+                    verdict, v_reason = verify_business_effect(
+                        api_status=st_code,
+                        api_biz_ok=(biz_err is None and (exp_contains is not None or bool(json_eq) or isinstance(body_val, dict))),
+                    )
+                    step_res["verification"] = {"status": verdict, "reason": v_reason, "http_status": st_code}
+                elif act == "reload_and_check":
+                    self._page.reload(wait_until="domcontentloaded", timeout=15000)
+                    if raw_step.get("wait_selector") or raw_step.get("wait_text"):
+                        cond = self.wait_for_condition(
+                            selector=raw_step.get("wait_selector"),
+                            text=raw_step.get("wait_text"),
+                            timeout_ms=int(raw_step.get("timeout_ms") or 8000),
+                        )
+                        if not cond.get("ok"):
+                            raise AssertionError(f"reload_and_check 刷新后等待失败：{cond.get('reason')}")
+                    else:
+                        self._wait_after_action("reload")
+                    if target or lk["row_key"] or lk["role"] or lk["test_id"] or lk["label"]:
+                        loc, desc = self._resolve_locator(target, **lk)
+                        actual_txt = loc.inner_text(timeout=3000)
+                    else:
+                        desc = "page.body"
+                        actual_txt = str(self._page.evaluate("() => document.body ? document.body.innerText : ''") or "")
+                    exp_txt = raw_step.get("expect_text")
+                    exp_not = raw_step.get("expect_not_text")
+                    ok_reload = True
+                    if exp_txt is not None and str(exp_txt) not in actual_txt:
+                        ok_reload = False
+                        raise AssertionError(
+                            f"reload_and_check 刷新回读失败（{desc}）：预期包含 {exp_txt!r}，实际为 {actual_txt[:200]!r}"
+                        )
+                    if exp_not is not None and str(exp_not) in actual_txt:
+                        ok_reload = False
+                        raise AssertionError(f"reload_and_check 刷新回读失败（{desc}）：预期不包含 {exp_not!r}")
+                    verdict, v_reason = verify_business_effect(reload_verified=ok_reload)
+                    step_res["verification"] = {"status": verdict, "reason": v_reason}
+
+                # 检查交互步骤是否触发了意外原生弹窗、HTTP >= 400 或 HTTP 200 业务错误
+                if not bool(raw_step.get("allow_dialog", False)) and len(self._pending_dialogs) > dlg_before:
+                    new_dlg = self._pending_dialogs[-1]
+                    raise RuntimeError(f"步骤触发意外原生弹窗：{new_dlg.get('type')}: {new_dlg.get('message')}")
+
+                if act in ("click", "fill", "select_option", "press") and not bool(raw_step.get("allow_error_response", False)):
+                    new_logs = self.network_logs[net_before:]
+                    for nl in new_logs:
+                        st_n = int(nl.get("status") or 0)
+                        if st_n >= 400:
+                            raise RuntimeError(f"步骤触发异常 HTTP 响应：{nl.get('method')} {nl.get('url')} -> {st_n}")
+                        if nl.get("business_error") and not bool(raw_step.get("allow_business_error", False)):
+                            raise RuntimeError(f"步骤触发业务错误响应：{nl.get('url')} -> {nl.get('business_error')}")
+
+                step_res["elapsed_ms"] = round((time.monotonic() - step_t0) * 1000.0, 1)
+                results.append(step_res)
+                last_confirmed = {
+                    "step_index": idx,
+                    "action": act,
+                    "url": str(self._page.url or ""),
+                    "snapshot_version": self._snapshot_version,
+                }
+            except AmbiguousLocatorError as exc:
+                step_res.update({"status": "failed", "error_code": "AMBIGUOUS_LOCATOR", "error": str(exc), "candidates": exc.candidates})
+                results.append(step_res)
+                stopped_at, stop_reason, error_code, stop_candidates = idx, str(exc), "AMBIGUOUS_LOCATOR", exc.candidates
+                if stop_on_error:
+                    break
+            except StaleSnapshotRefError as exc:
+                step_res.update({"status": "failed", "error_code": "STALE_SNAPSHOT_REF", "error": str(exc)})
+                results.append(step_res)
+                stopped_at, stop_reason, error_code = idx, str(exc), "STALE_SNAPSHOT_REF"
+                if stop_on_error:
+                    break
+            except PermissionError as exc:
+                step_res.update({"status": "failed", "error_code": "GUARD_BLOCKED", "error": str(exc)})
+                results.append(step_res)
+                stopped_at, stop_reason, error_code = idx, str(exc), "GUARD_BLOCKED"
+                if stop_on_error:
+                    break
+            except TimeoutError as exc:
+                step_res.update({"status": "failed", "error_code": "TIMEOUT", "error": str(exc)})
+                results.append(step_res)
+                stopped_at, stop_reason, error_code = idx, str(exc), "TIMEOUT"
+                if stop_on_error:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                step_res.update({"status": "failed", "error_code": "STEP_FAILED", "error": f"{type(exc).__name__}: {exc}"})
+                results.append(step_res)
+                stopped_at, stop_reason, error_code = idx, f"{type(exc).__name__}: {exc}", "STEP_FAILED"
+                if stop_on_error:
+                    break
+
+        final_snap = self.snapshot(
+            action="run_steps",
+            target=f"{flow_id or 'batch'} ({len([r for r in results if r['status'] == 'passed'])}/{len(steps)})",
+            skip_wait=True,
+        )
+        completed_cnt = sum(1 for r in results if r["status"] == "passed")
+        return {
+            "flow_id": flow_id,
+            "status": "stopped" if stopped_at is not None else "completed",
+            "completed_steps": completed_cnt,
+            "total_steps": len(steps),
+            "stopped_at": stopped_at,
+            "stop_reason": stop_reason,
+            "error_code": error_code,
+            "candidates": stop_candidates,
+            "last_confirmed_state": last_confirmed,
+            "results": results,
+            "final_snapshot": final_snap,
+        }
+
+    def close(self, *, keep_video: bool | None = None) -> None:
         with suppress(Exception):
             self._close_all_tabs_and_contexts()
+            should_keep = (
+                bool(keep_video)
+                if keep_video is not None
+                else any(s.console_errors or s.failed_requests or s.business_errors for s in self.steps)
+            )
+            for vp in self._recorded_video_paths:
+                if not vp.exists():
+                    self.artifacts_meta["videos"].append({"name": vp.name, "status": "missing"})
+                    continue
+                try:
+                    rel = str(vp.relative_to(self.screenshot_dir))
+                except ValueError:
+                    rel = vp.name
+                if should_keep:
+                    self.artifacts_meta["videos"].append(
+                        {
+                            "name": vp.name,
+                            "rel_path": rel,
+                            "status": "available",
+                            "size_bytes": vp.stat().st_size,
+                            "sha256": _file_sha256(vp),
+                        }
+                    )
+                else:
+                    try:
+                        vp.unlink()
+                        self.artifacts_meta["videos"].append(
+                            {"name": vp.name, "rel_path": rel, "status": "pruned", "reason": "passed_run_pruned"}
+                        )
+                    except OSError as exc:
+                        self.artifacts_meta["save_errors"].append(f"video_prune({vp.name}): {exc}")
+            if self.artifacts_meta["videos"] or self.artifacts_meta["traces"] or self.artifacts_meta["save_errors"]:
+                with suppress(OSError):
+                    (self.screenshot_dir / "artifacts_meta.json").write_text(
+                        json.dumps(self.artifacts_meta, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
             if self._browser is not None:
                 self._browser.close()
             if self._pw is not None:

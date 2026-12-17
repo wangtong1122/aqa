@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,6 +54,7 @@ from aqa.workflows.defects import (
     classify_attempt_outcome,
     classify_diff_type,
     extract_failed_assertion_id,
+    finalize_defect_verification,
 )
 from aqa.workflows.runtime_bridge import (
     ALL_BUILTIN_TOOLS,
@@ -91,6 +93,7 @@ async def run_test_execution(
             if not proj:
                 raise KeyError("项目不存在")
             auto_confirm = proj.auto_confirm_repro_defect
+            record_video_on_failure = bool(getattr(proj, "record_video_on_failure", True))
             run_row = db.get(TestRunRow, run_id)
             manifest_id: str | None = run_row.manifest_id if run_row else None
             build_id = str((run_row.build_id if run_row else "") or "").strip()
@@ -177,8 +180,10 @@ async def run_test_execution(
                         "note": "所选用例均无匹配当前版本与预期哈希的可执行脚本",
                     }
                     run_row.finished_at = datetime.now(UTC)
+                finalize_defect_verification(db, run_id)
             else:
                 cfg, extra_env = db_to_project_config(db, project_id)
+                extra_env["AQA_RECORD_VIDEO"] = "1" if record_video_on_failure else "0"
 
         for warn_msg, warn_data in exec_skip_warns:
             emit_task_event(task_id, "case_conversion_warning", warn_msg, warn_data)
@@ -376,6 +381,15 @@ async def run_test_execution(
             run_row = db.get(TestRunRow, run_id)
             if run_row:
                 run_row.status = "completed"
+                cur_scope = dict(run_row.scope or {})
+                cur_scope["exec_run_id"] = exec_rec.id
+                run_row.scope = cur_scope
+                meta_file = Store(project_id).path("runs", exec_rec.id, "artifacts_meta.json")
+                if meta_file.is_file():
+                    try:
+                        run_row.artifacts_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        pass
                 run_row.summary = {
                     "total": len(exec_rec.outcomes),
                     **exec_rec.summary,
@@ -392,6 +406,7 @@ async def run_test_execution(
 
         # 失败多次隔离重跑复现 + 根因诊断 + 缺陷自动沉淀（已验证产品缺陷免重审快通道 + 3 路并发归因）
         created_defects: list[str] = []
+        healed_case_ids: set[str] = set()
         diag_runs: list[tuple[str, AgentResult]] = []
         settings = RuntimeSettings()
         repro_times = max(0, int(getattr(settings, "repro_times", 2)))
@@ -640,6 +655,8 @@ async def run_test_execution(
                     severity = diag.get("severity") or severity
                     root_cause = diag.get("root_cause") or root_cause
                     healed_ver = diag.get("healed_script_version")
+                    if healed_ver is not None:
+                        healed_case_ids.add(tc.id)
 
                 created_defect_msg: str | None = None
                 defect_event_kind = "defect_created"
@@ -753,6 +770,17 @@ async def run_test_execution(
             if dcode not in created_defects:
                 created_defects.append(dcode)
 
+        verification_result: dict[str, Any] | None = None
+        with session_scope() as db_ver:
+            ver_row = finalize_defect_verification(db_ver, run_id, healed_case_ids=healed_case_ids)
+            if ver_row is not None:
+                verification_result = {
+                    "id": ver_row.id,
+                    "defect_id": ver_row.defect_id,
+                    "status": ver_row.status,
+                    "summary": ver_row.summary,
+                }
+
         finish_payload: dict[str, Any] = {
             "run_id": run_id,
             "manifest_id": manifest_id,
@@ -762,6 +790,7 @@ async def run_test_execution(
             "missing_scripts": missing_dicts,
             "stale_scripts": stale_dicts,
             "not_collected": not_collected,
+            **({"defect_verification": verification_result} if verification_result else {}),
         }
         if diag_runs:
             finish_payload["agent_telemetry"] = _build_agent_telemetry(diag_runs, ["triage", "pytest-script"])

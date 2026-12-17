@@ -8,13 +8,14 @@ import json
 import os
 import re
 import time
+from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 import yaml
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -35,12 +36,16 @@ from aqa.config import (
     config_dir,
     load_models,
     normalize_workflow,
+    workspace_root,
 )
-from aqa.db.session import get_session, session_scope
+from aqa.db.auth_hash import decode_access_token
+from aqa.db.session import get_session, session_scope, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
     BusinessRuleRow,
     DefectPatternRow,
+    DefectRow,
+    ExplorationSessionRow,
     ProjectRow,
     ReleaseDecisionRow,
     ReportTemplateRow,
@@ -59,15 +64,201 @@ from aqa.quality_gates import (
     refresh_manifest_summary,
     select_executable_scripts,
 )
-from aqa.reports import collect_version_stats, render_report_docx, render_version_report
+from aqa.reports import (
+    collect_layered_coverage,
+    collect_version_stats,
+    render_report_docx,
+    render_version_report,
+)
+from aqa.runtime.trace_dissector import dissect_trace_zip
 from aqa.sandbox_driver import cancel_dispatched_task, dispatch_task, get_sandbox_driver
 from aqa.secrets import decrypt_value
 from aqa.workflows import event_bus, match_case_trace
+from aqa.workflows.defects import defect_verification_to_view, start_defect_verification
 
 router = APIRouter(tags=["Cockpit, Evolution, Reports & Models"])
 
 
 # ---------------------------------------------------------------- 质量驾驶舱（按版本）
+
+
+_ARTIFACT_MIME_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".webm": "video/webm",
+    ".mp4": "video/mp4",
+    ".zip": "application/zip",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".jsonl": "application/x-ndjson; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+}
+
+
+def _resolve_artifact_user(request: Request, db: Session) -> UserRow:
+    """鉴权辅助：优先复用请求头/Cookie，兼容 <img>/<video> 标签传入 ?token= JWT。"""
+    try:
+        return resolve_user_from_request(request, db)
+    except HTTPException:
+        q_token = (request.query_params.get("token") or "").strip()
+        if not q_token:
+            raise
+        try:
+            payload = decode_access_token(q_token)
+        except Exception as exc:
+            raise HTTPException(status_code=401, detail=f"无效的登录凭证: {exc}") from exc
+        user = db.get(UserRow, payload.get("sub"))
+        if not user or not user.is_active:
+            raise HTTPException(status_code=401, detail="账号不存在或已禁用")
+        return user
+
+
+def _safe_contained_file(base_dir: Path, rel_path: str) -> Path:
+    decoded = unquote(str(rel_path or "")).strip()
+    if not decoded or decoded.startswith(("/", "\\")) or "\\" in decoded or "\x00" in decoded:
+        raise HTTPException(status_code=400, detail="非法产物路径")
+    parts = [p for p in decoded.split("/") if p != ""]
+    if any(p in (".", "..") for p in parts):
+        raise HTTPException(status_code=400, detail="禁止路径穿越")
+    root_resolved = base_dir.resolve()
+    target = (root_resolved / Path(*parts)).resolve()
+    try:
+        target.relative_to(root_resolved)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="产物路径超出允许目录") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="产物文件不存在")
+    return target
+
+
+def _validate_single_segment(seg: str, label: str) -> str:
+    decoded = unquote(str(seg or "")).strip()
+    if not decoded or "/" in decoded or "\\" in decoded or ".." in decoded or decoded in (".", "..") or "\x00" in decoded:
+        raise HTTPException(status_code=400, detail=f"非法{label}")
+    return decoded
+
+
+def _build_trace_info_response(trace_file: Path, download_url: str) -> dict[str, Any]:
+    parsed = dissect_trace_zip(trace_file, max_actions=200)
+    if not parsed.get("ok"):
+        raise HTTPException(status_code=400, detail=str(parsed.get("error") or "Trace 文件解析失败"))
+    events = [
+        {
+            "index": i,
+            "api_name": a.get("api_name") or "",
+            "selector": a.get("selector") or "",
+            "params": a.get("params") or {},
+            "duration_ms": a.get("duration_ms"),
+            "error": a.get("error") or "",
+            "logs": a.get("logs") or [],
+        }
+        for i, a in enumerate(parsed.get("actions") or [])
+    ]
+    failed_reqs = parsed.get("failed_requests") or []
+    biz_errs = parsed.get("business_errors") or []
+    recent_reqs = parsed.get("recent_requests") or []
+    return {
+        "ok": True,
+        "name": trace_file.name,
+        "size_bytes": trace_file.stat().st_size,
+        "download_url": download_url,
+        "events": events,
+        "event_count": len(events),
+        "failed_action": parsed.get("failed_action"),
+        "network_count": len(recent_reqs) + len(failed_reqs),
+        "error_count": len(parsed.get("console_errors") or []) + len(parsed.get("page_errors") or []) + len(failed_reqs) + len(biz_errs),
+        "console_errors": parsed.get("console_errors") or [],
+        "page_errors": parsed.get("page_errors") or [],
+        "failed_requests": failed_reqs,
+        "business_errors": biz_errs,
+        "dom_alerts": parsed.get("dom_alerts") or {},
+        "triage_hint": parsed.get("triage_hint") or "",
+        "truncated": bool(parsed.get("truncated")),
+    }
+
+
+@router.get("/projects/{project_id}/artifacts/run/{exec_run_id}/{rel_path:path}")
+def get_run_artifact_file(
+    project_id: str,
+    exec_run_id: str,
+    rel_path: str,
+    request: Request,
+    db: Session = Depends(get_session),
+) -> FileResponse:
+    """受控读取单次 pytest 运行产物（截图/视频/Trace/DOM/http.jsonl），严格防路径穿越。"""
+    user = _resolve_artifact_user(request, db)
+    assert_project_access(db, user, project_id)
+    safe_rid = _validate_single_segment(exec_run_id, "运行 ID")
+    base_dir = workspace_root() / project_id / "runs" / safe_rid
+    target = _safe_contained_file(base_dir, rel_path)
+    media_type = _ARTIFACT_MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
+    return FileResponse(str(target), media_type=media_type, filename=target.name)
+
+
+@router.get("/projects/{project_id}/artifacts/trace-info/{exec_run_id}/{rel_path:path}")
+def get_run_trace_info(
+    project_id: str,
+    exec_run_id: str,
+    rel_path: str,
+    request: Request,
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """离线解析运行目录中的 Playwright trace.zip，返回脱敏动作时间线与下载链接。"""
+    user = _resolve_artifact_user(request, db)
+    assert_project_access(db, user, project_id)
+    safe_rid = _validate_single_segment(exec_run_id, "运行 ID")
+    base_dir = workspace_root() / project_id / "runs" / safe_rid
+    target = _safe_contained_file(base_dir, rel_path)
+    dl_url = f"/api/v1/projects/{quote(project_id)}/artifacts/run/{quote(safe_rid)}/{quote(unquote(rel_path), safe='/')}"
+    return _build_trace_info_response(target, dl_url)
+
+
+@router.get("/projects/{project_id}/artifacts/exploration/{session_id}/{rel_path:path}")
+def get_exploration_artifact_file(
+    project_id: str,
+    session_id: str,
+    rel_path: str,
+    request: Request,
+    db: Session = Depends(get_session),
+) -> FileResponse:
+    """受控读取自主探索会话产物（截图/视频/Trace/http.jsonl），严格防路径穿越。"""
+    user = _resolve_artifact_user(request, db)
+    assert_project_access(db, user, project_id)
+    safe_sid = _validate_single_segment(session_id, "会话 ID")
+    row = db.get(ExplorationSessionRow, safe_sid)
+    if not row or row.project_id != project_id:
+        raise HTTPException(status_code=404, detail="探索会话不存在")
+    base_dir = storage_root() / project_id / row.version_id / "explorations" / safe_sid
+    target = _safe_contained_file(base_dir, rel_path)
+    media_type = _ARTIFACT_MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
+    return FileResponse(str(target), media_type=media_type, filename=target.name)
+
+
+@router.get("/projects/{project_id}/artifacts/exploration-trace-info/{session_id}/{rel_path:path}")
+def get_exploration_trace_info(
+    project_id: str,
+    session_id: str,
+    rel_path: str,
+    request: Request,
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """离线解析自主探索会话中的 Playwright trace.zip，返回脱敏动作时间线与下载链接。"""
+    user = _resolve_artifact_user(request, db)
+    assert_project_access(db, user, project_id)
+    safe_sid = _validate_single_segment(session_id, "会话 ID")
+    row = db.get(ExplorationSessionRow, safe_sid)
+    if not row or row.project_id != project_id:
+        raise HTTPException(status_code=404, detail="探索会话不存在")
+    base_dir = storage_root() / project_id / row.version_id / "explorations" / safe_sid
+    target = _safe_contained_file(base_dir, rel_path)
+    dl_url = f"/api/v1/projects/{quote(project_id)}/artifacts/exploration/{quote(safe_sid)}/{quote(unquote(rel_path), safe='/')}"
+    return _build_trace_info_response(target, dl_url)
 
 
 @router.get("/projects/{project_id}/manifests/{manifest_id}")
@@ -83,6 +274,31 @@ def get_run_manifest(
     if not m or m.project_id != project_id:
         raise HTTPException(status_code=404, detail="必测清单不存在")
     return manifest_to_view(db, m)
+
+
+@router.get("/projects/{project_id}/versions/{version_id}/coverage")
+def get_layered_coverage(
+    project_id: str,
+    version_id: str,
+    manifest_id: str | None = None,
+    build_id: str | None = None,
+    environment: str | None = None,
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """查询指定版本（或清单/构建）的 4 层接口覆盖率（设计提及 / 真实访问 / 断言命中 / 断言通过）。"""
+    assert_project_access(db, user, project_id)
+    v = db.get(VersionRow, version_id)
+    if not v or v.project_id != project_id:
+        raise HTTPException(status_code=404, detail="版本不存在")
+    return collect_layered_coverage(
+        db,
+        project_id,
+        version_id,
+        manifest_id=manifest_id,
+        build_id=build_id,
+        environment=environment,
+    )
 
 
 @router.get("/projects/{project_id}/cockpit")
@@ -156,7 +372,7 @@ def get_cockpit(
     version_trend = []
     sub_versions = [v for v in versions if not getattr(v, "is_baseline", False)]
     for v in reversed(sub_versions[:8]):
-        vs = collect_version_stats(db, project_id, v.id)
+        vs = collect_version_stats(db, project_id, v.id, include_layered_coverage=False)
         version_trend.append(
             {
                 "version_id": v.id, "version_name": v.name, "quality_score": vs["gate"]["quality_score"],
@@ -178,6 +394,7 @@ def get_cockpit(
         "versions": [{"id": v.id, "name": v.name, "status": v.status} for v in versions],
         "stats": ctx["stats"],
         "gate": ctx["gate"],
+        "layered_coverage": ctx.get("layered_coverage"),
         "radar": radar,
         "top_risks": top_risks,
         "version_trend": version_trend,
@@ -223,11 +440,11 @@ def get_evolution(project_id: str, version_id: str | None = None,
         select(ReleaseDecisionRow).where(ReleaseDecisionRow.project_id == project_id).order_by(ReleaseDecisionRow.created_at.desc()).limit(20)
     ).all()
     v_name = {v.id: v.name for v in versions}
-    current_gate = collect_version_stats(db, project_id, target_v.id)["gate"] if target_v else None
+    current_gate = collect_version_stats(db, project_id, target_v.id, include_layered_coverage=False)["gate"] if target_v else None
     trend = []
     sub_versions = [v for v in versions if not getattr(v, "is_baseline", False)]
     for v in reversed(sub_versions[:8]):
-        vs = collect_version_stats(db, project_id, v.id)
+        vs = collect_version_stats(db, project_id, v.id, include_layered_coverage=False)
         trend.append({
             "version_name": v.name, "quality_score": vs["gate"]["quality_score"],
             "defects_total": vs["stats"]["defects_total"], "fp_rate": vs["stats"]["fp_rate_num"],
@@ -737,6 +954,8 @@ class WebhookTriggerReq(BaseModel):
     version_id: str | None = None
     kind: str = Field(default="regression", pattern="^(regression|requirement)$")
     changed_files: list[str] = Field(default_factory=list)
+    verify_defect_ids: list[str] = Field(default_factory=list)
+    include_related_regression: bool = True
     build_id: str = ""
     environment: str = "default"
     triggered_by: str = "ci-webhook"
@@ -771,6 +990,51 @@ def webhook_trigger_run(
         )
     if not ver or ver.project_id != body.project_id:
         raise HTTPException(status_code=404, detail="未找到可用的子版本")
+
+    ver_results: list[dict[str, Any]] = []
+    if body.verify_defect_ids:
+        fix_build = (body.build_id or "").strip()
+        if not fix_build:
+            raise HTTPException(status_code=400, detail="触发缺陷修复复测（verify_defect_ids）时必须提供 build_id")
+        env_name = (body.environment or "default").strip() or "default"
+        dispatched_ver_tasks: list[str] = []
+        for did in dict.fromkeys(str(x).strip() for x in body.verify_defect_ids if str(x).strip()):
+            d_row = db.get(DefectRow, did)
+            if not d_row or d_row.project_id != body.project_id or d_row.status == "rejected_fp":
+                ver_results.append({"defect_id": did, "status": "skipped", "reason": "缺陷不存在或已驳回"})
+                continue
+            v_row, v_run, v_task, v_details = start_defect_verification(
+                db,
+                d_row,
+                fix_build_id=fix_build,
+                environment=env_name,
+                include_related_regression=body.include_related_regression,
+                triggered_by=body.triggered_by,
+            )
+            if v_task is not None:
+                dispatched_ver_tasks.append(v_task.id)
+            ver_results.append(
+                {
+                    "defect_id": d_row.id,
+                    "defect_code": d_row.code,
+                    "status": v_row.status,
+                    "verification": defect_verification_to_view(v_row),
+                    "run_id": v_run.id if v_run else None,
+                    "task_id": v_task.id if v_task else None,
+                    **v_details,
+                }
+            )
+        db.commit()
+        for tid in dispatched_ver_tasks:
+            bg.add_task(asyncio.run, dispatch_task(tid))
+        if not body.changed_files:
+            return {
+                "version_id": ver.id,
+                "build_id": fix_build,
+                "environment": env_name,
+                "verifications": ver_results,
+                "status": "ok",
+            }
 
     stmt = select(TestCaseRow).where(TestCaseRow.project_id == body.project_id, TestCaseRow.version_id == ver.id)
     stmt = stmt.where(TestCaseRow.in_regression.is_(True)) if body.kind == "regression" else stmt.where(TestCaseRow.status == "approved")
@@ -867,6 +1131,7 @@ def webhook_trigger_run(
         "version_id": ver.id,
         "case_count": len(runnable_ids),
         "planned_count": len(selected_cases),
+        **({"verifications": ver_results} if ver_results else {}),
         "skipped_count": len(blocked_ids),
         "missing_scripts": missing_dicts,
         "stale_scripts": stale_dicts,

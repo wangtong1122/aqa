@@ -555,12 +555,13 @@ async def run_exploration(
     """运行 AI 深度灰盒自主探索：全量 .aqa-context/ + 弹窗优先分层快照 + 全量 XHR 抓包 + 当场实证与用例/脚本沉淀。"""
     from concurrent.futures import ThreadPoolExecutor
 
-    from aqa.exploration import BrowserExplorerSession
+    from aqa.exploration import AmbiguousLocatorError, BrowserExplorerSession, StaleSnapshotRefError
 
     emit_task_event(task_id, "started", "正在初始化浏览器与灰盒自主探索全量上下文…")
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aqa-explorer")
     loop = asyncio.get_running_loop()
     browser_session: BrowserExplorerSession | None = None
+    defect_ids: list[str] = []
 
     try:
         with session_scope() as db:
@@ -583,6 +584,7 @@ async def run_exploration(
             max_steps, allow_destructive = es.max_steps, es.allow_destructive
             charter, persona, title = es.charter, es.persona, es.title
             auto_confirm = proj.auto_confirm_repro_defect
+            record_video_on_failure = bool(getattr(proj, "record_video_on_failure", True))
 
         if include_a11y_audit is not None:
             effective_include_a11y = bool(include_a11y_audit)
@@ -604,6 +606,8 @@ async def run_exploration(
                 session_kwargs["persona"] = persona
             if "include_a11y" in sig_params:
                 session_kwargs["include_a11y"] = effective_include_a11y
+            if "record_video" in sig_params:
+                session_kwargs["record_video"] = record_video_on_failure
         browser_session = BrowserExplorerSession(
             cfg, surface_code, shot_dir, **session_kwargs
         )
@@ -682,20 +686,51 @@ async def run_exploration(
                     {"step": step_val, "url": url_val, "screenshot": snap_dict.get("screenshot")},
                 )
                 return _text(snap)
+            except AmbiguousLocatorError as exc:
+                _sync_progress()
+                emit_task_event(task_id, "guard_or_err", f"{label} 定位歧义（{len(exc.candidates)} 候选）：{exc}")
+                return _text(
+                    {"ok": False, "error_code": "AMBIGUOUS_LOCATOR", "message": str(exc), "candidates": exc.candidates},
+                    is_error=True,
+                )
+            except StaleSnapshotRefError as exc:
+                _sync_progress()
+                emit_task_event(task_id, "guard_or_err", f"{label} 快照引用过期：{exc}")
+                return _text(
+                    {"ok": False, "error_code": "STALE_SNAPSHOT_REF", "message": str(exc)},
+                    is_error=True,
+                )
             except Exception as exc:  # noqa: BLE001
                 _sync_progress()
                 emit_task_event(task_id, "guard_or_err", f"{label} 失败/被拦截：{exc}")
                 return _text(f"{label} 未执行：{exc}", is_error=True)
 
+        _LOC_PROPS: dict[str, Any] = {
+            "target": {"type": "string"},
+            "row_key": {"type": "string", "description": "表格行/列表项唯一关键字，先缩小到该行再匹配"},
+            "scope": {"type": "string", "description": "容器选择器，或传 'modal' 仅在当前弹窗内查找"},
+            "role": {"type": "string", "description": "ARIA 角色，如 button/link/textbox/combobox"},
+            "name": {"type": "string", "description": "配合 role 使用的可访问名称"},
+            "label": {"type": "string", "description": "表单 label 文案"},
+            "test_id": {"type": "string", "description": "data-testid 属性"},
+            "exact": {"type": "boolean"},
+            "snapshot_version": {"type": "integer", "description": "可选：校验快照编号防止点击过期元素"},
+        }
+
+        def _extract_loc_kwargs(args: dict[str, Any]) -> dict[str, Any]:
+            keys = ("row_key", "scope", "role", "name", "label", "test_id", "exact", "snapshot_version")
+            return {k: args[k] for k in keys if k in args and args[k] is not None and args[k] != ""}
+
         @tool(
             "browser_snapshot",
-            "获取当前页面分层快照（弹窗优先、Toast/表单红字、表格摘要、带编号可交互控件、控制台报错、HTTP 4xx/5xx 与 HTTP 200 业务异常）；支持 scope_selector 局部深挖与分页。",
+            "获取当前页面分层快照（默认同页增量 delta，传 full=true 获取全量）；支持 scope_selector 局部深挖与分页。",
             {
                 "type": "object",
                 "properties": {
                     "scope_selector": {"type": "string"},
                     "element_offset": {"type": "integer"},
                     "element_limit": {"type": "integer"},
+                    "full": {"type": "boolean", "description": "为 true 时强制返回全量快照"},
                 },
             },
         )
@@ -704,6 +739,7 @@ async def run_exploration(
             scope_sel = str(args.get("scope_selector") or "")
             offset = int(args.get("element_offset") or 0)
             limit = int(args.get("element_limit") or 200)
+            force_full = bool(args.get("full", False))
 
             def _do_snap() -> dict[str, Any]:
                 assert browser_session is not None
@@ -713,6 +749,7 @@ async def run_exploration(
                         scope_selector=scope_sel,
                         element_offset=offset,
                         element_limit=limit,
+                        force_full=force_full,
                     )
                 except TypeError:
                     return browser_session.snapshot(action="snapshot")
@@ -730,12 +767,28 @@ async def run_exploration(
 
         @tool(
             "browser_click",
-            "点击页面元素：传 snapshot 里的编号（如 '12' 或 '[12]'）、可见文本或 CSS 选择器。高危删除按钮会被安全护栏拦截。",
-            {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
+            "点击页面元素：支持 snapshot 编号、可见文本、CSS 选择器或语义定位（row_key/scope/role/name/label/test_id）。命中多候选会返回消歧列表。",
+            {
+                "type": "object",
+                "properties": {
+                    **_LOC_PROPS,
+                    "wait_response_url": {"type": "string", "description": "点击前预登记等待的接口 URL 子串"},
+                    "wait_selector": {"type": "string"},
+                    "wait_url": {"type": "string"},
+                },
+            },
         )
         async def t_click(args: dict[str, Any]) -> dict[str, Any]:
             assert browser_session is not None
-            return await _call_browser(lambda: browser_session.click(args["target"]), f"点击 {args['target']}")
+            kw = _extract_loc_kwargs(args)
+            for wk in ("wait_response_url", "wait_selector", "wait_url"):
+                if args.get(wk):
+                    kw[wk] = args[wk]
+            tgt = str(args.get("target") or "")
+            return await _call_browser(
+                lambda: browser_session.click(tgt, **kw) if kw else browser_session.click(tgt),
+                f"点击 {tgt or kw.get('name') or kw.get('row_key') or ''}",
+            )
 
         @tool(
             "browser_click_xy",
@@ -756,33 +809,73 @@ async def run_exploration(
 
         @tool(
             "browser_fill",
-            "在输入框填写文本（target 为编号/placeholder/CSS 选择器；测试数据请带 [AQA-TEST] 前缀）。",
-            {"type": "object", "properties": {"target": {"type": "string"}, "value": {"type": "string"}}, "required": ["target", "value"]},
+            "在输入框填写文本（支持 target 或语义定位参数；测试数据请带 [AQA-TEST] 前缀）。",
+            {"type": "object", "properties": {**_LOC_PROPS, "value": {"type": "string"}}, "required": ["value"]},
         )
         async def t_fill(args: dict[str, Any]) -> dict[str, Any]:
             assert browser_session is not None
-            return await _call_browser(lambda: browser_session.fill(args["target"], args["value"]), f"填写 {args['target']}")
+            kw = _extract_loc_kwargs(args)
+            tgt = str(args.get("target") or "")
+            return await _call_browser(
+                lambda: browser_session.fill(tgt, args["value"], **kw) if kw else browser_session.fill(tgt, args["value"]),
+                f"填写 {tgt or kw.get('label') or ''}",
+            )
 
         @tool(
             "browser_select",
-            "选择原生 <select> 或组件库下拉框的选项（target 为编号/标签/CSS，value 为选项文本或 value）。",
-            {"type": "object", "properties": {"target": {"type": "string"}, "value": {"type": "string"}}, "required": ["target", "value"]},
+            "选择原生 <select> 或组件库下拉框的选项（支持 target 或语义定位参数）。",
+            {"type": "object", "properties": {**_LOC_PROPS, "value": {"type": "string"}}, "required": ["value"]},
         )
         async def t_select(args: dict[str, Any]) -> dict[str, Any]:
             assert browser_session is not None
+            kw = _extract_loc_kwargs(args)
+            tgt = str(args.get("target") or "")
             return await _call_browser(
-                lambda: browser_session.select_option(args["target"], args["value"]),
-                f"下拉选择 {args['target']}={args['value']}",
+                lambda: browser_session.select_option(tgt, args["value"], **kw) if kw else browser_session.select_option(tgt, args["value"]),
+                f"下拉选择 {tgt}={args['value']}",
             )
 
         @tool(
             "browser_hover",
-            "将鼠标悬停在目标元素上以触发悬浮菜单、Tooltip 或操作气泡。",
-            {"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
+            "将鼠标悬停在目标元素上以触发悬浮菜单、Tooltip 或操作气泡（支持语义定位参数）。",
+            {"type": "object", "properties": {**_LOC_PROPS}},
         )
         async def t_hover(args: dict[str, Any]) -> dict[str, Any]:
             assert browser_session is not None
-            return await _call_browser(lambda: browser_session.hover(args["target"]), f"悬停 {args['target']}")
+            kw = _extract_loc_kwargs(args)
+            tgt = str(args.get("target") or "")
+            return await _call_browser(
+                lambda: browser_session.hover(tgt, **kw) if kw else browser_session.hover(tgt),
+                f"悬停 {tgt or kw.get('name') or ''}",
+            )
+
+        @tool(
+            "browser_run_steps",
+            "按白名单批量执行 1~25 步确定性交互与校验（click/fill/select_option/hover/press/goto/wait_for/assert_visible/assert_text/assert_api/reload_and_check），遇错即停绝不重复提交写操作。",
+            {
+                "type": "object",
+                "properties": {
+                    "steps": {"type": "array", "items": {"type": "object"}, "maxItems": 25},
+                    "stop_on_error": {"type": "boolean"},
+                    "flow_id": {"type": "string"},
+                    "snapshot_version": {"type": "integer"},
+                    "fixtures": {"type": "object"},
+                },
+                "required": ["steps"],
+            },
+        )
+        async def t_run_steps(args: dict[str, Any]) -> dict[str, Any]:
+            assert browser_session is not None
+            return await _call_browser(
+                lambda: browser_session.run_steps(
+                    list(args.get("steps") or []),
+                    stop_on_error=bool(args.get("stop_on_error", True)),
+                    flow_id=str(args.get("flow_id") or ""),
+                    snapshot_version=args.get("snapshot_version"),
+                    fixtures=args.get("fixtures") if isinstance(args.get("fixtures"), dict) else None,
+                ),
+                f"批量执行 {len(args.get('steps') or [])} 步",
+            )
 
         @tool(
             "browser_handle_dialog",
@@ -1441,6 +1534,7 @@ async def run_exploration(
                 t_fill,
                 t_select,
                 t_hover,
+                t_run_steps,
                 t_handle_dialog,
                 t_upload,
                 t_network_log,
@@ -1540,7 +1634,25 @@ async def run_exploration(
         _finish_task(task_id, "failed", {"session_id": session_id}, error=f"{type(exc).__name__}: {exc}")
     finally:
         if browser_session is not None:
+            keep_vid = bool(defect_ids) or any(
+                getattr(s, "console_errors", None) or getattr(s, "failed_requests", None) or getattr(s, "business_errors", None)
+                for s in (getattr(browser_session, "steps", None) or [])
+            )
+
+            def _close_browser() -> None:
+                assert browser_session is not None
+                try:
+                    browser_session.close(keep_video=keep_vid)
+                except TypeError:
+                    browser_session.close()
+
             with contextlib.suppress(Exception):
-                await loop.run_in_executor(pool, browser_session.close)
+                await loop.run_in_executor(pool, _close_browser)
+            ameta = getattr(browser_session, "artifacts_meta", None)
+            if isinstance(ameta, dict):
+                with contextlib.suppress(Exception), session_scope() as db_am:
+                    row_am = db_am.get(ExplorationSessionRow, session_id)
+                    if row_am:
+                        row_am.artifacts_meta = ameta
         pool.shutdown(wait=False)
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Check,
   Close,
@@ -11,24 +11,31 @@ import {
   Plus,
   Refresh,
   Search,
+  VideoPlay,
   View,
 } from '@element-plus/icons-vue'
-import { defectsApi, requirementsApi, testCasesApi } from '@/api'
+import { artifactsApi, defectsApi, requirementsApi, testCasesApi } from '@/api'
 import type { ExportColumnOption } from '@/api'
 import { useAppStore } from '@/stores/app'
 import type {
+  DefectArtifactItem,
+  DefectEvidenceSummary,
   DefectItem,
   DefectObservationItem,
   DefectSeverity,
   DefectStatus,
+  DefectVerificationItem,
   RequirementItem,
   TestCaseItem,
+  TraceInfoResp,
 } from '@/types/api'
 import {
   DEFECT_SOURCE_LABELS,
   DEFECT_STATUS_MAP,
   OBSERVATION_OUTCOME_MAP,
   SEVERITY_MAP,
+  VERIFICATION_STATUS_MAP,
+  formatBytes,
   formatTime,
 } from '@/utils/labels'
 
@@ -233,14 +240,34 @@ async function transitionDefect(
   row: DefectItem,
   status: DefectStatus,
   recordPattern = false,
-  reviewNote = ''
+  reviewNote = '',
+  closeReason = ''
 ) {
   if (!store.activeProjectId || !store.activeVersionId) return
+  let effectiveCloseReason = (closeReason || reviewNote || '').trim()
+  if (status === 'closed' && row.verification_status !== 'verified' && !effectiveCloseReason) {
+    try {
+      const promptRes = await ElMessageBox.prompt(
+        '该缺陷尚未通过修复复测，手动例外关闭必须填写关闭原因：',
+        '例外关闭确认',
+        {
+          confirmButtonText: '确认关闭',
+          cancelButtonText: '取消',
+          inputPlaceholder: '例如：产品确认延期处理 / 已由外部补丁修复',
+          inputValidator: (v) => (v && v.trim().length > 0 ? true : '关闭原因不能为空'),
+        }
+      )
+      effectiveCloseReason = String(promptRes.value || '').trim()
+    } catch {
+      return
+    }
+  }
   patchingId.value = row.id
   try {
     const updated = await defectsApi.patch(store.activeProjectId, store.activeVersionId, row.id, {
       status,
-      review_note: reviewNote,
+      review_note: reviewNote || effectiveCloseReason,
+      close_reason: status === 'closed' ? effectiveCloseReason : '',
       record_pattern: recordPattern,
     })
     if (activeDefect.value?.id === row.id) {
@@ -263,6 +290,7 @@ async function transitionDefect(
 const detailDrawer = ref(false)
 const activeDefect = ref<DefectItem | null>(null)
 const drawerReviewNote = ref('')
+const drawerCloseReason = ref('')
 const drawerRecordPattern = ref(false)
 const observationsLoading = ref(false)
 const observations = ref<DefectObservationItem[]>([])
@@ -271,6 +299,125 @@ const selectedObservationIds = ref<string[]>([])
 const splitTitle = ref('')
 const splitting = ref(false)
 const unmerging = ref(false)
+
+// ---- AQA-07 修复复测 & AQA-08/20 可视化证据
+const verificationsLoading = ref(false)
+const verifications = ref<DefectVerificationItem[]>([])
+const verifyDialog = ref(false)
+const verifyingFix = ref(false)
+const verifyForm = reactive({
+  fix_build_id: '',
+  environment: 'default',
+  include_related_regression: true,
+})
+const reproducing = ref(false)
+const evidenceLoading = ref(false)
+const evidenceSummary = ref<DefectEvidenceSummary | null>(null)
+const evidenceTab = ref('screenshots')
+const traceLoading = ref(false)
+const activeTraceInfo = ref<TraceInfoResp | null>(null)
+const activeTraceName = ref('')
+
+const screenshotArtifacts = computed(() =>
+  (evidenceSummary.value?.artifacts || []).filter((a) => a.kind === 'screenshot' && a.status === 'available')
+)
+const videoArtifacts = computed(() => (evidenceSummary.value?.artifacts || []).filter((a) => a.kind === 'video'))
+const traceArtifacts = computed(() => (evidenceSummary.value?.artifacts || []).filter((a) => a.kind === 'trace'))
+
+async function loadVerifications(defectId: string) {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  verificationsLoading.value = true
+  try {
+    const res = await defectsApi.verifications(store.activeProjectId, store.activeVersionId, defectId)
+    verifications.value = res.items || []
+  } catch {
+    verifications.value = []
+  } finally {
+    verificationsLoading.value = false
+  }
+}
+
+async function loadEvidenceSummary(defectId: string) {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  evidenceLoading.value = true
+  activeTraceInfo.value = null
+  activeTraceName.value = ''
+  try {
+    evidenceSummary.value = await defectsApi.evidenceSummary(store.activeProjectId, store.activeVersionId, defectId)
+    const availTraces = (evidenceSummary.value.artifacts || []).filter((a) => a.kind === 'trace' && a.status === 'available')
+    if (availTraces.length && availTraces[0].trace_info_url) {
+      void loadTraceInfo(availTraces[0])
+    }
+  } catch {
+    evidenceSummary.value = null
+  } finally {
+    evidenceLoading.value = false
+  }
+}
+
+async function loadTraceInfo(art: DefectArtifactItem) {
+  if (!art.trace_info_url) return
+  traceLoading.value = true
+  activeTraceName.value = art.name
+  try {
+    activeTraceInfo.value = await artifactsApi.traceInfoByUrl(art.trace_info_url)
+  } catch (err) {
+    activeTraceInfo.value = null
+    ElMessage.error(err instanceof Error ? err.message : '离线解析 Trace 失败')
+  } finally {
+    traceLoading.value = false
+  }
+}
+
+function openVerifyDialog() {
+  verifyForm.fix_build_id = activeDefect.value?.fix_build_id || ''
+  verifyForm.environment = 'default'
+  verifyForm.include_related_regression = true
+  verifyDialog.value = true
+}
+
+async function submitVerifyFix() {
+  if (!store.activeProjectId || !store.activeVersionId || !activeDefect.value) return
+  if (!verifyForm.fix_build_id.trim()) {
+    ElMessage.warning('请填写待复测的修复构建标识（fix_build_id）')
+    return
+  }
+  verifyingFix.value = true
+  try {
+    const res = await defectsApi.verifyFix(store.activeProjectId, store.activeVersionId, activeDefect.value.id, {
+      fix_build_id: verifyForm.fix_build_id.trim(),
+      environment: verifyForm.environment.trim() || 'default',
+      include_related_regression: verifyForm.include_related_regression,
+    })
+    activeDefect.value = res.defect
+    verifyDialog.value = false
+    await Promise.all([loadDefects(), loadVerifications(res.defect.id)])
+    if (res.status === 'blocked') {
+      ElMessage.warning(res.verification.summary || '主复测用例缺少可执行脚本，复测受阻（未关单）')
+    } else {
+      ElMessage.success(`已发起修复复测任务（构建 ${verifyForm.fix_build_id.trim()}）`)
+    }
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '发起修复复测失败')
+  } finally {
+    verifyingFix.value = false
+  }
+}
+
+async function handleReproduceDefect() {
+  if (!store.activeProjectId || !store.activeVersionId || !activeDefect.value) return
+  reproducing.value = true
+  try {
+    const res = await defectsApi.reproduce(store.activeProjectId, store.activeVersionId, activeDefect.value.id, {
+      build_id: activeDefect.value.build_id || '',
+    })
+    ElMessage.success(`已发起隔离复现运行（run=${res.run_id.slice(0, 8)}）`)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '发起隔离复现失败')
+  } finally {
+    reproducing.value = false
+  }
+}
 
 async function loadObservations(defectId: string) {
   if (!store.activeProjectId || !store.activeVersionId) return
@@ -292,9 +439,11 @@ async function loadObservations(defectId: string) {
 function openDetail(row: DefectItem) {
   activeDefect.value = row
   drawerReviewNote.value = row.review_note || ''
+  drawerCloseReason.value = row.close_reason || ''
   drawerRecordPattern.value = false
+  evidenceTab.value = 'screenshots'
   detailDrawer.value = true
-  void loadObservations(row.id)
+  void Promise.all([loadObservations(row.id), loadVerifications(row.id), loadEvidenceSummary(row.id)])
 }
 
 function openRelatedDefect(relatedId: string) {
@@ -651,6 +800,13 @@ async function submitCreate() {
             <span class="status-pill" :class="DEFECT_STATUS_MAP[activeDefect.status]?.pill || 'pill-muted'">
               {{ DEFECT_STATUS_MAP[activeDefect.status]?.label || activeDefect.status }}
             </span>
+            <span
+              v-if="activeDefect.verification_status && VERIFICATION_STATUS_MAP[activeDefect.verification_status]"
+              class="status-pill"
+              :class="VERIFICATION_STATUS_MAP[activeDefect.verification_status].pill"
+            >
+              {{ VERIFICATION_STATUS_MAP[activeDefect.verification_status].label }}
+            </span>
             <el-button
               v-if="activeDefect.test_case_code"
               size="small"
@@ -667,7 +823,14 @@ async function submitCreate() {
               activeDefect.repro_count
             }}/{{ activeDefect.repro_total || 1 }} · 创建于 {{ formatTime(activeDefect.created_at) }}
             <template v-if="activeDefect.build_id"> · 构建 {{ activeDefect.build_id }}</template>
+            <template v-if="activeDefect.fix_build_id"> · 修复构建 {{ activeDefect.fix_build_id }}</template>
+            <template v-if="activeDefect.verified_build_id"> · 验证通过 {{ activeDefect.verified_build_id }}</template>
+            <template v-if="(activeDefect.reopen_count || 0) > 0"> · 重开 {{ activeDefect.reopen_count }} 次</template>
             <template v-if="activeDefect.fingerprint"> · 指纹 {{ activeDefect.fingerprint.slice(0, 12) }}</template>
+          </div>
+          <div style="display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap">
+            <el-button size="small" type="primary" :icon="VideoPlay" @click="openVerifyDialog">发起修复复测</el-button>
+            <el-button size="small" plain :icon="Refresh" :loading="reproducing" @click="handleReproduceDefect">隔离环境复现</el-button>
           </div>
           <div v-if="linkedCases.length > 1" style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; font-size: 12px">
             <span style="color: var(--text-muted)">关联用例：</span>
@@ -700,6 +863,26 @@ async function submitCreate() {
           </div>
         </div>
 
+        <!-- AQA-08 首屏证据摘要卡 -->
+        <div v-if="evidenceSummary" class="sub-box" style="background: var(--bg-subtle, #f8fafc)">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+            <div class="section-cap">首屏证据摘要</div>
+            <el-tag size="small" type="warning" effect="plain">AI 根因为推测，请以证据为准</el-tag>
+          </div>
+          <div v-if="evidenceSummary.first_failed_assertion" style="margin-top: 6px; font-size: 12px">
+            <strong>首个失败断言：</strong>
+            <span class="mono">{{ evidenceSummary.first_failed_assertion.id }}</span>
+            <span v-if="evidenceSummary.last_passed_assertion" style="color: var(--text-muted); margin-left: 10px">
+              最近通过：<span class="mono">{{ evidenceSummary.last_passed_assertion.id }}</span>
+            </span>
+          </div>
+          <div v-if="evidenceSummary.missing_evidence?.length" style="margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px">
+            <el-tag v-for="(m, idx) in evidenceSummary.missing_evidence" :key="idx" size="small" type="info" effect="plain">
+              {{ m }}
+            </el-tag>
+          </div>
+        </div>
+
         <div class="compare-grid">
           <div class="compare-card">
             <div class="section-cap">预期结果</div>
@@ -720,13 +903,132 @@ async function submitCreate() {
         </div>
 
         <div class="sub-box">
-          <div class="section-cap">AI 失败原因分析</div>
+          <div class="section-cap">AI 失败原因分析 <el-tag size="small" type="warning" effect="plain" style="margin-left: 6px">推测</el-tag></div>
           <div class="section-text">{{ activeDefect.root_cause || '暂无原因分析' }}</div>
         </div>
 
-        <div v-if="activeDefect.evidence?.length" class="sub-box">
-          <div class="section-cap">现场抓包与截图证据（已脱敏，{{ activeDefect.evidence.length }} 项）</div>
-          <pre class="evidence-pre">{{ JSON.stringify(activeDefect.evidence, null, 2) }}</pre>
+        <!-- AQA-08 / AQA-20 可视化证据与离线 Trace 查看 -->
+        <div class="sub-box" v-loading="evidenceLoading">
+          <div class="section-cap" style="margin-bottom: 6px">现场证据与离线 Trace</div>
+          <el-tabs v-model="evidenceTab">
+            <el-tab-pane :label="`截图 (${screenshotArtifacts.length})`" name="screenshots">
+              <div v-if="screenshotArtifacts.length" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
+                <div v-for="art in screenshotArtifacts" :key="art.url" style="border: 1px solid var(--border); border-radius: 6px; overflow: hidden">
+                  <img :src="artifactsApi.withToken(art.url)" :alt="art.name" style="width: 100%; display: block; max-height: 220px; object-fit: contain; background: #111827" />
+                  <div class="mono" style="padding: 4px 8px; font-size: 11px; color: var(--text-muted)">{{ art.name }}</div>
+                </div>
+              </div>
+              <div v-else class="muted-note">暂无可用失败截图</div>
+            </el-tab-pane>
+            <el-tab-pane :label="`视频 (${videoArtifacts.length})`" name="videos">
+              <div v-if="videoArtifacts.length" style="display: flex; flex-direction: column; gap: 10px">
+                <div v-for="(art, idx) in videoArtifacts" :key="`${art.name}-${idx}`" style="border: 1px solid var(--border); border-radius: 6px; padding: 8px">
+                  <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; margin-bottom: 6px">
+                    <span class="mono">{{ art.name }}</span>
+                    <el-tag size="small" :type="art.status === 'available' ? 'success' : art.status === 'save_failed' ? 'danger' : 'info'" effect="plain">
+                      {{
+                        art.status === 'available'
+                          ? '可播放'
+                          : art.status === 'pruned'
+                            ? '已清理（通过批次）'
+                            : art.status === 'disabled'
+                              ? '未开启录屏'
+                              : art.status === 'save_failed'
+                                ? '保存失败'
+                                : '文件缺失'
+                      }}
+                    </el-tag>
+                    <span v-if="art.size_bytes" class="num" style="color: var(--text-muted)">{{ formatBytes(art.size_bytes) }}</span>
+                    <span v-if="art.reason" style="color: var(--text-muted)">{{ art.reason }}</span>
+                  </div>
+                  <video v-if="art.status === 'available' && art.url" :src="artifactsApi.withToken(art.url)" controls style="width: 100%; max-height: 320px; background: #000; border-radius: 4px" />
+                </div>
+              </div>
+              <div v-else class="muted-note">暂无录屏记录</div>
+            </el-tab-pane>
+            <el-tab-pane :label="`离线 Trace (${traceArtifacts.length})`" name="trace">
+              <div v-if="traceArtifacts.length" style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px">
+                <template v-for="art in traceArtifacts" :key="art.url || art.name">
+                  <el-button
+                    v-if="art.status === 'available' && art.trace_info_url"
+                    size="small"
+                    :type="activeTraceName === art.name ? 'primary' : 'default'"
+                    plain
+                    @click="loadTraceInfo(art)"
+                  >
+                    解析 {{ art.name }}
+                  </el-button>
+                  <a
+                    v-if="art.status === 'available' && art.url"
+                    :href="artifactsApi.withToken(art.url)"
+                    target="_blank"
+                    rel="noopener"
+                    style="font-size: 12px; align-self: center; color: var(--primary); text-decoration: none"
+                  >
+                    下载 trace.zip
+                  </a>
+                </template>
+              </div>
+              <div v-loading="traceLoading">
+                <template v-if="activeTraceInfo">
+                  <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px" class="num">
+                    动作 {{ activeTraceInfo.event_count }} · 网络 {{ activeTraceInfo.network_count }} · 异常 {{ activeTraceInfo.error_count }} · 大小 {{ formatBytes(activeTraceInfo.size_bytes) }}
+                  </div>
+                  <el-table :data="activeTraceInfo.events" size="small" border max-height="240">
+                    <el-table-column prop="index" label="#" width="44" align="center" />
+                    <el-table-column prop="api_name" label="动作" width="150" show-overflow-tooltip />
+                    <el-table-column prop="selector" label="选择器" min-width="160" show-overflow-tooltip />
+                    <el-table-column label="耗时(ms)" width="80" align="right">
+                      <template #default="{ row }">{{ row.duration_ms ?? '-' }}</template>
+                    </el-table-column>
+                    <el-table-column prop="error" label="错误" min-width="140" show-overflow-tooltip />
+                  </el-table>
+                </template>
+                <div v-else-if="!traceArtifacts.length" class="muted-note">暂无 Playwright Trace 文件</div>
+              </div>
+            </el-tab-pane>
+            <el-tab-pane :label="`综合时间线 (${evidenceSummary?.timeline?.length || 0})`" name="timeline">
+              <div v-if="evidenceSummary?.timeline?.length" style="display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto">
+                <div v-for="(ev, idx) in evidenceSummary.timeline" :key="idx" style="font-size: 12px; padding: 6px 8px; border: 1px solid var(--border-subtle); border-radius: 4px">
+                  <div style="display: flex; gap: 8px; align-items: center">
+                    <el-tag size="small" :type="ev.level === 'error' ? 'danger' : ev.level === 'warning' ? 'warning' : 'info'" effect="plain">{{ ev.kind }}</el-tag>
+                    <strong>{{ ev.title }}</strong>
+                    <span class="mono" style="margin-left: auto; color: var(--text-muted); font-size: 11px">{{ formatTime(ev.ts) }}</span>
+                  </div>
+                  <div v-if="ev.detail" style="color: var(--text-muted); margin-top: 2px">{{ ev.detail }}</div>
+                </div>
+              </div>
+              <div v-else class="muted-note">暂无时间线事件</div>
+            </el-tab-pane>
+            <el-tab-pane :label="`原始 JSON (${activeDefect.evidence?.length || 0})`" name="raw">
+              <pre v-if="activeDefect.evidence?.length" class="evidence-pre">{{ JSON.stringify(activeDefect.evidence, null, 2) }}</pre>
+              <div v-else class="muted-note">暂无原始证据引用</div>
+            </el-tab-pane>
+          </el-tabs>
+        </div>
+
+        <!-- AQA-07 修复复测历史 -->
+        <div class="sub-box" v-loading="verificationsLoading">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px">
+            <div class="section-cap" style="margin-bottom: 0">修复复测记录（{{ verifications.length }} 条）</div>
+            <el-button size="small" type="primary" plain @click="openVerifyDialog">发起复测</el-button>
+          </div>
+          <el-table v-if="verifications.length" :data="verifications" size="small" border>
+            <el-table-column label="状态" width="90" align="center">
+              <template #default="{ row }">
+                <el-tag size="small" :type="row.status === 'passed' ? 'success' : row.status === 'failed' ? 'danger' : row.status === 'blocked' ? 'warning' : 'primary'">
+                  {{ row.status }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="fix_build_id" label="修复构建" width="120" show-overflow-tooltip />
+            <el-table-column prop="environment" label="环境" width="84" />
+            <el-table-column prop="summary" label="结论说明" min-width="200" show-overflow-tooltip />
+            <el-table-column label="时间" width="136">
+              <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
+            </el-table-column>
+          </el-table>
+          <div v-else class="muted-note">暂无修复复测记录</div>
         </div>
 
         <div class="sub-box" v-loading="observationsLoading">
@@ -798,6 +1100,12 @@ async function submitCreate() {
         <div class="sub-box">
           <div class="section-cap">确认与状态流转</div>
           <el-input v-model="drawerReviewNote" type="textarea" :rows="2" placeholder="可选：填写确认说明、修复验证备注或误报原因" style="margin-top: 8px" />
+          <el-input
+            v-if="activeDefect.verification_status !== 'verified' && activeDefect.status !== 'closed'"
+            v-model="drawerCloseReason"
+            placeholder="未通过修复复测时，手动例外关闭必填原因（留空点击关闭将弹窗提示）"
+            style="margin-top: 8px"
+          />
           <div style="margin-top: 10px">
             <el-checkbox v-model="drawerRecordPattern">同步收入「历史避坑库」，防止以后同类问题复发</el-checkbox>
           </div>
@@ -814,9 +1122,9 @@ async function submitCreate() {
               type="success"
               :icon="Check"
               :loading="patchingId === activeDefect.id"
-              @click="transitionDefect(activeDefect, 'closed', drawerRecordPattern, drawerReviewNote)"
+              @click="transitionDefect(activeDefect, 'closed', drawerRecordPattern, drawerReviewNote, drawerCloseReason)"
             >
-              标记已关闭
+              {{ activeDefect.verification_status === 'verified' ? '标记已关闭' : '例外关闭' }}
             </el-button>
             <el-button
               type="info"
@@ -932,6 +1240,27 @@ async function submitCreate() {
         <el-button type="primary" :icon="Download" :loading="exporting" @click="submitExport">
           导出 xlsx（{{ exportTargetRows.length }} 条）
         </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- AQA-07 发起修复复测弹窗 -->
+    <el-dialog v-model="verifyDialog" title="发起缺陷修复复测" width="460px" destroy-on-close>
+      <el-form label-position="top">
+        <el-form-item label="修复构建标识 / Commit（fix_build_id）" required>
+          <el-input v-model="verifyForm.fix_build_id" placeholder="例如 v2.4.2-fix-9a1b2c" />
+        </el-form-item>
+        <el-form-item label="目标测试环境">
+          <el-input v-model="verifyForm.environment" placeholder="default / staging" />
+        </el-form-item>
+        <el-form-item>
+          <el-checkbox v-model="verifyForm.include_related_regression">
+            同时执行同需求 / 同模块已生效回归用例防回归
+          </el-checkbox>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="verifyDialog = false">取消</el-button>
+        <el-button type="primary" :loading="verifyingFix" @click="submitVerifyFix">立即发起复测</el-button>
       </template>
     </el-dialog>
   </div>

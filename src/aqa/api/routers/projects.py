@@ -57,6 +57,7 @@ class ProjectIn(BaseModel):
     allowed_hosts: list[str] = Field(default_factory=list)
     timeout_s: float = 20.0
     auto_confirm_repro_defect: bool = False
+    record_video_on_failure: bool = True
 
 
 class ProjectPatch(BaseModel):
@@ -68,6 +69,7 @@ class ProjectPatch(BaseModel):
     allowed_hosts: list[str] | None = None
     timeout_s: float | None = None
     auto_confirm_repro_defect: bool | None = None
+    record_video_on_failure: bool | None = None
 
 
 class SurfaceIn(BaseModel):
@@ -164,6 +166,10 @@ class AutopilotTriggerReq(BaseModel):
     deep_mode: bool = False
     include_a11y_audit: bool = False
     generate_report: bool = True
+    force_refresh_context: bool = False
+    req_concurrency: int = Field(default=2, ge=1, le=4)
+    budget_minutes: int | None = Field(default=None, ge=1, le=240)
+    run_smoke_first: bool = True
     model: str | None = None
     force: bool = False
 
@@ -189,6 +195,7 @@ def _format_project_summary(
         "data_prefix": p.data_prefix, "default_auth": p.default_auth, "default_headers": p.default_headers,
         "allowed_hosts": p.allowed_hosts, "timeout_s": p.timeout_s,
         "auto_confirm_repro_defect": p.auto_confirm_repro_defect,
+        "record_video_on_failure": bool(getattr(p, "record_video_on_failure", True)),
         "surface_count": len(surfaces), "repo_count": len(repos), "account_count": len(accounts),
         "database_count": len(dbs), "version_count": len(versions),
         "latest_version": {"id": latest.id, "name": latest.name} if latest else None,
@@ -355,6 +362,7 @@ def refresh_project_context(
         project_id,
         db_names=req.db_names,
         refresh_code_map=req.refresh_code_map,
+        force_refresh=True,
     )
 
 

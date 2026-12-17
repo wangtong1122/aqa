@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import io
+import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import docx
@@ -20,9 +22,13 @@ from markdown_it.token import Token
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from aqa.config import workspace_root
+from aqa.context.hub import _normalize_cov_path, build_coverage_ledger
+from aqa.db.session import storage_root
 from aqa.db.tables import (
     BusinessRuleRow,
     DefectRow,
+    ExplorationSessionRow,
     ProjectRow,
     RequirementRow,
     RunManifestItemRow,
@@ -30,13 +36,16 @@ from aqa.db.tables import (
     TestCaseRow,
     TestResultRow,
     TestRunRow,
+    TestScriptRow,
     VersionRow,
 )
-from aqa.quality_gates import DECISION_CN, evaluate_release_gate, is_baseline_version_row
+from aqa.quality_gates import DECISION_CN, evaluate_release_gate, is_baseline_version_row, is_result_stale
+from aqa.store import Store
 
 __all__ = [
     "DECISION_CN",
     "DEFAULT_REPORT_TEMPLATE",
+    "collect_layered_coverage",
     "collect_version_stats",
     "render_report_docx",
     "render_version_report",
@@ -70,6 +79,19 @@ DEFAULT_REPORT_TEMPLATE = """# {{ project.name }} · {{ version.name }} 版本�
 | 最新回归用例执行覆盖 / 通过率 | {{ stats.reg_coverage }} · {{ stats.reg_pass_rate }} |
 | 缺陷总数（致命 / 严重 / 一般 / 提示） | {{ stats.defects_total }}（{{ stats.sev.critical }} / {{ stats.sev.major }} / {{ stats.sev.minor }} / {{ stats.sev.trivial }}） |
 | 未修复缺陷 / 已关闭缺陷 / 误报率 | {{ stats.defects_open }} / {{ stats.defects_closed }} / {{ stats.fp_rate }} |
+
+{% if stats.layered_coverage is defined and stats.layered_coverage %}
+### 接口分层覆盖率（{{ stats.layered_coverage.api.total }} 个接口）
+{% if stats.layered_coverage.is_unbounded_scope %}
+> **范围边界提示**：{{ stats.layered_coverage.unknown_scope_note }}
+{% endif %}
+| 覆盖层级 | 已覆盖 / 总数 | 占比 |
+| :--- | :---: | :---: |
+| 设计提及（用例声明） | {{ stats.layered_coverage.api.design_mentioned }} / {{ stats.layered_coverage.api.total }} | {{ stats.layered_coverage.api.design_pct }}% |
+| 真实访问（运行流量） | {{ stats.layered_coverage.api.runtime_visited }} / {{ stats.layered_coverage.api.total }} | {{ stats.layered_coverage.api.runtime_pct }}% |
+| 断言命中（有效结果） | {{ stats.layered_coverage.api.assertion_hit }} / {{ stats.layered_coverage.api.total }} | {{ stats.layered_coverage.api.assertion_hit_pct }}% |
+| 断言通过（未过期且通过） | {{ stats.layered_coverage.api.assertion_passed }} / {{ stats.layered_coverage.api.total }} | {{ stats.layered_coverage.api.assertion_passed_pct }}% |
+{% endif %}
 
 ## 3. 需求测试覆盖明细
 
@@ -109,6 +131,277 @@ _SANDBOX_JINJA = SandboxedEnvironment(autoescape=False)
 _MD_PARSER = MarkdownIt("commonmark").enable("table")
 
 
+def _parse_endpoint_spec(raw: Any) -> tuple[str, str] | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    parts = s.split(None, 1)
+    if len(parts) == 2 and parts[0].upper() in ("GET", "POST", "PUT", "DELETE", "PATCH", "ANY", "HEAD", "OPTIONS"):
+        return parts[0].upper(), _normalize_cov_path(parts[1])
+    return "ANY", _normalize_cov_path(s)
+
+
+def _read_http_jsonl_hits(path: Path) -> set[tuple[str, str]]:
+    hits: set[tuple[str, str]] = set()
+    if not path.is_file():
+        return hits
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                req_obj = rec.get("request") if isinstance(rec.get("request"), dict) else {}
+                method = str(rec.get("method") or req_obj.get("method") or "GET").upper().strip()
+                url = str(rec.get("url") or rec.get("path") or req_obj.get("url") or req_obj.get("path") or "").strip()
+                if method and url:
+                    hits.add((method, _normalize_cov_path(url)))
+    except OSError:
+        return hits
+    return hits
+
+
+def _expectation_passed(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if "passed" in item:
+        return bool(item["passed"])
+    if "ok" in item:
+        return bool(item["ok"])
+    return str(item.get("status") or "").lower() == "passed"
+
+
+def collect_layered_coverage(
+    db: Session,
+    project_id: str,
+    version_id: str,
+    *,
+    manifest_id: str | None = None,
+    build_id: str | None = None,
+    environment: str | None = None,
+) -> dict[str, Any]:
+    """汇总当前版本/清单/构建的 4 层接口覆盖率（设计提及 / 真实访问 / 断言命中 / 断言通过）。"""
+    is_baseline = is_baseline_version_row(db, project_id, version_id)
+    manifest: RunManifestRow | None = None
+    manifest_items: list[RunManifestItemRow] = []
+    if manifest_id:
+        cand = db.get(RunManifestRow, manifest_id)
+        if cand and cand.project_id == project_id:
+            manifest = cand
+            manifest_items = list(
+                db.scalars(select(RunManifestItemRow).where(RunManifestItemRow.manifest_id == manifest.id)).all()
+            )
+
+    req_stmt = select(RequirementRow).where(RequirementRow.project_id == project_id)
+    case_stmt = select(TestCaseRow).where(
+        TestCaseRow.project_id == project_id,
+        TestCaseRow.status.notin_(("deprecated", "rejected")),
+    )
+    run_stmt = select(TestRunRow).where(TestRunRow.project_id == project_id)
+    exp_stmt = select(ExplorationSessionRow).where(ExplorationSessionRow.project_id == project_id)
+    if not is_baseline:
+        req_stmt = req_stmt.where(RequirementRow.version_id == version_id)
+        case_stmt = case_stmt.where(TestCaseRow.version_id == version_id)
+        run_stmt = run_stmt.where(TestRunRow.version_id == version_id)
+        exp_stmt = exp_stmt.where(ExplorationSessionRow.version_id == version_id)
+
+    if manifest is not None:
+        run_stmt = run_stmt.where(TestRunRow.manifest_id == manifest.id)
+    else:
+        if build_id and str(build_id).strip():
+            run_stmt = run_stmt.where(TestRunRow.build_id == str(build_id).strip())
+        if environment and str(environment).strip():
+            run_stmt = run_stmt.where(TestRunRow.environment == str(environment).strip())
+
+    reqs = list(db.scalars(req_stmt).all())
+    cases = list(db.scalars(case_stmt).all())
+    runs = list(db.scalars(run_stmt.order_by(TestRunRow.started_at.desc(), TestRunRow.id.desc())).all())
+    exps = list(db.scalars(exp_stmt).all())
+
+    if manifest is not None and manifest.scope_level == "partial":
+        m_case_ids = {it.test_case_id for it in manifest_items if it.test_case_id}
+        m_req_ids = set(manifest.requirement_ids or [])
+        cases = [c for c in cases if c.id in m_case_ids]
+        if m_req_ids:
+            reqs = [r for r in reqs if r.id in m_req_ids]
+
+    case_by_id = {c.id: c for c in cases}
+    results: list[TestResultRow] = []
+    if runs:
+        results = list(
+            db.scalars(
+                select(TestResultRow)
+                .where(TestResultRow.run_id.in_([r.id for r in runs]))
+                .order_by(TestResultRow.created_at.desc(), TestResultRow.id.desc())
+            ).all()
+        )
+
+    script_case_ver_map: dict[tuple[str, int], int] = {}
+    if case_by_id:
+        for sc in db.scalars(select(TestScriptRow).where(TestScriptRow.test_case_id.in_(list(case_by_id)))).all():
+            script_case_ver_map[(sc.test_case_id, int(sc.version or 1))] = int(sc.test_case_version or 1)
+
+    # 1. 收集运行期 http.jsonl 真实访问流量
+    runtime_hits: set[tuple[str, str]] = set()
+    exec_run_ids: set[str] = set()
+    for r in runs:
+        sc_dict = r.scope if isinstance(r.scope, dict) else {}
+        erid = str(sc_dict.get("exec_run_id") or "").strip()
+        if erid:
+            exec_run_ids.add(erid)
+        for extra_id in sc_dict.get("exec_run_ids") or []:
+            if str(extra_id or "").strip():
+                exec_run_ids.add(str(extra_id).strip())
+    for res in results:
+        for ev in res.evidence or []:
+            evs = str(ev or "").strip()
+            if evs.startswith("run:"):
+                rid = evs[4:].split("/", 1)[0].strip()
+                if rid:
+                    exec_run_ids.add(rid)
+
+    store_runs_root = Store(project_id).path("runs")
+    for erid in exec_run_ids:
+        rdir = store_runs_root / erid
+        if not rdir.is_dir():
+            continue
+        for hlog in rdir.rglob("http.jsonl"):
+            runtime_hits.update(_read_http_jsonl_hits(hlog))
+
+    visited_urls: list[str] = []
+    for exp in exps:
+        visited_urls.extend(str(u) for u in (exp.pages_visited or []) if u)
+        exp_hlog = storage_root() / project_id / exp.version_id / "explorations" / exp.id / "http.jsonl"
+        runtime_hits.update(_read_http_jsonl_hits(exp_hlog))
+
+    # 2. 收集未过期有效结果的断言命中与断言通过
+    asserted_hits: set[tuple[str, str]] = set()
+    passed_hits: set[tuple[str, str]] = set()
+    for res in results:
+        tc = case_by_id.get(res.test_case_id or "")
+        if tc is None:
+            continue
+        stale, _ = is_result_stale(res, tc, script_case_ver_map)
+        if stale:
+            continue
+        exp_results = [e for e in (res.expectation_results or []) if isinstance(e, dict)]
+        if not exp_results:
+            continue
+        eps = []
+        tr = tc.trace if isinstance(tc.trace, dict) else {}
+        for ep_raw in tr.get("api_endpoints") or []:
+            parsed = _parse_endpoint_spec(ep_raw)
+            if parsed:
+                eps.append(parsed)
+        if not eps:
+            continue
+        if res.outcome in ("passed", "failed"):
+            asserted_hits.update(eps)
+            if (
+                res.outcome == "passed"
+                and bool(res.is_valid_for_gate)
+                and all(_expectation_passed(e) for e in exp_results)
+            ):
+                passed_hits.update(eps)
+
+    # 3. 装载缓存的 code_map（若不存在则回退使用当前版本用例声明的接口集合）
+    cm_dir = workspace_root() / "context_cache" / project_id / "code_map" / "_latest"
+    backend_apis: list[dict[str, Any]] = []
+    frontend_routes: list[dict[str, Any]] = []
+    code_map_loaded = False
+    if (cm_dir / "backend_apis.json").is_file():
+        try:
+            backend_apis = json.loads((cm_dir / "backend_apis.json").read_text(encoding="utf-8"))
+            code_map_loaded = True
+        except (OSError, json.JSONDecodeError):
+            backend_apis = []
+    if (cm_dir / "frontend_routes.json").is_file():
+        try:
+            frontend_routes = json.loads((cm_dir / "frontend_routes.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            frontend_routes = []
+
+    known_keys: set[tuple[str, str]] = set()
+    for ep in backend_apis:
+        m = str(ep.get("method") or "GET").upper()
+        p = _normalize_cov_path(str(ep.get("path") or ""))
+        known_keys.add((m, p))
+    for tc in cases:
+        tr = tc.trace if isinstance(tc.trace, dict) else {}
+        for ep_raw in tr.get("api_endpoints") or []:
+            parsed = _parse_endpoint_spec(ep_raw)
+            if parsed and parsed not in known_keys:
+                known_keys.add(parsed)
+                backend_apis.append({"method": parsed[0], "path": parsed[1], "file": "", "line": 0, "auth": []})
+
+    tc_dicts = [
+        {"code": c.code, "title": c.title, "steps": list(c.steps or []), "trace": dict(c.trace or {})}
+        for c in cases
+    ]
+    ledger = build_coverage_ledger(
+        backend_apis,
+        frontend_routes,
+        [],
+        tc_dicts,
+        visited_urls=visited_urls,
+        runtime_hits=runtime_hits,
+        asserted_hits=asserted_hits,
+        passed_hits=passed_hits,
+    )
+
+    req_cov = []
+    for r in reqs:
+        rc = [c for c in cases if c.requirement_id == r.id]
+        req_eps: set[tuple[str, str]] = set()
+        for c in rc:
+            tr = c.trace if isinstance(c.trace, dict) else {}
+            for ep_raw in tr.get("api_endpoints") or []:
+                parsed = _parse_endpoint_spec(ep_raw)
+                if parsed:
+                    req_eps.add(parsed)
+        rt_cnt = sum(1 for k in req_eps if k in runtime_hits or (k[0] == "ANY" and any(p == k[1] for _, p in runtime_hits)))
+        ps_cnt = sum(1 for k in req_eps if k in passed_hits or (k[0] == "ANY" and any(p == k[1] for _, p in passed_hits)))
+        req_cov.append(
+            {
+                "id": r.id,
+                "title": r.title,
+                "cases_count": len(rc),
+                "api_count": len(req_eps),
+                "runtime_visited": rt_cnt,
+                "assertion_passed": ps_cnt,
+            }
+        )
+
+    is_unbounded = len(reqs) == 0
+    return {
+        "version_id": version_id,
+        "manifest_id": manifest.id if manifest else None,
+        "build_id": str(build_id or (manifest.build_id if manifest else "") or ""),
+        "environment": str(environment or (manifest.environment if manifest else "") or ""),
+        "code_map_loaded": code_map_loaded,
+        "is_unbounded_scope": is_unbounded,
+        "unknown_scope_note": (
+            "当前版本尚未上传任何需求文档，覆盖范围未知，以下统计仅反映已有用例/代码图谱子集，不得视为全覆盖。"
+            if is_unbounded
+            else ""
+        ),
+        "api": ledger["layered_api_coverage"],
+        "apis": ledger.get("apis") or [],
+        "frontend": {
+            "total": ledger["total_frontend_routes"],
+            "visited": ledger["covered_frontend_routes_count"],
+            "pct": ledger["frontend_coverage_pct"],
+        },
+        "requirements": req_cov,
+    }
+
+
 def collect_version_stats(
     db: Session,
     project_id: str,
@@ -117,6 +410,7 @@ def collect_version_stats(
     manifest_id: str | None = None,
     build_id: str | None = None,
     environment: str | None = None,
+    include_layered_coverage: bool = True,
 ) -> dict[str, Any]:
     """汇总指定版本（或指定不可变必测清单/构建）的需求、用例、最新有效执行结果、缺陷分布与上线门禁评估结论。"""
     is_baseline = is_baseline_version_row(db, project_id, version_id)
@@ -282,6 +576,18 @@ def collect_version_stats(
 
     exec_cov_str = f"已执行 {exec_stats['executed']}/{exec_stats['total']}"
     reg_cov_str = f"已执行 {reg_stats['executed']}/{reg_stats['total']}"
+    layered_cov = (
+        collect_layered_coverage(
+            db,
+            project_id,
+            version_id,
+            manifest_id=manifest_id,
+            build_id=build_id,
+            environment=environment,
+        )
+        if include_layered_coverage
+        else None
+    )
     return {
         "stats": {
             "requirements": len(scoped_reqs),
@@ -328,8 +634,10 @@ def collect_version_stats(
             "sev": sev,
             "open_sev": open_sev,
             "by_type": by_type,
+            "layered_coverage": layered_cov,
         },
         "gate": gate,
+        "layered_coverage": layered_cov,
         "requirements": req_rows,
         "defects": defect_views,
         "cases": scoped_cases,
@@ -366,6 +674,7 @@ def render_version_report(
         generated_at=now_str,
         stats=ctx["stats"],
         gate=ctx["gate"],
+        layered_coverage=ctx.get("layered_coverage"),
         requirements=ctx["requirements"],
         defects=ctx["defects"],
     )

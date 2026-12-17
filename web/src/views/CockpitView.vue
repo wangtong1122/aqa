@@ -534,6 +534,57 @@ function handleRunRowClick(row: { id: string }) {
         </button>
       </section>
 
+      <!-- AQA-06: 四层接口覆盖率对比 -->
+      <section v-if="data.layered_coverage" class="panel" style="margin-bottom: 16px">
+        <div class="panel-header">
+          <h2 class="panel-title">接口 4 层覆盖率（设计提及 / 真实访问 / 断言命中 / 断言通过）</h2>
+          <span class="panel-note num">
+            共 {{ data.layered_coverage.api.total }} 个接口
+            <template v-if="data.layered_coverage.frontend.total > 0">
+              · 前端路由 {{ data.layered_coverage.frontend.visited }}/{{ data.layered_coverage.frontend.total }}（{{
+                data.layered_coverage.frontend.pct
+              }}%）
+            </template>
+          </span>
+        </div>
+        <div class="panel-body">
+          <div v-if="data.layered_coverage.is_unbounded_scope" class="callout-box callout-warning" style="margin-bottom: 12px">
+            <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
+            <div>{{ data.layered_coverage.unknown_scope_note }}</div>
+          </div>
+          <div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px">
+            <div>
+              <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px">
+                <span>设计提及</span>
+                <strong class="num">{{ data.layered_coverage.api.design_mentioned }}/{{ data.layered_coverage.api.total }} ({{ data.layered_coverage.api.design_pct }}%)</strong>
+              </div>
+              <el-progress :percentage="Math.min(100, data.layered_coverage.api.design_pct)" :show-text="false" :stroke-width="8" color="#64748b" />
+            </div>
+            <div>
+              <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px">
+                <span>真实访问</span>
+                <strong class="num">{{ data.layered_coverage.api.runtime_visited }}/{{ data.layered_coverage.api.total }} ({{ data.layered_coverage.api.runtime_pct }}%)</strong>
+              </div>
+              <el-progress :percentage="Math.min(100, data.layered_coverage.api.runtime_pct)" :show-text="false" :stroke-width="8" color="#165dff" />
+            </div>
+            <div>
+              <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px">
+                <span>断言命中</span>
+                <strong class="num">{{ data.layered_coverage.api.assertion_hit }}/{{ data.layered_coverage.api.total }} ({{ data.layered_coverage.api.assertion_hit_pct }}%)</strong>
+              </div>
+              <el-progress :percentage="Math.min(100, data.layered_coverage.api.assertion_hit_pct)" :show-text="false" :stroke-width="8" color="#d97706" />
+            </div>
+            <div>
+              <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px">
+                <span>断言通过</span>
+                <strong class="num">{{ data.layered_coverage.api.assertion_passed }}/{{ data.layered_coverage.api.total }} ({{ data.layered_coverage.api.assertion_passed_pct }}%)</strong>
+              </div>
+              <el-progress :percentage="Math.min(100, data.layered_coverage.api.assertion_passed_pct)" :show-text="false" :stroke-width="8" color="#0b7a5c" />
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- 双栏图表区 -->
       <section class="charts-grid">
         <div class="panel">

@@ -317,6 +317,8 @@ async def run_case_design(
         agent_runs: list[tuple[str, AgentResult]] = [("多维度测试设计", res1)]
         used_skills: list[str] = ["test-design"]
         critic_review_saved: dict[str, Any] = {}
+        critic_status = "skipped"
+        critic_error = ""
         final_manifest = ctx_state1["manifest"]
 
         # 阶段二：内嵌独立红蓝对抗评审与补漏智能体
@@ -436,6 +438,8 @@ async def run_case_design(
             )
             emit_task_event(task_id, "critic_started", f"启动阶段二红蓝对抗评审与补漏智能体（模型 {critic_alias}）…")
             res2 = await _agent_runner.run_agent(task2, settings)
+            critic_status = str(getattr(res2, "status", "") or "failed")
+            critic_error = "; ".join(getattr(res2, "errors", None) or [])
             agent_runs.append(("红蓝对抗评审与补漏", res2))
             used_skills.append("case-review")
             if final_manifest is None:
@@ -457,6 +461,8 @@ async def run_case_design(
             "count": len(all_created_ids),
             "turns": sum(r.num_turns for _, r in agent_runs),
             "critic_review": critic_review_saved,
+            "critic_status": critic_status,
+            "critic_error": critic_error,
             "spec_conflicts": spec_conflicts,
             "agent_telemetry": _build_agent_telemetry(agent_runs, used_skills, context_manifest=final_manifest),
         }

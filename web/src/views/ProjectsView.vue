@@ -323,6 +323,7 @@ const basicForm = reactive({
   data_prefix: '[AQA-TEST]',
   timeout_s: 20,
   auto_confirm_repro_defect: false,
+  record_video_on_failure: true,
   allowed_hosts_text: '',
   default_headers_text: '{}',
   default_auth: { strategy: 'ai_auto', options: {} } as AuthConfigDto,
@@ -334,6 +335,7 @@ function syncBasicForm(d: ProjectDetail) {
   basicForm.data_prefix = d.data_prefix || '[AQA-TEST]'
   basicForm.timeout_s = d.timeout_s || 20
   basicForm.auto_confirm_repro_defect = Boolean(d.auto_confirm_repro_defect)
+  basicForm.record_video_on_failure = d.record_video_on_failure !== false
   basicForm.allowed_hosts_text = (d.allowed_hosts || []).join(', ')
   basicForm.default_headers_text = JSON.stringify(d.default_headers || {}, null, 2)
   basicForm.default_auth = {
@@ -412,6 +414,7 @@ async function saveBasicInfo() {
       data_prefix: basicForm.data_prefix.trim() || '[AQA-TEST]',
       timeout_s: basicForm.timeout_s,
       auto_confirm_repro_defect: basicForm.auto_confirm_repro_defect,
+      record_video_on_failure: basicForm.record_video_on_failure,
       allowed_hosts: hosts,
       default_headers: parsedHeaders,
       default_auth: basicForm.default_auth,
@@ -1225,6 +1228,7 @@ const autopilotRequirements = ref<RequirementItem[]>([])
 const autopilotReqSearch = ref('')
 const previewingAutopilot = ref(false)
 const autopilotPreview = ref<AutopilotPreviewResp | null>(null)
+const autopilotAdvancedOpen = ref<string[]>([])
 let autopilotReqSeq = 0
 const autopilotForm = reactive({
   version_id: '' as string,
@@ -1234,6 +1238,10 @@ const autopilotForm = reactive({
   environment: 'default',
   dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
   target_cases: 0,
+  budget_minutes: null as number | null,
+  req_concurrency: 2,
+  force_refresh_context: false,
+  run_smoke_first: true,
   script_kind: 'executable' as 'executable' | 'regression_api',
   run_rule_extraction: true,
   run_case_review: true,
@@ -1365,8 +1373,13 @@ async function openAutopilotDialog() {
   autopilotForm.environment = 'default'
   autopilotReqSearch.value = ''
   autopilotPreview.value = null
+  autopilotAdvancedOpen.value = []
   autopilotForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
   autopilotForm.target_cases = 0
+  autopilotForm.budget_minutes = null
+  autopilotForm.req_concurrency = 2
+  autopilotForm.force_refresh_context = false
+  autopilotForm.run_smoke_first = true
   autopilotForm.script_kind = 'executable'
   autopilotForm.run_rule_extraction = true
   autopilotForm.run_case_review = true
@@ -1423,6 +1436,10 @@ async function triggerAutopilotRequest(force = false) {
     environment: autopilotForm.environment.trim() || 'default',
     dimensions: dims,
     target_cases: autopilotForm.target_cases,
+    budget_minutes: autopilotForm.budget_minutes || null,
+    req_concurrency: autopilotForm.req_concurrency,
+    force_refresh_context: autopilotForm.force_refresh_context,
+    run_smoke_first: autopilotForm.run_smoke_first,
     custom_prompt: autopilotForm.custom_prompt.trim(),
     script_kind: autopilotForm.script_kind,
     run_rule_extraction: autopilotForm.run_rule_extraction,
@@ -1609,6 +1626,11 @@ watch(
                           v-model="basicForm.auto_confirm_repro_defect"
                           active-text="首次观察后，再独立复现 2 次（共 3 次命中同一断言）自动转未修复"
                           inactive-text="先入待确认队列"
+                        />
+                        <el-switch
+                          v-model="basicForm.record_video_on_failure"
+                          active-text="失败/异常保留录屏"
+                          inactive-text="关闭录屏"
                         />
                       </div>
                     </el-form-item>
@@ -2226,9 +2248,9 @@ watch(
       </template>
     </el-dialog>
 
-    <!-- 启动项目全自动 AI 测试弹窗 -->
-    <el-dialog v-model="autopilotDialog" title="启动项目全自动 AI 测试" width="740px" destroy-on-close>
-      <template v-if="detail">
+    <!-- 启动项目全自动 AI 测试弹窗（AQA-09 精简首屏 + 可折叠高级配置） -->
+    <el-dialog v-model="autopilotDialog" title="启动项目全自动 AI 测试" width="720px" destroy-on-close>
+      <div v-if="detail" style="max-height: 68vh; overflow-y: auto; padding-right: 4px">
         <!-- 项目就绪度总览 -->
         <div class="autopilot-readiness-grid">
           <div class="autopilot-ready-box">
@@ -2249,7 +2271,7 @@ watch(
           </div>
         </div>
 
-        <div v-if="!autopilotReadiness.hasBasicInfoSource" class="callout-box callout-warning" style="margin-bottom: 14px">
+        <div v-if="!autopilotReadiness.hasBasicInfoSource" class="callout-box callout-warning" style="margin-bottom: 12px">
           <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
           <div>
             当前项目暂未配置代码库、系统入口、只读库或项目简介。如也未录入知识库或需求文档，后台预检将拦截并提示补充信息。
@@ -2258,7 +2280,7 @@ watch(
 
         <el-form label-position="top">
           <div class="two-col">
-            <el-form-item label="目标测试版本（留空自动选用最新活跃子版本；无子版本请先在版本目录新建）">
+            <el-form-item label="目标测试版本（留空自动选用最新活跃子版本）">
               <el-select v-model="autopilotForm.version_id" clearable placeholder="请选择子版本（无子版本请先新建）" style="width: 100%">
                 <el-option
                   v-for="v in detail.versions.filter((x) => !x.is_baseline)"
@@ -2268,237 +2290,31 @@ watch(
                 />
               </el-select>
             </el-form-item>
-            <el-form-item label="指定大模型（可选，留空按系统路由自动调度）">
-              <el-select v-model="autopilotForm.model" clearable placeholder="按系统路由自动分配各阶段模型" style="width: 100%">
-                <el-option v-for="m in availableModels" :key="m" :label="m" :value="m" />
-              </el-select>
+            <el-form-item label="预算控制（可选：时间上限 / 全局用例数）">
+              <div style="display: flex; gap: 8px; width: 100%">
+                <el-input-number
+                  v-model="autopilotForm.budget_minutes"
+                  :min="1"
+                  :max="240"
+                  placeholder="分钟"
+                  controls-position="right"
+                  style="flex: 1"
+                />
+                <el-input-number
+                  v-model="autopilotForm.target_cases"
+                  :min="0"
+                  :max="300"
+                  controls-position="right"
+                  style="flex: 1"
+                />
+              </div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px">
+                左：总时长上限（留空不限）；右：全局目标用例数（0=自动）
+              </div>
             </el-form-item>
           </div>
 
-          <!-- 7 阶段全自动智能体开关与参数 -->
-          <div class="autopilot-stage-config">
-            <div class="autopilot-section-title">7 阶段全自动智能体串联编排</div>
-
-            <div class="autopilot-toggle-row">
-              <div class="autopilot-toggle-info">
-                <div class="autopilot-toggle-name">
-                  <span class="stage-idx-chip num">1</span>
-                  原生上下文与代码/库表图谱预热
-                </div>
-                <div class="autopilot-toggle-desc">自动刷新 .aqa-context/ 代码语义图谱、OpenAPI 探测与只读库深层画像。</div>
-              </div>
-              <span class="status-pill pill-success">默认开启</span>
-            </div>
-
-            <div class="autopilot-toggle-row">
-              <div class="autopilot-toggle-info">
-                <div class="autopilot-toggle-name">
-                  <span class="stage-idx-chip num">2</span>
-                  业务规则与多端契约提炼
-                </div>
-                <div class="autopilot-toggle-desc">扫描已挂载代码库与历史知识库文档，自动沉淀业务规则与跨端契约。</div>
-              </div>
-              <el-switch v-model="autopilotForm.run_rule_extraction" />
-            </div>
-
-            <div class="autopilot-toggle-row autopilot-toggle-row--col">
-              <div class="autopilot-toggle-top">
-                <div class="autopilot-toggle-info">
-                  <div class="autopilot-toggle-name">
-                    <span class="stage-idx-chip num">3</span>
-                    五维用例设计 + 红蓝对抗补漏
-                  </div>
-                  <div class="autopilot-toggle-desc">
-                    有活跃需求时逐条覆盖，无需求时基于项目代码/入口/库表自主设计五维测试用例。
-                  </div>
-                </div>
-                <div class="autopilot-inline-ctrl">
-                  <span class="autopilot-inline-label">生成条数</span>
-                  <span style="font-size: 12px; color: var(--text-muted)">不设固定条数，按需求/模块复杂度自动决定</span>
-                </div>
-              </div>
-              <el-checkbox-group v-model="autopilotForm.dimensions" class="autopilot-dim-group">
-                <el-checkbox v-for="dim in DIMENSION_OPTIONS" :key="dim.value" :value="dim.value">
-                  {{ dim.label }}
-                </el-checkbox>
-              </el-checkbox-group>
-
-              <div v-if="loadingAutopilotReqs || autopilotActiveReqs.length > 0" class="autopilot-req-picker">
-                <div class="autopilot-req-head">
-                  <div class="autopilot-req-title-row">
-                    <span class="autopilot-inline-label" style="font-weight: 600; color: var(--text-strong)">
-                      指定覆盖需求（可选）
-                    </span>
-                    <span
-                      v-if="autopilotForm.requirement_ids.length > 0"
-                      class="status-pill pill-primary num"
-                    >
-                      已勾选 {{ autopilotForm.requirement_ids.length }} / {{ autopilotActiveReqs.length }} 条
-                    </span>
-                    <span
-                      v-else
-                      class="status-pill num"
-                      :class="autopilotActiveReqs.length >= 10 ? 'pill-warning' : 'pill-muted'"
-                    >
-                      未勾选将串行跑全部 {{ autopilotActiveReqs.length }} 条活跃需求
-                    </span>
-                  </div>
-                  <div class="autopilot-req-actions">
-                    <el-button
-                      size="small"
-                      link
-                      type="primary"
-                      :disabled="!filteredAutopilotReqs.length"
-                      @click="selectFilteredAutopilotReqs"
-                    >
-                      全选当前 ({{ filteredAutopilotReqs.length }})
-                    </el-button>
-                    <el-button
-                      size="small"
-                      link
-                      type="primary"
-                      :disabled="!autopilotZeroCaseReqs.length"
-                      @click="selectZeroCaseAutopilotReqs"
-                    >
-                      仅选无用例 ({{ autopilotZeroCaseReqs.length }})
-                    </el-button>
-                    <el-button
-                      size="small"
-                      link
-                      :disabled="!autopilotForm.requirement_ids.length"
-                      @click="clearAutopilotReqs"
-                    >
-                      清空
-                    </el-button>
-                  </div>
-                </div>
-
-                <el-input
-                  v-model="autopilotReqSearch"
-                  size="small"
-                  clearable
-                  :prefix-icon="Search"
-                  placeholder="按需求编号或标题关键词筛选…"
-                  style="margin-top: 6px"
-                />
-
-                <div v-loading="loadingAutopilotReqs" class="autopilot-req-list">
-                  <el-checkbox-group
-                    v-if="filteredAutopilotReqs.length"
-                    v-model="autopilotForm.requirement_ids"
-                    class="autopilot-req-group"
-                  >
-                    <el-checkbox
-                      v-for="req in filteredAutopilotReqs"
-                      :key="req.id"
-                      :value="req.id"
-                      class="autopilot-req-item"
-                    >
-                      <div class="autopilot-req-item-row">
-                        <span class="code-badge mono autopilot-req-code">{{ req.code || req.id.slice(0, 8) }}</span>
-                        <span class="autopilot-req-title" :title="req.title">{{ req.title }}</span>
-                        <span
-                          class="autopilot-req-count num"
-                          :class="(req.case_count ?? 0) > 0 ? 'has-cases' : ''"
-                        >
-                          {{ req.case_count ?? 0 }} 用例
-                        </span>
-                      </div>
-                    </el-checkbox>
-                  </el-checkbox-group>
-                  <div v-else-if="!loadingAutopilotReqs" class="autopilot-req-empty">
-                    未匹配到符合条件的活跃需求
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="autopilot-toggle-row">
-              <div class="autopilot-toggle-info">
-                <div class="autopilot-toggle-name">
-                  <span class="stage-idx-chip num">4</span>
-                  综合评审与自动锁定
-                </div>
-                <div class="autopilot-toggle-desc">按检查清单自动挑刺与修订草稿用例，并锁定有效用例（P0/P1 自动纳入回归池）。</div>
-              </div>
-              <el-switch v-model="autopilotForm.run_case_review" />
-            </div>
-
-            <div class="autopilot-toggle-row autopilot-toggle-row--col">
-              <div class="autopilot-toggle-top">
-                <div class="autopilot-toggle-info">
-                  <div class="autopilot-toggle-name">
-                    <span class="stage-idx-chip num">5-6</span>
-                    自动化脚本生成与沙箱执行自愈
-                  </div>
-                  <div class="autopilot-toggle-desc">
-                    为锁定用例生成 pytest 脚本并经 AST 守卫校验，在沙箱实跑并自动根因诊断、自愈与提缺陷。
-                  </div>
-                </div>
-                <el-switch v-model="autopilotForm.run_script_and_execute" />
-              </div>
-              <div v-if="autopilotForm.run_script_and_execute" class="autopilot-sub-row">
-                <span class="autopilot-inline-label">脚本类型：</span>
-                <el-radio-group v-model="autopilotForm.script_kind" size="small">
-                  <el-radio-button value="executable">全栈可执行脚本 (API + UI)</el-radio-button>
-                  <el-radio-button value="regression_api">纯接口回归脚本</el-radio-button>
-                </el-radio-group>
-              </div>
-            </div>
-
-            <div class="autopilot-toggle-row autopilot-toggle-row--col">
-              <div class="autopilot-toggle-top">
-                <div class="autopilot-toggle-info">
-                  <div class="autopilot-toggle-name">
-                    <span class="stage-idx-chip num">7a</span>
-                    多人设灰盒浏览器自主探索
-                    <span v-if="!autopilotReadiness.hasWebSurface" class="status-pill pill-warning">
-                      无 Web/H5 入口，将自动跳过
-                    </span>
-                  </div>
-                  <div class="autopilot-toggle-desc">
-                    驱动真实无头浏览器以多人设巡检页面报错、500 接口与越权风险，并沉淀缺陷与用例草稿。
-                  </div>
-                </div>
-                <el-switch v-model="autopilotForm.run_exploration" />
-              </div>
-              <div v-if="autopilotForm.run_exploration" class="autopilot-sub-row autopilot-sub-row--wrap">
-                <el-checkbox-group v-model="autopilotForm.exploration_personas" class="autopilot-dim-group">
-                  <el-checkbox v-for="p in AUTOPILOT_PERSONA_OPTIONS" :key="p.id" :value="p.id">
-                    {{ p.label }}
-                  </el-checkbox>
-                </el-checkbox-group>
-                <div class="autopilot-inline-ctrl">
-                  <span class="autopilot-inline-label">单人设最大步数</span>
-                  <el-input-number v-model="autopilotForm.exploration_max_steps" :min="5" :max="500" size="small" style="width: 100px" />
-                </div>
-              </div>
-              <div v-if="autopilotForm.run_exploration" class="autopilot-sub-row autopilot-sub-row--wrap">
-                <div class="autopilot-dim-group">
-                  <el-checkbox v-model="autopilotForm.deep_mode">
-                    深度挖雷模式
-                    <span class="autopilot-inline-label">（≥12 分区 · ≥70 步 · 多标签并发深挖）</span>
-                  </el-checkbox>
-                  <el-checkbox v-model="autopilotForm.include_a11y_audit">
-                    包含无障碍(WCAG)扫描
-                  </el-checkbox>
-                </div>
-              </div>
-            </div>
-
-            <div class="autopilot-toggle-row">
-              <div class="autopilot-toggle-info">
-                <div class="autopilot-toggle-name">
-                  <span class="stage-idx-chip num">7b</span>
-                  自动生成版本测试报告
-                </div>
-                <div class="autopilot-toggle-desc">汇总发布门禁评估、质量评分、缺陷与探索发现，自动生成并落库版本测试报告。</div>
-              </div>
-              <el-switch v-model="autopilotForm.generate_report" />
-            </div>
-          </div>
-
-            <el-form-item label="补充测试重点提示（可选）" style="margin-top: 12px; margin-bottom: 12px">
+          <el-form-item label="本次测试重点（可选，自然语言描述）" style="margin-bottom: 12px">
             <el-input
               v-model="autopilotForm.custom_prompt"
               type="textarea"
@@ -2507,20 +2323,61 @@ watch(
             />
           </el-form-item>
 
-          <!-- 范围隔离、构建元数据与启动前预览 -->
-          <div class="two-col" style="margin-top: 8px">
-            <el-form-item label="构建标识 / Commit（build_id，可选）">
-              <el-input v-model="autopilotForm.build_id" placeholder="例如 v2.4.1-abc1234" clearable />
-            </el-form-item>
-            <el-form-item label="目标测试环境（environment）">
-              <el-input v-model="autopilotForm.environment" placeholder="例如 default / staging" clearable />
-            </el-form-item>
+          <div v-if="loadingAutopilotReqs || autopilotActiveReqs.length > 0" class="autopilot-req-picker" style="margin-bottom: 12px">
+            <div class="autopilot-req-head">
+              <div class="autopilot-req-title-row">
+                <span class="autopilot-inline-label" style="font-weight: 600; color: var(--text-strong)">
+                  指定覆盖需求（可选）
+                </span>
+                <span v-if="autopilotForm.requirement_ids.length > 0" class="status-pill pill-primary num">
+                  已勾选 {{ autopilotForm.requirement_ids.length }} / {{ autopilotActiveReqs.length }} 条
+                </span>
+                <span
+                  v-else
+                  class="status-pill num"
+                  :class="autopilotActiveReqs.length >= 10 ? 'pill-warning' : 'pill-muted'"
+                >
+                  未勾选将跑全部 {{ autopilotActiveReqs.length }} 条活跃需求
+                </span>
+              </div>
+              <div class="autopilot-req-actions">
+                <el-button size="small" link type="primary" :disabled="!filteredAutopilotReqs.length" @click="selectFilteredAutopilotReqs">
+                  全选 ({{ filteredAutopilotReqs.length }})
+                </el-button>
+                <el-button size="small" link type="primary" :disabled="!autopilotZeroCaseReqs.length" @click="selectZeroCaseAutopilotReqs">
+                  无用例 ({{ autopilotZeroCaseReqs.length }})
+                </el-button>
+                <el-button size="small" link :disabled="!autopilotForm.requirement_ids.length" @click="clearAutopilotReqs">
+                  清空
+                </el-button>
+              </div>
+            </div>
+            <el-input
+              v-model="autopilotReqSearch"
+              size="small"
+              clearable
+              :prefix-icon="Search"
+              placeholder="按需求编号或标题关键词筛选…"
+              style="margin-top: 6px"
+            />
+            <div v-loading="loadingAutopilotReqs" class="autopilot-req-list" style="max-height: 150px">
+              <el-checkbox-group v-if="filteredAutopilotReqs.length" v-model="autopilotForm.requirement_ids" class="autopilot-req-group">
+                <el-checkbox v-for="req in filteredAutopilotReqs" :key="req.id" :value="req.id" class="autopilot-req-item">
+                  <div class="autopilot-req-item-row">
+                    <span class="code-badge mono autopilot-req-code">{{ req.code || req.id.slice(0, 8) }}</span>
+                    <span class="autopilot-req-title" :title="req.title">{{ req.title }}</span>
+                    <span class="autopilot-req-count num" :class="(req.case_count ?? 0) > 0 ? 'has-cases' : ''">
+                      {{ req.case_count ?? 0 }} 用例
+                    </span>
+                  </div>
+                </el-checkbox>
+              </el-checkbox-group>
+              <div v-else-if="!loadingAutopilotReqs" class="autopilot-req-empty">未匹配到符合条件的活跃需求</div>
+            </div>
           </div>
+
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px">
-            <el-checkbox
-              v-model="autopilotForm.include_regression"
-              :disabled="autopilotForm.requirement_ids.length === 0"
-            >
+            <el-checkbox v-model="autopilotForm.include_regression" :disabled="autopilotForm.requirement_ids.length === 0">
               仅跑指定需求时，额外纳入本版本已生效核心回归用例
             </el-checkbox>
             <el-button size="small" plain type="primary" :loading="previewingAutopilot" @click="handlePreviewAutopilot">
@@ -2529,7 +2386,7 @@ watch(
           </div>
           <div
             v-if="autopilotPreview"
-            style="padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-subtle, #f8fafc); margin-bottom: 6px"
+            style="padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-subtle, #f8fafc); margin-bottom: 12px"
           >
             <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; margin-bottom: 8px">
               <span class="status-pill" :class="autopilotPreview.scope_level === 'partial' ? 'pill-warning' : 'pill-primary'">
@@ -2537,10 +2394,9 @@ watch(
               </span>
               <span class="num">总计 {{ autopilotPreview.counts.total }} 条（范围 {{ autopilotPreview.counts.scope_cases }} · 回归 {{ autopilotPreview.counts.regression_extra }}）</span>
               <span class="num">P0 {{ autopilotPreview.counts.p0_total }} 条</span>
-              <span class="num">已锁定 {{ autopilotPreview.counts.approved }} / 待审 {{ autopilotPreview.counts.pending_review }}</span>
               <span class="num">脚本就绪 {{ autopilotPreview.counts.script_ready }} · 缺失 {{ autopilotPreview.counts.script_missing }} · 过期 {{ autopilotPreview.counts.script_stale }}</span>
             </div>
-            <el-table v-if="autopilotPreview.items.length" :data="autopilotPreview.items.slice(0, 30)" size="small" border max-height="200">
+            <el-table v-if="autopilotPreview.items.length" :data="autopilotPreview.items.slice(0, 30)" size="small" border max-height="180">
               <el-table-column prop="code" label="用例" width="110" />
               <el-table-column prop="priority" label="级别" width="60" align="center" />
               <el-table-column prop="title" label="标题" min-width="180" show-overflow-tooltip />
@@ -2557,8 +2413,107 @@ watch(
             </el-table>
             <div v-else style="font-size: 12px; color: var(--text-muted)">当前范围内尚无存量用例（启动后将在 Stage 3 自动设计）。</div>
           </div>
+
+          <el-collapse v-model="autopilotAdvancedOpen">
+            <el-collapse-item title="高级配置（阶段开关、测试维度、探索人设、模型、并发与构建元数据）" name="advanced">
+              <div class="two-col" style="margin-top: 6px">
+                <el-form-item label="构建标识 / Commit（build_id）">
+                  <el-input v-model="autopilotForm.build_id" placeholder="例如 v2.4.1-abc1234" clearable />
+                </el-form-item>
+                <el-form-item label="目标测试环境（environment）">
+                  <el-input v-model="autopilotForm.environment" placeholder="例如 default / staging" clearable />
+                </el-form-item>
+              </div>
+              <div class="two-col">
+                <el-form-item label="指定大模型（留空按系统路由）">
+                  <el-select v-model="autopilotForm.model" clearable placeholder="按系统路由自动分配各阶段模型" style="width: 100%">
+                    <el-option v-for="m in availableModels" :key="m" :label="m" :value="m" />
+                  </el-select>
+                </el-form-item>
+                <el-form-item label="多需求设计并发数（1~4）">
+                  <el-input-number v-model="autopilotForm.req_concurrency" :min="1" :max="4" style="width: 100%" />
+                </el-form-item>
+              </div>
+              <div style="display: flex; flex-wrap: wrap; gap: 18px; margin-bottom: 12px">
+                <el-checkbox v-model="autopilotForm.run_smoke_first">前置冒烟（优先执行已有合格脚本以缩短 TTFR）</el-checkbox>
+                <el-checkbox v-model="autopilotForm.force_refresh_context">强制刷新上下文缓存（忽略 commit 缓存）</el-checkbox>
+              </div>
+
+              <div class="autopilot-stage-config">
+                <div class="autopilot-toggle-row">
+                  <div class="autopilot-toggle-info">
+                    <div class="autopilot-toggle-name"><span class="stage-idx-chip num">2</span>业务规则与多端契约提炼</div>
+                  </div>
+                  <el-switch v-model="autopilotForm.run_rule_extraction" />
+                </div>
+                <div class="autopilot-toggle-row autopilot-toggle-row--col">
+                  <div class="autopilot-toggle-top">
+                    <div class="autopilot-toggle-info">
+                      <div class="autopilot-toggle-name"><span class="stage-idx-chip num">3</span>五维用例设计 + 红蓝对抗补漏</div>
+                    </div>
+                  </div>
+                  <el-checkbox-group v-model="autopilotForm.dimensions" class="autopilot-dim-group">
+                    <el-checkbox v-for="dim in DIMENSION_OPTIONS" :key="dim.value" :value="dim.value">{{ dim.label }}</el-checkbox>
+                  </el-checkbox-group>
+                </div>
+                <div class="autopilot-toggle-row">
+                  <div class="autopilot-toggle-info">
+                    <div class="autopilot-toggle-name"><span class="stage-idx-chip num">4</span>综合评审与自动锁定</div>
+                  </div>
+                  <el-switch v-model="autopilotForm.run_case_review" />
+                </div>
+                <div class="autopilot-toggle-row autopilot-toggle-row--col">
+                  <div class="autopilot-toggle-top">
+                    <div class="autopilot-toggle-info">
+                      <div class="autopilot-toggle-name"><span class="stage-idx-chip num">5-6</span>自动化脚本生成与沙箱执行自愈</div>
+                    </div>
+                    <el-switch v-model="autopilotForm.run_script_and_execute" />
+                  </div>
+                  <div v-if="autopilotForm.run_script_and_execute" class="autopilot-sub-row">
+                    <span class="autopilot-inline-label">脚本类型：</span>
+                    <el-radio-group v-model="autopilotForm.script_kind" size="small">
+                      <el-radio-button value="executable">全栈可执行脚本 (API + UI)</el-radio-button>
+                      <el-radio-button value="regression_api">纯接口回归脚本</el-radio-button>
+                    </el-radio-group>
+                  </div>
+                </div>
+                <div class="autopilot-toggle-row autopilot-toggle-row--col">
+                  <div class="autopilot-toggle-top">
+                    <div class="autopilot-toggle-info">
+                      <div class="autopilot-toggle-name">
+                        <span class="stage-idx-chip num">7a</span>多人设灰盒浏览器自主探索
+                        <span v-if="!autopilotReadiness.hasWebSurface" class="status-pill pill-warning">无 Web/H5 入口，将自动跳过</span>
+                      </div>
+                    </div>
+                    <el-switch v-model="autopilotForm.run_exploration" />
+                  </div>
+                  <div v-if="autopilotForm.run_exploration" class="autopilot-sub-row autopilot-sub-row--wrap">
+                    <el-checkbox-group v-model="autopilotForm.exploration_personas" class="autopilot-dim-group">
+                      <el-checkbox v-for="p in AUTOPILOT_PERSONA_OPTIONS" :key="p.id" :value="p.id">{{ p.label }}</el-checkbox>
+                    </el-checkbox-group>
+                    <div class="autopilot-inline-ctrl">
+                      <span class="autopilot-inline-label">单人设最大步数</span>
+                      <el-input-number v-model="autopilotForm.exploration_max_steps" :min="5" :max="500" size="small" style="width: 100px" />
+                    </div>
+                  </div>
+                  <div v-if="autopilotForm.run_exploration" class="autopilot-sub-row autopilot-sub-row--wrap">
+                    <div class="autopilot-dim-group">
+                      <el-checkbox v-model="autopilotForm.deep_mode">深度挖雷模式（≥12 分区 · ≥70 步）</el-checkbox>
+                      <el-checkbox v-model="autopilotForm.include_a11y_audit">包含无障碍(WCAG)扫描</el-checkbox>
+                    </div>
+                  </div>
+                </div>
+                <div class="autopilot-toggle-row">
+                  <div class="autopilot-toggle-info">
+                    <div class="autopilot-toggle-name"><span class="stage-idx-chip num">7b</span>自动生成版本测试报告</div>
+                  </div>
+                  <el-switch v-model="autopilotForm.generate_report" />
+                </div>
+              </div>
+            </el-collapse-item>
+          </el-collapse>
         </el-form>
-      </template>
+      </div>
 
       <template #footer>
         <el-button :disabled="startingAutopilot" @click="autopilotDialog = false">取消</el-button>

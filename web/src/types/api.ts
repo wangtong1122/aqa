@@ -76,6 +76,7 @@ export interface ProjectSummary {
   allowed_hosts: string[]
   timeout_s: number
   auto_confirm_repro_defect: boolean
+  record_video_on_failure?: boolean
   surface_count: number
   repo_count?: number
   account_count: number
@@ -691,6 +692,121 @@ export interface DefectObservationsResp {
   }>
 }
 
+export interface DefectVerificationItem {
+  id: string
+  defect_id: string
+  project_id: string
+  version_id: string
+  run_id: string | null
+  manifest_id: string | null
+  fix_build_id: string
+  baseline_build_id: string
+  environment: string
+  status: 'running' | 'passed' | 'failed' | 'blocked' | string
+  original_assertion_id: string
+  retest_case_ids: string[]
+  regression_case_ids: string[]
+  summary: string
+  evidence: Record<string, unknown>
+  triggered_by: string
+  created_at: string | null
+  finished_at: string | null
+}
+
+export interface DefectArtifactItem {
+  kind: 'screenshot' | 'video' | 'trace' | 'dom' | 'http_log' | 'db_log' | 'other' | string
+  source: string
+  name: string
+  rel_path?: string
+  status: 'available' | 'missing' | 'pruned' | 'save_failed' | 'disabled' | string
+  url: string
+  trace_info_url?: string
+  size_bytes?: number | null
+  sha256?: string | null
+  reason?: string
+}
+
+export interface DefectEvidenceSummary {
+  defect_id: string
+  defect_code: string
+  headline: string
+  severity: string
+  status: string
+  verification_status: string
+  first_failed_assertion: { id: string; description: string; expected: string; actual: string } | null
+  last_passed_assertion: { id: string; description: string } | null
+  business_context: Record<string, string>
+  suspected_root_cause: string
+  root_cause_is_speculative: boolean
+  save_errors: string[]
+  missing_evidence: string[]
+  artifacts: DefectArtifactItem[]
+  timeline: Array<{ kind: string; ts: string; title: string; detail: string; level: string }>
+}
+
+export interface TraceEventItem {
+  index: number
+  api_name: string
+  selector: string
+  params: Record<string, unknown>
+  duration_ms: number | null
+  error: string
+  logs: string[]
+}
+
+export interface TraceInfoResp {
+  ok: boolean
+  name: string
+  size_bytes: number
+  download_url: string
+  events: TraceEventItem[]
+  event_count: number
+  failed_action: Record<string, unknown> | null
+  network_count: number
+  error_count: number
+  console_errors: Array<Record<string, unknown>>
+  page_errors: Array<Record<string, unknown>>
+  failed_requests: Array<Record<string, unknown>>
+  business_errors: Array<Record<string, unknown>>
+  dom_alerts: Record<string, unknown>
+  triage_hint: string
+  truncated: boolean
+}
+
+export interface LayeredCoverageResp {
+  version_id: string
+  manifest_id: string | null
+  build_id: string
+  environment: string
+  code_map_loaded: boolean
+  is_unbounded_scope: boolean
+  unknown_scope_note: string
+  api: {
+    total: number
+    design_mentioned: number
+    runtime_visited: number
+    assertion_hit: number
+    assertion_passed: number
+    design_pct: number
+    runtime_pct: number
+    assertion_hit_pct: number
+    assertion_passed_pct: number
+  }
+  frontend: {
+    total: number
+    visited: number
+    pct: number
+  }
+  requirements: Array<{
+    id: string
+    title: string
+    cases_count: number
+    api_count: number
+    runtime_visited: number
+    assertion_passed: number
+  }>
+}
+
 export interface DefectItem {
   id: string
   code: string
@@ -704,6 +820,11 @@ export interface DefectItem {
   observation_count?: number
   fingerprint?: string
   build_id?: string
+  fix_build_id?: string
+  verified_build_id?: string
+  verification_status?: string
+  close_reason?: string
+  reopen_count?: number
   related_defect_ids?: string[]
   related_defects?: RelatedDefectBrief[]
   source_run_id: string | null
@@ -870,6 +991,7 @@ export interface CockpitData {
   versions: Array<{ id: string; name: string; status: string }>
   stats?: VersionStats
   gate?: ReleaseGate
+  layered_coverage?: LayeredCoverageResp | null
   radar?: RadarPoint[]
   top_risks?: RiskHotspot[]
   version_trend?: VersionTrendPoint[]
@@ -1035,6 +1157,10 @@ export interface AutopilotTriggerPayload {
   exploration_personas?: string[]
   exploration_max_steps?: number
   generate_report?: boolean
+  force_refresh_context?: boolean
+  req_concurrency?: number
+  budget_minutes?: number | null
+  run_smoke_first?: boolean
   model?: string | null
   force?: boolean
 }
@@ -1146,6 +1272,13 @@ export interface AgentTaskItem {
     report_id?: string
     exploration_session_ids?: string[]
     child_task_ids?: string[]
+    gate_decision?: string
+    quality_score?: number | null
+    scope_level?: 'full' | 'partial' | string
+    scope_completion?: { planned: number; executed: number; passed: number; failed: number; blocked: number }
+    ttfr_ms?: number | null
+    budget_exhausted?: boolean
+    smoke_run_id?: string | null
   }
   error: string | null
   events: TaskEventItem[]

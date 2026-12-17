@@ -123,6 +123,7 @@ class ProjectRow(Base):
     allowed_hosts: Mapped[list] = mapped_column(JSON, default=list, comment="出口域名白名单")
     timeout_s: Mapped[float] = mapped_column(Float, default=20.0, comment="默认请求超时秒数")
     auto_confirm_repro_defect: Mapped[bool] = mapped_column(Boolean, default=False, comment="复现成功是否自动确认缺陷")
+    record_video_on_failure: Mapped[bool] = mapped_column(Boolean, default=True, comment="失败或异常时是否保留 Playwright 录屏")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, onupdate=_now)
 
@@ -522,6 +523,7 @@ class TestRunRow(Base):
     status: Mapped[str] = mapped_column(String(24), default="running", comment="queued|running|completed|failed")
     model: Mapped[str] = mapped_column(String(64), default="")
     summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    artifacts_meta: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=dict, comment="录屏与 Trace 产物元数据")
     triggered_by: Mapped[str] = mapped_column(String(64), default="")
     started_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
@@ -584,6 +586,15 @@ class DefectRow(Base):
     repro_total: Mapped[int] = mapped_column(Integer, default=0)
     fingerprint: Mapped[str] = mapped_column(String(128), default="", index=True, comment="归一化故障指纹")
     build_id: Mapped[str] = mapped_column(String(128), default="", comment="发现缺陷的构建标识")
+    fix_build_id: Mapped[str] = mapped_column(String(128), default="", comment="待复测或已修复的构建标识")
+    verified_build_id: Mapped[str] = mapped_column(String(128), default="", comment="最近一次复测通过的构建标识")
+    verification_status: Mapped[str] = mapped_column(
+        String(24),
+        default="",
+        comment="复测状态：''|pending_retest|verified|reopened|blocked|exception_closed",
+    )
+    close_reason: Mapped[str | None] = mapped_column(MEDIUM_TEXT, nullable=True, default="", comment="未复测手动例外关闭原因")
+    reopen_count: Mapped[int] = mapped_column(Integer, default=0, comment="修复复测失败重开次数")
     related_defect_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list, comment="弱匹配可能相关缺陷 ID 列表")
     source_kind: Mapped[str] = mapped_column(String(24), default="executable")
     created_by: Mapped[dict] = mapped_column(JSON, default=dict)
@@ -647,6 +658,36 @@ class DefectCaseLinkRow(Base):
     test_case_id: Mapped[str] = mapped_column(String(36), ForeignKey("test_cases.id", ondelete="CASCADE"), index=True)
     relation: Mapped[str] = mapped_column(String(24), default="primary", comment="primary|linked|split")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+
+class DefectVerificationRow(Base):
+    """缺陷修复验证（复测）执行记录表。"""
+
+    __tablename__ = "defect_verifications"
+    __table_args__ = _table_args(comment="缺陷修复验证记录")
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    defect_id: Mapped[str] = mapped_column(String(36), ForeignKey("defects.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    version_id: Mapped[str] = mapped_column(String(36), index=True)
+    run_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("test_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    manifest_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("run_manifests.id", ondelete="SET NULL"), nullable=True
+    )
+    fix_build_id: Mapped[str] = mapped_column(String(128), default="")
+    baseline_build_id: Mapped[str] = mapped_column(String(128), default="")
+    environment: Mapped[str] = mapped_column(String(64), default="default")
+    status: Mapped[str] = mapped_column(String(24), default="running", comment="running|passed|failed|blocked")
+    original_assertion_id: Mapped[str] = mapped_column(String(64), default="")
+    retest_case_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
+    regression_case_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
+    summary: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
+    evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=dict)
+    triggered_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
 
 class DefectPatternRow(Base):
@@ -775,6 +816,7 @@ class ExplorationSessionRow(Base):
     step_logs: Mapped[list] = mapped_column(JSON, default=list)
     defect_ids: Mapped[list] = mapped_column(JSON, default=list)
     test_case_ids: Mapped[list] = mapped_column(JSON, default=list)
+    artifacts_meta: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=dict, comment="录屏与 Trace 产物元数据")
     summary: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
     error: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
     created_by: Mapped[str] = mapped_column(String(64), default="")

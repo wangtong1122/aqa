@@ -1,4 +1,4 @@
-import { downloadFile, postDownload, request, uploadForm } from './client'
+import { downloadFile, getStoredToken, postDownload, request, uploadForm } from './client'
 import type {
   AgentTaskItem,
   AppSurface,
@@ -12,16 +12,19 @@ import type {
   CasePriority,
   ChecklistItemDef,
   CockpitData,
+  DefectEvidenceSummary,
   DefectItem,
   DefectObservationsResp,
   DefectSeverity,
   DefectStatus,
+  DefectVerificationItem,
   DiffSelectResp,
   EvolutionData,
   ExplorationCharterSuggestion,
   ExplorationPersona,
   ExplorationSessionItem,
   KnowledgeDoc,
+  LayeredCoverageResp,
   LegacyCaseImportGeneratePayload,
   LegacyCaseImportGenerateResp,
   LegacyCaseImportPreviewResp,
@@ -48,6 +51,7 @@ import type {
   TestReviewRecord,
   TestRunDetail,
   TestRunSummary,
+  TraceInfoResp,
   UserInfo,
 } from '@/types/api'
 
@@ -90,6 +94,7 @@ export const projectsApi = {
     allowed_hosts?: string[]
     timeout_s?: number
     auto_confirm_repro_defect?: boolean
+    record_video_on_failure?: boolean
   }) => request<ProjectSummary>('/projects', { method: 'POST', body: payload }),
   update: (
     projectId: string,
@@ -102,6 +107,7 @@ export const projectsApi = {
       allowed_hosts?: string[]
       timeout_s?: number
       auto_confirm_repro_defect?: boolean
+      record_video_on_failure?: boolean
     }
   ) => request<ProjectDetail>(`/projects/${projectId}`, { method: 'PUT', body: payload }),
   remove: (projectId: string) => request<{ deleted: string }>(`/projects/${projectId}`, { method: 'DELETE' }),
@@ -675,6 +681,7 @@ export const defectsApi = {
       defect_type?: string
       root_cause?: string
       review_note?: string
+      close_reason?: string
       record_pattern?: boolean
     }
   ) =>
@@ -699,11 +706,75 @@ export const defectsApi = {
       `/projects/${projectId}/versions/${versionId}/defects/${defectId}/unmerge`,
       { method: 'POST', body: payload ?? {} }
     ),
+  verifyFix: (
+    projectId: string,
+    versionId: string,
+    defectId: string,
+    payload: { fix_build_id: string; environment?: string; include_related_regression?: boolean; model?: string | null }
+  ) =>
+    request<{
+      verification: DefectVerificationItem
+      defect: DefectItem
+      run_id: string | null
+      task_id: string | null
+      manifest_id: string | null
+      status: string
+      missing_scripts?: Array<Record<string, unknown>>
+      stale_scripts?: Array<Record<string, unknown>>
+    }>(`/projects/${projectId}/versions/${versionId}/defects/${defectId}/verify-fix`, {
+      method: 'POST',
+      body: payload,
+    }),
+  verifications: (projectId: string, versionId: string, defectId: string) =>
+    request<{ defect_id: string; defect_code: string; verification_status: string; items: DefectVerificationItem[] }>(
+      `/projects/${projectId}/versions/${versionId}/defects/${defectId}/verifications`
+    ),
+  evidenceSummary: (projectId: string, versionId: string, defectId: string) =>
+    request<DefectEvidenceSummary>(
+      `/projects/${projectId}/versions/${versionId}/defects/${defectId}/evidence-summary`
+    ),
+  reproduce: (
+    projectId: string,
+    versionId: string,
+    defectId: string,
+    payload?: { build_id?: string; environment?: string; auto_diagnose?: boolean; model?: string | null }
+  ) =>
+    request<{ defect_id: string; run_id: string; task_id: string; manifest_id: string; status: string }>(
+      `/projects/${projectId}/versions/${versionId}/defects/${defectId}/reproduce`,
+      { method: 'POST', body: payload ?? {} }
+    ),
+}
+
+export const artifactsApi = {
+  withToken: (url: string) => {
+    if (!url) return ''
+    const tok = getStoredToken()
+    if (!tok) return url
+    const sep = url.includes('?') ? '&' : '?'
+    return `${url}${sep}token=${encodeURIComponent(tok)}`
+  },
+  runFileUrl: (projectId: string, execRunId: string, relPath: string) =>
+    artifactsApi.withToken(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/artifacts/run/${encodeURIComponent(execRunId)}/${relPath
+        .split('/')
+        .map(encodeURIComponent)
+        .join('/')}`
+    ),
+  traceInfoByUrl: (traceInfoUrl: string) => request<TraceInfoResp>(traceInfoUrl),
+  traceInfo: (projectId: string, execRunId: string, relPath: string) =>
+    request<TraceInfoResp>(
+      `/projects/${encodeURIComponent(projectId)}/artifacts/trace-info/${encodeURIComponent(execRunId)}/${relPath
+        .split('/')
+        .map(encodeURIComponent)
+        .join('/')}`
+    ),
 }
 
 export const cockpitApi = {
   get: (projectId: string, versionId?: string) =>
     request<CockpitData>(`/projects/${projectId}/cockpit`, { query: { version_id: versionId } }),
+  coverage: (projectId: string, versionId: string, params?: { manifest_id?: string; build_id?: string; environment?: string }) =>
+    request<LayeredCoverageResp>(`/projects/${projectId}/versions/${versionId}/coverage`, { query: params }),
 }
 
 export const evolutionApi = {

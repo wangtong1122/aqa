@@ -923,16 +923,18 @@ def _load_project_coverage_ledger(
     cfg: ProjectConfig,
     repos_info: list[dict[str, Any]],
     *,
+    version_id: str | None = None,
     visited_urls: list[str] | None = None,
 ) -> dict[str, Any]:
-    """基于缓存的 code_map + 项目历史非驳回用例快速构建覆盖率账本（供分片设计与路由制导探索复用）。"""
+    """基于缓存的 code_map + 当前版本（或全项目）非驳回用例快速构建覆盖率账本（供分片设计与路由制导探索复用）。"""
     with session_scope() as db:
-        tcs = db.scalars(
-            select(TestCaseRow).where(
-                TestCaseRow.project_id == project_id,
-                TestCaseRow.status.notin_(("deprecated", "rejected")),
-            )
-        ).all()
+        stmt = select(TestCaseRow).where(
+            TestCaseRow.project_id == project_id,
+            TestCaseRow.status.notin_(("deprecated", "rejected")),
+        )
+        if version_id:
+            stmt = stmt.where(TestCaseRow.version_id == version_id)
+        tcs = db.scalars(stmt).all()
         tc_dicts = [
             {
                 "code": c.code,

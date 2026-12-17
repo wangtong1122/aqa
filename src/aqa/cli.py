@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import secrets
 import shutil
@@ -32,10 +33,12 @@ app = typer.Typer(help="AQA v2 — AI 原生智能测试平台", no_args_is_help
 secret_app = typer.Typer(help="密钥生成与凭证加密", no_args_is_help=True)
 db_app = typer.Typer(help="MySQL 数据库 Alembic 迁移管理", no_args_is_help=True)
 sandbox_app = typer.Typer(help="加固 Docker 沙箱镜像管理", no_args_is_help=True)
+benchmark_app = typer.Typer(help="最小变异测试与历史缺陷盲测基线（AQA-26）", no_args_is_help=True)
 
 app.add_typer(secret_app, name="secret")
 app.add_typer(db_app, name="db")
 app.add_typer(sandbox_app, name="sandbox")
+app.add_typer(benchmark_app, name="benchmark")
 
 
 @app.callback()
@@ -246,6 +249,51 @@ def cmd_worker_exec(
 
     init_db()
     asyncio.run(execute_task_in_process(task_id))
+
+
+@benchmark_app.command("run")
+def cmd_benchmark_run(
+    flow: str = typer.Option("all", "--flow", help="流程过滤：all|work_order|billing_checkout|subnumber_binding"),
+    repro_runs: int = typer.Option(2, "--repro-runs", min=1, max=5, help="每个变体独立复测次数"),
+    out: Path | None = typer.Option(None, "--out", help="可选：输出 JSON 报告路径"),
+) -> None:
+    """运行纯本地变异测试盲测基线（3 条流程 × 5 变体 = 15 变体）。"""
+    from aqa.benchmark import run_reference_probes
+
+    try:
+        report = run_reference_probes(flow_filter=flow, repro_runs=repro_runs)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+    table = Table(title=f"AQA 变异测试盲测基线（flow={flow}）")
+    table.add_column("流程", style="bold")
+    table.add_column("变体")
+    table.add_column("类型")
+    table.add_column("断言")
+    table.add_column("状态")
+    table.add_column("TTFD(ms)", justify="right")
+    for row in report["per_variant"]:
+        st = row["status"]
+        color = "green" if st in ("killed", "pass") else ("red" if st in ("survived", "false_positive") else "yellow")
+        table.add_row(
+            row["flow"],
+            row["variant"],
+            row["kind"],
+            str(row.get("expected_assertion_id") or "-"),
+            f"[{color}]{st}[/{color}]",
+            str(row["ttfd_ms"]) if row.get("ttfd_ms") is not None else "-",
+        )
+    console.print(table)
+    console.print(
+        f"杀伤率: [bold]{report['killed_mutants']}/{report['total_mutants']}[/bold] ({report['mutant_detection_rate']}%) | "
+        f"正常版误报: [bold]{report['clean_false_positives']}/{report['clean_total']}[/bold] | "
+        f"精确率: {report['precision']}% | 无效命中: {report['invalid_hits']}"
+    )
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        console.print(f"[green]报告已写入[/green] {out}")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import tempfile
+import time
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1868,6 +1869,21 @@ async def run_full_auto_pipeline(
     environment = str(options.get("environment") or "default").strip()[:64] or "default"
     scope_case_ids: set[str] = set()
     regression_extra_ids: list[str] = []
+    started_mono = time.monotonic()
+    raw_budget = options.get("budget_minutes")
+    budget_minutes: float | None = float(raw_budget) if raw_budget is not None else None
+    budget_deadline: float | None = (started_mono + budget_minutes * 60.0) if budget_minutes is not None else None
+    budget_exhausted = False
+    stage_timings_ms: dict[str, int] = {}
+    ttfr_ms: int | None = None
+    smoke_run_id: str | None = None
+
+    def _is_budget_exhausted() -> bool:
+        nonlocal budget_exhausted
+        if budget_deadline is not None and time.monotonic() >= budget_deadline:
+            budget_exhausted = True
+            return True
+        return False
 
     def _stages_snapshot() -> list[dict[str, Any]]:
         return [dict(item, metrics=dict(item.get("metrics") or {})) for item in stages]
@@ -2084,38 +2100,58 @@ async def run_full_auto_pipeline(
         )
 
         # ---- Stage 1: 原生上下文与代码/库表图谱预热
-        _update_stage(0, "running", "正在刷新全仓 code_map 语义图谱与只读数据库深层画像…")
+        s1_t0 = time.monotonic()
+        force_refresh_ctx = bool(options.get("force_refresh_context", False))
+        _update_stage(
+            0,
+            "running",
+            "正在强制刷新全仓 code_map 语义图谱与只读数据库深层画像…" if force_refresh_ctx else "正在预热全仓 code_map 与只读数据库缓存（优先复用）…",
+        )
         try:
-            ctx_status = await asyncio.to_thread(ProjectContextHub.refresh_project_context, project_id, None, True)
+            def _call_ctx_refresh() -> dict[str, Any]:
+                try:
+                    return ProjectContextHub.refresh_project_context(
+                        project_id, None, True, force_refresh=force_refresh_ctx
+                    )
+                except TypeError:
+                    return ProjectContextHub.refresh_project_context(project_id, None, True)
+
+            ctx_status = await asyncio.to_thread(_call_ctx_refresh)
             refreshed = ctx_status.get("refreshed") or {}
+            cache_hit = bool(refreshed.get("cache_hit", False))
             cm_apis = int(refreshed.get("backend_apis_count") or 0)
             cm_routes = int(refreshed.get("frontend_routes_count") or 0)
             db_list = ctx_status.get("databases") or []
             db_errors = [str(d.get("name") or "unknown") for d in db_list if d.get("error")]
             repo_cnt = len(ctx_status.get("repos") or [])
+            cache_tag = " · 命中缓存" if cache_hit else ""
             if db_errors:
                 _update_stage(
                     0,
                     "warning",
-                    f"图谱预热完成（代码仓 {repo_cnt} 个、接口 {cm_apis} 个、路由 {cm_routes} 个；部分只读库离线：{', '.join(db_errors)}）",
+                    f"图谱预热完成{cache_tag}（代码仓 {repo_cnt} 个、接口 {cm_apis} 个、路由 {cm_routes} 个；部分只读库离线：{', '.join(db_errors)}）",
                     metrics={
                         "repos": repo_cnt,
                         "backend_apis": cm_apis,
                         "frontend_routes": cm_routes,
                         "databases": len(db_list),
                         "offline_databases": db_errors,
+                        "cache_hit": cache_hit,
+                        "force_refresh": force_refresh_ctx,
                     },
                 )
             else:
                 _update_stage(
                     0,
                     "completed",
-                    f"图谱预热完成（代码仓 {repo_cnt} 个、后端接口 {cm_apis} 个、前端路由 {cm_routes} 个、只读库 {len(db_list)} 个）",
+                    f"图谱预热完成{cache_tag}（代码仓 {repo_cnt} 个、后端接口 {cm_apis} 个、前端路由 {cm_routes} 个、只读库 {len(db_list)} 个）",
                     metrics={
                         "repos": repo_cnt,
                         "backend_apis": cm_apis,
                         "frontend_routes": cm_routes,
                         "databases": len(db_list),
+                        "cache_hit": cache_hit,
+                        "force_refresh": force_refresh_ctx,
                     },
                 )
         except Exception as exc:  # noqa: BLE001
@@ -2125,6 +2161,95 @@ async def run_full_auto_pipeline(
                 f"上下文预热遇到非阻断告警，已继续后续阶段：{type(exc).__name__}: {str(exc)[:180]}",
                 metrics={"error": f"{type(exc).__name__}: {exc}"},
             )
+        stage_timings_ms["context_refresh"] = int((time.monotonic() - s1_t0) * 1000)
+
+        # ---- 前置冒烟（AQA-10）：若当前范围已有合格脚本，优先快速跑通以缩短首条结果时间（TTFR）
+        if (
+            options.get("run_smoke_first", True)
+            and options.get("run_script_and_execute", True)
+            and not _is_budget_exhausted()
+        ):
+            smoke_t0 = time.monotonic()
+            with session_scope() as db_sm:
+                sm_stmt = select(TestCaseRow).where(
+                    TestCaseRow.project_id == project_id,
+                    TestCaseRow.version_id == resolved_version_id,
+                    TestCaseRow.status == "approved",
+                )
+                if scope_case_ids:
+                    sm_stmt = sm_stmt.where(TestCaseRow.id.in_(list(scope_case_ids)))
+                elif req_filter:
+                    sm_stmt = sm_stmt.where(TestCaseRow.requirement_id.in_(req_filter))
+                sm_cases = list(db_sm.scalars(sm_stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all())
+                sel_sm = select_executable_scripts(db_sm, sm_cases) if sm_cases else None
+                smoke_case_ids = [c.id for c in sm_cases if sel_sm is not None and c.id in sel_sm.ready][:20]
+            if smoke_case_ids:
+                with session_scope() as db_sm:
+                    sm_run = TestRunRow(
+                        project_id=project_id,
+                        version_id=resolved_version_id,
+                        manifest_id=manifest_id,
+                        build_id=build_id,
+                        environment=environment,
+                        kind="requirement",
+                        scope={
+                            "source": "smoke_first",
+                            "case_ids": smoke_case_ids,
+                            "manifest_id": manifest_id,
+                        },
+                        status="running",
+                        model=model or "",
+                        triggered_by=created_by,
+                    )
+                    db_sm.add(sm_run)
+                    db_sm.flush()
+                    smoke_run_id = sm_run.id
+                sm_child_id = _create_child_task(
+                    "test_execution",
+                    {
+                        "run_id": smoke_run_id,
+                        "case_ids": smoke_case_ids,
+                        "kind": "requirement",
+                        "auto_diagnose": False,
+                        "manifest_id": manifest_id,
+                        "source": "smoke_first",
+                    },
+                    created_by,
+                )
+                sm_status, sm_res, sm_err = await _run_child_stage(
+                    task_id,
+                    "test_execution",
+                    "前置冒烟执行",
+                    sm_child_id,
+                    _wf_execution.run_test_execution(
+                        sm_child_id,
+                        project_id,
+                        resolved_version_id,
+                        smoke_run_id,
+                        smoke_case_ids,
+                        "requirement",
+                        False,
+                        model,
+                    ),
+                    stage_index=1,
+                    project_id=project_id,
+                    version_id=resolved_version_id,
+                )
+                ttfr_ms = int((time.monotonic() - started_mono) * 1000)
+                stage_timings_ms["smoke_first"] = int((time.monotonic() - smoke_t0) * 1000)
+                emit_task_event(
+                    task_id,
+                    "smoke_result",
+                    f"前置冒烟完成（{len(smoke_case_ids)} 条合格脚本，状态 {sm_status}，TTFR {ttfr_ms}ms）",
+                    {
+                        "smoke_run_id": smoke_run_id,
+                        "status": sm_status,
+                        "case_count": len(smoke_case_ids),
+                        "ttfr_ms": ttfr_ms,
+                        "error": sm_err,
+                        "result": sm_res,
+                    },
+                )
 
         # ---- Stage 2: 业务规则与多端契约提炼
         if options.get("run_rule_extraction", True):
@@ -2187,51 +2312,76 @@ async def run_full_auto_pipeline(
         stage3_created_ids: list[str] = []
         stage3_child_ids: list[str] = []
         stage3_errors: list[str] = []
+        stage3_critic_statuses: list[dict[str, Any]] = []
         stage3_coverage: dict[str, Any] | None = None
+        s3_t0 = time.monotonic()
 
         if req_targets:
-            for req_idx, (req_id, req_title) in enumerate(req_targets, 1):
-                design_child_id = _create_child_task(
-                    "case_design",
-                    {
-                        "requirement_id": req_id,
-                        "dimensions": dimensions,
-                        "target": target_cases,
-                        "custom_prompt": custom_prompt,
-                    },
-                    created_by,
-                )
-                stage3_child_ids.append(design_child_id)
-                _update_stage(
-                    2,
-                    "running",
-                    f"正在为需求 [{req_idx}/{len(req_targets)}]「{req_title}」设计五维用例并执行红蓝对抗补漏…",
-                    child_task_id=design_child_id,
-                )
-                d_status, d_res, d_err = await _run_child_stage(
-                    task_id,
-                    "case_design",
-                    stages[2]["label"],
-                    design_child_id,
-                    _wf_design.run_case_design(
+            req_conc = max(1, min(4, int(options.get("req_concurrency") or 2)))
+            per_req_target = (
+                max(1, (target_cases + len(req_targets) - 1) // len(req_targets))
+                if target_cases > 0
+                else 0
+            )
+            req_sem = asyncio.Semaphore(req_conc)
+
+            async def _design_one_req(req_idx: int, req_id: str, req_title: str) -> tuple[list[str], str | None, dict[str, Any]]:
+                async with req_sem:
+                    design_child_id = _create_child_task(
+                        "case_design",
+                        {
+                            "requirement_id": req_id,
+                            "dimensions": dimensions,
+                            "target": per_req_target,
+                            "custom_prompt": custom_prompt,
+                        },
+                        created_by,
+                    )
+                    stage3_child_ids.append(design_child_id)
+                    _update_stage(
+                        2,
+                        "running",
+                        f"正在为需求 [{req_idx}/{len(req_targets)}]「{req_title}」设计五维用例并执行红蓝对抗补漏（并发 {req_conc}）…",
+                        child_task_id=design_child_id,
+                    )
+                    d_status, d_res, d_err = await _run_child_stage(
+                        task_id,
+                        "case_design",
+                        stages[2]["label"],
                         design_child_id,
-                        project_id,
-                        resolved_version_id,
-                        req_id,
-                        dimensions,
-                        target_cases,
-                        model,
-                        custom_prompt=custom_prompt,
-                    ),
-                    stage_index=3,
-                    project_id=project_id,
-                    version_id=resolved_version_id,
-                )
-                for cid in d_res.get("created_case_ids") or []:
+                        _wf_design.run_case_design(
+                            design_child_id,
+                            project_id,
+                            resolved_version_id,
+                            req_id,
+                            dimensions,
+                            per_req_target,
+                            model,
+                            custom_prompt=custom_prompt,
+                        ),
+                        stage_index=3,
+                        project_id=project_id,
+                        version_id=resolved_version_id,
+                    )
+                    c_info = {
+                        "requirement_id": req_id,
+                        "requirement_title": req_title,
+                        "critic_status": d_res.get("critic_status", "skipped"),
+                        "critic_error": d_res.get("critic_error", ""),
+                    }
+                    err_item = f"{req_title}: {d_err or d_status}" if d_status != "completed" else None
+                    return list(d_res.get("created_case_ids") or []), err_item, c_info
+
+            req_outputs = await asyncio.gather(
+                *(_design_one_req(ri, rid, rtitle) for ri, (rid, rtitle) in enumerate(req_targets, 1))
+            )
+            for cids_out, err_out, c_info in req_outputs:
+                for cid in cids_out:
                     if cid not in stage3_created_ids:
                         stage3_created_ids.append(cid)
-                if d_status != "completed":
-                    stage3_errors.append(f"{req_title}: {d_err or d_status}")
+                if err_out:
+                    stage3_errors.append(err_out)
+                stage3_critic_statuses.append(c_info)
         elif not req_filter:
             auto_prompt = custom_prompt or _AUTOPILOT_DEFAULT_PROMPT
             picked_shards: list[dict[str, Any]] = []
@@ -2424,9 +2574,11 @@ async def run_full_auto_pipeline(
                     if stage3_coverage
                     else {}
                 ),
+                **({"critic_statuses": stage3_critic_statuses} if stage3_critic_statuses else {}),
                 **({"errors": stage3_errors} if stage3_errors else {}),
             },
         )
+        stage_timings_ms["case_design"] = int((time.monotonic() - s3_t0) * 1000)
 
         # 将 Stage 3 新生成的归属当前范围用例登记到冻结清单
         if manifest_id and stage3_created_ids:
@@ -2719,7 +2871,9 @@ async def run_full_auto_pipeline(
         # ---- Stage 5: 自动化脚本生成与双跑幂等验证
         script_kind = str(options.get("script_kind") or "executable")
         preferred_script_kind = "regression_api" if script_kind == "regression_api" else None
-        if options.get("run_script_and_execute", True):
+        if options.get("run_script_and_execute", True) and _is_budget_exhausted():
+            _update_stage(4, "skipped", "已达时间预算上限，跳过自动化脚本生成", metrics={"budget_exhausted": True})
+        elif options.get("run_script_and_execute", True):
             with session_scope() as db:
                 s5_stmt = select(TestCaseRow).where(
                     TestCaseRow.project_id == project_id,
@@ -2793,7 +2947,9 @@ async def run_full_auto_pipeline(
             _update_stage(4, "skipped", "已按配置跳过自动化脚本生成")
 
         # ---- Stage 6: 沙箱测试执行与失败根因自愈诊断
-        if options.get("run_script_and_execute", True):
+        if options.get("run_script_and_execute", True) and _is_budget_exhausted():
+            _update_stage(5, "skipped", "已达时间预算上限，跳过沙箱测试执行", metrics={"budget_exhausted": True})
+        elif options.get("run_script_and_execute", True):
             with session_scope() as db:
                 s6_stmt = select(TestCaseRow).where(
                     TestCaseRow.project_id == project_id,
@@ -2905,6 +3061,8 @@ async def run_full_auto_pipeline(
                 with session_scope() as db:
                     fin_run = db.get(TestRunRow, run_id)
                     run_summary = dict(fin_run.summary or {}) if fin_run else {}
+                if ttfr_ms is None:
+                    ttfr_ms = int((time.monotonic() - started_mono) * 1000)
                 defects_from_run = list(ex_res.get("defects") or [])
                 if ex_status == "completed":
                     _update_stage(
@@ -2948,7 +3106,10 @@ async def run_full_auto_pipeline(
         exploration_child_ids: list[str] = []
 
         # 7a: 灰盒浏览器自主探索（支持按功能域分片直达路由 + 角色权限智能绑定）
-        if options.get("run_exploration", True):
+        if options.get("run_exploration", True) and _is_budget_exhausted():
+            exploration_sub_status = "skipped"
+            exploration_note = "已达时间预算上限，跳过浏览器自主探索"
+        elif options.get("run_exploration", True):
             with session_scope() as db:
                 all_surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
                 ui_surfaces = [
@@ -3343,19 +3504,32 @@ async def run_full_auto_pipeline(
             },
             "updated_at": datetime.now(UTC).isoformat(),
         }
+        scope_completion: dict[str, int] = {"planned": 0, "executed": 0, "passed": 0, "failed": 0, "blocked": 0}
         if manifest_id:
             with session_scope() as db:
                 m_fin = db.get(RunManifestRow, manifest_id)
                 if m_fin:
                     m_sum = refresh_manifest_summary(db, m_fin)
                     m_fin.status = "partial" if (m_sum.get("blocked", 0) > 0 or m_sum.get("missing_script", 0) > 0 or m_sum.get("stale_script", 0) > 0) else "completed"
+                    passed_c = int(m_sum.get("passed") or 0)
+                    failed_c = int(m_sum.get("failed") or 0) + int(m_sum.get("error") or 0)
+                    blocked_c = int(m_sum.get("blocked") or 0) + int(m_sum.get("missing_script") or 0) + int(m_sum.get("stale_script") or 0)
+                    scope_completion = {
+                        "planned": int(m_sum.get("total") or 0),
+                        "executed": passed_c + failed_c + int(m_sum.get("skipped") or 0),
+                        "passed": passed_c,
+                        "failed": failed_c,
+                        "blocked": blocked_c,
+                    }
 
+        stage_timings_ms["total"] = int((time.monotonic() - started_mono) * 1000)
         final_result: dict[str, Any] = {
             "version_id": resolved_version_id,
             "version_name": version_name,
             "manifest_id": manifest_id,
             "scope_id": manifest_id,
             "scope_level": scope_level,
+            "scope_completion": scope_completion,
             "build_id": build_id,
             "environment": environment,
             "stages": _stages_snapshot(),
@@ -3363,6 +3537,10 @@ async def run_full_auto_pipeline(
             "counts": counts,
             "live_progress": final_live_progress,
             "run_id": run_id,
+            "smoke_run_id": smoke_run_id,
+            "ttfr_ms": ttfr_ms,
+            "timings_ms": stage_timings_ms,
+            "budget_exhausted": budget_exhausted,
             "report_id": report_id,
             "exploration_session_ids": exploration_session_ids,
             "exploration_status": exploration_sub_status,

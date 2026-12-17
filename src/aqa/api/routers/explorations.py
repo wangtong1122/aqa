@@ -78,6 +78,7 @@ def _session_view(db: Session, row: ExplorationSessionRow, include_detail: bool 
         cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(row.test_case_ids or []))).all() if row.test_case_ids else []
         out["pages_visited"] = row.pages_visited or []
         out["step_logs"] = row.step_logs or []
+        out["artifacts_meta"] = row.artifacts_meta or {}
         out["defects"] = [
             {"id": d.id, "code": d.code, "title": d.title, "severity": d.severity, "defect_type": d.defect_type, "status": d.status}
             for d in defects

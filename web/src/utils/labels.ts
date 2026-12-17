@@ -115,6 +115,14 @@ export const DEFECT_STATUS_MAP: Record<string, { label: string; pill: string }> 
   rejected_fp: { label: '误报驳回', pill: 'pill-muted' },
 }
 
+export const VERIFICATION_STATUS_MAP: Record<string, { label: string; pill: string }> = {
+  pending_retest: { label: '复测中', pill: 'pill-primary' },
+  verified: { label: '复测通过', pill: 'pill-success' },
+  reopened: { label: '复测失败重开', pill: 'pill-danger' },
+  blocked: { label: '复测受阻', pill: 'pill-warning' },
+  exception_closed: { label: '例外关闭', pill: 'pill-muted' },
+}
+
 export const DEFECT_SOURCE_LABELS: Record<string, string> = {
   requirement: '可执行用例',
   executable: '可执行用例',

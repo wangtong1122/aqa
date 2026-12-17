@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -14,13 +16,17 @@ from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
-from aqa.db.session import get_session
+from aqa.config import workspace_root
+from aqa.db.session import get_session, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
     DefectCaseLinkRow,
     DefectObservationRow,
     DefectPatternRow,
     DefectRow,
+    DefectVerificationRow,
+    ExplorationSessionRow,
+    ProjectRow,
     RequirementRow,
     RunManifestItemRow,
     RunManifestRow,
@@ -39,7 +45,12 @@ from aqa.quality_gates import (
     select_executable_scripts,
 )
 from aqa.sandbox_driver import dispatch_task
-from aqa.workflows.defects import split_defect, unmerge_defect
+from aqa.workflows.defects import (
+    defect_verification_to_view,
+    split_defect,
+    start_defect_verification,
+    unmerge_defect,
+)
 
 router = APIRouter(prefix="/projects/{project_id}/versions/{version_id}", tags=["Runs & Defects"])
 
@@ -86,7 +97,22 @@ class DefectStatusReq(BaseModel):
     defect_type: str | None = None
     root_cause: str | None = None
     review_note: str = ""
+    close_reason: str = ""
     record_pattern: bool = False
+
+
+class DefectVerifyFixReq(BaseModel):
+    fix_build_id: str = Field(min_length=1, max_length=128)
+    environment: str = "default"
+    include_related_regression: bool = True
+    model: str | None = None
+
+
+class DefectReproduceReq(BaseModel):
+    build_id: str = ""
+    environment: str = "default"
+    auto_diagnose: bool = False
+    model: str | None = None
 
 
 class DefectExportReq(BaseModel):
@@ -112,6 +138,7 @@ def _run_view(r: TestRunRow) -> dict[str, Any]:
         "id": r.id, "project_id": r.project_id, "version_id": r.version_id, "kind": r.kind,
         "manifest_id": r.manifest_id, "build_id": r.build_id or "", "environment": r.environment or "default",
         "scope": r.scope or {}, "status": r.status, "model": r.model, "summary": r.summary or {},
+        "artifacts_meta": r.artifacts_meta or {},
         "triggered_by": r.triggered_by, "started_at": r.started_at.isoformat(),
         "finished_at": r.finished_at.isoformat() if r.finished_at else None,
     }
@@ -150,6 +177,9 @@ def _defect_view(db: Session, d: DefectRow) -> dict[str, Any]:
         "test_case_code": tc.code if tc else "", "test_case_title": tc.title if tc else "",
         "linked_case_ids": linked_case_ids, "observation_count": obs_count,
         "fingerprint": d.fingerprint or "", "build_id": d.build_id or "",
+        "fix_build_id": d.fix_build_id or "", "verified_build_id": d.verified_build_id or "",
+        "verification_status": d.verification_status or "",
+        "close_reason": d.close_reason or "", "reopen_count": int(d.reopen_count or 0),
         "related_defect_ids": rel_ids, "related_defects": related_briefs,
         "source_run_id": d.source_run_id, "title": d.title, "severity": d.severity,
         "defect_type": d.defect_type, "status": d.status, "steps": d.steps or [],
@@ -510,6 +540,17 @@ def update_defect(
     d = db.get(DefectRow, defect_id)
     if not d or d.project_id != project_id or not scope_contains(scope, d.version_id):
         raise HTTPException(status_code=404, detail="缺陷不存在")
+    if body.status == "closed" and (d.verification_status or "") != "verified":
+        reason = (body.close_reason or body.review_note or "").strip()
+        if not reason:
+            raise HTTPException(
+                status_code=400,
+                detail="该缺陷尚未通过修复复测，手动例外关闭必须填写关闭原因（close_reason 或 review_note）",
+            )
+        d.close_reason = reason
+        d.verification_status = "exception_closed"
+    elif body.close_reason:
+        d.close_reason = body.close_reason.strip()
     d.status = body.status
     if body.severity:
         d.severity = body.severity
@@ -676,4 +717,617 @@ def unmerge_defect_endpoint(
     return {
         "source_defect": _defect_view(db, d),
         "restored_defects": [_defect_view(db, rd) for rd in restored],
+    }
+
+
+@router.post("/defects/{defect_id}/verify-fix")
+def verify_defect_fix(
+    project_id: str,
+    version_id: str,
+    defect_id: str,
+    body: DefectVerifyFixReq,
+    bg: BackgroundTasks,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """发起针对单个缺陷的修复验证（复测）；主用例脚本缺失/过期时写入 blocked 记录且不关单。"""
+    assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
+    d = db.get(DefectRow, defect_id)
+    if not d or d.project_id != project_id or not scope_contains(scope, d.version_id):
+        raise HTTPException(status_code=404, detail="缺陷不存在")
+    ver, run, task, details = start_defect_verification(
+        db,
+        d,
+        fix_build_id=body.fix_build_id,
+        environment=body.environment,
+        include_related_regression=body.include_related_regression,
+        triggered_by=user.username,
+        model=body.model,
+    )
+    db.commit()
+    if task is not None:
+        bg.add_task(asyncio.run, dispatch_task(task.id))
+    return {
+        "verification": defect_verification_to_view(ver),
+        "defect": _defect_view(db, d),
+        "run_id": run.id if run else None,
+        "task_id": task.id if task else None,
+        "manifest_id": ver.manifest_id,
+        "status": ver.status,
+        **details,
+    }
+
+
+@router.get("/defects/{defect_id}/verifications")
+def list_defect_verifications(
+    project_id: str,
+    version_id: str,
+    defect_id: str,
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """查询指定缺陷的修复验证历史记录。"""
+    assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
+    d = db.get(DefectRow, defect_id)
+    if not d or d.project_id != project_id or not scope_contains(scope, d.version_id):
+        raise HTTPException(status_code=404, detail="缺陷不存在")
+    rows = db.scalars(
+        select(DefectVerificationRow)
+        .where(DefectVerificationRow.defect_id == d.id)
+        .order_by(DefectVerificationRow.created_at.desc(), DefectVerificationRow.id.desc())
+    ).all()
+    return {
+        "defect_id": d.id,
+        "defect_code": d.code,
+        "verification_status": d.verification_status or "",
+        "items": [defect_verification_to_view(r) for r in rows],
+    }
+
+
+def _classify_artifact_kind(name: str) -> str:
+    low = (name or "").lower()
+    if low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+        return "screenshot"
+    if low.endswith((".webm", ".mp4")):
+        return "video"
+    if low.endswith(".zip") and "trace" in low:
+        return "trace"
+    if low.endswith((".html", ".htm")):
+        return "dom"
+    if low.endswith("http.jsonl"):
+        return "http_log"
+    if low.endswith("db.jsonl"):
+        return "db_log"
+    return "other"
+
+
+@router.get("/defects/{defect_id}/evidence-summary")
+def get_defect_evidence_summary(
+    project_id: str,
+    version_id: str,
+    defect_id: str,
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """返回缺陷首屏证据摘要、带状态的产物清单（截图/视频/Trace/日志）与合并时间线。"""
+    assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
+    d = db.get(DefectRow, defect_id)
+    if not d or d.project_id != project_id or not scope_contains(scope, d.version_id):
+        raise HTTPException(status_code=404, detail="缺陷不存在")
+
+    proj = db.get(ProjectRow, project_id)
+    tc = db.get(TestCaseRow, d.test_case_id) if d.test_case_id else None
+    obs = list(
+        db.scalars(
+            select(DefectObservationRow)
+            .where(DefectObservationRow.defect_id == d.id)
+            .order_by(DefectObservationRow.created_at.asc(), DefectObservationRow.id.asc())
+        ).all()
+    )
+
+    run_ids: list[str] = []
+    if d.source_run_id:
+        run_ids.append(d.source_run_id)
+    for o in obs:
+        if o.run_id and o.run_id not in run_ids:
+            run_ids.append(o.run_id)
+    runs = list(db.scalars(select(TestRunRow).where(TestRunRow.id.in_(run_ids))).all()) if run_ids else []
+    run_map = {r.id: r for r in runs}
+
+    # 收集关联用例最新失败结果以抽取首个失败断言与最近通过断言
+    results: list[TestResultRow] = []
+    if run_ids and d.test_case_id:
+        results = list(
+            db.scalars(
+                select(TestResultRow)
+                .where(TestResultRow.run_id.in_(run_ids), TestResultRow.test_case_id == d.test_case_id)
+                .order_by(TestResultRow.created_at.desc())
+            ).all()
+        )
+    elif d.test_case_id:
+        results = list(
+            db.scalars(
+                select(TestResultRow)
+                .where(TestResultRow.test_case_id == d.test_case_id)
+                .order_by(TestResultRow.created_at.desc())
+                .limit(5)
+            ).all()
+        )
+
+    first_failed_assertion: dict[str, Any] | None = None
+    last_passed_assertion: dict[str, Any] | None = None
+    for res in results:
+        for er in res.expectation_results or []:
+            if not isinstance(er, dict):
+                continue
+            eid = str(er.get("id") or er.get("expectation_id") or "").strip()
+            ok = er.get("passed") if "passed" in er else (er.get("ok") if "ok" in er else str(er.get("status") or "").lower() == "passed")
+            if ok is False and first_failed_assertion is None:
+                first_failed_assertion = {
+                    "id": eid or "UNKNOWN",
+                    "description": str(er.get("description") or er.get("title") or ""),
+                    "expected": str(er.get("expected") or d.expected or "")[:400],
+                    "actual": str(er.get("actual") or er.get("message") or d.actual or "")[:600],
+                }
+            elif ok is True and first_failed_assertion is None:
+                last_passed_assertion = {
+                    "id": eid or "OK",
+                    "description": str(er.get("description") or er.get("title") or ""),
+                }
+        if first_failed_assertion is not None:
+            break
+
+    if first_failed_assertion is None and (d.expected or d.actual or obs):
+        aid = next((o.assertion_id for o in obs if o.assertion_id), "")
+        first_failed_assertion = {
+            "id": aid or "ASSERTION",
+            "description": d.title,
+            "expected": (d.expected or "")[:400],
+            "actual": (d.actual or "")[:600],
+        }
+
+    # 收集证据引用（run:<exec_run_id>[/rel] 与 exploration:<sid>/rel 与绝对路径）
+    all_ev_refs: list[str] = list(d.evidence or [])
+    for o in obs:
+        for ref in o.evidence or []:
+            if ref not in all_ev_refs:
+                all_ev_refs.append(ref)
+    for res in results[:3]:
+        for ref in res.evidence or []:
+            if ref not in all_ev_refs:
+                all_ev_refs.append(ref)
+
+    exec_run_ids: list[str] = []
+    for r in runs:
+        sc = r.scope if isinstance(r.scope, dict) else {}
+        erid = str(sc.get("exec_run_id") or "").strip()
+        if erid and erid not in exec_run_ids:
+            exec_run_ids.append(erid)
+    exp_session_ids: list[str] = []
+    explicit_run_files: list[tuple[str, str]] = []
+    explicit_exp_files: list[tuple[str, str]] = []
+    for ref in all_ev_refs:
+        s = str(ref or "").strip()
+        if s.startswith("run:"):
+            tail = s[4:].strip()
+            parts = tail.split("/", 1)
+            erid = parts[0].strip()
+            if erid and erid not in exec_run_ids:
+                exec_run_ids.append(erid)
+            if len(parts) == 2 and parts[1].strip():
+                explicit_run_files.append((erid, parts[1].strip()))
+        elif s.startswith("exploration:"):
+            tail = s[len("exploration:") :].strip()
+            parts = tail.split("/", 1)
+            sid = parts[0].strip()
+            if sid and sid not in exp_session_ids:
+                exp_session_ids.append(sid)
+            if len(parts) == 2 and parts[1].strip():
+                explicit_exp_files.append((sid, parts[1].strip()))
+        elif "/runs/" in s:
+            m = re.search(r"/runs/([^/]+)/(.+)$", s)
+            if m:
+                erid, rel = m.group(1), m.group(2)
+                if erid not in exec_run_ids:
+                    exec_run_ids.append(erid)
+                explicit_run_files.append((erid, rel))
+
+    artifacts: list[dict[str, Any]] = []
+    seen_art_keys: set[str] = set()
+    video_statuses: set[str] = set()
+    save_errors: list[str] = []
+    http_log_paths: list[Path] = []
+    runs_root = workspace_root() / project_id / "runs"
+
+    def _add_artifact(item: dict[str, Any]) -> None:
+        key = f"{item.get('kind')}:{item.get('url') or item.get('name')}:{item.get('status')}"
+        if key in seen_art_keys:
+            return
+        seen_art_keys.add(key)
+        artifacts.append(item)
+        if item.get("kind") == "video":
+            video_statuses.add(str(item.get("status") or ""))
+
+    def _run_urls(erid: str, rel: str, kind: str) -> tuple[str, str]:
+        f_url = f"/api/v1/projects/{quote(project_id)}/artifacts/run/{quote(erid)}/{quote(rel, safe='/')}"
+        t_url = (
+            f"/api/v1/projects/{quote(project_id)}/artifacts/trace-info/{quote(erid)}/{quote(rel, safe='/')}"
+            if kind == "trace"
+            else ""
+        )
+        return f_url, t_url
+
+    def _exp_urls(sid: str, rel: str, kind: str) -> tuple[str, str]:
+        f_url = f"/api/v1/projects/{quote(project_id)}/artifacts/exploration/{quote(sid)}/{quote(rel, safe='/')}"
+        t_url = (
+            f"/api/v1/projects/{quote(project_id)}/artifacts/exploration-trace-info/{quote(sid)}/{quote(rel, safe='/')}"
+            if kind == "trace"
+            else ""
+        )
+        return f_url, t_url
+
+    # 显式引用的 run 文件
+    for erid, rel in explicit_run_files:
+        fp = runs_root / erid / rel
+        kind = _classify_artifact_kind(rel)
+        f_url, t_url = _run_urls(erid, rel, kind)
+        if fp.is_file():
+            if kind == "http_log":
+                http_log_paths.append(fp)
+            _add_artifact(
+                {
+                    "kind": kind,
+                    "source": f"run:{erid}",
+                    "name": fp.name,
+                    "rel_path": rel,
+                    "status": "available",
+                    "url": f_url,
+                    "trace_info_url": t_url,
+                    "size_bytes": fp.stat().st_size,
+                }
+            )
+        else:
+            _add_artifact(
+                {"kind": kind, "source": f"run:{erid}", "name": Path(rel).name, "rel_path": rel, "status": "missing", "url": ""}
+            )
+
+    # 扫描关联 run 目录与 artifacts_meta
+    for erid in exec_run_ids[:4]:
+        rdir = runs_root / erid
+        meta_obj: dict[str, Any] = {}
+        for r in run_map.values():
+            if isinstance(r.scope, dict) and r.scope.get("exec_run_id") == erid and isinstance(r.artifacts_meta, dict):
+                meta_obj = r.artifacts_meta
+                break
+        if not meta_obj and (rdir / "artifacts_meta.json").is_file():
+            try:
+                meta_obj = json.loads((rdir / "artifacts_meta.json").read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                meta_obj = {}
+        save_errors.extend(str(e) for e in (meta_obj.get("save_errors") or []))
+        if meta_obj and meta_obj.get("video_enabled") is False:
+            video_statuses.add("disabled")
+        for v in meta_obj.get("videos") or []:
+            rel = str(v.get("rel_path") or f"videos/{v.get('name', '')}")
+            st = str(v.get("status") or "missing")
+            f_url, _ = _run_urls(erid, rel, "video")
+            _add_artifact(
+                {
+                    "kind": "video",
+                    "source": f"run:{erid}",
+                    "name": str(v.get("name") or Path(rel).name),
+                    "rel_path": rel,
+                    "status": st if (st != "available" or (rdir / rel).is_file()) else "missing",
+                    "url": f_url if (st == "available" and (rdir / rel).is_file()) else "",
+                    "size_bytes": v.get("size_bytes"),
+                    "sha256": v.get("sha256"),
+                    "reason": str(v.get("reason") or ""),
+                }
+            )
+        if rdir.is_dir():
+            for fp in sorted(rdir.rglob("*"))[:120]:
+                if not fp.is_file():
+                    continue
+                kind = _classify_artifact_kind(fp.name)
+                if kind == "other":
+                    continue
+                rel = str(fp.relative_to(rdir))
+                if kind == "http_log" and fp not in http_log_paths:
+                    http_log_paths.append(fp)
+                f_url, t_url = _run_urls(erid, rel, kind)
+                _add_artifact(
+                    {
+                        "kind": kind,
+                        "source": f"run:{erid}",
+                        "name": fp.name,
+                        "rel_path": rel,
+                        "status": "available",
+                        "url": f_url,
+                        "trace_info_url": t_url,
+                        "size_bytes": fp.stat().st_size,
+                    }
+                )
+
+    # 扫描探索会话产物
+    exp_rows: dict[str, ExplorationSessionRow] = {}
+    if exp_session_ids:
+        for er in db.scalars(select(ExplorationSessionRow).where(ExplorationSessionRow.id.in_(exp_session_ids))).all():
+            exp_rows[er.id] = er
+    for sid, rel in explicit_exp_files:
+        er = exp_rows.get(sid)
+        if not er:
+            continue
+        fp = storage_root() / project_id / er.version_id / "explorations" / sid / rel
+        kind = _classify_artifact_kind(rel)
+        f_url, t_url = _exp_urls(sid, rel, kind)
+        if fp.is_file():
+            if kind == "http_log" and fp not in http_log_paths:
+                http_log_paths.append(fp)
+            _add_artifact(
+                {
+                    "kind": kind,
+                    "source": f"exploration:{sid}",
+                    "name": fp.name,
+                    "rel_path": rel,
+                    "status": "available",
+                    "url": f_url,
+                    "trace_info_url": t_url,
+                    "size_bytes": fp.stat().st_size,
+                }
+            )
+        else:
+            _add_artifact({"kind": kind, "source": f"exploration:{sid}", "name": Path(rel).name, "rel_path": rel, "status": "missing", "url": ""})
+
+    for sid, er in exp_rows.items():
+        edir = storage_root() / project_id / er.version_id / "explorations" / sid
+        ameta = er.artifacts_meta if isinstance(er.artifacts_meta, dict) else {}
+        if ameta.get("video_enabled") is False:
+            video_statuses.add("disabled")
+        save_errors.extend(str(e) for e in (ameta.get("save_errors") or []))
+        for v in ameta.get("videos") or []:
+            rel = str(v.get("rel_path") or "")
+            st = str(v.get("status") or "missing")
+            f_url, _ = _exp_urls(sid, rel, "video")
+            exists = bool(rel) and (edir / rel).is_file()
+            _add_artifact(
+                {
+                    "kind": "video",
+                    "source": f"exploration:{sid}",
+                    "name": str(v.get("name") or Path(rel).name or "video.webm"),
+                    "rel_path": rel,
+                    "status": "available" if (st == "available" and exists) else st,
+                    "url": f_url if (st == "available" and exists) else "",
+                    "reason": str(v.get("reason") or ""),
+                    "size_bytes": v.get("size_bytes"),
+                }
+            )
+        for tr in ameta.get("traces") or []:
+            rel = str(tr.get("rel_path") or "")
+            exists = bool(rel) and (edir / rel).is_file()
+            f_url, t_url = _exp_urls(sid, rel, "trace")
+            _add_artifact(
+                {
+                    "kind": "trace",
+                    "source": f"exploration:{sid}",
+                    "name": str(tr.get("name") or Path(rel).name or "trace.zip"),
+                    "rel_path": rel,
+                    "status": "available" if exists else "missing",
+                    "url": f_url if exists else "",
+                    "trace_info_url": t_url if exists else "",
+                    "size_bytes": tr.get("size_bytes"),
+                }
+            )
+
+    if save_errors:
+        _add_artifact({"kind": "video", "source": "runtime", "name": "recording_error", "status": "save_failed", "reason": "; ".join(save_errors[:3]), "url": ""})
+
+    if proj is not None and not bool(getattr(proj, "record_video_on_failure", True)) and "available" not in video_statuses:
+        video_statuses.add("disabled")
+        _add_artifact({"kind": "video", "source": "config", "name": "video", "status": "disabled", "reason": "项目已关闭失败录屏开关", "url": ""})
+
+    has_avail = lambda k: any(a["kind"] == k and a["status"] == "available" for a in artifacts)
+    missing_evidence: list[str] = []
+    if not has_avail("screenshot"):
+        missing_evidence.append("缺少失败现场截图（screenshot）")
+    if not has_avail("video"):
+        if "disabled" in video_statuses:
+            missing_evidence.append("未录制视频（项目或环境已关闭录屏）")
+        elif "pruned" in video_statuses:
+            missing_evidence.append("视频已按通过批次策略清理（pruned）")
+        elif "save_failed" in video_statuses:
+            missing_evidence.append("视频或 Trace 保存失败（详见 save_errors）")
+        else:
+            missing_evidence.append("缺少失败录屏视频（可能为纯接口运行或未生成）")
+    if not has_avail("trace"):
+        missing_evidence.append("缺少 Playwright Trace 文件")
+    if not has_avail("http_log"):
+        missing_evidence.append("缺少 http.jsonl 网络抓包日志")
+
+    # 合并时间线（观察记录 + HTTP 异常 + 探索步骤）
+    timeline: list[dict[str, Any]] = []
+    for o in obs:
+        timeline.append(
+            {
+                "kind": "observation",
+                "ts": o.created_at.isoformat() if o.created_at else "",
+                "title": f"[{o.outcome}] {o.source_kind} ({o.build_id or 'default'})",
+                "detail": (o.actual or o.title or "")[:300],
+                "level": "error" if o.outcome == "failed" else "info",
+            }
+        )
+    for hp in http_log_paths[:2]:
+        try:
+            with hp.open("r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if len(timeline) >= 80:
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    st_c = int(rec.get("status") or 0)
+                    biz = rec.get("business_error")
+                    if st_c >= 400 or biz:
+                        timeline.append(
+                            {
+                                "kind": "http",
+                                "ts": str(rec.get("ts") or ""),
+                                "title": f"HTTP {st_c} {rec.get('method', 'GET')} {str(rec.get('url') or '')[:120]}",
+                                "detail": json.dumps(biz, ensure_ascii=False)[:240] if biz else str(rec.get("response_body") or "")[:240],
+                                "level": "error",
+                            }
+                        )
+        except OSError:
+            pass
+    for er in list(exp_rows.values())[:1]:
+        for sl in (er.step_logs or [])[-20:]:
+            if isinstance(sl, dict):
+                timeline.append(
+                    {
+                        "kind": "ui_step",
+                        "ts": str(sl.get("ts") or ""),
+                        "title": f"Step {sl.get('step', '?')} {sl.get('action', '')} {str(sl.get('target') or '')[:60]}",
+                        "detail": str(sl.get("url") or "")[:160],
+                        "level": "warning" if (sl.get("console_errors") or sl.get("failed_requests") or sl.get("business_errors")) else "info",
+                    }
+                )
+    timeline.sort(key=lambda x: str(x.get("ts") or ""))
+
+    suspected = (d.root_cause or "").strip() or (results[0].diagnosis_reasoning if results else "") or ""
+    return {
+        "defect_id": d.id,
+        "defect_code": d.code,
+        "headline": f"[{d.code}] {d.title}",
+        "severity": d.severity,
+        "status": d.status,
+        "verification_status": d.verification_status or "",
+        "first_failed_assertion": first_failed_assertion,
+        "last_passed_assertion": last_passed_assertion,
+        "business_context": {
+            "project_id": project_id,
+            "version_id": d.version_id,
+            "build_id": d.build_id or "",
+            "fix_build_id": d.fix_build_id or "",
+            "verified_build_id": d.verified_build_id or "",
+            "test_case_code": tc.code if tc else "",
+            "module": tc.module if tc else "",
+            "actor": tc.actor if tc else "",
+            "surface": (tc.surfaces[0] if (tc and tc.surfaces) else (obs[0].surface if obs else "")),
+        },
+        "suspected_root_cause": suspected,
+        "root_cause_is_speculative": True,
+        "save_errors": save_errors,
+        "missing_evidence": missing_evidence,
+        "artifacts": artifacts,
+        "timeline": timeline,
+    }
+
+
+@router.post("/defects/{defect_id}/reproduce")
+def reproduce_defect_endpoint(
+    project_id: str,
+    version_id: str,
+    defect_id: str,
+    bg: BackgroundTasks,
+    body: DefectReproduceReq | None = None,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """一键在隔离环境对单个缺陷关联用例发起独立复现运行。"""
+    assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
+    d = db.get(DefectRow, defect_id)
+    if not d or d.project_id != project_id or not scope_contains(scope, d.version_id):
+        raise HTTPException(status_code=404, detail="缺陷不存在")
+    req = body or DefectReproduceReq()
+    links = db.scalars(select(DefectCaseLinkRow).where(DefectCaseLinkRow.defect_id == d.id)).all()
+    cids = list(dict.fromkeys(([d.test_case_id] if d.test_case_id else []) + [lk.test_case_id for lk in links]))
+    cases = list(db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(cids))).all()) if cids else []
+    if not cases:
+        raise HTTPException(status_code=400, detail="该缺陷未关联任何自动化测试用例，无法一键复现")
+    sel = select_executable_scripts(db, cases)
+    missing_dicts = [i.to_dict() for i in sel.missing]
+    stale_dicts = [i.to_dict() for i in sel.stale]
+    runnable_ids = [c.id for c in cases if c.id in sel.runnable]
+    if not runnable_ids:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "缺陷关联用例暂无匹配当前版本与预期哈希的可执行脚本，无法复现",
+                "missing_scripts": missing_dicts,
+                "stale_scripts": stale_dicts,
+            },
+        )
+    build_id = (req.build_id or d.build_id or "").strip()[:128]
+    env_name = (req.environment or "default").strip()[:64] or "default"
+    manifest, m_items = create_run_manifest(
+        db,
+        project_id=project_id,
+        version_id=d.version_id,
+        cases=cases,
+        selection=sel,
+        scope_type="repro",
+        scope_level="partial",
+        build_id=build_id,
+        environment=env_name,
+        created_by=user.username,
+    )
+    refresh_manifest_summary(db, manifest, items=m_items)
+    run = TestRunRow(
+        project_id=project_id,
+        version_id=d.version_id,
+        manifest_id=manifest.id,
+        build_id=build_id,
+        environment=env_name,
+        kind="repro",
+        scope={
+            "source": "defect_reproduce",
+            "defect_id": d.id,
+            "defect_code": d.code,
+            "case_ids": runnable_ids,
+            "manifest_id": manifest.id,
+        },
+        status="running",
+        model=(req.model or "")[:64],
+        triggered_by=user.username,
+    )
+    db.add(run)
+    db.flush()
+    task = AgentTaskRow(
+        project_id=project_id,
+        version_id=d.version_id,
+        workflow="test_execution",
+        status="running",
+        model=(req.model or "")[:64],
+        payload={
+            "run_id": run.id,
+            "case_ids": runnable_ids,
+            "kind": "repro",
+            "auto_diagnose": bool(req.auto_diagnose),
+            "manifest_id": manifest.id,
+            "defect_id": d.id,
+        },
+        created_by=user.username,
+    )
+    db.add(task)
+    db.commit()
+    if bg is not None:
+        bg.add_task(asyncio.run, dispatch_task(task.id))
+    return {
+        "defect_id": d.id,
+        "run_id": run.id,
+        "task_id": task.id,
+        "manifest_id": manifest.id,
+        "case_ids": runnable_ids,
+        "missing_scripts": missing_dicts,
+        "stale_scripts": stale_dicts,
+        "status": "running",
     }

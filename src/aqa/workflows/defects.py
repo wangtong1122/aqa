@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,14 +20,19 @@ from aqa.common import clip_str
 from aqa.config import ProjectConfig, RuntimeSettings
 from aqa.db.session import session_scope
 from aqa.db.tables import (
+    AgentTaskRow,
     DefectCaseLinkRow,
     DefectObservationRow,
     DefectRow,
+    DefectVerificationRow,
+    RunManifestItemRow,
     TestCaseRow,
+    TestResultRow,
     TestRunRow,
     VersionRow,
 )
 from aqa.models import normalize_expectation_id
+from aqa.quality_gates import create_run_manifest, refresh_manifest_summary, select_executable_scripts
 from aqa.security.diff_replay import run_cross_actor_replay
 from aqa.workflows.runtime_bridge import (
     _next_code,
@@ -2406,4 +2412,442 @@ def _collect_failure_trace_and_invariants(
                         _read_inv_jsonl(ip)
 
     return trace_file, invariants
+
+
+def defect_verification_to_view(v: DefectVerificationRow) -> dict[str, Any]:
+    """序列化单条缺陷修复验证记录。"""
+    return {
+        "id": v.id,
+        "defect_id": v.defect_id,
+        "project_id": v.project_id,
+        "version_id": v.version_id,
+        "run_id": v.run_id,
+        "manifest_id": v.manifest_id,
+        "fix_build_id": v.fix_build_id or "",
+        "baseline_build_id": v.baseline_build_id or "",
+        "environment": v.environment or "default",
+        "status": v.status,
+        "original_assertion_id": v.original_assertion_id or "",
+        "retest_case_ids": list(v.retest_case_ids or []),
+        "regression_case_ids": list(v.regression_case_ids or []),
+        "summary": v.summary or "",
+        "evidence": dict(v.evidence or {}),
+        "triggered_by": v.triggered_by or "",
+        "created_at": v.created_at.isoformat() if v.created_at else None,
+        "finished_at": v.finished_at.isoformat() if v.finished_at else None,
+    }
+
+
+def start_defect_verification(
+    db: Session,
+    defect: DefectRow,
+    *,
+    fix_build_id: str,
+    environment: str = "default",
+    include_related_regression: bool = True,
+    triggered_by: str = "",
+    model: str | None = None,
+) -> tuple[DefectVerificationRow, TestRunRow | None, AgentTaskRow | None, dict[str, Any]]:
+    """发起针对单个缺陷的修复验证（复测）。主用例缺失/过期时写入 blocked 记录且不关单。"""
+    norm_fix_build = clip_str((fix_build_id or "").strip(), 128)
+    norm_env = clip_str((environment or "default").strip(), 64, default="default")
+    baseline_build = clip_str((defect.build_id or "").strip(), 128)
+
+    links = db.scalars(
+        select(DefectCaseLinkRow).where(DefectCaseLinkRow.defect_id == defect.id).order_by(DefectCaseLinkRow.created_at)
+    ).all()
+    primary_ids = list(
+        dict.fromkeys(([defect.test_case_id] if defect.test_case_id else []) + [lk.test_case_id for lk in links])
+    )
+    primary_cases = (
+        list(db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(primary_ids))).all()) if primary_ids else []
+    )
+    primary_map = {c.id: c for c in primary_cases}
+    primary_cases = [primary_map[cid] for cid in primary_ids if cid in primary_map]
+
+    first_obs = db.scalar(
+        select(DefectObservationRow)
+        .where(DefectObservationRow.defect_id == defect.id, DefectObservationRow.assertion_id != "")
+        .order_by(DefectObservationRow.created_at.asc(), DefectObservationRow.id.asc())
+    )
+    orig_aid = (
+        (first_obs.assertion_id or "").strip().upper()
+        if first_obs is not None
+        else extract_failed_assertion_id(None, defect.actual or "")
+    )
+
+    if not primary_cases:
+        ver = DefectVerificationRow(
+            defect_id=defect.id,
+            project_id=defect.project_id,
+            version_id=defect.version_id,
+            fix_build_id=norm_fix_build,
+            baseline_build_id=baseline_build,
+            environment=norm_env,
+            status="blocked",
+            original_assertion_id=orig_aid,
+            retest_case_ids=[],
+            regression_case_ids=[],
+            summary="该缺陷未关联任何自动化测试用例，无法自动复测，禁止自动关单。",
+            evidence={"reason_code": "NO_LINKED_CASES", "missing_scripts": [], "stale_scripts": []},
+            triggered_by=clip_str(triggered_by, 64),
+            finished_at=datetime.now(UTC),
+        )
+        db.add(ver)
+        defect.fix_build_id = norm_fix_build
+        defect.verification_status = "blocked"
+        db.flush()
+        return ver, None, None, {"missing_scripts": [], "stale_scripts": [], "reason_code": "NO_LINKED_CASES"}
+
+    regression_cases: list[TestCaseRow] = []
+    if include_related_regression:
+        req_ids = {c.requirement_id for c in primary_cases if c.requirement_id}
+        if defect.requirement_id:
+            req_ids.add(defect.requirement_id)
+        modules = {(c.module or "").strip() for c in primary_cases if (c.module or "").strip()}
+        p_set = set(primary_map)
+        if req_ids or modules:
+            cand_reg = db.scalars(
+                select(TestCaseRow).where(
+                    TestCaseRow.project_id == defect.project_id,
+                    TestCaseRow.version_id == defect.version_id,
+                    TestCaseRow.status == "approved",
+                    TestCaseRow.in_regression.is_(True),
+                )
+            ).all()
+            for rc in cand_reg:
+                if rc.id in p_set:
+                    continue
+                if (rc.requirement_id and rc.requirement_id in req_ids) or (
+                    (rc.module or "").strip() and (rc.module or "").strip() in modules
+                ):
+                    regression_cases.append(rc)
+
+    all_cases = primary_cases + regression_cases
+    sel = select_executable_scripts(db, all_cases)
+    missing_dicts = [i.to_dict() for i in sel.missing]
+    stale_dicts = [i.to_dict() for i in sel.stale]
+    p_set = {c.id for c in primary_cases}
+    primary_missing = [d for d in missing_dicts if d.get("case_id") in p_set]
+    primary_stale = [d for d in stale_dicts if d.get("case_id") in p_set]
+    if primary_missing or primary_stale:
+        parts: list[str] = []
+        if primary_missing:
+            parts.append(f"缺失脚本 {len(primary_missing)} 条")
+        if primary_stale:
+            parts.append(f"过期脚本 {len(primary_stale)} 条")
+        ver = DefectVerificationRow(
+            defect_id=defect.id,
+            project_id=defect.project_id,
+            version_id=defect.version_id,
+            fix_build_id=norm_fix_build,
+            baseline_build_id=baseline_build,
+            environment=norm_env,
+            status="blocked",
+            original_assertion_id=orig_aid,
+            retest_case_ids=[c.id for c in primary_cases],
+            regression_case_ids=[c.id for c in regression_cases],
+            summary=f"主复测用例存在不可执行脚本（{'，'.join(parts)}），无法验证修复，禁止关单。",
+            evidence={
+                "reason_code": "PRIMARY_SCRIPT_UNAVAILABLE",
+                "missing_scripts": primary_missing,
+                "stale_scripts": primary_stale,
+            },
+            triggered_by=clip_str(triggered_by, 64),
+            finished_at=datetime.now(UTC),
+        )
+        db.add(ver)
+        defect.fix_build_id = norm_fix_build
+        defect.verification_status = "blocked"
+        db.flush()
+        return (
+            ver,
+            None,
+            None,
+            {
+                "missing_scripts": primary_missing,
+                "stale_scripts": primary_stale,
+                "reason_code": "PRIMARY_SCRIPT_UNAVAILABLE",
+            },
+        )
+
+    origin_map = {c.id: "scope" for c in primary_cases}
+    for rc in regression_cases:
+        origin_map[rc.id] = "regression"
+    manifest, m_items = create_run_manifest(
+        db,
+        project_id=defect.project_id,
+        version_id=defect.version_id,
+        cases=all_cases,
+        selection=sel,
+        scope_type="fix_verify",
+        scope_level="partial",
+        include_regression=bool(regression_cases),
+        origin_by_case_id=origin_map,
+        build_id=norm_fix_build,
+        environment=norm_env,
+        created_by=triggered_by,
+    )
+    blocked_ids = {i.case_id for i in [*sel.missing, *sel.stale]}
+    for mit in m_items:
+        if mit.test_case_id in blocked_ids:
+            mit.execution_status = "blocked"
+    refresh_manifest_summary(db, manifest, items=m_items)
+
+    runnable_ids = [c.id for c in all_cases if c.id in sel.runnable]
+    reg_runnable_ids = [c.id for c in regression_cases if c.id in sel.runnable]
+    ver = DefectVerificationRow(
+        defect_id=defect.id,
+        project_id=defect.project_id,
+        version_id=defect.version_id,
+        manifest_id=manifest.id,
+        fix_build_id=norm_fix_build,
+        baseline_build_id=baseline_build,
+        environment=norm_env,
+        status="running",
+        original_assertion_id=orig_aid,
+        retest_case_ids=[c.id for c in primary_cases],
+        regression_case_ids=reg_runnable_ids,
+        summary=f"正在针对构建 {norm_fix_build or '未命名'} 执行修复复测（主用例 {len(primary_cases)} 条，相邻回归 {len(reg_runnable_ids)} 条）",
+        evidence={"missing_regression_scripts": [d for d in missing_dicts if d.get("case_id") not in p_set]},
+        triggered_by=clip_str(triggered_by, 64),
+    )
+    db.add(ver)
+    db.flush()
+
+    run = TestRunRow(
+        project_id=defect.project_id,
+        version_id=defect.version_id,
+        manifest_id=manifest.id,
+        build_id=norm_fix_build,
+        environment=norm_env,
+        kind="repro",
+        scope={
+            "source": "fix_verify",
+            "defect_verification_id": ver.id,
+            "defect_id": defect.id,
+            "defect_code": defect.code,
+            "primary_case_ids": [c.id for c in primary_cases],
+            "regression_case_ids": reg_runnable_ids,
+            "case_ids": runnable_ids,
+            "planned_case_ids": [c.id for c in all_cases],
+            "manifest_id": manifest.id,
+            "missing_scripts": missing_dicts,
+            "stale_scripts": stale_dicts,
+        },
+        status="running",
+        model=clip_str(model or "", 64),
+        triggered_by=clip_str(triggered_by, 64),
+    )
+    db.add(run)
+    db.flush()
+    ver.run_id = run.id
+
+    task = AgentTaskRow(
+        project_id=defect.project_id,
+        version_id=defect.version_id,
+        workflow="test_execution",
+        status="running",
+        model=clip_str(model or "", 64),
+        payload={
+            "run_id": run.id,
+            "case_ids": runnable_ids,
+            "kind": "repro",
+            "auto_diagnose": True,
+            "manifest_id": manifest.id,
+            "defect_verification_id": ver.id,
+            "defect_id": defect.id,
+        },
+        created_by=clip_str(triggered_by, 64),
+    )
+    db.add(task)
+    defect.fix_build_id = norm_fix_build
+    defect.verification_status = "pending_retest"
+    db.flush()
+    return ver, run, task, {"missing_scripts": missing_dicts, "stale_scripts": stale_dicts}
+
+
+def finalize_defect_verification(
+    db: Session,
+    run_id: str,
+    *,
+    healed_case_ids: set[str] | None = None,
+) -> DefectVerificationRow | None:
+    """根据 `test_execution` 批次结果收口缺陷修复验证：通过自动关单入回归，失败自动重开，阻塞/自愈不关单。"""
+    run_row = db.get(TestRunRow, run_id)
+    if run_row is None or not isinstance(run_row.scope, dict):
+        return None
+    ver_id = str(run_row.scope.get("defect_verification_id") or "").strip()
+    if not ver_id:
+        return None
+    ver = db.get(DefectVerificationRow, ver_id)
+    if ver is None:
+        return None
+    defect = db.get(DefectRow, ver.defect_id)
+    if defect is None:
+        return None
+
+    primary_ids = list(dict.fromkeys(run_row.scope.get("primary_case_ids") or ver.retest_case_ids or []))
+    regression_ids = list(dict.fromkeys(run_row.scope.get("regression_case_ids") or ver.regression_case_ids or []))
+    healed_set = set(healed_case_ids or set())
+
+    results = list(db.scalars(select(TestResultRow).where(TestResultRow.run_id == run_id)).all())
+    res_by_case: dict[str, list[TestResultRow]] = {}
+    for r in results:
+        if r.test_case_id:
+            res_by_case.setdefault(r.test_case_id, []).append(r)
+            if r.healed_script_version is not None:
+                healed_set.add(r.test_case_id)
+
+    m_items = (
+        list(db.scalars(select(RunManifestItemRow).where(RunManifestItemRow.manifest_id == ver.manifest_id)).all())
+        if ver.manifest_id
+        else []
+    )
+    blocked_manifest_by_case: dict[str, list[str]] = {}
+    for mit in m_items:
+        if mit.execution_status == "blocked" or mit.reason_code == "NOT_COLLECTED":
+            blocked_manifest_by_case.setdefault(mit.test_case_id, []).append(
+                mit.reason_code or mit.reason_detail or "BLOCKED"
+            )
+
+    def _orig_assertion_failed(r: TestResultRow, orig_aid: str) -> bool:
+        if not orig_aid:
+            return False
+        for er in r.expectation_results or []:
+            if not isinstance(er, dict):
+                continue
+            eid = str(er.get("id") or er.get("expectation_id") or "").strip().upper()
+            if eid == orig_aid:
+                passed = er.get("passed") if "passed" in er else er.get("ok")
+                if passed is False or str(er.get("status") or "").lower() == "failed":
+                    return True
+        return False
+
+    orig_aid = (ver.original_assertion_id or "").strip().upper()
+    primary_failed: list[dict[str, Any]] = []
+    primary_blocked: list[dict[str, Any]] = []
+    primary_healed: list[str] = []
+    primary_passed: list[str] = []
+
+    for cid in primary_ids:
+        if cid in healed_set:
+            primary_healed.append(cid)
+        c_res = res_by_case.get(cid) or []
+        if not c_res:
+            reasons = blocked_manifest_by_case.get(cid) or ["NO_RESULT"]
+            primary_blocked.append({"case_id": cid, "reason": "未产生执行结果（" + ", ".join(reasons) + "）"})
+            continue
+        case_failed = False
+        case_blocked = False
+        for r in c_res:
+            if r.outcome == "failed" or _orig_assertion_failed(r, orig_aid):
+                case_failed = True
+                primary_failed.append(
+                    {
+                        "case_id": cid,
+                        "result_id": r.id,
+                        "assertion_id": extract_failed_assertion_id(r.expectation_results, r.error_message or ""),
+                        "error": (r.error_message or "")[:500],
+                    }
+                )
+            elif r.outcome in ("error", "skipped"):
+                case_blocked = True
+                primary_blocked.append(
+                    {"case_id": cid, "result_id": r.id, "reason": f"执行结果为 {r.outcome}: {(r.error_message or '')[:200]}"}
+                )
+            elif not bool(r.is_valid_for_gate):
+                case_blocked = True
+                primary_blocked.append({"case_id": cid, "result_id": r.id, "reason": "结果未命中全部必测断言"})
+        if blocked_manifest_by_case.get(cid):
+            case_blocked = True
+            primary_blocked.append(
+                {"case_id": cid, "reason": "清单条目存在阻塞：" + ", ".join(blocked_manifest_by_case[cid])}
+            )
+        if not case_failed and not case_blocked:
+            primary_passed.append(cid)
+
+    reg_issues: list[dict[str, Any]] = []
+    for cid in regression_ids:
+        c_res = res_by_case.get(cid) or []
+        if not c_res or blocked_manifest_by_case.get(cid):
+            reg_issues.append({"case_id": cid, "reason": "相邻回归用例未执行或阻塞"})
+            continue
+        for r in c_res:
+            if r.outcome != "passed" or not bool(r.is_valid_for_gate):
+                reg_issues.append({"case_id": cid, "result_id": r.id, "outcome": r.outcome})
+
+    ev_payload: dict[str, Any] = {
+        **(dict(ver.evidence or {})),
+        "run_id": run_id,
+        "primary_passed": primary_passed,
+        "primary_failed": primary_failed,
+        "primary_blocked": primary_blocked,
+        "primary_healed": primary_healed,
+        "regression_issues": reg_issues,
+    }
+
+    unhealed_primary_failed = [pf for pf in primary_failed if pf["case_id"] not in set(primary_healed)]
+    if unhealed_primary_failed:
+        ver.status = "failed"
+        ver.summary = (
+            f"构建 {ver.fix_build_id or '未命名'} 修复复测失败：{len(primary_failed)} 项主用例/原断言仍未通过，缺陷已自动重开。"
+        )
+        defect.verification_status = "reopened"
+        defect.reopen_count = int(defect.reopen_count or 0) + 1
+        defect.status = "open"
+        for pf in primary_failed:
+            record_defect_observation(
+                db,
+                defect,
+                attempt_id=f"verify:{ver.id}:case:{pf['case_id']}",
+                test_case_id=pf["case_id"],
+                run_id=run_id,
+                build_id=ver.fix_build_id or "",
+                source_kind="fix_verify",
+                outcome="failed",
+                assertion_id=pf.get("assertion_id") or "",
+                is_independent_repro=True,
+                is_verified=True,
+                title=defect.title,
+                defect_type=defect.defect_type,
+                actual=pf.get("error") or "",
+                matched_primary_override=True,
+                created_by={"workflow": "fix_verify", "verification_id": ver.id},
+            )
+        recompute_defect_repro(db, defect, auto_confirm=False)
+        defect.status = "open"
+        defect.verification_status = "reopened"
+    elif primary_healed:
+        ver.status = "blocked"
+        ver.summary = "复测过程中触发了脚本自愈，脚本自愈不得直接视为业务修复，请人工复核后以新脚本重跑复测（未关单）。"
+        defect.verification_status = "blocked"
+    elif primary_blocked:
+        ver.status = "blocked"
+        ver.summary = f"主复测用例存在 {len(primary_blocked)} 项阻塞/异常/未收集结果，无法确认修复（未关单）。"
+        defect.verification_status = "blocked"
+    elif reg_issues:
+        ver.status = "blocked"
+        ver.summary = f"主用例已通过，但 {len(reg_issues)} 项相邻回归用例失败或阻塞，存在回归风险（未关单）。"
+        defect.verification_status = "blocked"
+    else:
+        ver.status = "passed"
+        ver.summary = (
+            f"构建 {ver.fix_build_id or '未命名'} 修复复测全部通过"
+            f"（主用例 {len(primary_passed)} 条，相邻回归 {len(regression_ids)} 条），已自动关单并沉淀回归。"
+        )
+        defect.verification_status = "verified"
+        defect.verified_build_id = ver.fix_build_id or ""
+        defect.status = "closed"
+        defect.closed_by = "auto_verify_fix"
+        if primary_ids:
+            for tc in db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(primary_ids))).all():
+                if tc.status == "approved":
+                    tc.in_regression = True
+
+    ver.evidence = ev_payload
+    ver.finished_at = datetime.now(UTC)
+    db.flush()
+    return ver
+
 
