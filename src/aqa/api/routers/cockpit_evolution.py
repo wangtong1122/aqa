@@ -27,6 +27,7 @@ from aqa.api.deps import (
     require_qa,
     resolve_user_from_request,
 )
+from aqa.api.version_scope import assert_writable_version, is_baseline_version, scope_contains, version_scope
 from aqa.common import call_proxy_messages, clip_str
 from aqa.config import (
     RuntimeSettings,
@@ -68,7 +69,11 @@ def get_cockpit(
     user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
 ) -> dict[str, Any]:
     proj = assert_project_access(db, user, project_id)
-    versions = db.scalars(select(VersionRow).where(VersionRow.project_id == project_id).order_by(VersionRow.created_at.desc())).all()
+    versions = db.scalars(
+        select(VersionRow)
+        .where(VersionRow.project_id == project_id)
+        .order_by(VersionRow.is_baseline.desc(), VersionRow.created_at.desc())
+    ).all()
     if not versions:
         return {"project": {"id": proj.id, "name": proj.name}, "version": None, "versions": []}
     target_v = next((v for v in versions if v.id == version_id), versions[0])
@@ -113,9 +118,10 @@ def get_cockpit(
         entry["level"] = "CRITICAL" if entry["score"] >= 70 else ("HIGH" if entry["score"] >= 45 else ("MEDIUM" if entry["score"] >= 20 else "LOW"))
     top_risks = sorted(mod_risk.values(), key=lambda x: x["score"], reverse=True)[:10]
 
-    # 跨版本趋势（最多最近 8 个版本）
+    # 跨子版本趋势（最多最近 8 个版本；基线版本本身不作为趋势点）
     version_trend = []
-    for v in reversed(versions[:8]):
+    sub_versions = [v for v in versions if not getattr(v, "is_baseline", False)]
+    for v in reversed(sub_versions[:8]):
         vs = collect_version_stats(db, project_id, v.id)
         version_trend.append(
             {
@@ -170,7 +176,11 @@ def get_evolution(project_id: str, version_id: str | None = None,
     patterns = db.scalars(
         select(DefectPatternRow).where(DefectPatternRow.project_id == project_id).order_by(DefectPatternRow.occurrence_count.desc())
     ).all()
-    versions = db.scalars(select(VersionRow).where(VersionRow.project_id == project_id).order_by(VersionRow.created_at.desc())).all()
+    versions = db.scalars(
+        select(VersionRow)
+        .where(VersionRow.project_id == project_id)
+        .order_by(VersionRow.is_baseline.desc(), VersionRow.created_at.desc())
+    ).all()
     target_v = next((v for v in versions if v.id == version_id), versions[0] if versions else None)
     decisions = db.scalars(
         select(ReleaseDecisionRow).where(ReleaseDecisionRow.project_id == project_id).order_by(ReleaseDecisionRow.created_at.desc()).limit(20)
@@ -178,7 +188,8 @@ def get_evolution(project_id: str, version_id: str | None = None,
     v_name = {v.id: v.name for v in versions}
     current_gate = collect_version_stats(db, project_id, target_v.id)["gate"] if target_v else None
     trend = []
-    for v in reversed(versions[:8]):
+    sub_versions = [v for v in versions if not getattr(v, "is_baseline", False)]
+    for v in reversed(sub_versions[:8]):
         vs = collect_version_stats(db, project_id, v.id)
         trend.append({
             "version_name": v.name, "quality_score": vs["gate"]["quality_score"],
@@ -342,11 +353,11 @@ def update_report_template(project_id: str, tpl_id: str, body: ReportTemplateIn,
 @router.get("/projects/{project_id}/versions/{version_id}/reports")
 def list_reports(project_id: str, version_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> list[dict]:
     assert_project_access(db, user, project_id)
-    rows = db.scalars(
-        select(TestReportRow)
-        .where(TestReportRow.project_id == project_id, TestReportRow.version_id == version_id)
-        .order_by(TestReportRow.created_at.desc())
-    ).all()
+    _, scope = version_scope(db, project_id, version_id)
+    stmt = select(TestReportRow).where(TestReportRow.project_id == project_id)
+    if scope is not None:
+        stmt = stmt.where(TestReportRow.version_id.in_(scope))
+    rows = db.scalars(stmt.order_by(TestReportRow.created_at.desc())).all()
     return [
         {"id": r.id, "title": r.title, "template_id": r.template_id, "stats": r.stats or {},
          "content_md": r.content_md, "created_by": r.created_by, "created_at": r.created_at.isoformat()}
@@ -382,8 +393,9 @@ def export_report(
     user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
 ):
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     rep = db.get(TestReportRow, report_id)
-    if not rep or rep.project_id != project_id or rep.version_id != version_id:
+    if not rep or rep.project_id != project_id or not scope_contains(scope, rep.version_id):
         raise HTTPException(status_code=404, detail="报告不存在")
     if format == "md":
         return PlainTextResponse(rep.content_md, media_type="text/markdown; charset=utf-8")
@@ -673,17 +685,20 @@ def webhook_trigger_run(
         raise HTTPException(status_code=401, detail="Webhook 密钥校验失败")
     if not db.get(ProjectRow, body.project_id):
         raise HTTPException(status_code=404, detail="项目不存在")
-    ver = (
-        db.get(VersionRow, body.version_id)
-        if body.version_id
-        else db.scalar(
+    if body.version_id:
+        ver = assert_writable_version(db, body.project_id, body.version_id)
+    else:
+        ver = db.scalar(
             select(VersionRow)
-            .where(VersionRow.project_id == body.project_id, VersionRow.status == "active")
+            .where(
+                VersionRow.project_id == body.project_id,
+                VersionRow.status == "active",
+                VersionRow.is_baseline.is_(False),
+            )
             .order_by(VersionRow.created_at.desc())
         )
-    )
     if not ver or ver.project_id != body.project_id:
-        raise HTTPException(status_code=404, detail="未找到可用的项目版本")
+        raise HTTPException(status_code=404, detail="未找到可用的子版本")
 
     stmt = select(TestCaseRow).where(TestCaseRow.project_id == body.project_id, TestCaseRow.version_id == ver.id)
     stmt = stmt.where(TestCaseRow.in_regression.is_(True)) if body.kind == "regression" else stmt.where(TestCaseRow.status == "approved")
@@ -801,7 +816,7 @@ def list_tasks(
     if project_id:
         assert_project_access(db, user, project_id)
         stmt = stmt.where(AgentTaskRow.project_id == project_id)
-    if version_id and scope not in ("rules", "autopilot"):
+    if version_id and scope not in ("rules", "autopilot") and not is_baseline_version(db, version_id):
         stmt = stmt.where(AgentTaskRow.version_id == version_id)
     if scope == "autopilot" and not workflow:
         stmt = stmt.where(AgentTaskRow.workflow == "full_auto")
@@ -865,7 +880,7 @@ def cleanup_tasks(
         AgentTaskRow.project_id == body.project_id,
         AgentTaskRow.status.in_(["completed", "failed", "cancelled"]),
     )
-    if body.version_id and body.scope not in ("rules", "autopilot"):
+    if body.version_id and body.scope not in ("rules", "autopilot") and not is_baseline_version(db, body.version_id):
         stmt = stmt.where(AgentTaskRow.version_id == body.version_id)
     rows = db.scalars(stmt).all()
     deleted_count = 0

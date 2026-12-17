@@ -195,8 +195,9 @@ async def execute_task_in_process(task_id: str) -> None:
         await run_case_design(
             task_id, pid, vid, p.get("requirement_id") or None,
             p.get("dimensions") or ["functional", "ux", "unit", "security", "integration"],
-            int(p.get("target") or 15), model,
+            int(p.get("target") or 0), model,
             custom_prompt=str(p.get("custom_prompt") or ""),
+            enable_kb_sharding=bool(p.get("enable_kb_sharding", True)),
         )
     elif wf == "case_import":
         await run_imported_case_design(

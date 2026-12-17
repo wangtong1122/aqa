@@ -5,6 +5,7 @@
 - `defects`：跨阶段 3-in-1 缺陷去重、冲突直报、越权差分沉淀与 Trace 不变量抽取；
 - `rules`：业务规则与跨端契约提炼（`rule_extraction`）；
 - `design`：五维测试用例设计 + 内嵌红蓝对抗评审（`case_design`）；
+- `kb_sharding`：知识库文档分片全量生成、去重合并、覆盖率台账与自动补漏（供 `rules` 与 `design` 复用）；
 - `case_import`：历史测试用例导入与分片 AI 转化（`case_import`）；
 - `review`：自定义检查清单 AI 用例评审与自动修订（`case_review`）；
 - `scripting`：自动化脚本生成与双跑幂等门禁（`script_generation`）；

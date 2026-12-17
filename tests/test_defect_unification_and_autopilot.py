@@ -608,7 +608,8 @@ def test_cross_stage_three_in_one_defect_unification(tmp_path: Path, monkeypatch
 
 def test_autopilot_and_exploration_request_defaults_and_bounds() -> None:
     req = AutopilotTriggerReq()
-    assert req.target_cases == 30
+    # 0 表示不设固定条数，按需求/模块复杂度自动决定
+    assert req.target_cases == 0
     assert req.max_shards == 6
     assert req.exploration_personas == ["flow_walker", "boundary_breaker", "security_auditor", "ux_inspector"]
     assert "security_auditor" in req.exploration_personas

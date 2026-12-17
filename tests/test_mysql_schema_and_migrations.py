@@ -61,6 +61,8 @@ def test_alembic_mysql_offline_ddl_generation() -> None:
     assert "MEDIUMTEXT" in sql
     assert "`database`" in sql  # 保留字必须反引号转义
     assert "DROP NOT NULL" not in sql
+    assert "is_baseline" in sql
+    assert "baseline_regression" in sql
     # 确认不存在易触发 64KB 截断的裸 TEXT 列
     for line in sql.splitlines():
         upper = line.strip().upper()
@@ -100,7 +102,7 @@ def test_get_engine_reuses_same_url_with_password_and_switches_cleanly() -> None
 
 
 def test_init_db_stamps_alembic_and_roundtrips_utc_datetime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证 init_db 通过 Alembic 建表并记录 0001 版本，且 UTCDateTime 往返保持 UTC 时区。"""
+    """验证 init_db 通过 Alembic 建表并记录最新迁移版本，且 UTCDateTime 往返保持 UTC 时区。"""
     db_url = f"sqlite:///{tmp_path / 'utc_roundtrip.db'}"
     monkeypatch.setenv("AQA_DATABASE_URL", db_url)
     reset_engine()
@@ -108,7 +110,7 @@ def test_init_db_stamps_alembic_and_roundtrips_utc_datetime(tmp_path: Path, monk
         eng = init_db(db_url)
         with eng.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert rev == "0001"
+        assert rev == "0002"
 
         shanghai = timezone(timedelta(hours=8))
         local_dt = datetime(2026, 6, 1, 12, 30, 45, 123456, tzinfo=shanghai)

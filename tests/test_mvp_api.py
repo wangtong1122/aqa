@@ -249,6 +249,52 @@ def test_full_mvp_api_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     ).json()
     assert patched["status"] == "open"
 
+    # 7b. 自定义批量导出 xlsx（模板：BUG列表 / 测试用例）
+    d_opts = client.get(f"/api/v1/projects/worknumber/versions/{vid}/defects/export-options", headers=headers)
+    assert d_opts.status_code == 200 and len(d_opts.json()["default_columns"]) == 10
+    d_exp = client.post(
+        f"/api/v1/projects/worknumber/versions/{vid}/defects/export",
+        headers=headers,
+        json={"defect_ids": [defect["id"]], "columns": [], "filename": "WN-BUG列表"},
+    )
+    assert d_exp.status_code == 200
+    assert "spreadsheetml" in d_exp.headers["content-type"]
+    assert d_exp.headers["x-export-count"] == "1"
+    wb_d = openpyxl.load_workbook(io.BytesIO(d_exp.content))
+    ws_d = wb_d["BUG列表"]
+    assert [ws_d.cell(1, c).value for c in range(1, 11)] == [
+        "BUG归属", "BUG模块", "环境", "严重程度", "概率", "发现时间", "问题描述", "bug发现者", "BUG修复责任人", "处理结果"
+    ]
+    assert ws_d.max_row == 2 and ws_d.max_column == 10
+    assert ws_d.cell(1, 1).fill.fgColor.rgb == "FFFFEEAD"
+    assert ws_d.cell(2, 4).value == "P1" and ws_d.cell(2, 10).value == "待修复"
+    assert ws_d.cell(2, 2).value == "工作号分配"
+    d_custom = client.post(
+        f"/api/v1/projects/worknumber/versions/{vid}/defects/export",
+        headers=headers,
+        json={"defect_ids": [defect["id"]], "columns": ["code", "bug_module", "status_label"], "filename": "custom-defects"},
+    )
+    ws_dc = openpyxl.load_workbook(io.BytesIO(d_custom.content)).worksheets[0]
+    assert [ws_dc.cell(1, c).value for c in range(1, 4)] == ["缺陷编号", "BUG模块", "缺陷状态"]
+    assert ws_dc.cell(2, 1).value == defect["code"] and ws_dc.cell(2, 3).value == "未修复"
+
+    c_opts = client.get(f"/api/v1/projects/worknumber/versions/{vid}/test-cases/export-options", headers=headers)
+    assert c_opts.status_code == 200 and len(c_opts.json()["default_columns"]) == 16
+    c_exp = client.post(
+        f"/api/v1/projects/worknumber/versions/{vid}/test-cases/export",
+        headers=headers,
+        json={"case_ids": [tc["id"]], "columns": [], "filename": "WN-测试用例"},
+    )
+    assert c_exp.status_code == 200 and c_exp.headers["x-export-count"] == "1"
+    wb_c = openpyxl.load_workbook(io.BytesIO(c_exp.content))
+    ws_c = wb_c["测试用例"]
+    assert ws_c.max_row == 2 and ws_c.max_column == 16
+    assert [ws_c.cell(1, c).value for c in (1, 5, 11, 16)] == ["一级模块", "用例名称", "预期结果", "是否导入系统"]
+    assert ws_c.cell(1, 1).fill.fgColor.rgb == "FFD9E1F2"
+    assert ws_c.cell(2, 1).value == "工作号分配" and ws_c.cell(2, 5).value == tc["title"]
+    assert ws_c.cell(2, 6).value == "P0" and ws_c.cell(2, 16).value == "是"
+    assert "E1" not in str(ws_c.cell(2, 11).value) and "返回 400" in str(ws_c.cell(2, 11).value)
+
     cockpit = client.get(f"/api/v1/projects/worknumber/cockpit?version_id={vid}", headers=headers).json()
     assert cockpit["gate"]["decision"] == "BLOCK"
     assert cockpit["stats"]["defects_open"] == 1 and cockpit["stats"]["regression_total"] == 1
@@ -262,3 +308,78 @@ def test_full_mvp_api_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     html = client.get(f"/api/v1/projects/worknumber/versions/{vid}/reports/{rep['id']}/export?format=html", headers=headers)
     assert html.status_code == 200 and "<html" in html.text
     reset_engine()
+
+
+def test_baseline_version_and_regression_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证基线版本自动创建、只读拦截、不可删除、跨子版本聚合与基线核心回归池。"""
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
+    monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'baseline.db'}")
+    monkeypatch.setenv("AQA_SEED_DEMO", "0")
+    reset_engine()
+    init_db()
+
+    from aqa.api.app import create_app
+
+    try:
+        with TestClient(create_app()) as client:
+            tok = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"}).json()["access_token"]
+            headers = {"Authorization": f"Bearer {tok}"}
+
+            # 新建项目自动创建基线版本 develop_基线版本
+            proj = client.post("/api/v1/projects", headers=headers, json={"id": "basep", "code": "BP", "name": "基线测试"}).json()
+            versions = client.get("/api/v1/projects/basep/versions", headers=headers).json()
+            assert len(versions) == 1 and versions[0]["is_baseline"] is True and versions[0]["name"] == "develop_基线版本"
+            bid = versions[0]["id"]
+            assert proj["latest_version"]["id"] == bid
+
+            # 基线版本不可删除、不可直接新建需求/用例
+            assert client.delete(f"/api/v1/projects/basep/versions/{bid}", headers=headers).status_code == 400
+            assert client.post(
+                f"/api/v1/projects/basep/versions/{bid}/requirements",
+                headers=headers,
+                json={"title": "不应写入基线"},
+            ).status_code == 400
+
+            # 新建子版本并写入已审批 P0 / P2 用例
+            sub = client.post("/api/v1/projects/basep/versions", headers=headers, json={"name": "v1.0.0"}).json()
+            sid = sub["id"]
+            p0 = client.post(
+                f"/api/v1/projects/basep/versions/{sid}/test-cases",
+                headers=headers,
+                json={
+                    "title": "P0 核心支付", "module": "支付", "dimension": "functional", "priority": "P0",
+                    "actor": "u1", "steps": ["POST /pay"],
+                    "expectations": [{"id": "E1", "check": "api", "text": "返回 200", "key_values": ["200"]}],
+                },
+            ).json()
+            p2 = client.post(
+                f"/api/v1/projects/basep/versions/{sid}/test-cases",
+                headers=headers,
+                json={
+                    "title": "P2 提示文案", "module": "支付", "dimension": "ux", "priority": "P2",
+                    "actor": "u1", "steps": ["查看提示"],
+                    "expectations": [{"id": "E1", "check": "ui", "text": "文案正确", "key_values": ["成功"]}],
+                },
+            ).json()
+            # 未审批 P0 不可加入基线核心回归
+            assert client.patch(f"/api/v1/projects/basep/baseline-regression/{p0['id']}", headers=headers, json={"enabled": True}).status_code == 400
+            client.post(f"/api/v1/projects/basep/versions/{sid}/test-cases/approve", headers=headers, json={"case_ids": [p0["id"], p2["id"]]})
+            # P2 不可加入基线核心回归
+            assert client.patch(f"/api/v1/projects/basep/baseline-regression/{p2['id']}", headers=headers, json={"enabled": True}).status_code == 400
+
+            # 基线版本聚合可读子版本用例
+            base_cases = client.get(f"/api/v1/projects/basep/versions/{bid}/test-cases", headers=headers).json()
+            assert {c["id"] for c in base_cases} == {p0["id"], p2["id"]}
+
+            # 审批通过的 P0 出现在候选列表，加入后出现在基线核心回归池
+            pool0 = client.get("/api/v1/projects/basep/baseline-regression", headers=headers).json()
+            assert [c["id"] for c in pool0["candidates"]] == [p0["id"]]
+            assert pool0["items"] == []
+            toggled = client.patch(f"/api/v1/projects/basep/baseline-regression/{p0['id']}", headers=headers, json={"enabled": True})
+            assert toggled.status_code == 200 and toggled.json()["baseline_regression"] is True
+            pool1 = client.get("/api/v1/projects/basep/baseline-regression", headers=headers).json()
+            assert [c["id"] for c in pool1["items"]] == [p0["id"]]
+    finally:
+        reset_engine()

@@ -61,6 +61,7 @@ export interface VersionSummary {
   name: string
   description?: string
   status?: 'active' | 'released' | 'archived'
+  is_baseline?: boolean
   created_at?: string
 }
 
@@ -154,6 +155,7 @@ export interface ProjectVersion {
   name: string
   description: string
   status: 'active' | 'released' | 'archived'
+  is_baseline: boolean
   created_at: string
 }
 
@@ -436,6 +438,7 @@ export interface TestCaseItem {
   rationale: string
   status: CaseStatus
   in_regression: boolean
+  baseline_regression: boolean
   regression_kind: 'api' | 'ui'
   version: number
   locked_hash: string | null

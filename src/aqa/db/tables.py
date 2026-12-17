@@ -291,6 +291,7 @@ class VersionRow(Base):
     name: Mapped[str] = mapped_column(String(64))
     description: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
     status: Mapped[str] = mapped_column(String(24), default="active", comment="active|released|archived")
+    is_baseline: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否为项目只读基线聚合版本")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
 
 
@@ -382,6 +383,7 @@ class TestCaseRow(Base):
     rationale: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
     status: Mapped[str] = mapped_column(String(24), default="in_review")
     in_regression: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    baseline_regression: Mapped[bool] = mapped_column(Boolean, default=False, index=True, comment="是否纳入项目基线核心回归池")
     regression_kind: Mapped[str] = mapped_column(String(16), default="api")
     version: Mapped[int] = mapped_column(Integer, default=1)
     locked_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)

@@ -5,7 +5,6 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   CircleCheck,
   CircleClose,
-  CopyDocument,
   Cpu,
   Filter,
   Refresh,
@@ -16,7 +15,7 @@ import {
 import { runsApi, testCasesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
 import type { DiffSelectResp, TestCaseItem, TestRunDetail, TestRunSummary } from '@/types/api'
-import { CASE_STATUS_MAP, DIAGNOSIS_LABELS, DIMENSION_LABELS, SCRIPT_VERIFICATION_MAP, formatTime } from '@/utils/labels'
+import { CASE_STATUS_MAP, DIAGNOSIS_LABELS, DIMENSION_LABELS, SCRIPT_VERIFICATION_MAP, VERSION_STATUS_MAP, formatTime } from '@/utils/labels'
 import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
@@ -24,21 +23,35 @@ const router = useRouter()
 const store = useAppStore()
 const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
+// 核心回归始终属于项目基线版本，不跟顶部子版本切换器联动
+const baselineVersion = computed(() => store.versions.find((v) => v.is_baseline) || null)
+const baselineVersionId = computed(() => baselineVersion.value?.id || '')
+const subVersions = computed(() => store.versions.filter((v) => !v.is_baseline))
+
 const loading = ref(false)
 const cases = ref<TestCaseItem[]>([])
+const candidates = ref<TestCaseItem[]>([])
 const runs = ref<TestRunSummary[]>([])
 const selectedCases = ref<TestCaseItem[]>([])
+
+// 可加入基线回归的 P0 候选
+const candidateDialog = ref(false)
+const selectedCandidateIds = ref<string[]>([])
+const addingCandidates = ref(false)
+
+// AI 生成核心回归用例
+const aiGenDialog = ref(false)
+const aiGenerating = ref(false)
+const aiGenForm = reactive({
+  version_id: '',
+  custom_prompt: '',
+})
 
 // 展开某批次时按需加载逐用例结果
 const runDetailsCache = ref<Record<string, TestRunDetail>>({})
 const loadingRunDetailId = ref('')
 const runDrawerOpen = ref(false)
 const activeRunId = ref('')
-
-// 继承弹窗
-const inheritDialog = ref(false)
-const fromVersionId = ref('')
-const inheriting = ref(false)
 
 const generatingScripts = ref(false)
 const runningRegression = ref(false)
@@ -59,14 +72,14 @@ function openDiffDialog() {
 }
 
 async function runDiffSelect() {
-  if (!store.activeProjectId || !store.activeVersionId) return
+  if (!store.activeProjectId || !baselineVersionId.value) return
   diffLoading.value = true
   try {
     const manualFiles = diffForm.changed_files_text
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean)
-    diffResult.value = await testCasesApi.selectRegressionByDiff(store.activeProjectId, store.activeVersionId, {
+    diffResult.value = await testCasesApi.selectRegressionByDiff(store.activeProjectId, baselineVersionId.value, {
       base_ref: diffForm.base_ref.trim() || 'HEAD~1',
       changed_files: manualFiles,
       include_p0: diffForm.include_p0,
@@ -79,16 +92,15 @@ async function runDiffSelect() {
 }
 
 async function runDiffMatchedCases() {
-  if (!store.activeProjectId || !store.activeVersionId || !diffResult.value?.matched_case_ids.length) return
+  if (!store.activeProjectId || !baselineVersionId.value || !diffResult.value?.matched_case_ids.length) return
   runningRegression.value = true
   try {
-    const res = await runsApi.trigger(store.activeProjectId, store.activeVersionId, {
-      kind: 'regression',
+    const res = await runsApi.triggerBaselineRegression(store.activeProjectId, {
       case_ids: diffResult.value.matched_case_ids,
       auto_diagnose: true,
     })
     diffDialog.value = false
-    ElMessage.success(`已按代码改动圈选并开始执行 ${res.case_count} 条回归用例`)
+    ElMessage.success(`已按代码改动圈选并开始执行 ${res.case_count} 条基线回归用例`)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '启动增量回归失败')
@@ -98,20 +110,78 @@ async function runDiffMatchedCases() {
 }
 
 async function removeFromRegression(row: TestCaseItem) {
-  if (!store.activeProjectId || !store.activeVersionId) return
+  if (!store.activeProjectId) return
   try {
-    await ElMessageBox.confirm(`确认将「${row.code} ${row.title}」移出本版本回归列表？用例本身不会被删除。`, '移出回归列表', {
-      type: 'warning',
-    })
-    await testCasesApi.toggleRegression(store.activeProjectId, store.activeVersionId, row.id, { in_regression: false })
+    await ElMessageBox.confirm(
+      `确认将「${row.code} ${row.title}」移出基线核心回归池？用例本身不会被删除。`,
+      '移出基线回归池',
+      { type: 'warning' }
+    )
+    await testCasesApi.toggleBaselineRegression(store.activeProjectId, row.id, false)
     await loadData()
-    ElMessage.success(`已将 ${row.code} 移出回归列表`)
+    ElMessage.success(`已将 ${row.code} 移出基线核心回归池`)
   } catch (err) {
     if (err !== 'cancel') ElMessage.error(err instanceof Error ? err.message : '操作失败')
   }
 }
 
-const otherVersions = computed(() => store.versions.filter((v) => v.id !== store.activeVersionId))
+function openCandidateDialog() {
+  selectedCandidateIds.value = []
+  candidateDialog.value = true
+}
+
+async function addSelectedCandidates() {
+  if (!store.activeProjectId || !selectedCandidateIds.value.length) {
+    ElMessage.warning('请先勾选要加入基线回归池的 P0 用例')
+    return
+  }
+  addingCandidates.value = true
+  try {
+    for (const caseId of selectedCandidateIds.value) {
+      await testCasesApi.toggleBaselineRegression(store.activeProjectId, caseId, true)
+    }
+    ElMessage.success(`已加入 ${selectedCandidateIds.value.length} 条 P0 用例到基线核心回归池`)
+    candidateDialog.value = false
+    await loadData()
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '加入基线回归池失败')
+  } finally {
+    addingCandidates.value = false
+  }
+}
+
+function openAiGenDialog() {
+  const preferred = subVersions.value.find((v) => v.status === 'active') || subVersions.value[0]
+  if (!preferred) {
+    ElMessage.warning('请先在版本目录新建一个子版本，再生成核心回归用例')
+    return
+  }
+  aiGenForm.version_id = preferred.id
+  aiGenForm.custom_prompt = ''
+  aiGenDialog.value = true
+}
+
+async function submitAiGen() {
+  if (!store.activeProjectId || !aiGenForm.version_id) {
+    ElMessage.warning('请选择生成目标子版本')
+    return
+  }
+  aiGenerating.value = true
+  try {
+    const res = await testCasesApi.generateBaselineRegression(store.activeProjectId, {
+      version_id: aiGenForm.version_id,
+      custom_prompt: aiGenForm.custom_prompt.trim(),
+    })
+    aiGenDialog.value = false
+    ElMessage.success(`已启动核心回归用例 AI 生成（目标子版本 ${res.version_name}）`)
+    await taskWorkbenchRef.value?.watchTask(res.task_id)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '启动核心回归用例生成失败')
+  } finally {
+    aiGenerating.value = false
+  }
+}
+
 const apiCasesCount = computed(() => cases.value.filter((c) => c.regression_kind === 'api').length)
 const uiCasesCount = computed(() => cases.value.filter((c) => c.regression_kind === 'ui').length)
 const scriptedCount = computed(() => cases.value.filter((c) => Boolean(c.latest_script)).length)
@@ -126,33 +196,34 @@ const latestPassRateText = computed(() => {
 })
 
 async function loadData() {
-  if (!store.activeProjectId || !store.activeVersionId) {
+  if (!store.activeProjectId || !baselineVersionId.value) {
     cases.value = []
+    candidates.value = []
     runs.value = []
     return
   }
   loading.value = true
   try {
-    const [regCases, regRuns] = await Promise.all([
-      testCasesApi.list(store.activeProjectId, store.activeVersionId, { in_regression: true }),
-      runsApi.list(store.activeProjectId, store.activeVersionId, 'regression'),
+    const [reg, regRuns] = await Promise.all([
+      testCasesApi.baselineRegression(store.activeProjectId),
+      runsApi.list(store.activeProjectId, baselineVersionId.value, 'regression'),
     ])
-    cases.value = regCases
+    cases.value = reg.items
+    candidates.value = reg.candidates
     runs.value = regRuns
     runDetailsCache.value = {}
-    // 默认预加载最新一条回归批次明细，便于直接展开查看
     if (regRuns.length) {
       void ensureRunDetail(regRuns[0].id)
     }
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加载回归测试用例失败')
+    ElMessage.error(err instanceof Error ? err.message : '加载基线核心回归用例失败')
   } finally {
     loading.value = false
   }
 }
 
 watch(
-  () => [store.activeProjectId, store.activeVersionId, store.lastCompletedSeq],
+  () => [store.activeProjectId, baselineVersionId.value, store.lastCompletedSeq],
   () => {
     void loadData()
   },
@@ -160,11 +231,11 @@ watch(
 )
 
 async function ensureRunDetail(runId: string) {
-  if (!store.activeProjectId || !store.activeVersionId) return
+  if (!store.activeProjectId || !baselineVersionId.value) return
   if (runDetailsCache.value[runId]) return
   loadingRunDetailId.value = runId
   try {
-    const detail = await runsApi.detail(store.activeProjectId, store.activeVersionId, runId)
+    const detail = await runsApi.detail(store.activeProjectId, baselineVersionId.value, runId)
     runDetailsCache.value[runId] = detail
   } catch {
     // 忽略
@@ -179,49 +250,22 @@ function onRunExpandChange(row: TestRunSummary, expandedRows: TestRunSummary[]) 
   }
 }
 
-function openInheritDialog() {
-  fromVersionId.value = otherVersions.value[0]?.id || ''
-  inheritDialog.value = true
-}
-
-async function submitInherit() {
-  if (!store.activeProjectId || !store.activeVersionId || !fromVersionId.value) {
-    ElMessage.warning('请选择来源版本')
-    return
-  }
-  inheriting.value = true
-  try {
-    const res = await testCasesApi.inheritRegression(store.activeProjectId, store.activeVersionId, fromVersionId.value)
-    inheritDialog.value = false
-    await loadData()
-    if (res.count > 0) {
-      ElMessage.success(`已从所选版本继承 ${res.count} 条 P0/P1 回归用例及对应脚本`)
-    } else {
-      ElMessage.info('来源版本没有可新增继承的回归用例（或已存在于当前版本）')
-    }
-  } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '继承回归用例失败')
-  } finally {
-    inheriting.value = false
-  }
-}
-
 async function handleGenerateApiScripts() {
-  if (!store.activeProjectId || !store.activeVersionId) return
+  if (!store.activeProjectId || !baselineVersionId.value) return
   const targets = selectedCases.value.length
     ? selectedCases.value
     : cases.value.filter((c) => c.regression_kind === 'api')
   if (!targets.length) {
-    ElMessage.warning('没有可生成接口自动化脚本的 P0/P1 回归用例')
+    ElMessage.warning('没有可生成接口自动化脚本的 P0 基线回归用例')
     return
   }
   generatingScripts.value = true
   try {
-    const res = await testCasesApi.generateScripts(store.activeProjectId, store.activeVersionId, {
+    const res = await testCasesApi.generateScripts(store.activeProjectId, baselineVersionId.value, {
       case_ids: targets.map((c) => c.id),
       kind: 'regression_api',
     })
-    ElMessage.success(`已启动自动化脚本生成任务（共 ${targets.length} 条）`)
+    ElMessage.success(`已启动基线回归脚本生成任务（共 ${targets.length} 条）`)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '触发批量生成脚本失败')
@@ -231,22 +275,21 @@ async function handleGenerateApiScripts() {
 }
 
 async function handleRunRegression() {
-  if (!store.activeProjectId || !store.activeVersionId) return
+  if (!store.activeProjectId || !baselineVersionId.value) return
   if (!cases.value.length) {
-    ElMessage.warning('当前版本回归池为空，请先审批 P0/P1 用例或从上一版本继承')
+    ElMessage.warning('基线核心回归池为空，请先从子版本 P0 用例中手动加入')
     return
   }
   runningRegression.value = true
   try {
-    const res = await runsApi.trigger(store.activeProjectId, store.activeVersionId, {
-      kind: 'regression',
+    const res = await runsApi.triggerBaselineRegression(store.activeProjectId, {
       case_ids: selectedCases.value.length ? selectedCases.value.map((c) => c.id) : [],
       auto_diagnose: true,
     })
-    ElMessage.success(`已触发版本全量回归执行（共 ${res.case_count} 条用例）`)
+    ElMessage.success(`已触发基线核心回归执行（共 ${res.case_count} 条用例）`)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '触发版本回归失败')
+    ElMessage.error(err instanceof Error ? err.message : '触发基线回归失败')
   } finally {
     runningRegression.value = false
   }
@@ -303,15 +346,18 @@ function compactRef(refStr: string): string {
   <div v-loading="loading" class="page-wrap">
     <div class="page-head">
       <div>
-        <h1 class="page-title">核心回归测试（P0 / P1）</h1>
+        <h1 class="page-title">核心回归测试（基线版 P0）</h1>
         <p class="page-desc">
-          自动汇总本版本评审通过的 P0/P1 核心用例，支持沿用上个版本用例、按代码改动圈选范围、批量生成接口脚本并一键回归。
+          核心回归属于项目基线版本，跨子版本汇总手动加入的 P0 用例；支持从子版本候选 P0 加入、AI 生成候选、按代码改动圈选并一键执行。
         </p>
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" @click="loadData">刷新</el-button>
-        <el-button :icon="CopyDocument" :disabled="!otherVersions.length" @click="openInheritDialog">
-          沿用上版本回归用例
+        <el-button :icon="Cpu" @click="openCandidateDialog">
+          从子版本 P0 加入（{{ candidates.length }}）
+        </el-button>
+        <el-button type="primary" plain :icon="Cpu" @click="openAiGenDialog">
+          AI 生成核心回归用例
         </el-button>
         <el-button :icon="Filter" :disabled="!cases.length" @click="openDiffDialog">
           按代码改动圈选
@@ -333,15 +379,19 @@ function compactRef(refStr: string): string {
           :disabled="!cases.length"
           @click="handleRunRegression"
         >
-          一键执行版本回归
+          一键执行基线回归
         </el-button>
       </div>
+    </div>
+
+    <div class="callout-box callout-info" style="margin-bottom: 12px">
+      当前核心回归池绑定基线版本「{{ baselineVersion?.name || 'develop_基线版本' }}」；子版本中已评审通过的 P0 用例可手动加入。执行记录统一记在基线版本，子版本切换不影响本模块。
     </div>
 
     <PageTaskWorkbench
       ref="taskWorkbenchRef"
       :project-id="store.activeProjectId"
-      :version-id="store.activeVersionId"
+      :version-id="baselineVersionId"
       scope="regression"
       title="核心回归 AI 任务与智能体运行工作台"
       @task-completed="loadData"
@@ -351,9 +401,9 @@ function compactRef(refStr: string): string {
     <!-- 汇总指标条 -->
     <section class="summary-strip">
       <div class="kpi-card">
-        <div class="kpi-label">版本回归用例数</div>
+        <div class="kpi-label">基线回归用例数</div>
         <div class="kpi-value num">{{ cases.length }}</div>
-        <div class="kpi-sub">P0 / P1 通过后自动加入</div>
+        <div class="kpi-sub">从子版本 P0 用例手动加入</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">接口自动化 / 页面回归</div>
@@ -375,7 +425,7 @@ function compactRef(refStr: string): string {
     <!-- 回归用例清单 -->
     <div class="panel">
       <div class="panel-header">
-        <h2 class="panel-title">本版本回归用例列表（{{ cases.length }}）</h2>
+        <h2 class="panel-title">基线核心回归用例列表（{{ cases.length }}）</h2>
         <span style="font-size: 12px; color: var(--text-muted)">
           勾选部分用例可定向生成脚本或执行，不勾选则默认针对全部回归池
         </span>
@@ -593,21 +643,68 @@ function compactRef(refStr: string): string {
       </div>
     </div>
 
-    <!-- 从上一版本沿用弹窗 -->
-    <el-dialog v-model="inheritDialog" title="沿用上个版本的 P0/P1 回归用例" width="460px" destroy-on-close>
+    <!-- 从子版本 P0 用例加入基线回归池 -->
+    <el-dialog v-model="candidateDialog" title="从子版本 P0 用例加入基线核心回归池" width="860px" destroy-on-close>
+      <div class="callout-box callout-info" style="margin-bottom: 14px">
+        这里列出所有子版本中已评审通过、但尚未加入基线核心回归池的 P0 用例。勾选后点击「加入基线回归池」。
+      </div>
+      <el-table
+        :data="candidates"
+        size="small"
+        border
+        max-height="420"
+        @selection-change="(rows: TestCaseItem[]) => (selectedCandidateIds = rows.map((r) => r.id))"
+      >
+        <el-table-column type="selection" width="44" />
+        <el-table-column prop="code" label="用例编号" width="144">
+          <template #default="{ row }"><span class="mono">{{ row.code }}</span></template>
+        </el-table-column>
+        <el-table-column prop="priority" label="优先级" width="72" align="center" />
+        <el-table-column prop="title" label="用例标题" min-width="260" />
+        <el-table-column label="所属子版本 / 模块" min-width="200">
+          <template #default="{ row }">
+            <div>{{ store.versions.find((v) => v.id === row.version_id)?.name || row.version_id }}</div>
+            <div style="font-size: 12px; color: var(--text-muted)">{{ row.module || '-' }}</div>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-empty v-if="!candidates.length" description="暂无待加入的 P0 候选用例（需先在子版本评审通过 P0 用例）" :image-size="48" />
+      <template #footer>
+        <el-button @click="candidateDialog = false">取消</el-button>
+        <el-button type="primary" :loading="addingCandidates" :disabled="!selectedCandidateIds.length" @click="addSelectedCandidates">
+          加入基线回归池（{{ selectedCandidateIds.length }}）
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- AI 生成核心回归用例 -->
+    <el-dialog v-model="aiGenDialog" title="AI 生成核心回归用例" width="620px" destroy-on-close>
       <el-form label-position="top">
         <div class="callout-box callout-info" style="margin-bottom: 14px">
-          将复制所选版本的所有回归用例及最新自动化脚本到当前版本（{{ store.activeVersion?.name }}），已存在同编号用例将自动跳过。
+          调用 AQA 的 test-design 技能生成 P0 核心回归候选。生成结果先落在所选子版本，评审通过后可在「从子版本 P0 加入」里手动加入基线回归池。
         </div>
-        <el-form-item label="选择来源版本" required>
-          <el-select v-model="fromVersionId" style="width: 100%">
-            <el-option v-for="v in otherVersions" :key="v.id" :label="`${v.name} — ${v.description || ''}`" :value="v.id" />
+        <el-form-item label="生成目标子版本" required>
+          <el-select v-model="aiGenForm.version_id" placeholder="选择子版本" style="width: 100%">
+            <el-option
+              v-for="v in subVersions"
+              :key="v.id"
+              :label="`${v.name}（${VERSION_STATUS_MAP[v.status]?.label || v.status}）`"
+              :value="v.id"
+            />
           </el-select>
+        </el-form-item>
+        <el-form-item label="补充生成目标（可选）">
+          <el-input
+            v-model="aiGenForm.custom_prompt"
+            type="textarea"
+            :rows="4"
+            placeholder="例如：重点补支付回调、审批状态流转、跨部门越权和金额守恒场景；不设固定条数。"
+          />
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="inheritDialog = false">取消</el-button>
-        <el-button type="primary" :loading="inheriting" @click="submitInherit">确认沿用</el-button>
+        <el-button @click="aiGenDialog = false">取消</el-button>
+        <el-button type="primary" :loading="aiGenerating" @click="submitAiGen">开始生成</el-button>
       </template>
     </el-dialog>
 
@@ -678,7 +775,7 @@ function compactRef(refStr: string): string {
     <RunDetailDrawer
       v-model="runDrawerOpen"
       :project-id="store.activeProjectId"
-      :version-id="store.activeVersionId"
+      :version-id="baselineVersionId"
       :run-id="activeRunId"
     />
   </div>

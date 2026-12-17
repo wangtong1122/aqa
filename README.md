@@ -112,5 +112,9 @@ uv run aqa doctor
 
 - [架构与功能设计](docs/architecture.md)
 - [系统 AI 功能实现全览指南](docs/ai-capabilities-guide.md)
+- [基线版本与子版本](docs/baseline-version.md)
+- [AI 用例生成与基线核心回归](docs/ai-gen-and-core-regression.md)
+- [缺陷与测试用例自定义批量导出（xlsx）](docs/custom-xlsx-export.md)
+- [知识库文档分片全量生成与覆盖率台账](docs/kb-doc-sharding-coverage.md)
 - [模型连接服务（Provider Proxy）技术说明](services/provider-proxy/README.md)
 - [Kubernetes 生产部署指南](deploy/k8s/README.md)

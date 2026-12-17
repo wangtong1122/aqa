@@ -464,13 +464,21 @@ onBeforeUnmount(() => {
                 <el-option v-for="v in store.versions" :key="v.id" :label="v.name" :value="v.id">
                   <div class="ver-option-row">
                     <span>{{ v.name }}</span>
+                    <el-tag v-if="v.is_baseline" size="small" type="info" effect="plain">基线</el-tag>
                     <span class="status-pill" :class="VERSION_STATUS_MAP[v.status]?.pill || 'pill-muted'">
                       {{ VERSION_STATUS_MAP[v.status]?.label || v.status }}
                     </span>
                   </div>
                 </el-option>
               </el-select>
-              <el-tooltip content="在当前项目下快速新建版本" placement="bottom">
+              <el-tooltip
+                v-if="store.isBaselineActive"
+                content="基线版本聚合本项目所有子版本的需求、用例、缺陷与执行记录，只读；新建/需求执行请切换到子版本；核心回归测试在基线版本独立维护"
+                placement="bottom"
+              >
+                <el-tag size="small" type="info" effect="plain">基线聚合</el-tag>
+              </el-tooltip>
+              <el-tooltip content="在当前项目下快速新建子版本" placement="bottom">
                 <el-button size="small" :icon="Plus" @click="openCreateVersion">新建版本</el-button>
               </el-tooltip>
             </div>
@@ -512,6 +520,14 @@ onBeforeUnmount(() => {
       </header>
 
       <main id="main-content" tabindex="-1" class="shell-content">
+        <el-alert
+          v-if="store.isBaselineActive"
+          class="baseline-alert"
+          type="info"
+          :closable="false"
+          show-icon
+          title="当前为基线版本（聚合视图）：展示本项目所有子版本的需求、用例、缺陷与执行记录；新建需求/用例/缺陷、需求执行和自主探索请先切换到子版本；核心回归测试在基线版本独立维护，不受影响。"
+        />
         <router-view v-slot="{ Component }">
           <transition name="page-fade" mode="out-in">
             <component :is="Component" />
@@ -533,7 +549,7 @@ onBeforeUnmount(() => {
           <el-input
             ref="versionNameInputRef"
             v-model="versionForm.name"
-            placeholder="例如 v1.1.0 或 2026Q4-Sprint1"
+            placeholder="例如 S.2.40.1 或 20261216迭代"
             @input="clearVersionError"
             @keydown="onVersionFormKeydown"
           />
@@ -837,6 +853,10 @@ onBeforeUnmount(() => {
   min-width: 0;
   display: flex;
   flex-direction: column;
+}
+
+.baseline-alert {
+  margin-bottom: 12px;
 }
 
 .shell-topbar {

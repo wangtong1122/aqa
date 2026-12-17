@@ -1,4 +1,4 @@
-import { downloadFile, request, uploadForm } from './client'
+import { downloadFile, postDownload, request, uploadForm } from './client'
 import type {
   AgentTaskItem,
   AppSurface,
@@ -344,6 +344,39 @@ export const requirementsApi = {
     downloadFile(`/projects/${projectId}/versions/${versionId}/requirements/${reqId}/files/${fileId}/download`, filename),
 }
 
+export interface ExportColumnOption {
+  key: string
+  label: string
+  default: boolean
+}
+
+export interface ExportOptionsResp {
+  kind: string
+  columns: ExportColumnOption[]
+  default_columns: string[]
+}
+
+export interface TestCaseExportPayload {
+  case_ids: string[]
+  requirement_id?: string | null
+  dimension?: string | null
+  priority?: string | null
+  status?: string | null
+  keyword?: string
+  columns?: string[]
+  filename?: string
+}
+
+export interface DefectExportPayload {
+  defect_ids: string[]
+  severity?: string | null
+  defect_type?: string | null
+  status?: string | null
+  keyword?: string
+  columns?: string[]
+  filename?: string
+}
+
 export interface TestCasePayload {
   requirement_id: string | null
   title: string
@@ -366,6 +399,10 @@ export interface TestCasePayload {
 }
 
 export const testCasesApi = {
+  exportOptions: (projectId: string, versionId: string) =>
+    request<ExportOptionsResp>(`/projects/${projectId}/versions/${versionId}/test-cases/export-options`),
+  exportXlsx: (projectId: string, versionId: string, payload: TestCaseExportPayload, filename: string) =>
+    postDownload(`/projects/${projectId}/versions/${versionId}/test-cases/export`, payload, filename),
   listChecklists: (projectId: string) => request<ReviewChecklist[]>(`/projects/${projectId}/checklists`),
   createChecklist: (
     projectId: string,
@@ -421,7 +458,7 @@ export const testCasesApi = {
       requirement_id?: string | null
       custom_prompt?: string
       dimensions: CaseDimension[]
-      target: number
+      target?: number
       model?: string | null
     }
   ) =>
@@ -482,6 +519,28 @@ export const testCasesApi = {
       method: 'POST',
       body: { from_version_id: fromVersionId },
     }),
+
+  baselineRegression: (projectId: string) =>
+    request<{
+      baseline_version: { id: string; name: string }
+      items: TestCaseItem[]
+      candidates: TestCaseItem[]
+    }>(`/projects/${projectId}/baseline-regression`),
+
+  toggleBaselineRegression: (projectId: string, caseId: string, enabled: boolean) =>
+    request<TestCaseItem>(`/projects/${projectId}/baseline-regression/${caseId}`, {
+      method: 'PATCH',
+      body: { enabled },
+    }),
+
+  generateBaselineRegression: (
+    projectId: string,
+    payload: { version_id?: string | null; requirement_id?: string | null; custom_prompt?: string; model?: string | null }
+  ) =>
+    request<{ task_id: string; status: string; version_id: string; version_name: string; baseline_version_id: string }>(
+      `/projects/${projectId}/baseline-regression/generate`,
+      { method: 'POST', body: payload }
+    ),
 
   toggleRegression: (
     projectId: string,
@@ -546,9 +605,21 @@ export const runsApi = {
     ),
   detail: (projectId: string, versionId: string, runId: string) =>
     request<TestRunDetail>(`/projects/${projectId}/versions/${versionId}/runs/${runId}`),
+  triggerBaselineRegression: (
+    projectId: string,
+    payload: { case_ids?: string[]; auto_diagnose?: boolean; model?: string | null }
+  ) =>
+    request<{ run_id: string; task_id: string; case_count: number; baseline_version_id: string; status: string }>(
+      `/projects/${projectId}/baseline-regression/run`,
+      { method: 'POST', body: payload }
+    ),
 }
 
 export const defectsApi = {
+  exportOptions: (projectId: string, versionId: string) =>
+    request<ExportOptionsResp>(`/projects/${projectId}/versions/${versionId}/defects/export-options`),
+  exportXlsx: (projectId: string, versionId: string, payload: DefectExportPayload, filename: string) =>
+    postDownload(`/projects/${projectId}/versions/${versionId}/defects/export`, payload, filename),
   list: (
     projectId: string,
     versionId: string,

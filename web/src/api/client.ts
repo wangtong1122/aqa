@@ -150,16 +150,7 @@ export async function uploadForm<T>(path: string, formData: FormData): Promise<T
   return (await resp.json()) as T
 }
 
-export async function downloadFile(path: string, fallbackFilename: string): Promise<void> {
-  const url = path.startsWith('/api') ? path : `/api/v1${path}`
-  const resp = await fetch(url, {
-    method: 'GET',
-    headers: buildAuthHeaders(),
-    credentials: 'include',
-  })
-  if (!resp.ok) {
-    throw await parseErrorResponse(resp)
-  }
+async function saveResponseBlob(resp: Response, fallbackFilename: string): Promise<void> {
   const blob = await resp.blob()
   const disposition = resp.headers.get('content-disposition') || ''
   let filename = fallbackFilename
@@ -178,6 +169,34 @@ export async function downloadFile(path: string, fallbackFilename: string): Prom
   anchor.click()
   anchor.remove()
   setTimeout(() => URL.revokeObjectURL(objUrl), 2000)
+}
+
+export async function downloadFile(path: string, fallbackFilename: string): Promise<void> {
+  const url = path.startsWith('/api') ? path : `/api/v1${path}`
+  const resp = await fetch(url, {
+    method: 'GET',
+    headers: buildAuthHeaders(),
+    credentials: 'include',
+  })
+  if (!resp.ok) {
+    throw await parseErrorResponse(resp)
+  }
+  await saveResponseBlob(resp, fallbackFilename)
+}
+
+export async function postDownload(path: string, body: unknown, fallbackFilename: string): Promise<void> {
+  const url = path.startsWith('/api') ? path : `/api/v1${path}`
+  const headers = buildAuthHeaders({ 'Content-Type': 'application/json' })
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body ?? {}),
+    credentials: 'include',
+  })
+  if (!resp.ok) {
+    throw await parseErrorResponse(resp)
+  }
+  await saveResponseBlob(resp, fallbackFilename)
 }
 
 /**

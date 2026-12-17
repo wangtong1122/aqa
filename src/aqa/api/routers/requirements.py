@@ -13,9 +13,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
+from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
 from aqa.common import clip_str, resolve_vision_route, safe_upload_filename
 from aqa.db.session import get_session, storage_root
-from aqa.db.tables import RequirementFileRow, RequirementRow, TestCaseRow, UserRow, VersionRow
+from aqa.db.tables import RequirementFileRow, RequirementRow, TestCaseRow, UserRow
 from aqa.ingest.parser import parse_file, synthesize_requirement_summary
 
 router = APIRouter(prefix="/projects/{project_id}/versions/{version_id}/requirements", tags=["Requirements"])
@@ -53,31 +54,24 @@ def _req_view(db: Session, r: RequirementRow, include_files: bool = False) -> di
     return out
 
 
-def _assert_version(db: Session, project_id: str, version_id: str) -> VersionRow:
-    v = db.get(VersionRow, version_id)
-    if not v or v.project_id != project_id:
-        raise HTTPException(status_code=404, detail="版本不存在")
-    return v
-
-
 _vision_params = resolve_vision_route
 
 
 @router.get("")
 def list_requirements(project_id: str, version_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> list[dict]:
     assert_project_access(db, user, project_id)
-    _assert_version(db, project_id, version_id)
-    rows = db.scalars(
-        select(RequirementRow).where(RequirementRow.project_id == project_id, RequirementRow.version_id == version_id)
-        .order_by(RequirementRow.created_at.desc())
-    ).all()
+    _, scope = version_scope(db, project_id, version_id)
+    stmt = select(RequirementRow).where(RequirementRow.project_id == project_id)
+    if scope is not None:
+        stmt = stmt.where(RequirementRow.version_id.in_(scope))
+    rows = db.scalars(stmt.order_by(RequirementRow.created_at.desc())).all()
     return [_req_view(db, r) for r in rows]
 
 
 @router.post("")
 def create_requirement(project_id: str, version_id: str, body: RequirementIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
     assert_project_access(db, user, project_id)
-    _assert_version(db, project_id, version_id)
+    assert_writable_version(db, project_id, version_id)
     count = len(db.scalars(select(RequirementRow.id).where(RequirementRow.version_id == version_id)).all())
     r = RequirementRow(
         project_id=project_id, version_id=version_id, code=f"REQ-{count + 1:03d}", created_by=user.username, **body.model_dump()
@@ -99,7 +93,7 @@ async def create_requirement_from_files(
 ) -> dict:
     """多文件上传（需求文档+原型图+设计文档）并自动解析生成需求名称、概要与验收要点。"""
     assert_project_access(db, user, project_id)
-    _assert_version(db, project_id, version_id)
+    assert_writable_version(db, project_id, version_id)
     dest_dir = storage_root() / project_id / version_id / "requirements"
     dest_dir.mkdir(parents=True, exist_ok=True)
     v_url, v_tok, v_model = _vision_params(project_id)
@@ -144,8 +138,9 @@ async def create_requirement_from_files(
 @router.get("/{req_id}")
 def get_requirement(project_id: str, version_id: str, req_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> dict:
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     r = db.get(RequirementRow, req_id)
-    if not r or r.project_id != project_id or r.version_id != version_id:
+    if not r or r.project_id != project_id or not scope_contains(scope, r.version_id):
         raise HTTPException(status_code=404, detail="需求不存在")
     return _req_view(db, r, include_files=True)
 
@@ -153,8 +148,9 @@ def get_requirement(project_id: str, version_id: str, req_id: str, user: UserRow
 @router.put("/{req_id}")
 def update_requirement(project_id: str, version_id: str, req_id: str, body: RequirementIn, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     r = db.get(RequirementRow, req_id)
-    if not r or r.project_id != project_id or r.version_id != version_id:
+    if not r or r.project_id != project_id or not scope_contains(scope, r.version_id):
         raise HTTPException(status_code=404, detail="需求不存在")
     for k, v in body.model_dump().items():
         setattr(r, k, v)
@@ -165,8 +161,9 @@ def update_requirement(project_id: str, version_id: str, req_id: str, body: Requ
 @router.delete("/{req_id}")
 def delete_requirement(project_id: str, version_id: str, req_id: str, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     r = db.get(RequirementRow, req_id)
-    if r and r.project_id == project_id and r.version_id == version_id:
+    if r and r.project_id == project_id and scope_contains(scope, r.version_id):
         db.delete(r)
         db.commit()
     return {"deleted": req_id}
@@ -180,6 +177,7 @@ async def upload_requirement_files(
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     assert_project_access(db, user, project_id)
+    assert_writable_version(db, project_id, version_id)
     r = db.get(RequirementRow, req_id)
     if not r or r.project_id != project_id or r.version_id != version_id:
         raise HTTPException(status_code=404, detail="需求不存在")

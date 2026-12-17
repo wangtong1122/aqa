@@ -1943,13 +1943,17 @@ async def run_full_auto_pipeline(
             if not ver_row or ver_row.project_id != project_id:
                 ver_row = db.scalar(
                     select(VersionRow)
-                    .where(VersionRow.project_id == project_id, VersionRow.status == "active")
+                    .where(
+                        VersionRow.project_id == project_id,
+                        VersionRow.status == "active",
+                        VersionRow.is_baseline.is_(False),
+                    )
                     .order_by(VersionRow.created_at.desc())
                 )
                 if not ver_row:
                     ver_row = db.scalar(
                         select(VersionRow)
-                        .where(VersionRow.project_id == project_id)
+                        .where(VersionRow.project_id == project_id, VersionRow.is_baseline.is_(False))
                         .order_by(VersionRow.created_at.desc())
                     )
                 if not ver_row:
@@ -2061,7 +2065,7 @@ async def run_full_auto_pipeline(
 
         # ---- Stage 3: 五维用例生成与红蓝对抗补漏
         dimensions = list(options.get("dimensions") or ["functional", "ux", "unit", "security", "integration"])
-        target_cases = int(options.get("target_cases") or options.get("target") or 30)
+        target_cases = int(options.get("target_cases") or options.get("target") or 0)
         max_shards = max(1, min(20, int(options.get("max_shards") or 6)))
         custom_prompt = str(options.get("custom_prompt") or "").strip()
         req_filter = [str(r).strip() for r in (options.get("requirement_ids") or []) if str(r).strip()]
@@ -2081,6 +2085,7 @@ async def run_full_auto_pipeline(
         stage3_created_ids: list[str] = []
         stage3_child_ids: list[str] = []
         stage3_errors: list[str] = []
+        stage3_coverage: dict[str, Any] | None = None
 
         if req_targets:
             for req_idx, (req_id, req_title) in enumerate(req_targets, 1):
@@ -2145,7 +2150,11 @@ async def run_full_auto_pipeline(
                         picked_shards = uncovered_shards[: min(max_shards, len(uncovered_shards))]
 
             if picked_shards:
-                per_shard_target = max(5, min(15, (target_cases + len(picked_shards) - 1) // len(picked_shards)))
+                per_shard_target = (
+                    max(5, min(15, (target_cases + len(picked_shards) - 1) // len(picked_shards)))
+                    if target_cases > 0
+                    else 0
+                )
                 shard_sem = asyncio.Semaphore(4)
                 shard_names = [s["module_key"] for s in picked_shards]
                 _update_stage(
@@ -2180,10 +2189,15 @@ async def run_full_auto_pipeline(
                         shard_endpoints=shard.get("uncovered_endpoints") or [],
                         include_all=(s_idx == 1),
                     )
+                    per_shard_hint = (
+                        f"设计约 {per_shard_target} 条"
+                        if per_shard_target > 0
+                        else "按模块复杂度自行决定数量（不设固定条数）"
+                    )
                     shard_prompt = (
                         f"【核心业务模块分片 {s_idx}/{len(picked_shards)}：`{mk}`】请严格聚焦本分片尚未覆盖的核心业务流程、前端页面与后端接口"
                         f"（避免与其他分片重复，已存在用例见 `.aqa-context/assets/test_cases.md`），"
-                        f"为本模块设计 {per_shard_target} 条高价值、可执行、可防误报的五维测试用例——**优先覆盖核心业务主流程（Web UI 端到端交互 + 接口双轨）、状态流转、金额/库存/折扣/数据一致性对账与业务边界校验**（兼顾基础数据归属权限，不纠结生僻密码学或 CTF 攻击）：\n"
+                        f"{per_shard_hint}高价值、可执行、可防误报的五维测试用例——**优先覆盖核心业务主流程（Web UI 端到端交互 + 接口双轨）、状态流转、金额/库存/折扣/数据一致性对账与业务边界校验**（兼顾基础数据归属权限，不纠结生僻密码学或 CTF 攻击）：\n"
                         + shard_ui_mandate
                         + ("### 本分片未覆盖接口\n" + "\n".join(ep_lines) + "\n" if ep_lines else "")
                         + ("### 本分片灰盒源码静态高危线索（需设计真实断言动态实证）\n" + "\n".join(hint_lines) + "\n" if hint_lines else "")
@@ -2216,6 +2230,7 @@ async def run_full_auto_pipeline(
                                 per_shard_target,
                                 model,
                                 custom_prompt=shard_prompt,
+                                enable_kb_sharding=False,
                             ),
                             stage_index=3,
                             project_id=project_id,
@@ -2274,6 +2289,8 @@ async def run_full_auto_pipeline(
                 for cid in d_res.get("created_case_ids") or []:
                     if cid not in stage3_created_ids:
                         stage3_created_ids.append(cid)
+                if isinstance(d_res.get("coverage"), dict):
+                    stage3_coverage = d_res["coverage"]
                 if d_status != "completed":
                     stage3_errors.append(d_err or d_status)
 
@@ -2293,6 +2310,18 @@ async def run_full_auto_pipeline(
                 "requirements_count": len(req_targets),
                 "created_cases": len(stage3_created_ids),
                 "child_task_ids": stage3_child_ids,
+                **(
+                    {
+                        "coverage": {
+                            "docs_covered": stage3_coverage.get("docs_covered"),
+                            "docs_total": stage3_coverage.get("docs_total"),
+                            "rules_covered": stage3_coverage.get("rules_covered"),
+                            "rules_total": stage3_coverage.get("rules_total"),
+                        }
+                    }
+                    if stage3_coverage
+                    else {}
+                ),
                 **({"errors": stage3_errors} if stage3_errors else {}),
             },
         )
@@ -3042,6 +3071,7 @@ async def run_full_auto_pipeline(
             "exploration_status": exploration_sub_status,
             "quality_score": report_quality_score,
             "gate_decision": report_gate_decision,
+            **({"coverage": stage3_coverage} if stage3_coverage else {}),
             "agent_telemetry": telemetry,
         }
         _finish_task(task_id, "completed", final_result)

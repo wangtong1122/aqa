@@ -52,6 +52,11 @@ def _safe_slug(name: str, fallback: str = "item") -> str:
     return cleaned[:96] or fallback
 
 
+def knowledge_doc_filename(index: int, title: str) -> str:
+    """知识库文档在 `.aqa-context/knowledge/` 下的稳定文件名（与物化上下文保持一致）。"""
+    return f"{index:03d}_{_safe_slug(title, 'doc')}.md"
+
+
 def _safe_symlink(link_path: Path, target: Path) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
     if link_path.is_symlink() or link_path.exists():
@@ -1400,7 +1405,7 @@ class ProjectContextHub:
         images_count = 0
 
         for idx, k in enumerate(snap["knowledge_docs"], start=1):
-            fname = f"{idx:03d}_{_safe_slug(k['title'], 'doc')}.md"
+            fname = knowledge_doc_filename(idx, k["title"])
             embedded_links: list[str] = []
             src_file = k.get("source_file") or ""
             if src_file:

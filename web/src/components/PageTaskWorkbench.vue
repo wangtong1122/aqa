@@ -48,6 +48,50 @@ import {
   normalizeWorkflow,
 } from '@/utils/labels'
 
+interface CoverageDocItem {
+  id?: string
+  doc_ref?: string
+  title?: string
+  category?: string
+}
+
+interface CoverageRuleItem {
+  id?: string
+  code?: string
+  title?: string
+  module?: string
+  category?: string
+}
+
+interface CoverageShardingInfo {
+  enabled?: boolean
+  mode?: string
+  shards_total?: number
+  shards_completed?: number
+  dedupe?: {
+    merged_duplicates?: number
+    skipped_duplicates?: number
+  }
+}
+
+interface TaskCoverageInfo {
+  mode?: string
+  docs_total?: number
+  docs_covered?: number
+  docs_coverage_percent?: number
+  uncovered_docs?: CoverageDocItem[]
+  rules_total?: number
+  rules_covered?: number
+  rules_coverage_percent?: number
+  uncovered_rules?: CoverageRuleItem[]
+  gap_fill_rounds?: number
+  gap_fill_added_cases?: number
+  gap_fill_added_rules?: number
+  rules_created?: number
+  rules_updated?: number
+  sharding?: CoverageShardingInfo
+}
+
 const props = withDefaults(
   defineProps<{
     projectId: string
@@ -111,6 +155,12 @@ const PROGRESS_EVENT_TYPES = new Set([
   'triage_submitted',
   'autopilot_stage',
   'report_generated',
+  'kb_sharding_completed',
+  'kb_shard_completed',
+  'kb_coverage_updated',
+  'kb_gap_fill_completed',
+  'kb_gap_fill_round_completed',
+  'kb_coverage_completed',
 ])
 
 const DEFAULT_AUTOPILOT_STAGES: AutopilotStageItem[] = [
@@ -515,6 +565,41 @@ const telemetry = computed<AgentTelemetry | null>(() => {
   }
   return null
 })
+
+const taskCoverage = computed<TaskCoverageInfo | null>(() => {
+  const res = activeTask.value?.result
+  if (!res || typeof res !== 'object') return null
+  const cov = (res as Record<string, unknown>).coverage
+  if (!cov || typeof cov !== 'object') return null
+  return cov as TaskCoverageInfo
+})
+
+const isRuleCoverage = computed(() => Boolean(taskCoverage.value?.mode?.startsWith('rules')))
+
+const taskSharding = computed<CoverageShardingInfo | null>(() => {
+  const fromCov = taskCoverage.value?.sharding
+  if (fromCov && typeof fromCov === 'object') return fromCov
+  const res = activeTask.value?.result
+  if (!res || typeof res !== 'object') return null
+  const fromResult = (res as Record<string, unknown>).sharding
+  return fromResult && typeof fromResult === 'object' ? (fromResult as CoverageShardingInfo) : null
+})
+
+const coverageUncoveredDocs = computed<CoverageDocItem[]>(() => {
+  const list = taskCoverage.value?.uncovered_docs
+  return Array.isArray(list) ? list : []
+})
+
+const coverageUncoveredRules = computed<CoverageRuleItem[]>(() => {
+  const list = taskCoverage.value?.uncovered_rules
+  return Array.isArray(list) ? list : []
+})
+
+function coveragePercent(value: unknown): number {
+  const n = Number(value ?? 0)
+  if (!Number.isFinite(n)) return 0
+  return Math.max(0, Math.min(100, Math.round(n)))
+}
 
 const contextManifest = computed<ContextManifestSummary | null>(() => {
   const fromTel = telemetry.value?.context_manifest
@@ -985,6 +1070,17 @@ function eventMeta(type: string): { label: string; pill: string } {
     case_proposed: { label: '沉淀用例草稿', pill: 'pill-success' },
     autopilot_stage: { label: '全自动流水线阶段', pill: 'pill-primary' },
     report_generated: { label: '版本测试报告已生成', pill: 'pill-success' },
+    kb_sharding_started: { label: '知识库分片启动', pill: 'pill-primary' },
+    kb_shard_started: { label: '知识库分片开始', pill: 'pill-primary' },
+    kb_shard_completed: { label: '知识库分片完成', pill: 'pill-success' },
+    kb_sharding_completed: { label: '知识库分片汇总', pill: 'pill-primary' },
+    kb_shard_critic_started: { label: '分片红蓝评审', pill: 'pill-primary' },
+    kb_shard_critic_completed: { label: '分片评审完成', pill: 'pill-success' },
+    kb_coverage_updated: { label: '覆盖率更新', pill: 'pill-primary' },
+    kb_gap_fill_started: { label: '自动补漏开始', pill: 'pill-warning' },
+    kb_gap_fill_completed: { label: '补漏子任务完成', pill: 'pill-success' },
+    kb_gap_fill_round_completed: { label: '补漏轮次完成', pill: 'pill-success' },
+    kb_coverage_completed: { label: '覆盖率台账完成', pill: 'pill-success' },
     done: { label: '任务结束', pill: 'pill-success' },
     failed: { label: '执行失败', pill: 'pill-danger' },
     error: { label: '错误', pill: 'pill-danger' },
@@ -1146,6 +1242,18 @@ async function handleCleanupFinished() {
             <template v-if="liveMetrics.currentTurn"> · 第 <span class="num">{{ liveMetrics.currentTurn }}</span> 轮</template>
             <template v-if="liveMetrics.totalTokens"> · {{ formatNumber(liveMetrics.totalTokens) }} Tokens</template>
             · 耗时 <span class="num">{{ elapsedText }}</span>
+            <template v-if="taskCoverage">
+              · 文档覆盖
+              <span class="num">{{ taskCoverage.docs_covered ?? 0 }}/{{ taskCoverage.docs_total ?? 0 }}</span>
+              <template v-if="isRuleCoverage">
+                · 规则新增
+                <span class="num">{{ taskCoverage.rules_created ?? 0 }}</span> 条
+              </template>
+              <template v-else>
+                · 规则覆盖
+                <span class="num">{{ taskCoverage.rules_covered ?? 0 }}/{{ taskCoverage.rules_total ?? 0 }}</span>
+              </template>
+            </template>
           </div>
         </div>
       </div>
@@ -1779,6 +1887,115 @@ async function handleCleanupFinished() {
 
             <!-- Tab 3: 产出结果与统计摘要 -->
             <el-tab-pane label="产出结果与统计摘要" name="summary">
+              <div v-if="taskCoverage" class="summary-section coverage-card">
+                <div class="coverage-head">
+                  <div class="section-caption" style="margin-bottom: 0">知识库覆盖率台账</div>
+                  <span class="status-pill" :class="taskSharding?.enabled ? 'pill-primary' : 'pill-muted'">
+                    <template v-if="taskSharding?.enabled">
+                      分片全量 ·
+                      <template v-if="taskSharding.shards_completed !== undefined">
+                        {{ taskSharding.shards_completed }}/{{ taskSharding.shards_total ?? 0 }} 片
+                      </template>
+                      <template v-else>{{ taskSharding.shards_total ?? 0 }} 片</template>
+                    </template>
+                    <template v-else>单任务生成</template>
+                  </span>
+                  <span v-if="taskCoverage.gap_fill_rounds" class="status-pill pill-success">
+                    自动补漏 {{ taskCoverage.gap_fill_rounds }} 轮 ·
+                    <template v-if="isRuleCoverage">+{{ taskCoverage.gap_fill_added_rules ?? 0 }} 条规则</template>
+                    <template v-else>+{{ taskCoverage.gap_fill_added_cases ?? 0 }} 条</template>
+                  </span>
+                  <span v-if="taskSharding?.dedupe" class="muted-meta">
+                    去重合并 {{ taskSharding.dedupe.merged_duplicates ?? 0 }} 条 · 跳过重复
+                    {{ taskSharding.dedupe.skipped_duplicates ?? 0 }} 条
+                  </span>
+                </div>
+                <div class="coverage-grid">
+                  <div class="coverage-metric">
+                    <div class="coverage-metric-head">
+                      <span class="coverage-label">
+                        {{ isRuleCoverage ? '文档覆盖（规则 doc_refs）' : '文档覆盖（doc_refs）' }}
+                      </span>
+                      <span class="coverage-value num">
+                        {{ taskCoverage.docs_covered ?? 0 }} / {{ taskCoverage.docs_total ?? 0 }}
+                        <span class="coverage-pct">{{ taskCoverage.docs_coverage_percent ?? 0 }}%</span>
+                      </span>
+                    </div>
+                    <el-progress
+                      :percentage="coveragePercent(taskCoverage.docs_coverage_percent)"
+                      :stroke-width="8"
+                      :show-text="false"
+                    />
+                  </div>
+                  <div class="coverage-metric">
+                    <template v-if="isRuleCoverage">
+                      <div class="coverage-metric-head">
+                        <span class="coverage-label">规则提炼产出</span>
+                        <span class="coverage-value num">
+                          新增 {{ taskCoverage.rules_created ?? 0 }} 条 · 更新 {{ taskCoverage.rules_updated ?? 0 }} 条
+                        </span>
+                      </div>
+                      <div class="muted-meta">
+                        当前项目生效业务规则共 <strong class="num">{{ taskCoverage.rules_total ?? 0 }}</strong> 条
+                      </div>
+                    </template>
+                    <template v-else>
+                      <div class="coverage-metric-head">
+                        <span class="coverage-label">业务规则覆盖（rule_ids）</span>
+                        <span class="coverage-value num">
+                          {{ taskCoverage.rules_covered ?? 0 }} / {{ taskCoverage.rules_total ?? 0 }}
+                          <span class="coverage-pct">{{ taskCoverage.rules_coverage_percent ?? 0 }}%</span>
+                        </span>
+                      </div>
+                      <el-progress
+                        :percentage="coveragePercent(taskCoverage.rules_coverage_percent)"
+                        :stroke-width="8"
+                        :show-text="false"
+                        status="success"
+                      />
+                    </template>
+                  </div>
+                </div>
+                <div v-if="coverageUncoveredDocs.length || coverageUncoveredRules.length" class="coverage-uncovered">
+                  <el-collapse>
+                    <el-collapse-item
+                      v-if="coverageUncoveredDocs.length"
+                      :title="`${isRuleCoverage ? '未覆盖文档（无规则 doc_refs）' : '未覆盖文档'}（${coverageUncoveredDocs.length}）`"
+                      name="docs"
+                    >
+                      <div class="coverage-list">
+                        <div
+                          v-for="d in coverageUncoveredDocs"
+                          :key="d.doc_ref || d.id || d.title"
+                          class="coverage-list-item"
+                        >
+                          <span class="mono">{{ d.doc_ref || d.title }}</span>
+                          <span class="muted-meta">{{ d.title }} · {{ d.category || '-' }}</span>
+                        </div>
+                      </div>
+                    </el-collapse-item>
+                    <el-collapse-item
+                      v-if="coverageUncoveredRules.length"
+                      :title="`未覆盖规则（${coverageUncoveredRules.length}）`"
+                      name="rules"
+                    >
+                      <div class="coverage-list">
+                        <div
+                          v-for="r in coverageUncoveredRules"
+                          :key="r.id || r.code || r.title"
+                          class="coverage-list-item"
+                        >
+                          <span class="mono">{{ r.code }}</span>
+                          <span>{{ r.title }}</span>
+                          <span class="muted-meta">{{ r.module || r.category || '-' }}</span>
+                        </div>
+                      </div>
+                    </el-collapse-item>
+                  </el-collapse>
+                </div>
+                <div v-else class="coverage-ok">文档与业务规则均已全部覆盖。</div>
+              </div>
+
               <div v-if="liveMetrics.finalSummary" class="summary-section">
                 <div class="section-caption" style="margin-bottom: 8px">智能体最终总结输出</div>
                 <div class="md-box">
@@ -2671,5 +2888,87 @@ async function handleCleanupFinished() {
   background: var(--bg-hover);
   font-size: 12px;
   color: var(--text-strong);
+}
+
+.coverage-card {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.coverage-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.coverage-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.coverage-metric {
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+}
+
+.coverage-metric-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.coverage-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.coverage-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.coverage-pct {
+  margin-left: 4px;
+  color: var(--primary);
+}
+
+.coverage-uncovered {
+  margin-top: 10px;
+}
+
+.coverage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.coverage-list-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-strong);
+}
+
+.coverage-ok {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--success-soft);
+  color: var(--success);
+  font-size: 12px;
 }
 </style>

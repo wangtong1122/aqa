@@ -19,6 +19,7 @@ from aqa.api.deps import (
     maybe_encrypt,
     require_qa,
 )
+from aqa.api.version_scope import BASELINE_NAME, assert_writable_version, ensure_project_baseline
 from aqa.common import clip_str, normalize_optional_model
 from aqa.context import ProjectContextHub
 from aqa.db.session import get_session
@@ -140,7 +141,8 @@ class AutopilotTriggerReq(BaseModel):
     version_id: str | None = None
     requirement_ids: list[str] = Field(default_factory=list)
     dimensions: list[str] = Field(default_factory=lambda: ["functional", "ux", "unit", "security", "integration"])
-    target_cases: int = Field(default=30, ge=3, le=300)
+    # 0 表示不设固定条数，由需求/模块复杂度自动决定
+    target_cases: int = Field(default=0, ge=0, le=300)
     max_shards: int = Field(default=6, ge=1, le=20)
     custom_prompt: str = ""
     script_kind: str = Field(default="executable", pattern="^(executable|regression_api)$")
@@ -176,6 +178,8 @@ def _format_project_summary(
     dbs: list[ProjectDatabaseRow],
     versions: list[VersionRow],
 ) -> dict[str, Any]:
+    sub_versions = [v for v in versions if not getattr(v, "is_baseline", False)]
+    latest = sub_versions[0] if sub_versions else (versions[0] if versions else None)
     return {
         "id": p.id, "code": p.code, "name": p.name, "description": p.description,
         "data_prefix": p.data_prefix, "default_auth": p.default_auth, "default_headers": p.default_headers,
@@ -183,7 +187,7 @@ def _format_project_summary(
         "auto_confirm_repro_defect": p.auto_confirm_repro_defect,
         "surface_count": len(surfaces), "repo_count": len(repos), "account_count": len(accounts),
         "database_count": len(dbs), "version_count": len(versions),
-        "latest_version": {"id": versions[0].id, "name": versions[0].name} if versions else None,
+        "latest_version": {"id": latest.id, "name": latest.name} if latest else None,
         "updated_at": p.updated_at.isoformat() if p.updated_at else None,
     }
 
@@ -196,7 +200,11 @@ def _project_summary(db: Session, p: ProjectRow) -> dict[str, Any]:
         accounts=list(db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == p.id)).all()),
         dbs=list(db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == p.id)).all()),
         versions=list(
-            db.scalars(select(VersionRow).where(VersionRow.project_id == p.id).order_by(VersionRow.created_at.desc())).all()
+            db.scalars(
+                select(VersionRow)
+                .where(VersionRow.project_id == p.id)
+                .order_by(VersionRow.is_baseline.desc(), VersionRow.created_at.desc())
+            ).all()
         ),
     )
 
@@ -251,7 +259,8 @@ def _contract_view(c: SurfaceContractRow) -> dict[str, Any]:
 
 def _version_view(v: VersionRow) -> dict[str, Any]:
     return {"id": v.id, "project_id": v.project_id, "name": v.name, "description": v.description,
-            "status": v.status, "created_at": v.created_at.isoformat()}
+            "status": v.status, "is_baseline": bool(getattr(v, "is_baseline", False)),
+            "created_at": v.created_at.isoformat()}
 
 
 @router.get("")
@@ -274,7 +283,8 @@ def create_project(body: ProjectIn, user: UserRow = Depends(require_qa), db: Ses
     db.add(p)
     db.flush()
     db.add(ProjectMemberRow(project_id=p.id, user_id=user.id, role="owner"))
-    db.add(VersionRow(project_id=p.id, name="v1.0.0", description="初始版本", status="active"))
+    # 每个项目创建时自动生成基线版本；子版本由用户在版本目录手动新建
+    ensure_project_baseline(db, p.id)
     db.commit()
     return _project_summary(db, p)
 
@@ -287,7 +297,13 @@ def get_project(project_id: str, user: UserRow = Depends(get_current_user), db: 
     accounts = list(db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all())
     dbs = list(db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id)).all())
     contracts = list(db.scalars(select(SurfaceContractRow).where(SurfaceContractRow.project_id == project_id)).all())
-    versions = list(db.scalars(select(VersionRow).where(VersionRow.project_id == project_id).order_by(VersionRow.created_at.desc())).all())
+    versions = list(
+        db.scalars(
+            select(VersionRow)
+            .where(VersionRow.project_id == project_id)
+            .order_by(VersionRow.is_baseline.desc(), VersionRow.created_at.desc())
+        ).all()
+    )
     return {
         **_format_project_summary(p, surfaces=surfaces, repos=repos, accounts=accounts, dbs=dbs, versions=versions),
         "surfaces": [_surface_view(s) for s in surfaces],
@@ -369,30 +385,23 @@ def start_project_autopilot(
     # 2. 解析或自动创建目标版本
     req_version_id = (req.version_id or "").strip() or None
     if req_version_id:
-        ver = db.get(VersionRow, req_version_id)
-        if not ver or ver.project_id != project_id:
-            raise HTTPException(status_code=404, detail="版本不存在")
+        # 全自动测试必须落到具体子版本；基线版本只做聚合展示
+        ver = assert_writable_version(db, project_id, req_version_id)
     else:
         ver = db.scalar(
             select(VersionRow)
-            .where(VersionRow.project_id == project_id, VersionRow.status == "active")
+            .where(
+                VersionRow.project_id == project_id,
+                VersionRow.status == "active",
+                VersionRow.is_baseline.is_(False),
+            )
             .order_by(VersionRow.created_at.desc())
         )
         if not ver:
-            ver = db.scalar(
-                select(VersionRow)
-                .where(VersionRow.project_id == project_id)
-                .order_by(VersionRow.created_at.desc())
+            raise HTTPException(
+                status_code=400,
+                detail="当前项目还没有可用的子版本，请先在版本目录新建子版本（如 S.2.40.1、20261216迭代）后再启动全自动测试。",
             )
-        if not ver:
-            ver = VersionRow(
-                project_id=project_id,
-                name="v1.0.0",
-                description="全自动 AI 测试初始版本",
-                status="active",
-            )
-            db.add(ver)
-            db.flush()
 
     # 3. 并发保护：默认禁止同一项目并发执行多个全自动流水线
     if not req.force:
@@ -684,7 +693,11 @@ def delete_contract(project_id: str, contract_id: str, user: UserRow = Depends(r
 @router.get("/{project_id}/versions")
 def list_versions(project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> list[dict]:
     assert_project_access(db, user, project_id)
-    rows = db.scalars(select(VersionRow).where(VersionRow.project_id == project_id).order_by(VersionRow.created_at.desc())).all()
+    rows = db.scalars(
+        select(VersionRow)
+        .where(VersionRow.project_id == project_id)
+        .order_by(VersionRow.is_baseline.desc(), VersionRow.created_at.desc())
+    ).all()
     return [_version_view(v) for v in rows]
 
 
@@ -693,6 +706,8 @@ def create_version(project_id: str, body: VersionIn, user: UserRow = Depends(req
     assert_project_access(db, user, project_id)
     if db.scalar(select(VersionRow).where(VersionRow.project_id == project_id, VersionRow.name == body.name)):
         raise HTTPException(status_code=409, detail=f"版本 {body.name} 已存在")
+    if body.name == BASELINE_NAME:
+        raise HTTPException(status_code=409, detail=f"{BASELINE_NAME} 是系统基线版本名称，请使用其他子版本名称")
     v = VersionRow(project_id=project_id, **body.model_dump())
     db.add(v)
     db.commit()
@@ -705,6 +720,17 @@ def update_version(project_id: str, version_id: str, body: VersionIn, user: User
     v = db.get(VersionRow, version_id)
     if not v or v.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
+    duplicate = db.scalar(
+        select(VersionRow).where(
+            VersionRow.project_id == project_id,
+            VersionRow.name == body.name,
+            VersionRow.id != version_id,
+        )
+    )
+    if duplicate:
+        raise HTTPException(status_code=409, detail=f"版本名称 {body.name} 已存在")
+    if body.name == BASELINE_NAME and not getattr(v, "is_baseline", False):
+        raise HTTPException(status_code=409, detail=f"{BASELINE_NAME} 是系统基线版本名称，请使用其他子版本名称")
     v.name = body.name
     v.description = body.description
     v.status = body.status
@@ -718,6 +744,8 @@ def delete_version(project_id: str, version_id: str, user: UserRow = Depends(req
     v = db.get(VersionRow, version_id)
     if not v or v.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
+    if getattr(v, "is_baseline", False):
+        raise HTTPException(status_code=400, detail="基线版本是项目聚合视图，不可删除")
     db.delete(v)
     db.commit()
     return {"deleted": version_id}

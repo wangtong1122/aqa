@@ -1183,6 +1183,10 @@ async function archiveVersion(row: ProjectVersion) {
 
 async function removeVersion(row: ProjectVersion) {
   if (!detail.value) return
+  if (row.is_baseline) {
+    ElMessage.warning('基线版本是项目聚合视图，不可删除')
+    return
+  }
   try {
     await ElMessageBox.confirm(`确认删除版本「${row.name}」及其关联的需求、用例和缺陷数据？`, '删除确认', { type: 'warning' })
     await projectsApi.deleteVersion(detail.value.id, row.id)
@@ -1222,7 +1226,7 @@ const autopilotForm = reactive({
   version_id: '' as string,
   requirement_ids: [] as string[],
   dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
-  target_cases: 30,
+  target_cases: 0,
   script_kind: 'executable' as 'executable' | 'regression_api',
   run_rule_extraction: true,
   run_case_review: true,
@@ -1239,7 +1243,7 @@ const autopilotForm = reactive({
 
 const resolvedAutopilotVersionId = computed(() => {
   if (autopilotForm.version_id) return autopilotForm.version_id
-  const versions = detail.value?.versions || []
+  const versions = (detail.value?.versions || []).filter((v) => !v.is_baseline)
   const activeVer = versions.find((v) => v.status === 'active')
   return activeVer?.id || versions[0]?.id || ''
 })
@@ -1345,13 +1349,13 @@ async function openAutopilotDialog() {
     ElMessage.warning('请先选择一个测试项目')
     return
   }
-  const versions = detail.value.versions || []
+  const versions = (detail.value.versions || []).filter((v) => !v.is_baseline)
   const matchActive = versions.some((v) => v.id === store.activeVersionId)
   autopilotForm.version_id = matchActive ? store.activeVersionId : ''
   autopilotForm.requirement_ids = []
   autopilotReqSearch.value = ''
   autopilotForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
-  autopilotForm.target_cases = 30
+  autopilotForm.target_cases = 0
   autopilotForm.script_kind = 'executable'
   autopilotForm.run_rule_extraction = true
   autopilotForm.run_case_review = true
@@ -1811,13 +1815,14 @@ watch(
               <!-- Tab 6: 版本目录 -->
               <el-tab-pane :label="`版本目录 (${detail.versions.length})`" name="versions">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">增删改版本后自动同步至顶部全局版本切换器，全平台需求/用例/回归/缺陷/报告均按版本隔离。</span>
+                  <span class="tab-hint">基线版本（develop_基线版本）聚合所有子版本的需求、用例、缺陷与报告，只读；子版本（如 S.2.40.1、20261216迭代）需手动新建，用于实际写入和执行。</span>
                   <el-button type="primary" size="small" :icon="Plus" @click="openVersionModal()">新建版本</el-button>
                 </div>
                 <el-table :data="detail.versions" border stripe>
                   <el-table-column prop="name" label="版本名称" width="150">
                     <template #default="{ row }">
                       <span class="mono" style="font-weight: 600">{{ row.name }}</span>
+                      <el-tag v-if="row.is_baseline" size="small" type="info" effect="plain" style="margin-left: 6px">基线</el-tag>
                       <el-tag v-if="row.id === store.activeVersionId" size="small" type="primary" style="margin-left: 6px">当前</el-tag>
                     </template>
                   </el-table-column>
@@ -1838,7 +1843,7 @@ watch(
                       <el-button text type="warning" size="small" @click="archiveVersion(row)">
                         {{ row.status === 'archived' ? '恢复' : '归档' }}
                       </el-button>
-                      <el-button text type="danger" size="small" @click="removeVersion(row)">删除</el-button>
+                      <el-button text type="danger" size="small" :disabled="row.is_baseline" @click="removeVersion(row)">删除</el-button>
                     </template>
                   </el-table-column>
                 </el-table>
@@ -2220,10 +2225,10 @@ watch(
 
         <el-form label-position="top">
           <div class="two-col">
-            <el-form-item label="目标测试版本（留空自动选用最新活跃版本，无版本将自动创建 v1.0.0）">
-              <el-select v-model="autopilotForm.version_id" clearable placeholder="自动选择或创建 v1.0.0" style="width: 100%">
+            <el-form-item label="目标测试版本（留空自动选用最新活跃子版本；无子版本请先在版本目录新建）">
+              <el-select v-model="autopilotForm.version_id" clearable placeholder="请选择子版本（无子版本请先新建）" style="width: 100%">
                 <el-option
-                  v-for="v in detail.versions"
+                  v-for="v in detail.versions.filter((x) => !x.is_baseline)"
                   :key="v.id"
                   :label="`${v.name}（${VERSION_STATUS_MAP[v.status]?.label || v.status}）`"
                   :value="v.id"
@@ -2275,8 +2280,8 @@ watch(
                   </div>
                 </div>
                 <div class="autopilot-inline-ctrl">
-                  <span class="autopilot-inline-label">目标条数</span>
-                  <el-input-number v-model="autopilotForm.target_cases" :min="3" :max="300" size="small" style="width: 104px" />
+                  <span class="autopilot-inline-label">生成条数</span>
+                  <span style="font-size: 12px; color: var(--text-muted)">不设固定条数，按需求/模块复杂度自动决定</span>
                 </div>
               </div>
               <el-checkbox-group v-model="autopilotForm.dimensions" class="autopilot-dim-group">
@@ -2754,7 +2759,7 @@ watch(
     <el-dialog v-model="verDialog" :title="editingVerId ? '编辑版本' : '新建版本'" width="460px" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="版本名称" required>
-          <el-input v-model="verForm.name" placeholder="例如 v1.2.0" />
+          <el-input v-model="verForm.name" placeholder="例如 S.2.40.1 或 20261216迭代" />
         </el-form-item>
         <el-form-item label="状态">
           <el-select v-model="verForm.status" style="width: 100%">

@@ -21,6 +21,7 @@ from aqa.api.routers import (
     runs_defects,
     test_cases,
 )
+from aqa.api.version_scope import ensure_all_baselines
 from aqa.config import aqa_home
 from aqa.db.seed import ensure_defaults
 from aqa.db.session import init_db, session_scope
@@ -33,6 +34,7 @@ async def _lifespan(_app: FastAPI):
     init_db()
     with session_scope() as db:
         ensure_defaults(db)
+        ensure_all_baselines(db)
     yield
 
 
@@ -77,10 +79,11 @@ def create_app() -> FastAPI:
                 try:
                     candidate = (web_dist_resolved / full_path).resolve()
                     if candidate.is_relative_to(web_dist_resolved) and candidate.is_file():
-                        return FileResponse(str(candidate))
+                        return FileResponse(str(candidate), headers={"Cache-Control": "no-cache"})
                 except (OSError, ValueError):
                     pass
-            return FileResponse(str(web_dist_resolved / "index.html"))
+            # index.html 不缓存，避免前端重新构建后浏览器仍引用旧 hash 资源
+            return FileResponse(str(web_dist_resolved / "index.html"), headers={"Cache-Control": "no-cache"})
 
     return app
 

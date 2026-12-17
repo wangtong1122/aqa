@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
+from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -25,7 +26,6 @@ from aqa.db.tables import (
     SurfaceContractRow,
     TestCaseRow,
     UserRow,
-    VersionRow,
 )
 from aqa.sandbox_driver import dispatch_task
 
@@ -95,11 +95,11 @@ def list_explorations(
     user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
 ) -> dict[str, Any]:
     assert_project_access(db, user, project_id)
-    rows = db.scalars(
-        select(ExplorationSessionRow)
-        .where(ExplorationSessionRow.project_id == project_id, ExplorationSessionRow.version_id == version_id)
-        .order_by(ExplorationSessionRow.started_at.desc())
-    ).all()
+    _, scope = version_scope(db, project_id, version_id)
+    stmt = select(ExplorationSessionRow).where(ExplorationSessionRow.project_id == project_id)
+    if scope is not None:
+        stmt = stmt.where(ExplorationSessionRow.version_id.in_(scope))
+    rows = db.scalars(stmt.order_by(ExplorationSessionRow.started_at.desc())).all()
     return {"items": [_session_view(db, r) for r in rows], "personas": PERSONA_META}
 
 
@@ -110,13 +110,17 @@ def suggest_charters(
 ) -> list[dict[str, Any]]:
     """根据当前版本需求、启用业务规则、历史缺陷模式和多端契约，一键生成可执行探索章程建议。"""
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
     ui_surfaces = [s for s in surfaces if s.kind in ("web", "h5", "miniapp")]
     default_surface = ui_surfaces[0].code if ui_surfaces else (surfaces[0].code if surfaces else "web")
     accounts = db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all()
     default_actor = accounts[0].alias if accounts else ""
 
-    reqs = db.scalars(select(RequirementRow).where(RequirementRow.project_id == project_id, RequirementRow.version_id == version_id)).all()
+    req_stmt = select(RequirementRow).where(RequirementRow.project_id == project_id)
+    if scope is not None:
+        req_stmt = req_stmt.where(RequirementRow.version_id.in_(scope))
+    reqs = db.scalars(req_stmt).all()
     rules = db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")).all()
     contracts = db.scalars(select(SurfaceContractRow).where(SurfaceContractRow.project_id == project_id)).all()
     patterns = db.scalars(select(DefectPatternRow).where(DefectPatternRow.project_id == project_id)).all()
@@ -187,8 +191,7 @@ def start_exploration(
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict[str, Any]:
     assert_project_access(db, user, project_id)
-    if not db.get(VersionRow, version_id):
-        raise HTTPException(status_code=404, detail="版本不存在")
+    assert_writable_version(db, project_id, version_id)
 
     task = AgentTaskRow(
         project_id=project_id, version_id=version_id, workflow="exploration", status="running",
@@ -219,8 +222,9 @@ def get_exploration_detail(
     user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
 ) -> dict[str, Any]:
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     row = db.get(ExplorationSessionRow, session_id)
-    if not row or row.project_id != project_id or row.version_id != version_id:
+    if not row or row.project_id != project_id or not scope_contains(scope, row.version_id):
         raise HTTPException(status_code=404, detail="探索会话不存在")
     return _session_view(db, row, include_detail=True)
 
@@ -233,7 +237,12 @@ def get_screenshot(
     assert_project_access(db, user, project_id)
     if "/" in filename or "\\" in filename or ".." in filename:
         raise HTTPException(status_code=400, detail="非法文件名")
-    shot_path = (storage_root() / project_id / version_id / "explorations" / session_id / filename).resolve()
+    _, scope = version_scope(db, project_id, version_id)
+    row = db.get(ExplorationSessionRow, session_id)
+    if not row or row.project_id != project_id or not scope_contains(scope, row.version_id):
+        raise HTTPException(status_code=404, detail="探索会话不存在")
+    # 基线视图下 session 可能属于任一子版本，必须用会话自身 version_id 拼截图路径
+    shot_path = (storage_root() / project_id / row.version_id / "explorations" / session_id / filename).resolve()
     if not shot_path.exists():
         raise HTTPException(status_code=404, detail="截图不存在")
     return FileResponse(str(shot_path), media_type="image/png")
@@ -245,8 +254,9 @@ def delete_exploration(
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict[str, str]:
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     row = db.get(ExplorationSessionRow, session_id)
-    if row and row.project_id == project_id and row.version_id == version_id:
+    if row and row.project_id == project_id and scope_contains(scope, row.version_id):
         db.delete(row)
         db.commit()
     return {"deleted": session_id}

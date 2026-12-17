@@ -14,10 +14,20 @@ from aqa.config import RuntimeSettings, load_models
 from aqa.db.session import session_scope
 from aqa.db.tables import (
     BusinessRuleRow,
+    KnowledgeDocRow,
     ProjectRow,
     RequirementRow,
     ReviewChecklistRow,
     TestCaseRow,
+)
+from aqa.workflows.kb_sharding import (
+    _build_knowledge_doc_alias_map,
+    _build_rule_alias_map,
+    _catalog_active_rules,
+    _catalog_knowledge_docs,
+    _compute_kb_coverage,
+    _run_kb_sharded_case_design,
+    _should_shard_knowledge_docs,
 )
 from aqa.workflows.review import _make_submit_review_tool
 from aqa.workflows.runtime_bridge import (
@@ -49,9 +59,10 @@ async def run_case_design(
     version_id: str,
     requirement_id: str | None,
     dimensions: list[str],
-    target: int,
+    target: int | None,
     model: str | None,
     custom_prompt: str = "",
+    enable_kb_sharding: bool = True,
 ) -> None:
     emit_task_event(task_id, "started", "开始 AI 多维度测试用例生成（含红蓝对抗评审与补漏闭环）")
     try:
@@ -63,6 +74,13 @@ async def run_case_design(
             if requirement_id and not req:
                 raise KeyError("需求不存在")
             rules = db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")).all()
+            knowledge_docs_rows = db.scalars(
+                select(KnowledgeDocRow)
+                .where(KnowledgeDocRow.project_id == project_id)
+                .order_by(KnowledgeDocRow.updated_at.desc())
+            ).all()
+            docs_catalog = _catalog_knowledge_docs(list(knowledge_docs_rows))
+            rules_meta = _catalog_active_rules(list(rules))
             cl = db.scalar(
                 select(ReviewChecklistRow)
                 .where((ReviewChecklistRow.project_id == project_id) | (ReviewChecklistRow.project_id.is_(None)))
@@ -85,6 +103,33 @@ async def run_case_design(
         default_module = req_title[:40] if req_title else (custom_prompt_clean.splitlines()[0][:24] if custom_prompt_clean else "核心业务")
         default_actor = cfg.accounts[0].alias if cfg.accounts else ""
         existing_repo_paths = [r.path for r in cfg.repos if r.path and r.path.exists()]
+
+        if enable_kb_sharding and not requirement_id and _should_shard_knowledge_docs(docs_catalog):
+            await _run_kb_sharded_case_design(
+                task_id=task_id,
+                project_id=project_id,
+                version_id=version_id,
+                cfg=cfg,
+                extra_env=extra_env,
+                alias=alias,
+                model=model,
+                dimensions=list(dimensions or []),
+                target=target,
+                custom_prompt_clean=custom_prompt_clean,
+                project_code=project_code,
+                ui_surfaces=ui_surfaces,
+                rules_meta=rules_meta,
+                docs_catalog=docs_catalog,
+                rule_code_to_id=rule_code_to_id,
+                cl_items=cl_items,
+                cl_prompt=cl_prompt,
+                cl_id_resolved=cl_id_resolved,
+                default_actor=default_actor,
+                existing_repo_paths=existing_repo_paths,
+                spec_conflicts=spec_conflicts,
+                settings=RuntimeSettings(),
+            )
+            return
 
         ctx_state1, prepare_hook1, base_tools1, extra_read_roots1 = _make_context_setup(
             project_id=project_id,
@@ -216,6 +261,20 @@ async def run_case_design(
         )
 
         web_ui_mandate_design = _build_web_ui_e2e_design_mandate(ui_surfaces, stage="case_design")
+        kb_single_hint = (
+            f"\n- 项目知识库共 {len(docs_catalog)} 份文档（索引 `.aqa-context/knowledge/INDEX.md`）：请结合文档内容设计用例，在 `trace.doc_refs` 中填写真实文档路径，并在 `rule_codes` 中引用相关业务规则编号。"
+            if (not requirement_id and docs_catalog)
+            else ""
+        )
+        target_count = int(target or 0)
+        coverage_guidance = (
+            f"- 覆盖维度：{', '.join(dimensions)}，目标约 {target_count} 条以上高价值用例；"
+            if target_count > 0
+            else (
+                f"- 覆盖维度：{', '.join(dimensions)}；**不设固定生成条数**，请按需求复杂度、业务规则数量、"
+                "接口/页面覆盖范围、状态组合与风险密度自行决定用例数量，覆盖完整与高捕获率优先。"
+            )
+        )
 
         prompt = f"""# 多维度测试用例设计（阶段一：主设计）
 项目：{cfg.name}（{project_id}）
@@ -229,9 +288,9 @@ async def run_case_design(
 
 ## 真值优先级铁律与设计要求
 - **怎么调看源码/`code_map`/库表，测什么严格看需求文档 + 业务规则 + 安全边界基线**：绝不可顺从有缺陷的代码降低预期；若发现需求与源码矛盾或源码缺鉴权/校验，必须按正确预期写抓 Bug 用例，并同步调用 `mcp__aqa__report_spec_conflict` 提单！
-- 覆盖维度：{', '.join(dimensions)}，目标约 {target} 条以上高价值用例；
+{coverage_guidance}
 - 写操作用例必须写清 `setup_steps` 与 `teardown_steps`，每条预期必须具体可判定并给出 `key_values`；
-- 每条用例必须填写真实 `trace`（`code_refs`、`api_endpoints`、`db_tables`、`doc_refs`），逐批调用 `mcp__aqa__save_test_cases` 保存。
+- 每条用例必须填写真实 `trace`（`code_refs`、`api_endpoints`、`db_tables`、`doc_refs`），逐批调用 `mcp__aqa__save_test_cases` 保存。{kb_single_hint}
 """
         settings = RuntimeSettings()
         task1 = AgentTask(
@@ -391,21 +450,26 @@ async def run_case_design(
             if res1.status == "max_turns"
             else "; ".join(res1.errors)
         )
-        _finish_task(
-            task_id,
-            final_status,
-            {
-                "created_case_ids": all_created_ids,
-                "stage1_case_ids": created_ids,
-                "supplemented_case_ids": supplemented_ids,
-                "count": len(all_created_ids),
-                "turns": sum(r.num_turns for _, r in agent_runs),
-                "critic_review": critic_review_saved,
-                "spec_conflicts": spec_conflicts,
-                "agent_telemetry": _build_agent_telemetry(agent_runs, used_skills, context_manifest=final_manifest),
-            },
-            error=err_text,
-        )
+        single_result: dict[str, Any] = {
+            "created_case_ids": all_created_ids,
+            "stage1_case_ids": created_ids,
+            "supplemented_case_ids": supplemented_ids,
+            "count": len(all_created_ids),
+            "turns": sum(r.num_turns for _, r in agent_runs),
+            "critic_review": critic_review_saved,
+            "spec_conflicts": spec_conflicts,
+            "agent_telemetry": _build_agent_telemetry(agent_runs, used_skills, context_manifest=final_manifest),
+        }
+        if not requirement_id and docs_catalog:
+            alias_map_single = _build_knowledge_doc_alias_map(docs_catalog)
+            rule_alias_single = _build_rule_alias_map(rules_meta)
+            single_cov = _compute_kb_coverage(
+                docs_catalog, rules_meta, all_created_ids, alias_map_single, rule_alias_single
+            )
+            single_cov["mode"] = "single"
+            single_result["coverage"] = single_cov
+            single_result["sharding"] = {"enabled": False, "mode": "single"}
+        _finish_task(task_id, final_status, single_result, error=err_text)
     except Exception as exc:  # noqa: BLE001
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
 

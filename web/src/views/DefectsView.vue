@@ -6,6 +6,7 @@ import {
   Check,
   Close,
   Collection,
+  Download,
   Link,
   Plus,
   Refresh,
@@ -13,6 +14,7 @@ import {
   View,
 } from '@element-plus/icons-vue'
 import { defectsApi, requirementsApi, testCasesApi } from '@/api'
+import type { ExportColumnOption } from '@/api'
 import { useAppStore } from '@/stores/app'
 import type { DefectItem, DefectSeverity, DefectStatus, RequirementItem, TestCaseItem } from '@/types/api'
 import {
@@ -41,6 +43,82 @@ const defectTypes = ref<string[]>([
 ])
 const requirements = ref<RequirementItem[]>([])
 const cases = ref<TestCaseItem[]>([])
+const selectedDefects = ref<DefectItem[]>([])
+
+// ---- 自定义批量导出（xlsx）
+const exportDialog = ref(false)
+const exporting = ref(false)
+const loadingExportOptions = ref(false)
+const exportOptions = ref<ExportColumnOption[]>([])
+const exportDefaultColumns = ref<string[]>([])
+const exportColumns = ref<string[]>([])
+const exportScope = ref<'selected' | 'filtered' | 'all'>('filtered')
+const exportFilename = ref('')
+
+const exportTargetRows = computed<DefectItem[]>(() => {
+  if (exportScope.value === 'selected') return selectedDefects.value
+  if (exportScope.value === 'filtered') return filteredDefects.value
+  return defects.value
+})
+
+async function openExportDialog() {
+  if (!defects.value.length) {
+    ElMessage.warning('当前版本没有可导出的缺陷')
+    return
+  }
+  exportScope.value = selectedDefects.value.length ? 'selected' : 'filtered'
+  exportFilename.value = `${store.activeVersion?.name || '缺陷'}-BUG列表`
+  exportDialog.value = true
+  if (!exportOptions.value.length) {
+    loadingExportOptions.value = true
+    try {
+      const res = await defectsApi.exportOptions(store.activeProjectId, store.activeVersionId)
+      exportOptions.value = res.columns || []
+      exportDefaultColumns.value = res.default_columns?.length
+        ? res.default_columns
+        : (res.columns || []).filter((c) => c.default).map((c) => c.key)
+    } catch (err) {
+      ElMessage.error(err instanceof Error ? err.message : '加载导出字段失败')
+    } finally {
+      loadingExportOptions.value = false
+    }
+  }
+  exportColumns.value = [...exportDefaultColumns.value]
+}
+
+function resetExportColumns() {
+  exportColumns.value = [...exportDefaultColumns.value]
+}
+
+async function submitExport() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  const rows = exportTargetRows.value
+  if (!rows.length) {
+    ElMessage.warning('所选导出范围没有缺陷记录')
+    return
+  }
+  exporting.value = true
+  try {
+    const rawName = exportFilename.value.trim() || `${store.activeVersion?.name || '缺陷'}-BUG列表`
+    const filename = rawName.toLowerCase().endsWith('.xlsx') ? rawName : `${rawName}.xlsx`
+    await defectsApi.exportXlsx(
+      store.activeProjectId,
+      store.activeVersionId,
+      {
+        defect_ids: rows.map((r) => r.id),
+        columns: exportColumns.value,
+        filename,
+      },
+      filename
+    )
+    exportDialog.value = false
+    ElMessage.success(`已导出 ${rows.length} 条缺陷（xlsx）`)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '导出缺陷 xlsx 失败')
+  } finally {
+    exporting.value = false
+  }
+}
 
 // 筛选条件（status 在客户端实时过滤，确保状态统计胶囊数量始终准确）
 const filterSeverity = ref('')
@@ -262,6 +340,9 @@ async function submitCreate() {
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" @click="loadDefects">刷新</el-button>
+        <el-button :icon="Download" :disabled="!defects.length" @click="openExportDialog">
+          批量导出 xlsx
+        </el-button>
         <el-button type="primary" :icon="Plus" :disabled="!store.activeVersionId" @click="openCreateDialog">
           手动录入缺陷
         </el-button>
@@ -355,7 +436,16 @@ async function submitCreate() {
 
     <!-- 缺陷列表 -->
     <div class="panel">
-      <el-table v-loading="loading" class="clickable-table" :data="filteredDefects" stripe @row-click="openDetail">
+      <el-table
+        v-loading="loading"
+        class="clickable-table"
+        :data="filteredDefects"
+        stripe
+        row-key="id"
+        @selection-change="(rows: DefectItem[]) => (selectedDefects = rows)"
+        @row-click="openDetail"
+      >
+        <el-table-column type="selection" width="44" />
         <template #empty>
           <el-empty
             :description="hasActiveFilters ? '当前筛选条件下没有匹配的缺陷记录' : '当前版本暂无缺陷记录'"
@@ -616,6 +706,55 @@ async function submitCreate() {
         <el-button type="primary" :loading="creating" @click="submitCreate">录入缺陷</el-button>
       </template>
     </el-dialog>
+
+    <!-- 自定义批量导出 xlsx 弹窗 -->
+    <el-dialog v-model="exportDialog" title="自定义批量导出缺陷（xlsx）" width="760px" destroy-on-close>
+      <div class="callout-box callout-info" style="margin-bottom: 14px">
+        默认使用标准模板列（BUG归属、BUG模块、环境、严重程度、概率、发现时间、问题描述、bug发现者、BUG修复责任人、处理结果），内置表头样式、列宽和自动换行；可自定义勾选附加字段。
+      </div>
+      <el-form label-position="top">
+        <el-form-item label="导出范围">
+          <el-radio-group v-model="exportScope">
+            <el-radio-button value="selected" :disabled="!selectedDefects.length">
+              选中项（{{ selectedDefects.length }}）
+            </el-radio-button>
+            <el-radio-button value="filtered">
+              当前筛选结果（{{ filteredDefects.length }}）
+            </el-radio-button>
+            <el-radio-button value="all">
+              全部缺陷（{{ defects.length }}）
+            </el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="导出文件名">
+          <el-input v-model="exportFilename" placeholder="例如：S.2.40.1-BUG列表" clearable />
+        </el-form-item>
+        <el-form-item label="自定义导出列">
+          <div style="width: 100%">
+            <div class="export-col-actions">
+              <el-button size="small" @click="resetExportColumns">恢复模板列</el-button>
+              <el-button size="small" @click="exportColumns = exportOptions.map((c) => c.key)">全选</el-button>
+              <el-button size="small" @click="exportColumns = []">清空</el-button>
+              <span class="muted-meta">已选 {{ exportColumns.length }} 列</span>
+            </div>
+            <el-checkbox-group v-loading="loadingExportOptions" v-model="exportColumns" class="export-col-grid">
+              <el-checkbox v-for="col in exportOptions" :key="col.key" :value="col.key">
+                {{ col.label }}
+              </el-checkbox>
+            </el-checkbox-group>
+            <div v-if="!exportColumns.length" class="muted-meta" style="margin-top: 6px">
+              未勾选任何列时将按模板默认列导出。
+            </div>
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="exportDialog = false">取消</el-button>
+        <el-button type="primary" :icon="Download" :loading="exporting" @click="submitExport">
+          导出 xlsx（{{ exportTargetRows.length }} 条）
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -752,5 +891,24 @@ async function submitCreate() {
   margin-top: 6px;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.export-col-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.export-col-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  max-height: 260px;
+  overflow-y: auto;
 }
 </style>

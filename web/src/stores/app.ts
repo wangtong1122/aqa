@@ -27,6 +27,7 @@ export const useAppStore = defineStore('app', () => {
   const isAuthenticated = computed(() => Boolean(user.value))
   const activeProject = computed(() => projects.value.find((p) => p.id === activeProjectId.value) || null)
   const activeVersion = computed(() => versions.value.find((v) => v.id === activeVersionId.value) || null)
+  const isBaselineActive = computed(() => Boolean(activeVersion.value?.is_baseline))
 
   async function initAuth(): Promise<boolean> {
     if (!token.value) {
@@ -146,6 +147,7 @@ export const useAppStore = defineStore('app', () => {
     versions,
     activeVersionId,
     activeVersion,
+    isBaselineActive,
     loadingContext,
     lastCompletedSeq,
     lastCompletedWorkflow,

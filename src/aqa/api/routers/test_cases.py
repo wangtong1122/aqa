@@ -11,13 +11,15 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
+from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -26,13 +28,21 @@ from aqa.db.tables import (
     RequirementRow,
     ReviewChecklistRow,
     TestCaseRow,
+    TestResultRow,
     TestReviewRow,
+    TestRunRow,
     TestScriptRow,
     UserRow,
     VersionRow,
 )
 from aqa.db.utils import collect_project_repos
 from aqa.db.utils import next_seq_code as _next_code
+from aqa.export_xlsx import (
+    RESULT_LABEL,
+    build_test_cases_xlsx,
+    export_options,
+    test_case_to_export_row,
+)
 from aqa.guard.assertions import analyze_script
 from aqa.ingest.legacy_cases import (
     LEGACY_CASE_EXTENSIONS,
@@ -73,7 +83,8 @@ class GenerateReq(BaseModel):
     requirement_id: str | None = None
     custom_prompt: str = ""
     dimensions: list[str] = Field(default_factory=lambda: ["functional", "ux", "unit", "security", "integration"])
-    target: int = 15
+    # 不设固定生成条数：由需求复杂度、规则数量、接口/页面覆盖与风险自行决定
+    target: int | None = None
     model: str | None = None
 
 
@@ -119,6 +130,34 @@ class ScriptManualIn(BaseModel):
     change_reason: str = "手动编辑"
 
 
+class BaselineRegressionToggle(BaseModel):
+    enabled: bool = True
+
+
+class BaselineRegressionGenerateReq(BaseModel):
+    version_id: str | None = None
+    requirement_id: str | None = None
+    custom_prompt: str = ""
+    model: str | None = None
+
+
+class BaselineRegressionRunReq(BaseModel):
+    case_ids: list[str] = Field(default_factory=list)
+    auto_diagnose: bool = True
+    model: str | None = None
+
+
+class TestCaseExportReq(BaseModel):
+    case_ids: list[str] = Field(default_factory=list)
+    requirement_id: str | None = None
+    dimension: str | None = None
+    priority: str | None = None
+    status: str | None = None
+    keyword: str = ""
+    columns: list[str] = Field(default_factory=list)
+    filename: str = ""
+
+
 class ChecklistIn(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     description: str = ""
@@ -153,7 +192,8 @@ def _case_view(db: Session, c: TestCaseRow) -> dict[str, Any]:
         "actors": c.actors or [], "preconditions": c.preconditions or [], "setup_steps": c.setup_steps or [],
         "steps": c.steps or [], "teardown_steps": c.teardown_steps or [], "expectations": c.expectations or [],
         "rule_ids": c.rule_ids or [], "trace": c.trace or {}, "rationale": c.rationale, "status": c.status,
-        "in_regression": c.in_regression, "regression_kind": c.regression_kind, "version": c.version,
+        "in_regression": c.in_regression, "baseline_regression": bool(getattr(c, "baseline_regression", False)),
+        "regression_kind": c.regression_kind, "version": c.version,
         "locked_hash": c.locked_hash, "review_feedback": c.review_feedback,
         "reviewed_by": c.reviewed_by, "reviewed_at": c.reviewed_at.isoformat() if c.reviewed_at else None,
         "latest_script": {
@@ -213,7 +253,10 @@ def list_test_cases(
     user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
 ) -> list[dict]:
     assert_project_access(db, user, project_id)
-    stmt = select(TestCaseRow).where(TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id)
+    _, scope = version_scope(db, project_id, version_id)
+    stmt = select(TestCaseRow).where(TestCaseRow.project_id == project_id)
+    if scope is not None:
+        stmt = stmt.where(TestCaseRow.version_id.in_(scope))
     if requirement_id:
         stmt = stmt.where(TestCaseRow.requirement_id == requirement_id)
     if status:
@@ -228,12 +271,118 @@ def list_test_cases(
     return [_case_view(db, c) for c in rows]
 
 
+@router.get("/versions/{version_id}/test-cases/export-options")
+def get_test_case_export_options(
+    project_id: str, version_id: str,
+    user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+) -> dict:
+    assert_project_access(db, user, project_id)
+    version_scope(db, project_id, version_id)
+    return export_options("test_cases")
+
+
+@router.post("/versions/{version_id}/test-cases/export")
+def export_test_cases_xlsx(
+    project_id: str, version_id: str, body: TestCaseExportReq,
+    user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+) -> Response:
+    """按选中项/筛选条件导出测试用例 xlsx（默认使用标准测试用例模板列）。"""
+    assert_project_access(db, user, project_id)
+    ver, scope = version_scope(db, project_id, version_id)
+    stmt = select(TestCaseRow).where(TestCaseRow.project_id == project_id)
+    if scope is not None:
+        stmt = stmt.where(TestCaseRow.version_id.in_(scope))
+    ids = [x for x in dict.fromkeys(str(i).strip() for i in body.case_ids) if x]
+    if ids:
+        stmt = stmt.where(TestCaseRow.id.in_(ids))
+    if body.requirement_id:
+        stmt = stmt.where(TestCaseRow.requirement_id == body.requirement_id)
+    if body.dimension:
+        stmt = stmt.where(TestCaseRow.dimension == body.dimension)
+    if body.priority:
+        stmt = stmt.where(TestCaseRow.priority == body.priority)
+    if body.status:
+        stmt = stmt.where(TestCaseRow.status == body.status)
+    rows = db.scalars(stmt.order_by(TestCaseRow.code)).all()
+
+    req_ids = {c.requirement_id for c in rows if c.requirement_id}
+    req_map = {
+        r.id: r
+        for r in db.scalars(select(RequirementRow).where(RequirementRow.id.in_(req_ids))).all()
+    } if req_ids else {}
+    ver_map = {
+        v.id: v.name
+        for v in db.scalars(select(VersionRow).where(VersionRow.project_id == project_id)).all()
+    }
+    kw = (body.keyword or "").strip().lower()
+    filtered: list[TestCaseRow] = []
+    for c in rows:
+        req = req_map.get(c.requirement_id) if c.requirement_id else None
+        if kw:
+            hay = " ".join(
+                [
+                    str(c.code or ""),
+                    str(c.title or ""),
+                    str(c.module or ""),
+                    str(getattr(req, "code", "") or ""),
+                    str(getattr(req, "title", "") or ""),
+                ]
+            ).lower()
+            if kw not in hay:
+                continue
+        filtered.append(c)
+
+    results_by_case: dict[str, list[str]] = {}
+    case_ids_all = [c.id for c in filtered]
+    if case_ids_all:
+        recent = db.scalars(
+            select(TestResultRow)
+            .where(TestResultRow.test_case_id.in_(case_ids_all))
+            .order_by(TestResultRow.created_at.desc())
+        ).all()
+        for r in recent:
+            if not r.test_case_id:
+                continue
+            bucket = results_by_case.setdefault(r.test_case_id, [])
+            if len(bucket) < 2:
+                bucket.append(RESULT_LABEL.get(str(r.outcome or ""), str(r.outcome or "")))
+
+    export_rows: list[dict[str, Any]] = []
+    for c in filtered:
+        recs = list(reversed(results_by_case.get(c.id, [])))
+        r1 = recs[0] if len(recs) > 0 else ""
+        r2 = recs[1] if len(recs) > 1 else ""
+        export_rows.append(
+            test_case_to_export_row(
+                c,
+                version_name=ver_map.get(c.version_id, ver.name),
+                requirement=req_map.get(c.requirement_id) if c.requirement_id else None,
+                round1=r1,
+                round2=r2,
+            )
+        )
+    from aqa.api.routers.runs_defects import _safe_xlsx_filename
+
+    filename = _safe_xlsx_filename(body.filename, f"{ver.name}-测试用例")
+    data = build_test_cases_xlsx(export_rows, body.columns or None)
+    headers = {
+        "Content-Disposition": f"attachment; filename=\"test_cases.xlsx\"; filename*=UTF-8''{quote(filename)}",
+        "X-Export-Count": str(len(export_rows)),
+    }
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=headers,
+    )
+
+
 @router.post("/versions/{version_id}/test-cases")
 def create_test_case(
     project_id: str, version_id: str, body: TestCaseIn,
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     proj = assert_project_access(db, user, project_id)
+    assert_writable_version(db, project_id, version_id)
     code = _next_code(db, TestCaseRow, project_id, f"TP-{proj.code}")
     row = TestCaseRow(
         code=code, project_id=project_id, version_id=version_id, status="in_review",
@@ -250,8 +399,9 @@ def update_test_case(
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     row = db.get(TestCaseRow, case_id)
-    if not row or row.project_id != project_id or row.version_id != version_id:
+    if not row or row.project_id != project_id or not scope_contains(scope, row.version_id):
         raise HTTPException(status_code=404, detail="测试用例不存在")
     was_approved = row.status == "approved"
     for k, v in body.model_dump().items():
@@ -268,8 +418,9 @@ def update_test_case(
 @router.delete("/versions/{version_id}/test-cases/{case_id}")
 def delete_test_case(project_id: str, version_id: str, case_id: str, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     row = db.get(TestCaseRow, case_id)
-    if row and row.project_id == project_id and row.version_id == version_id:
+    if row and row.project_id == project_id and scope_contains(scope, row.version_id):
         db.delete(row)
         db.commit()
     return {"deleted": case_id}
@@ -282,9 +433,7 @@ def trigger_generate(
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     assert_project_access(db, user, project_id)
-    ver = db.get(VersionRow, version_id)
-    if not ver or ver.project_id != project_id:
-        raise HTTPException(status_code=404, detail="版本不存在")
+    assert_writable_version(db, project_id, version_id)
     req_id = (body.requirement_id or "").strip() or None
     if req_id:
         req = db.get(RequirementRow, req_id)
@@ -356,9 +505,7 @@ async def preview_import_legacy_cases(
 ) -> dict[str, Any]:
     """上传历史测试用例文件（Excel/CSV/XMind/Word/Markdown/JSON），即时结构化解析并返回预览与批次号。"""
     assert_project_access(db, user, project_id)
-    ver = db.get(VersionRow, version_id)
-    if not ver or ver.project_id != project_id:
-        raise HTTPException(status_code=404, detail="版本不存在")
+    assert_writable_version(db, project_id, version_id)
     if not files:
         raise HTTPException(status_code=400, detail="请至少上传一个历史测试用例文件")
 
@@ -424,9 +571,7 @@ def trigger_import_generate(
 ) -> dict[str, Any]:
     """根据已预览解析的历史测试用例批次，触发 AI 智能体生成本平台标准测试用例。"""
     assert_project_access(db, user, project_id)
-    ver = db.get(VersionRow, version_id)
-    if not ver or ver.project_id != project_id:
-        raise HTTPException(status_code=404, detail="版本不存在")
+    assert_writable_version(db, project_id, version_id)
     if not _SAFE_BATCH_ID_RE.fullmatch(body.batch_id.strip()):
         raise HTTPException(status_code=400, detail="无效的导入批次编号")
 
@@ -607,9 +752,7 @@ def trigger_review(
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     assert_project_access(db, user, project_id)
-    ver = db.get(VersionRow, version_id)
-    if not ver or ver.project_id != project_id:
-        raise HTTPException(status_code=404, detail="版本不存在")
+    assert_writable_version(db, project_id, version_id)
     req_id = (body.requirement_id or "").strip() or None
     if req_id:
         req = db.get(RequirementRow, req_id)
@@ -633,7 +776,10 @@ def list_reviews(
     user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
 ) -> list[dict]:
     assert_project_access(db, user, project_id)
-    stmt = select(TestReviewRow).where(TestReviewRow.project_id == project_id, TestReviewRow.version_id == version_id)
+    _, scope = version_scope(db, project_id, version_id)
+    stmt = select(TestReviewRow).where(TestReviewRow.project_id == project_id)
+    if scope is not None:
+        stmt = stmt.where(TestReviewRow.version_id.in_(scope))
     if requirement_id:
         stmt = stmt.where(TestReviewRow.requirement_id == requirement_id)
     rows = db.scalars(stmt.order_by(TestReviewRow.created_at.desc())).all()
@@ -652,12 +798,13 @@ def approve_and_lock_cases(
 ) -> dict:
     """评审通过并落库为可执行用例：计算 SHA-256 锁定预期，优先级 P0/P1 自动纳入版本回归测试用例列表。"""
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     now = datetime.now(UTC)
     approved_codes: list[str] = []
     regression_added: list[str] = []
     for cid in body.case_ids:
         tc = db.get(TestCaseRow, cid)
-        if not tc or tc.project_id != project_id or tc.version_id != version_id:
+        if not tc or tc.project_id != project_id or not scope_contains(scope, tc.version_id):
             continue
         tc.status = "approved"
         tc.locked_hash = expectation_hash(tc.expectations or [])
@@ -678,8 +825,8 @@ def inherit_regression_cases(
 ) -> dict:
     """将上一版本的 P0/P1 回归用例及最新接口自动化脚本继承到当前版本。"""
     assert_project_access(db, user, project_id)
-    if not db.get(VersionRow, version_id) or not db.get(VersionRow, body.from_version_id):
-        raise HTTPException(status_code=404, detail="版本不存在")
+    assert_writable_version(db, project_id, version_id)
+    assert_writable_version(db, project_id, body.from_version_id)
     existing_codes = set(
         db.scalars(select(TestCaseRow.code).where(TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id)).all()
     )
@@ -730,8 +877,9 @@ def toggle_case_regression(
 ) -> dict:
     """手动移入/移出版本回归列表，或切换接口回归/页面回归方式。"""
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     tc = db.get(TestCaseRow, case_id)
-    if not tc or tc.project_id != project_id or tc.version_id != version_id:
+    if not tc or tc.project_id != project_id or not scope_contains(scope, tc.version_id):
         raise HTTPException(status_code=404, detail="测试用例不存在")
     tc.in_regression = body.in_regression
     if body.regression_kind:
@@ -747,6 +895,7 @@ def select_regression_by_diff(
 ) -> dict[str, Any]:
     """根据关联代码仓库的近期改动文件（或手动粘贴的改动文件清单）智能圈选受影响的回归用例 + P0 核心必跑用例。"""
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     repo_entries = collect_project_repos(db, project_id)
     changed_files: list[str] = [f.strip() for f in body.changed_files if f.strip()]
     changed_surfaces: set[str] = set()
@@ -780,11 +929,17 @@ def select_regression_by_diff(
             else:
                 repo_notes.append(f"{repo['name']}：未检测到相对 {body.base_ref} 的代码改动")
 
-    reg_cases = db.scalars(
-        select(TestCaseRow).where(
-            TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id, TestCaseRow.in_regression.is_(True)
-        ).order_by(TestCaseRow.priority, TestCaseRow.code)
-    ).all()
+    target_ver = db.get(VersionRow, version_id)
+    baseline = bool(target_ver and target_ver.project_id == project_id and getattr(target_ver, "is_baseline", False))
+    reg_stmt = select(TestCaseRow).where(TestCaseRow.project_id == project_id)
+    if baseline:
+        # 基线核心回归池：跨子版本，使用 baseline_regression 标记
+        reg_stmt = reg_stmt.where(TestCaseRow.baseline_regression.is_(True))
+    else:
+        reg_stmt = reg_stmt.where(TestCaseRow.in_regression.is_(True))
+        if scope is not None:
+            reg_stmt = reg_stmt.where(TestCaseRow.version_id.in_(scope))
+    reg_cases = db.scalars(reg_stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all()
     rules = {r.id: r for r in db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id)).all()}
 
     stop_words = {"src", "app", "api", "web", "views", "pages", "index", "main", "test", "tests", "com", "java", "py", "ts", "tsx", "vue", "js", "json", "md", "yaml", "yml"}
@@ -863,6 +1018,212 @@ def select_regression_by_diff(
     }
 
 
+# ---- 基线核心回归池（跨子版本，只收 P0；由用户手动加入）
+def _baseline_version_for_project(db: Session, project_id: str) -> VersionRow:
+    v = db.scalar(
+        select(VersionRow).where(
+            VersionRow.project_id == project_id,
+            VersionRow.is_baseline.is_(True),
+        )
+    )
+    if not v:
+        raise HTTPException(status_code=404, detail="项目尚未生成基线版本")
+    return v
+
+
+@router.get("/baseline-regression")
+def list_baseline_regression(
+    project_id: str,
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """基线核心回归池：跨子版本汇总手动加入的 P0 用例，并给出可加入的候选 P0。"""
+    assert_project_access(db, user, project_id)
+    baseline = _baseline_version_for_project(db, project_id)
+    items = db.scalars(
+        select(TestCaseRow)
+        .where(
+            TestCaseRow.project_id == project_id,
+            TestCaseRow.baseline_regression.is_(True),
+        )
+        .order_by(TestCaseRow.code)
+    ).all()
+    candidates = db.scalars(
+        select(TestCaseRow)
+        .where(
+            TestCaseRow.project_id == project_id,
+            TestCaseRow.priority == "P0",
+            TestCaseRow.status == "approved",
+            TestCaseRow.baseline_regression.is_(False),
+        )
+        .order_by(TestCaseRow.created_at.desc())
+        .limit(300)
+    ).all()
+    return {
+        "baseline_version": {"id": baseline.id, "name": baseline.name},
+        "items": [_case_view(db, c) for c in items],
+        "candidates": [_case_view(db, c) for c in candidates],
+    }
+
+
+@router.patch("/baseline-regression/{case_id}")
+def toggle_baseline_regression(
+    project_id: str,
+    case_id: str,
+    body: BaselineRegressionToggle,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    assert_project_access(db, user, project_id)
+    tc = db.get(TestCaseRow, case_id)
+    if not tc or tc.project_id != project_id:
+        raise HTTPException(status_code=404, detail="测试用例不存在")
+    if body.enabled:
+        if tc.status != "approved":
+            raise HTTPException(status_code=400, detail="只有已评审通过的用例才能加入基线核心回归")
+        if tc.priority != "P0":
+            raise HTTPException(status_code=400, detail="只有 P0 用例可以加入基线核心回归池")
+    tc.baseline_regression = body.enabled
+    db.commit()
+    return _case_view(db, tc)
+
+
+@router.post("/baseline-regression/generate")
+def generate_baseline_regression_cases(
+    project_id: str,
+    body: BaselineRegressionGenerateReq,
+    bg: BackgroundTasks,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """在指定子版本中调用 test-design 技能生成 P0 核心回归候选用例。
+
+    生成结果落在子版本，评审通过后由用户手动加入基线核心回归池。
+    """
+    assert_project_access(db, user, project_id)
+    _baseline_version_for_project(db, project_id)
+
+    target: VersionRow | None = None
+    requested = (body.version_id or "").strip()
+    if requested:
+        target = db.get(VersionRow, requested)
+        if not target or target.project_id != project_id:
+            raise HTTPException(status_code=404, detail="目标子版本不存在")
+        if getattr(target, "is_baseline", False):
+            raise HTTPException(status_code=400, detail="AI 生成需要落到具体子版本，不能直接写入基线聚合版本")
+    else:
+        target = db.scalar(
+            select(VersionRow)
+            .where(
+                VersionRow.project_id == project_id,
+                VersionRow.status == "active",
+                VersionRow.is_baseline.is_(False),
+            )
+            .order_by(VersionRow.created_at.desc())
+        )
+    if not target:
+        raise HTTPException(status_code=400, detail="请先新建一个子版本，再生成核心回归用例")
+
+    req_id = (body.requirement_id or "").strip() or None
+    if req_id:
+        req = db.get(RequirementRow, req_id)
+        if not req or req.project_id != project_id or req.version_id != target.id:
+            raise HTTPException(status_code=404, detail="目标需求不存在或不属于目标子版本")
+
+    regression_prompt = (
+        "【基线核心回归用例生成】请调用 test-design 技能，为项目基线核心回归池设计 P0 级高价值用例。\n"
+        "- 聚焦：核心业务主流程、历史高频缺陷模式、权限红线/越权、金额与库存一致性、状态机关键流转、跨端联动。\n"
+        "- 不设固定生成条数：按需求/模块复杂度、接口与页面覆盖范围、风险与状态组合自行决定数量；覆盖完整优先。\n"
+        "- 每条用例必须可直接执行、断言可判定、带真实 trace，并写清 setup_steps/teardown_steps。\n"
+        "- 生成结果先落在指定子版本，人工评审通过后再手动加入基线核心回归池。\n"
+    )
+    custom_prompt = (body.custom_prompt or "").strip()
+    full_prompt = f"{regression_prompt}\n{custom_prompt}".strip()
+
+    task = AgentTaskRow(
+        project_id=project_id,
+        version_id=target.id,
+        workflow="case_design",
+        status="running",
+        model=(body.model or "").strip(),
+        payload={
+            "requirement_id": req_id,
+            "dimensions": ["functional", "ux", "unit", "security", "integration"],
+            "target": 0,
+            "custom_prompt": full_prompt,
+        },
+        created_by=user.username,
+    )
+    db.add(task)
+    db.commit()
+    bg.add_task(asyncio.run, dispatch_task(task.id))
+    return {
+        "task_id": task.id,
+        "status": "running",
+        "version_id": target.id,
+        "version_name": target.name,
+        "baseline_version_id": _baseline_version_for_project(db, project_id).id,
+    }
+
+
+@router.post("/baseline-regression/run")
+def run_baseline_regression(
+    project_id: str,
+    body: BaselineRegressionRunReq,
+    bg: BackgroundTasks,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """执行基线核心回归池：run 记录挂在基线版本，用例可来自不同子版本。"""
+    assert_project_access(db, user, project_id)
+    baseline = _baseline_version_for_project(db, project_id)
+    stmt = select(TestCaseRow).where(
+        TestCaseRow.project_id == project_id,
+        TestCaseRow.baseline_regression.is_(True),
+    )
+    if body.case_ids:
+        stmt = stmt.where(TestCaseRow.id.in_(list(dict.fromkeys(body.case_ids))))
+    cases = db.scalars(stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all()
+    if not cases:
+        raise HTTPException(status_code=400, detail="基线核心回归池为空，请先从子版本 P0 用例中手动加入")
+    case_ids = [c.id for c in cases]
+    run = TestRunRow(
+        project_id=project_id,
+        version_id=baseline.id,
+        kind="regression",
+        scope={"case_ids": case_ids, "baseline_regression": True},
+        status="running",
+        model=(body.model or "").strip(),
+        triggered_by=user.username,
+    )
+    db.add(run)
+    db.flush()
+    task = AgentTaskRow(
+        project_id=project_id,
+        version_id=baseline.id,
+        workflow="test_execution",
+        status="running",
+        model=(body.model or "").strip(),
+        payload={
+            "run_id": run.id,
+            "case_ids": case_ids,
+            "kind": "regression",
+            "auto_diagnose": body.auto_diagnose,
+        },
+        created_by=user.username,
+    )
+    db.add(task)
+    db.commit()
+    bg.add_task(asyncio.run, dispatch_task(task.id))
+    return {
+        "run_id": run.id,
+        "task_id": task.id,
+        "case_count": len(case_ids),
+        "baseline_version_id": baseline.id,
+        "status": "running",
+    }
+
+
 # ---- 自动化脚本生成与手动编辑（均走断言守卫）
 @router.post("/versions/{version_id}/scripts/generate")
 def trigger_script_gen(
@@ -870,6 +1231,20 @@ def trigger_script_gen(
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     assert_project_access(db, user, project_id)
+    ver = db.get(VersionRow, version_id)
+    if not ver or ver.project_id != project_id:
+        raise HTTPException(status_code=404, detail="版本不存在")
+    case_ids = list(dict.fromkeys(body.case_ids))
+    cases = db.scalars(
+        select(TestCaseRow).where(TestCaseRow.project_id == project_id, TestCaseRow.id.in_(case_ids))
+    ).all()
+    if len(cases) != len(case_ids):
+        raise HTTPException(status_code=404, detail="部分测试用例不存在")
+    if getattr(ver, "is_baseline", False):
+        if any(not getattr(c, "baseline_regression", False) for c in cases):
+            raise HTTPException(status_code=400, detail="基线脚本生成只接受已加入基线核心回归池的用例")
+    elif any(c.version_id != ver.id for c in cases):
+        raise HTTPException(status_code=400, detail="测试用例不属于当前子版本")
     task = AgentTaskRow(
         project_id=project_id, version_id=version_id, workflow="script_generation", status="running",
         model=body.model or "", payload=body.model_dump(), created_by=user.username,
@@ -886,8 +1261,9 @@ def save_manual_script(
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
     tc = db.get(TestCaseRow, case_id)
-    if not tc or tc.project_id != project_id or tc.version_id != version_id:
+    if not tc or tc.project_id != project_id or not scope_contains(scope, tc.version_id):
         raise HTTPException(status_code=404, detail="测试用例不存在")
     analysis = analyze_script(body.source_code, _case_to_test_point(tc))
     if not analysis.ok:

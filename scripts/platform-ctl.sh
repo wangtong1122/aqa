@@ -3,9 +3,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SELF="$ROOT_DIR/scripts/platform-ctl.sh"
 PID_DIR="$ROOT_DIR/.aqa/pids"
 LOG_DIR="$ROOT_DIR/.aqa/logs"
 mkdir -p "$PID_DIR" "$LOG_DIR"
+cd "$ROOT_DIR"
 
 load_env() {
   if [ -f "$ROOT_DIR/.env" ]; then
@@ -45,6 +47,15 @@ stop_one() {
     local pid
     pid="$(cat "$pid_file")"
     kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    # 等待进程真正退出，避免 restart 时旧进程仍占用 4810/8790 端口
+    for _ in $(seq 1 20); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.5
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+      sleep 1
+    fi
     rm -f "$pid_file"
     echo "[$name] 已停止"
   else
@@ -57,15 +68,25 @@ case "${1:-status}" in
   start)
     load_env
     if [ ! -f "$ROOT_DIR/services/provider-proxy/dist/server.js" ]; then
-      (cd "$ROOT_DIR/services/provider-proxy" && npm run build)
+      (cd "$ROOT_DIR/services/provider-proxy" && "${NPM_BIN:-npm}" run build)
     fi
-    start_one proxy node "$ROOT_DIR/services/provider-proxy/dist/server.js"
-    start_one api uv --directory "$ROOT_DIR" run aqa serve --host 127.0.0.1 --port 4810
-    if [ -d "$ROOT_DIR/web/node_modules" ]; then
-      start_one web npm --prefix "$ROOT_DIR/web" run dev -- --host 127.0.0.1 --port 4811
+    start_one proxy "${NODE_BIN:-node}" "$ROOT_DIR/services/provider-proxy/dist/server.js"
+    if { [ "${AQA_OFFLINE:-0}" = "1" ] || ! command -v uv >/dev/null 2>&1; } && [ -x "$ROOT_DIR/.venv/bin/python" ]; then
+      start_one api env PYTHONPATH="$ROOT_DIR/src" "$ROOT_DIR/.venv/bin/python" -m aqa.cli serve --host 127.0.0.1 --port 4810
+    else
+      start_one api uv --directory "$ROOT_DIR" run aqa serve --host 127.0.0.1 --port 4810
     fi
-    sleep 2
-    "$0" status
+    if [ "${AQA_ENABLE_WEB_DEV:-1}" = "1" ] && [ -d "$ROOT_DIR/web/node_modules" ]; then
+      start_one web "${NPM_BIN:-npm}" --prefix "$ROOT_DIR/web" run dev -- --host 127.0.0.1 --port 4811
+    fi
+    # 等待 API 真正可用（首次启动会做数据库迁移/基线补齐）
+    for _ in $(seq 1 30); do
+      if curl -sS --max-time 1 http://127.0.0.1:4810/api/v1/health >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.5
+    done
+    "$SELF" status
     ;;
   stop)
     stop_one web
@@ -73,18 +94,21 @@ case "${1:-status}" in
     stop_one proxy
     ;;
   restart)
-    "$0" stop
-    "$0" start
+    "$SELF" stop
+    "$SELF" start
     ;;
   status)
     for svc in proxy api web; do
       if is_running "$svc"; then
         echo "  $svc : UP (pid=$(cat "$PID_DIR/$svc.pid"))"
+      elif [ "$svc" = "web" ] && [ -f "$ROOT_DIR/web/dist/index.html" ]; then
+        echo "  web : STATIC (web/dist 由 API :4810 托管)"
       else
         echo "  $svc : DOWN"
       fi
     done
-    echo "  控制台: http://127.0.0.1:4811   API 文档: http://127.0.0.1:4810/api/v1/docs   Proxy: http://127.0.0.1:8790/health"
+    echo "  控制台: http://127.0.0.1:4811（开发）/ http://127.0.0.1:4810（静态托管）"
+    echo "  API 文档: http://127.0.0.1:4810/api/v1/docs   Proxy: http://127.0.0.1:8790/health"
     ;;
   logs)
     tail -n 60 "$LOG_DIR"/*.log

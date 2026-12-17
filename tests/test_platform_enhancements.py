@@ -509,7 +509,17 @@ def test_generate_and_review_without_requirement(tmp_path: Path, monkeypatch: py
         headers = {"Authorization": f"Bearer {tok}"}
 
         p = client.post("/api/v1/projects", headers=headers, json={"id": "noreq", "code": "NOREQ", "name": "无需求测试项目"}).json()
-        vid = p["latest_version"]["id"]
+        baseline_vid = p["latest_version"]["id"]
+        # 基线版本为只读聚合视图，直接触发用例生成应返回 400
+        g_base = client.post(
+            f"/api/v1/projects/noreq/versions/{baseline_vid}/test-cases/generate",
+            headers=headers,
+            json={"dimensions": ["functional"]},
+        )
+        assert g_base.status_code == 400
+        # 新建子版本后可正常触发无需求生成与评审
+        sub = client.post("/api/v1/projects/noreq/versions", headers=headers, json={"name": "v1.0.0"}).json()
+        vid = sub["id"]
 
         # 1. 无需求 + 自定义文字描述
         g1 = client.post(

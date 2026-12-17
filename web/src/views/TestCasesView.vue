@@ -8,6 +8,7 @@ import {
   Cpu,
   Delete,
   DocumentChecked,
+  Download,
   Edit,
   Finished,
   List,
@@ -21,7 +22,7 @@ import {
   WarningFilled,
 } from '@element-plus/icons-vue'
 import { modelsApi, projectsApi, requirementsApi, rulesApi, runsApi, testCasesApi } from '@/api'
-import type { TestCasePayload } from '@/api'
+import type { ExportColumnOption, TestCasePayload } from '@/api'
 import { ApiError } from '@/api/client'
 import { useAppStore } from '@/stores/app'
 import type {
@@ -87,6 +88,81 @@ const filterStatus = ref('')
 const filterKeyword = ref('')
 const selectedCases = ref<TestCaseItem[]>([])
 const caseTableRef = ref<TableInstance | null>(null)
+
+// ---- 自定义批量导出（xlsx）
+const exportDialog = ref(false)
+const exporting = ref(false)
+const loadingExportOptions = ref(false)
+const exportOptions = ref<ExportColumnOption[]>([])
+const exportDefaultColumns = ref<string[]>([])
+const exportColumns = ref<string[]>([])
+const exportScope = ref<'selected' | 'filtered' | 'all'>('filtered')
+const exportFilename = ref('')
+
+const exportTargetCases = computed<TestCaseItem[]>(() => {
+  if (exportScope.value === 'selected') return selectedCases.value
+  if (exportScope.value === 'filtered') return filteredCases.value
+  return cases.value
+})
+
+async function openExportDialog() {
+  if (!cases.value.length) {
+    ElMessage.warning('当前版本没有可导出的测试用例')
+    return
+  }
+  exportScope.value = selectedCases.value.length ? 'selected' : 'filtered'
+  exportFilename.value = `${store.activeVersion?.name || '测试用例'}-测试用例`
+  exportDialog.value = true
+  if (!exportOptions.value.length) {
+    loadingExportOptions.value = true
+    try {
+      const res = await testCasesApi.exportOptions(store.activeProjectId, store.activeVersionId)
+      exportOptions.value = res.columns || []
+      exportDefaultColumns.value = res.default_columns?.length
+        ? res.default_columns
+        : (res.columns || []).filter((c) => c.default).map((c) => c.key)
+    } catch (err) {
+      ElMessage.error(err instanceof Error ? err.message : '加载导出字段失败')
+    } finally {
+      loadingExportOptions.value = false
+    }
+  }
+  exportColumns.value = [...exportDefaultColumns.value]
+}
+
+function resetExportColumns() {
+  exportColumns.value = [...exportDefaultColumns.value]
+}
+
+async function submitExport() {
+  if (!store.activeProjectId || !store.activeVersionId) return
+  const rows = exportTargetCases.value
+  if (!rows.length) {
+    ElMessage.warning('所选导出范围没有测试用例')
+    return
+  }
+  exporting.value = true
+  try {
+    const rawName = exportFilename.value.trim() || `${store.activeVersion?.name || '测试用例'}-测试用例`
+    const filename = rawName.toLowerCase().endsWith('.xlsx') ? rawName : `${rawName}.xlsx`
+    await testCasesApi.exportXlsx(
+      store.activeProjectId,
+      store.activeVersionId,
+      {
+        case_ids: rows.map((c) => c.id),
+        columns: exportColumns.value,
+        filename,
+      },
+      filename
+    )
+    exportDialog.value = false
+    ElMessage.success(`已导出 ${rows.length} 条测试用例（xlsx）`)
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '导出测试用例 xlsx 失败')
+  } finally {
+    exporting.value = false
+  }
+}
 
 const hasActiveFilters = computed(() =>
   Boolean(filterReq.value || filterDimension.value || filterPriority.value || filterStatus.value || filterKeyword.value.trim())
@@ -202,7 +278,7 @@ const genForm = reactive({
   requirement_id: '',
   custom_prompt: '',
   dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
-  target: 15,
+  target: 0,
   model: '',
 })
 
@@ -219,7 +295,7 @@ function openGenerateDialog() {
   genForm.requirement_id = filterReq.value || ''
   genForm.custom_prompt = ''
   genForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
-  genForm.target = 15
+  genForm.target = 0
   genForm.model = ''
   genDialog.value = true
   void refreshAvailableModels()
@@ -690,7 +766,7 @@ async function handleApproveSelected() {
       case_ids: selectedCases.value.map((c) => c.id),
     })
     const regMsg = res.added_to_regression.length
-      ? `，其中 ${res.added_to_regression.length} 条 P0/P1 用例已自动纳入本版本回归池`
+      ? `；其中 ${res.added_to_regression.length} 条 P0/P1 用例已进入回归候选，P0 可在「核心回归测试」手动加入基线回归池`
       : ''
     ElMessage.success(`已锁定 ${res.approved.length} 条用例预期（SHA-256 防篡改）${regMsg}`)
     await loadCases()
@@ -869,7 +945,7 @@ async function openCaseDrawer(row: TestCaseItem) {
   caseForm.regression_kind = row.regression_kind || 'api'
 
   scriptForm.filename = row.latest_script?.filename || `test_${row.code.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.py`
-  scriptForm.kind = row.latest_script?.kind || (row.in_regression ? 'regression_api' : 'executable')
+  scriptForm.kind = row.latest_script?.kind || (row.baseline_regression || row.in_regression ? 'regression_api' : 'executable')
   scriptForm.source_code = row.latest_script?.source_code || ''
   scriptForm.change_reason = '手动编辑脚本'
   guardErrors.value = []
@@ -1020,14 +1096,18 @@ async function saveScript() {
 }
 
 async function toggleRegression(row: TestCaseItem) {
-  if (!store.activeProjectId || !store.activeVersionId) return
-  const next = !row.in_regression
+  if (!store.activeProjectId) return
+  if (row.status !== 'approved' || row.priority !== 'P0') {
+    ElMessage.warning('只有已评审通过的 P0 用例才能加入基线核心回归池')
+    return
+  }
+  const next = !row.baseline_regression
   try {
-    await testCasesApi.toggleRegression(store.activeProjectId, store.activeVersionId, row.id, { in_regression: next })
+    await testCasesApi.toggleBaselineRegression(store.activeProjectId, row.id, next)
     await loadCases()
-    ElMessage.success(next ? `已将 ${row.code} 加入核心回归列表` : `已将 ${row.code} 移出核心回归列表`)
+    ElMessage.success(next ? `已将 ${row.code} 加入基线核心回归池` : `已将 ${row.code} 移出基线核心回归池`)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '更新回归状态失败')
+    ElMessage.error(err instanceof Error ? err.message : '更新基线回归状态失败')
   }
 }
 
@@ -1104,12 +1184,13 @@ function compactRef(refStr: string): string {
       <div>
         <h1 class="page-title">测试用例工作台</h1>
         <p class="page-desc">
-          一站式完成 AI 生成用例、AI 按清单辅助评审、评审通过生效（P0/P1 自动加入核心回归）、生成自动化脚本与批量执行。
+          一站式完成 AI 生成用例、AI 按清单辅助评审、评审通过生效（P0 可手动加入基线核心回归池）、生成自动化脚本与批量执行。
         </p>
       </div>
       <div class="page-actions">
         <el-button :icon="List" :disabled="!store.activeProjectId" @click="openChecklistDrawer">评审检查清单</el-button>
         <el-button :icon="DocumentChecked" :disabled="!store.activeVersionId" @click="openReviewHistory">评审历史记录</el-button>
+        <el-button :icon="Download" :disabled="!cases.length" @click="openExportDialog">批量导出 xlsx</el-button>
         <el-button :icon="Plus" :disabled="!store.activeVersionId" @click="openNewCaseDrawer">新建用例</el-button>
         <el-button type="primary" plain :icon="Upload" :disabled="!store.activeVersionId" @click="openImportCasesDialog">
           导入旧用例 AI 生成
@@ -1191,7 +1272,7 @@ function compactRef(refStr: string): string {
     <!-- 批量选择提示条 -->
     <div v-if="selectedCases.length > 0" class="selection-banner" role="status" aria-live="polite">
       <div class="selection-banner-left">
-        <span>已选择 <strong class="num">{{ selectedCases.length }}</strong> 条测试用例，可执行上方批量评审生效或生成脚本</span>
+        <span>已选择 <strong class="num">{{ selectedCases.length }}</strong> 条测试用例，可执行上方批量评审生效、生成脚本或导出 xlsx</span>
       </div>
       <el-button text type="primary" size="small" @click="clearCaseSelection">清空选择</el-button>
     </div>
@@ -1341,8 +1422,8 @@ function compactRef(refStr: string): string {
         <el-table-column label="回归 / 脚本" width="224">
           <template #default="{ row }">
             <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center">
-              <span v-if="row.in_regression" class="status-pill pill-primary">
-                {{ row.regression_kind === 'api' ? '接口回归' : 'UI 回归' }}
+              <span v-if="row.baseline_regression" class="status-pill pill-primary">
+                基线回归 · {{ row.regression_kind === 'api' ? '接口' : 'UI' }}
               </span>
               <template v-if="row.latest_script">
                 <span class="status-pill pill-muted mono">v{{ row.latest_script.version }}</span>
@@ -1366,8 +1447,14 @@ function compactRef(refStr: string): string {
         </el-table-column>
         <el-table-column label="操作" width="210" align="right">
           <template #default="{ row }">
-            <el-button text type="primary" size="small" @click.stop="toggleRegression(row)">
-              {{ row.in_regression ? '移出回归' : '加入回归' }}
+            <el-button
+              v-if="row.status === 'approved' && row.priority === 'P0'"
+              text
+              type="primary"
+              size="small"
+              @click.stop="toggleRegression(row)"
+            >
+              {{ row.baseline_regression ? '移出基线回归' : '加入基线回归' }}
             </el-button>
             <el-button text type="primary" size="small" :icon="Edit" @click.stop="openCaseDrawer(row)">详情</el-button>
             <el-button text type="danger" size="small" :icon="Delete" @click.stop="deleteCase(row)">删除</el-button>
@@ -1403,8 +1490,10 @@ function compactRef(refStr: string): string {
           </el-checkbox-group>
         </el-form-item>
         <div class="two-col">
-          <el-form-item label="目标生成条数">
-            <el-input-number v-model="genForm.target" :min="3" :max="60" style="width: 100%" />
+          <el-form-item label="生成条数">
+            <span style="font-size: 12px; color: var(--text-muted)">
+              不设固定条数，由 AI 按需求复杂度、规则数量、接口/页面覆盖范围与风险密度自行决定。
+            </span>
           </el-form-item>
           <el-form-item label="使用模型（选填）">
             <el-select v-model="genForm.model" clearable placeholder="沿用「AI 生成测试用例」默认模型" style="width: 100%">
@@ -2097,6 +2186,55 @@ function compactRef(refStr: string): string {
       :version-id="store.activeVersionId"
       :run-id="activeRunId"
     />
+
+    <!-- 自定义批量导出 xlsx 弹窗 -->
+    <el-dialog v-model="exportDialog" title="自定义批量导出测试用例（xlsx）" width="780px" destroy-on-close>
+      <div class="callout-box callout-info" style="margin-bottom: 14px">
+        默认使用标准模板列（一级/二级/三级/四级模块、用例名称、优先级、用例类型、测试层级、前置条件、步骤描述、预期结果、第一轮测试、第二轮测试、备注、是否回归用例、是否导入系统），内置表头样式、列宽和自动换行；可自定义勾选附加字段。
+      </div>
+      <el-form label-position="top">
+        <el-form-item label="导出范围">
+          <el-radio-group v-model="exportScope">
+            <el-radio-button value="selected" :disabled="!selectedCases.length">
+              选中项（{{ selectedCases.length }}）
+            </el-radio-button>
+            <el-radio-button value="filtered">
+              当前筛选结果（{{ filteredCases.length }}）
+            </el-radio-button>
+            <el-radio-button value="all">
+              全部用例（{{ cases.length }}）
+            </el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="导出文件名">
+          <el-input v-model="exportFilename" placeholder="例如：S.2.40.1-测试用例" clearable />
+        </el-form-item>
+        <el-form-item label="自定义导出列">
+          <div style="width: 100%">
+            <div class="export-col-actions">
+              <el-button size="small" @click="resetExportColumns">恢复模板列</el-button>
+              <el-button size="small" @click="exportColumns = exportOptions.map((c) => c.key)">全选</el-button>
+              <el-button size="small" @click="exportColumns = []">清空</el-button>
+              <span class="muted-meta">已选 {{ exportColumns.length }} 列</span>
+            </div>
+            <el-checkbox-group v-loading="loadingExportOptions" v-model="exportColumns" class="export-col-grid">
+              <el-checkbox v-for="col in exportOptions" :key="col.key" :value="col.key">
+                {{ col.label }}
+              </el-checkbox>
+            </el-checkbox-group>
+            <div v-if="!exportColumns.length" class="muted-meta" style="margin-top: 6px">
+              未勾选任何列时将按模板默认列导出。
+            </div>
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="exportDialog = false">取消</el-button>
+        <el-button type="primary" :icon="Download" :loading="exporting" @click="submitExport">
+          导出 xlsx（{{ exportTargetCases.length }} 条）
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -2430,5 +2568,24 @@ function compactRef(refStr: string): string {
   gap: 8px;
   margin-top: 8px;
   flex-wrap: wrap;
+}
+
+.export-col-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.export-col-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  max-height: 260px;
+  overflow-y: auto;
 }
 </style>

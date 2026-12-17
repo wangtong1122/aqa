@@ -100,20 +100,24 @@ _MD_PARSER = MarkdownIt("commonmark").enable("table")
 
 def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict[str, Any]:
     """汇总指定版本的需求、用例、最新执行结果、缺陷分布与上线门禁评估结论。"""
-    reqs = db.scalars(
-        select(RequirementRow).where(RequirementRow.project_id == project_id, RequirementRow.version_id == version_id)
-    ).all()
-    cases = db.scalars(
-        select(TestCaseRow).where(TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id)
-    ).all()
-    defects = db.scalars(
-        select(DefectRow).where(DefectRow.project_id == project_id, DefectRow.version_id == version_id)
-    ).all()
-    runs = db.scalars(
-        select(TestRunRow)
-        .where(TestRunRow.project_id == project_id, TestRunRow.version_id == version_id)
-        .order_by(TestRunRow.started_at.desc())
-    ).all()
+    target = db.get(VersionRow, version_id)
+    # 基线版本：聚合项目下所有子版本；普通版本：只看当前版本
+    is_baseline = bool(target and target.project_id == project_id and getattr(target, "is_baseline", False))
+
+    req_stmt = select(RequirementRow).where(RequirementRow.project_id == project_id)
+    case_stmt = select(TestCaseRow).where(TestCaseRow.project_id == project_id)
+    defect_stmt = select(DefectRow).where(DefectRow.project_id == project_id)
+    run_stmt = select(TestRunRow).where(TestRunRow.project_id == project_id)
+    if not is_baseline:
+        req_stmt = req_stmt.where(RequirementRow.version_id == version_id)
+        case_stmt = case_stmt.where(TestCaseRow.version_id == version_id)
+        defect_stmt = defect_stmt.where(DefectRow.version_id == version_id)
+        run_stmt = run_stmt.where(TestRunRow.version_id == version_id)
+
+    reqs = db.scalars(req_stmt).all()
+    cases = db.scalars(case_stmt).all()
+    defects = db.scalars(defect_stmt).all()
+    runs = db.scalars(run_stmt.order_by(TestRunRow.started_at.desc())).all()
     active_rules = db.scalars(
         select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")
     ).all()
@@ -139,7 +143,11 @@ def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict
         return passed / len(executed), passed, len(executed)
 
     approved = [c for c in cases if c.status == "approved"]
-    regression = [c for c in cases if c.in_regression]
+    # 基线核心回归池使用 baseline_regression；子版本兼容旧的 in_regression
+    def _in_regression(c: TestCaseRow) -> bool:
+        return bool(getattr(c, "baseline_regression", False)) if is_baseline else bool(c.in_regression)
+
+    regression = [c for c in cases if _in_regression(c)]
     exec_rate, exec_pass, exec_ran = _rate(approved)
     reg_rate, reg_pass, reg_ran = _rate(regression)
 
@@ -205,7 +213,7 @@ def collect_version_stats(db: Session, project_id: str, version_id: str) -> dict
                 "title": r.title,
                 "total_cases": len(rc),
                 "approved_cases": sum(1 for c in rc if c.status == "approved"),
-                "regression_cases": sum(1 for c in rc if c.in_regression),
+                "regression_cases": sum(1 for c in rc if _in_regression(c)),
                 "open_defects": len(rd),
             }
         )

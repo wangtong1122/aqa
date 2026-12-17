@@ -24,6 +24,13 @@ from aqa.db.utils import (
     collect_project_repos,
 )
 from aqa.ingest.parser import scan_local_repo_summary
+from aqa.workflows.kb_sharding import (
+    _build_knowledge_doc_alias_map,
+    _catalog_knowledge_docs,
+    _compute_rule_extraction_coverage,
+    _run_kb_sharded_rule_extraction,
+    _should_shard_knowledge_docs,
+)
 from aqa.workflows.runtime_bridge import (
     _TRACE_SCHEMA,
     ALL_BUILTIN_TOOLS,
@@ -84,6 +91,14 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
 
         with session_scope() as db:
             cfg, extra_env = db_to_project_config(db, project_id)
+            knowledge_docs_rows = db.scalars(
+                select(KnowledgeDocRow)
+                .where(KnowledgeDocRow.project_id == project_id)
+                .order_by(KnowledgeDocRow.updated_at.desc())
+            ).all()
+            all_docs = _catalog_knowledge_docs(list(knowledge_docs_rows))
+        focus_doc_ids = {str(x).strip() for x in [*knowledge_doc_ids, *scanned_docs] if str(x).strip()}
+        docs_scope = [d for d in all_docs if d["id"] in focus_doc_ids] if knowledge_doc_ids else list(all_docs)
 
         settings = RuntimeSettings()
         rules_created: list[str] = []
@@ -95,6 +110,22 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
             alias = load_models().model_for("rule_extraction", model)
             _set_task_model(task_id, alias)
             existing_repo_paths = [r.path for r in cfg.repos if r.path and r.path.exists()]
+
+            if _should_shard_knowledge_docs(docs_scope):
+                await _run_kb_sharded_rule_extraction(
+                    task_id=task_id,
+                    project_id=project_id,
+                    cfg=cfg,
+                    extra_env=extra_env,
+                    alias=alias,
+                    model=model,
+                    docs_scope=docs_scope,
+                    all_docs=all_docs,
+                    scanned_docs=scanned_docs,
+                    existing_repo_paths=existing_repo_paths,
+                    settings=settings,
+                )
+                return
 
             ctx_state, prepare_hook, base_tools, extra_read_roots = _make_context_setup(
                 project_id=project_id,
@@ -344,21 +375,30 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
                 if res.status == "max_turns"
                 else "; ".join(res.errors)
             )
-            _finish_task(
-                task_id,
-                final_status,
-                {
-                    "scanned_docs": scanned_docs,
-                    "rules_created": rules_created,
-                    "rules_updated": rules_updated,
-                    "contracts_saved": contracts_saved,
-                    "spec_conflicts": spec_conflicts,
-                    "agent_status": res.status,
-                    "agent_telemetry": _build_agent_telemetry([("业务规则提炼", res)], [], context_manifest=ctx_state["manifest"]),
-                    **({"note": note} if note else {}),
-                },
-                error=err_text,
-            )
+            single_result: dict[str, Any] = {
+                "scanned_docs": scanned_docs,
+                "rules_created": rules_created,
+                "rules_updated": rules_updated,
+                "contracts_saved": contracts_saved,
+                "spec_conflicts": spec_conflicts,
+                "agent_status": res.status,
+                "agent_telemetry": _build_agent_telemetry([("业务规则提炼", res)], [], context_manifest=ctx_state["manifest"]),
+                **({"note": note} if note else {}),
+            }
+            if docs_scope:
+                touched_single = list(dict.fromkeys([*rules_created, *rules_updated]))
+                single_cov = _compute_rule_extraction_coverage(
+                    project_id,
+                    docs_scope,
+                    touched_single,
+                    _build_knowledge_doc_alias_map(all_docs),
+                    mode="rules_single",
+                )
+                single_cov["rules_created"] = len(set(rules_created))
+                single_cov["rules_updated"] = len(set(rules_updated))
+                single_result["coverage"] = single_cov
+                single_result["sharding"] = {"enabled": False, "mode": "single"}
+            _finish_task(task_id, final_status, single_result, error=err_text)
         else:
             _finish_task(
                 task_id,

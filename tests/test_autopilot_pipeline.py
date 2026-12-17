@@ -209,7 +209,15 @@ def test_autopilot_api_preflight_version_resolution_concurrency_and_scope(
         )
         assert r_bad_ver.status_code == 404
 
-        # 3) 有仓库且无 VersionRow -> 自动创建 v1.0.0 并启动 full_auto 任务
+        # 3) 有仓库但无可用子版本 -> 返回 HTTP 400 提示先新建子版本
+        r_no_sub = client.post("/api/v1/projects/noverproj/autopilot", headers=headers, json={})
+        assert r_no_sub.status_code == 400, r_no_sub.text
+        assert "子版本" in r_no_sub.json().get("detail", "")
+        assert dispatched == []
+
+        # 3b) 创建子版本 v1.0.0 后，留空 version_id 自动选用该活跃子版本并启动 full_auto 任务
+        r_ver = client.post("/api/v1/projects/noverproj/versions", headers=headers, json={"name": "v1.0.0"})
+        assert r_ver.status_code == 200, r_ver.text
         r_ok = client.post("/api/v1/projects/noverproj/autopilot", headers=headers, json={})
         assert r_ok.status_code == 200, r_ok.text
         body1 = r_ok.json()
@@ -219,7 +227,9 @@ def test_autopilot_api_preflight_version_resolution_concurrency_and_scope(
         assert len(dispatched) == 1 and dispatched[0] == body1["task_id"]
 
         with session_scope() as db:
-            vers = db.scalars(select(VersionRow).where(VersionRow.project_id == "noverproj")).all()
+            vers = db.scalars(
+                select(VersionRow).where(VersionRow.project_id == "noverproj", VersionRow.is_baseline.is_(False))
+            ).all()
             assert len(vers) == 1
             assert vers[0].id == body1["version_id"] and vers[0].name == "v1.0.0"
             t1 = db.get(AgentTaskRow, body1["task_id"])
