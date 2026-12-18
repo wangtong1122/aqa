@@ -349,7 +349,7 @@ def get_cockpit(
     for dim, label in dim_labels.items():
         sub = [c for c in cases if c.dimension == dim]
         approved = [c for c in sub if c.status == "approved"]
-        passed = [c for c in approved if c.id in latest and latest[c.id].outcome == "passed"]
+        passed = [c for c in approved if ctx["case_state"].get(c.id) == "passed"]
         pct = round(100.0 * len(passed) / len(sub), 1) if sub else 0.0
         radar.append({"dimension": dim, "label": label, "total": len(sub), "approved": len(approved), "passed": len(passed), "score": pct})
 

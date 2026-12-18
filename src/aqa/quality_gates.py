@@ -156,6 +156,14 @@ def has_cleanup_failure(cleanup_results: Any) -> bool:
     return False
 
 
+def assertion_passed(record: dict[str, Any]) -> bool:
+    """兼容旧版 ok/status 字段。字段冲突、字符串布尔值或缺少结论时不算通过。"""
+    flags = [record[key] for key in ("passed", "ok") if key in record]
+    if "status" in record:
+        flags.append(str(record["status"]).lower() == "passed")
+    return bool(flags) and all(flag is True for flag in flags)
+
+
 def check_result_assertions_complete(
     tc: TestCaseRow,
     outcome: str,
@@ -188,7 +196,7 @@ def check_result_assertions_complete(
                 seen.add(normalize_expectation_id(rid))
             except ValueError:
                 seen.add(str(rid).strip().upper())
-        if r.get("passed") is False:
+        if not assertion_passed(r):
             any_failed = True
     missing = [eid for eid in required if eid not in seen]
     if any_failed:
@@ -756,6 +764,9 @@ def is_result_stale(
     """判定单条 `TestResultRow` 相对目标用例版本与预期哈希是否已过期。"""
     target_ver = int(expected_version if expected_version is not None else (tc.version or 1))
 
+    if target_ver != int(tc.version or 1):
+        return True, f"清单用例版本 v{target_ver} 与当前 v{tc.version} 不一致"
+
     if res.test_case_version is not None:
         if int(res.test_case_version) != target_ver:
             return True, f"结果属于旧用例版本 v{res.test_case_version}（当前 v{target_ver}）"
@@ -768,12 +779,10 @@ def is_result_stale(
             return True, f"历史结果未记录用例版本，当前用例已升至 v{target_ver}"
 
     tc_variants = effective_expected_hash_variants(tc)
-    if expected_hash is not None:
-        target_hashes = {expected_hash} | (tc_variants if expected_hash in tc_variants else set())
-    else:
-        target_hashes = tc_variants
+    if expected_hash and expected_hash not in tc_variants:
+        return True, "清单预期与当前用例预期不一致"
 
-    if (res.locked_hash or "").strip() and target_hashes and (res.locked_hash or "").strip() not in target_hashes:
+    if (res.locked_hash or "").strip() and tc_variants and (res.locked_hash or "").strip() not in tc_variants:
         return True, "结果对应的预期哈希与当前用例预期不一致"
 
     if (tc.locked_hash or "").strip() and tc_variants and (tc.locked_hash or "").strip() not in tc_variants:
@@ -810,9 +819,13 @@ def evaluate_release_gate(
     scope_level = manifest.scope_level if manifest is not None else "full"
     case_by_id = {c.id: c for c in cases}
 
-    if manifest is not None and manifest_items:
+    if manifest is not None:
+        manifest_items = manifest_items or []
         target_ids = list(dict.fromkeys(it.test_case_id for it in manifest_items))
         active_cases = [case_by_id[cid] for cid in target_ids if cid in case_by_id and case_by_id[cid].status not in _INACTIVE_CASE_STATUSES]
+        # 版本全量检查不能漏掉冻结之后新增的 P0，也不能把回归池当成整个版本。
+        if manifest.scope_type == "version" and scope_level == "full":
+            active_cases = [c for c in cases if c.status not in _INACTIVE_CASE_STATUSES]
         param_keys_by_case: dict[str, list[str]] = {}
         manifest_item_by_key: dict[tuple[str, str], RunManifestItemRow] = {}
         for it in manifest_items:
@@ -891,6 +904,8 @@ def evaluate_release_gate(
             counts["planned"] += 1
             m_item = manifest_item_by_key.get((tc.id, pk))
             res = latest_by_pair.get((tc.id, pk))
+            if manifest and not m_item:
+                res = None
             if res is None:
                 if s_status in ("missing", "stale"):
                     pair_states.append("unexecuted")
@@ -913,6 +928,13 @@ def evaluate_release_gate(
                 expected_version=m_item.test_case_version if m_item else tc.version,
                 expected_hash=m_item.expected_hash if (m_item and m_item.expected_hash) else effective_expected_hash(tc),
             )
+            if m_item and res.manifest_item_id:
+                if res.manifest_item_id != m_item.id:
+                    stale, stale_msg = True, "执行证据不属于该清单条目"
+                elif m_item.script_hash and m_item.script_hash != res.script_hash:
+                    stale, stale_msg = True, "执行脚本与清单记录不一致"
+                elif m_item.script_version and m_item.script_version != res.script_version:
+                    stale, stale_msg = True, "执行脚本版本与清单记录不一致"
             if stale:
                 counts["stale"] += 1
                 pair_states.append("stale")
@@ -937,13 +959,15 @@ def evaluate_release_gate(
             counts["executed"] += 1
             if outcome == "failed":
                 counts["failed"] += 1
-                counts["valid_asserted"] += 1
+                if res.is_valid_for_gate:
+                    counts["valid_asserted"] += 1
                 pair_states.append("failed")
                 if not first_bad_reason[0]:
                     first_bad_reason = ("ASSERTION_FAILED", res.error_message[:160] or "断言失败")
                 continue
 
-            if outcome == "error":
+            # 新增或未知状态一律不能落入下方的通过分支。
+            if outcome != "passed":
                 counts["error"] += 1
                 pair_states.append("error")
                 error_list.append(_case_brief(tc, reason_code="EXECUTION_ERROR", detail=res.error_message[:160] or "环境/运行异常"))
@@ -1066,7 +1090,7 @@ def evaluate_release_gate(
 
     open_sev = {k: sum(1 for d in open_defects if d.severity == k) for k in ("critical", "major", "minor", "trivial")}
     is_empty_scope = len(active_cases) == 0 and len(open_defects) == 0
-    has_no_valid_evidence = counts["executed"] == 0 and len(open_defects) == 0
+    has_no_valid_evidence = counts["valid_asserted"] == 0
     p0_incomplete = len(p0_unexecuted) > 0 or len(p0_stale) > 0
     p0_has_failure = len(p0_failed) > 0
     reg_incomplete = len(regression) > 0 and (reg_stats["executed"] < len(regression) or reg_stats["stale"] > 0)
@@ -1118,6 +1142,19 @@ def evaluate_release_gate(
         )
 
     warning_reasons: list[dict[str, Any]] = []
+    # 即使没有进入 P0 或回归池，实际执行的异常也要交给发布负责人评估。
+    tracked_ids = {tc.id for tc in mandatory_p0 + regression}
+    other_failures = [
+        tc.code for tc in approved
+        if tc.id not in tracked_ids and case_state[tc.id] in ("failed", "error")
+    ]
+    if other_failures:
+        warning_reasons.append({
+            "code": "OTHER_EXECUTION_FAILURES",
+            "label": f"其他已审批用例有 {len(other_failures)} 条失败或异常",
+            "count": len(other_failures),
+            "cases": other_failures,
+        })
     if open_sev["major"] > 0:
         warning_reasons.append({"code": "MAJOR_OPEN_DEFECTS", "label": f"存在 {open_sev['major']} 个未修复严重缺陷", "count": open_sev["major"]})
     if rule_changed_cases:
@@ -1242,6 +1279,7 @@ def evaluate_release_gate(
 
     blocking_ids = [d.id for d in open_defects if d.severity in ("critical", "major")]
     return {
+        "case_state": case_state,
         "exec_stats": exec_stats,
         "reg_stats": reg_stats,
         "counts": counts,

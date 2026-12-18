@@ -39,7 +39,13 @@ from aqa.db.tables import (
     TestScriptRow,
     VersionRow,
 )
-from aqa.quality_gates import DECISION_CN, evaluate_release_gate, is_baseline_version_row, is_result_stale
+from aqa.quality_gates import (
+    DECISION_CN,
+    assertion_passed,
+    evaluate_release_gate,
+    is_baseline_version_row,
+    is_result_stale,
+)
 from aqa.store import Store
 
 __all__ = [
@@ -165,16 +171,6 @@ def _read_http_jsonl_hits(path: Path) -> set[tuple[str, str]]:
     except OSError:
         return hits
     return hits
-
-
-def _expectation_passed(item: Any) -> bool:
-    if not isinstance(item, dict):
-        return False
-    if "passed" in item:
-        return bool(item["passed"])
-    if "ok" in item:
-        return bool(item["ok"])
-    return str(item.get("status") or "").lower() == "passed"
 
 
 def collect_layered_coverage(
@@ -306,7 +302,7 @@ def collect_layered_coverage(
             if (
                 res.outcome == "passed"
                 and bool(res.is_valid_for_gate)
-                and all(_expectation_passed(e) for e in exp_results)
+                and all(assertion_passed(e) for e in exp_results)
             ):
                 passed_hits.update(eps)
 
@@ -642,6 +638,7 @@ def collect_version_stats(
         "defects": defect_views,
         "cases": scoped_cases,
         "runs": runs,
+        "case_state": gate_eval["case_state"],
         "latest_result_by_case": latest_result_by_case,
         "manifest": manifest,
     }
