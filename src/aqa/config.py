@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import yaml
@@ -131,11 +131,16 @@ class EnvironmentConfig(BaseModel):
         return self
 
 
+# API 与沙箱共用约束，避免项目创建成功却在执行时校验失败。
+ProjectId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9\-]{1,60}$")]
+ProjectCode = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9]{1,16}$")]
+
+
 class ProjectConfig(BaseModel):
     """运行时聚合的单个被测项目完整配置（由 `build_project_config` 或 YAML 加载）。"""
 
-    id: str = Field(pattern=r"^[a-z][a-z0-9\-]{1,40}$")
-    code: str = Field(pattern=r"^[A-Z][A-Z0-9]{1,12}$", description="测试点编号前缀")
+    id: ProjectId
+    code: ProjectCode
     name: str
     description: str = ""
     repos: list[RepoConfig]

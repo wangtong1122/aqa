@@ -21,6 +21,7 @@ from aqa.api.deps import (
 )
 from aqa.api.version_scope import BASELINE_NAME, assert_writable_version, ensure_project_baseline
 from aqa.common import clip_str, normalize_optional_model
+from aqa.config import ProjectCode, ProjectId
 from aqa.context import ProjectContextHub
 from aqa.db.session import get_session
 from aqa.db.tables import (
@@ -48,8 +49,8 @@ router = APIRouter(prefix="/projects", tags=["Projects"])
 
 
 class ProjectIn(BaseModel):
-    id: str = Field(pattern=r"^[a-z][a-z0-9\-]{1,60}$")
-    code: str = Field(pattern=r"^[A-Z][A-Z0-9]{1,16}$")
+    id: ProjectId
+    code: ProjectCode
     name: str = Field(min_length=1, max_length=128)
     description: str = ""
     data_prefix: str = "[AQA-TEST]"

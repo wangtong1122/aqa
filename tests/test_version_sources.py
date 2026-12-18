@@ -75,3 +75,12 @@ def test_agent_and_regression_use_the_same_version(version_client, tmp_path):
     assert not version_client.get(url, params={"version_id": "v1"}).json()["code_map"]["cached"]
     result = version_client.post("/api/v1/projects/demo/versions/v2/regression/select-by-diff", json={})
     assert set(result.json()["changed_files"]) == {"api:a.py", "api:b.js", "api:c.py"}
+
+
+def test_project_identifiers_work_in_api_and_sandbox():
+    from aqa.api.routers.projects import ProjectIn
+    from aqa.config import ProjectConfig
+
+    project = ProjectIn(id="p" * 61, code="A" * 17, name="边界项目")
+    cfg = ProjectConfig(**project.model_dump(), repos=[], environment={"base_urls": {}})
+    assert cfg.id == project.id and cfg.code == project.code
