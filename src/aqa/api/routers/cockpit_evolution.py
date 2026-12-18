@@ -30,6 +30,7 @@ from aqa.api.deps import (
     require_qa,
     resolve_user_from_request,
 )
+from aqa.api.release import release_gate
 from aqa.api.version_scope import (
     assert_writable_version,
     is_baseline_version,
@@ -438,6 +439,7 @@ class PatternIn(BaseModel):
 
 
 class ReleaseDecisionIn(BaseModel):
+    evidence_hash: str | None = None
     version_id: str
     manifest_id: str | None = None
     build_id: str | None = None
@@ -464,7 +466,7 @@ def get_evolution(project_id: str, version_id: str | None = None,
         select(ReleaseDecisionRow).where(ReleaseDecisionRow.project_id == project_id).order_by(ReleaseDecisionRow.created_at.desc()).limit(20)
     ).all()
     v_name = {v.id: v.name for v in versions}
-    current_gate = collect_version_stats(db, project_id, target_v.id, include_layered_coverage=False)["gate"] if target_v else None
+    current_gate = release_gate(db, target_v) if target_v else None
     trend = []
     sub_versions = [v for v in versions if not getattr(v, "is_baseline", False)]
     for v in reversed(sub_versions[:8]):
@@ -570,15 +572,9 @@ def record_release_decision(project_id: str, body: ReleaseDecisionIn, user: User
     v = db.get(VersionRow, body.version_id)
     if not v or v.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
-    validate_manifest(db, project_id, v.id, body.manifest_id, body.build_id, body.environment)
-    gate = collect_version_stats(
-        db,
-        project_id,
-        v.id,
-        manifest_id=body.manifest_id,
-        build_id=body.build_id,
-        environment=body.environment,
-    )["gate"]
+    gate = release_gate(db, v, body.manifest_id, body.build_id, body.environment)
+    if body.evidence_hash is not None and body.evidence_hash != gate["evidence_hash"]:
+        raise HTTPException(409, "执行证据已变化，请刷新后重新确认")
     row = ReleaseDecisionRow(
         project_id=project_id,
         version_id=v.id,

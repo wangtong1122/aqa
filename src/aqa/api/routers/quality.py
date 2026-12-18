@@ -8,6 +8,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
+from aqa.api.release import release_gate
 from aqa.api.routers.operations import owner
 from aqa.api.version_scope import get_version
 from aqa.benchmark.scorer import FLOW_VARIANTS, SubmittedFinding, score_benchmark_run
@@ -28,7 +29,6 @@ from aqa.db.tables import (
     UsageRow,
     UserRow,
 )
-from aqa.reports import collect_version_stats
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["Quality"])
 
@@ -43,6 +43,25 @@ class Approval(Comment):
 
 class Assignment(Comment):
     user_id: str
+
+
+def approval_issue(decision: ReleaseDecisionRow, current: dict | None) -> str:
+    """签核按钮与实际写入共用相同的失效规则。"""
+    if decision.decision not in ("ALLOW", "WARN"):
+        return "门禁未通过"
+    if not decision.manifest_id or decision.scope_level != "full":
+        return "仅供归档，请先执行版本全量测试"
+    if not current or decision.manifest_id != current["manifest_id"]:
+        return "已有更新的清单，请重新检查"
+    if current["approval_issue"]:
+        return current["approval_issue"]
+    if (
+        decision.checklist != current["checklist"]
+        or decision.decision != current["decision"]
+        or decision.quality_score != current["quality_score"]
+    ):
+        return "当前证据已变化，请重新记录发布检查"
+    return ""
 
 
 @router.post("/decisions/{decision_id}/sign")
@@ -62,18 +81,12 @@ def sign(
     if db.get(ApprovalRow, row.id):
         raise HTTPException(409, "本次检查已签核")
     if body.approved:
-        if row.decision not in ("WARN", "ALLOW") or row.scope_level != "full" or not row.manifest_id:
-            raise HTTPException(409, "需完整执行范围、可追溯清单及可放行的门禁结论")
+        gate = release_gate(db, get_version(db, project_id, row.version_id))
+        issue = approval_issue(row, gate)
+        if issue:
+            raise HTTPException(409, issue)
         if row.decision == "WARN" and not body.comment.strip():
             raise HTTPException(422, "风险放行必须说明原因")
-        gate = collect_version_stats(db, project_id, row.version_id, include_layered_coverage=False)["gate"]
-        if (
-            gate["manifest_id"] != row.manifest_id
-            or gate["decision"] != row.decision
-            or gate["checklist"] != row.checklist
-            or gate["quality_score"] != row.quality_score
-        ):
-            raise HTTPException(409, "当前证据已变化，请重新记录发布检查")
     record = ApprovalRow(decision_id=row.id, reviewer=user.username, **body.model_dump())
     db.add(
         NotificationRow(
@@ -180,6 +193,11 @@ def matrix(
         .order_by(ReleaseDecisionRow.created_at.desc())
         .limit(50)
     )
+    checks = list(decisions)
+    current = None
+    if any(not approval and d.decision in ("ALLOW", "WARN") for d, approval in checks):
+        current = release_gate(db, get_version(db, project_id, version_id))
+
     return {
         "requirements": requirements,
         "decisions": [
@@ -188,10 +206,12 @@ def matrix(
                 "decision": d.decision,
                 "summary": d.summary,
                 "scope": d.scope_level,
+                "manifest_id": d.manifest_id,
+                "approval_issue": "" if a else approval_issue(d, current),
                 "time": d.created_at,
                 "approval": a,
             }
-            for d, a in decisions
+            for d, a in checks
         ],
         "defects": [
             {"id": d.id, "code": d.code, "title": d.title, "status": d.status, "history": followups[d.id]}

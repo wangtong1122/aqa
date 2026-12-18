@@ -638,6 +638,7 @@ def collect_version_stats(
         "defects": defect_views,
         "cases": scoped_cases,
         "runs": runs,
+        "results": results,
         "case_state": gate_eval["case_state"],
         "latest_result_by_case": latest_result_by_case,
         "manifest": manifest,

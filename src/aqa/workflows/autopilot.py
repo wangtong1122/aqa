@@ -3438,7 +3438,7 @@ async def run_full_auto_pipeline(
                         proj,
                         ver,
                         tpl.template_md if tpl else None,
-                        manifest_id=manifest_id if req_filter else None,
+                        manifest_id=manifest_id,
                         build_id=build_id or None,
                         environment=environment or None,
                     )

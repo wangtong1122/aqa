@@ -107,3 +107,66 @@ def test_wrong_version_or_build_never_falls_back_to_other_evidence(release, monk
         client.post(f"{PROJECT}/versions/{version.id}/runs", json={**wrong, "build_id": "wrong"}).status_code
         == 409
     )
+
+
+def archive(client, version):
+    params = {"version_id": version.id}
+    gate = client.get(PROJECT + "/evolution", params=params).raise_for_status().json()["current_gate"]
+    response = client.post(
+        PROJECT + "/evolution/release-check",
+        json={**params, "manifest_id": gate["manifest_id"], "evidence_hash": gate["evidence_hash"]},
+    )
+    return gate, response.raise_for_status().json()
+
+
+def approve(client, decision):
+    return client.post(
+        PROJECT + f"/decisions/{decision['id']}/sign", json={"approved": True, "comment": "验收通过"}
+    )
+
+
+def test_archive_and_approve_full_release(release):
+    client, version, manifest, _ = release
+    gate, decision = archive(client, version)
+    assert gate["manifest_id"] == decision["manifest_id"] == manifest.id
+    assert gate["decision"] == "ALLOW"
+    matrix = client.get(f"{PROJECT}/versions/{version.id}/quality").raise_for_status().json()
+    assert not matrix["decisions"][0]["approval_issue"]
+    assert approve(client, decision).raise_for_status().json()["approved"]
+    assert approve(client, decision).status_code == 409
+
+
+@pytest.mark.parametrize("change", ["latest", "pool", "rerun", "incomplete", "source"])
+def test_sign_rechecks_unchanged_full_execution(release, change):
+    from aqa.db.tables import RunManifestRow, SourceSnapshotRow
+
+    client, version, manifest, _ = release
+    gate, decision = archive(client, version)
+    assert gate["manifest_id"] == manifest.id
+    with session_scope() as db:
+        row = db.get(RunManifestRow, manifest.id)
+        if change == "latest":
+            create_run_manifest(db, project_id="tqg", version_id=version.id, cases=[], scope_level="partial")
+        elif change == "pool":
+            row.scope_type = "regression"
+        elif change == "rerun":
+            _make_run(db, version.id, manifest_id=row.id, build_id=row.build_id)
+        elif change == "source":
+            db.add(
+                SourceSnapshotRow(
+                    version_id=version.id,
+                    name="web",
+                    filename="order.zip",
+                    file_count=1,
+                    comparison={},
+                    created_by="qa",
+                )
+            )
+        else:
+            row.status = "partial"
+    assert approve(client, decision).status_code == 409
+
+    matrix = client.get(f"{PROJECT}/versions/{version.id}/quality").raise_for_status().json()
+    assert matrix["decisions"][0]["approval_issue"]
+    body = {"version_id": version.id, "manifest_id": manifest.id, "evidence_hash": gate["evidence_hash"]}
+    assert client.post(PROJECT + "/evolution/release-check", json=body).status_code == 409
