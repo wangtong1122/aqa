@@ -45,6 +45,7 @@ import {
   formatNumber,
   formatTime,
 } from '@/utils/labels'
+import ProjectSkills from '@/components/ProjectSkills.vue'
 import VersionSources from '@/components/VersionSources.vue'
 import AuthStrategyFields from '@/components/AuthStrategyFields.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
@@ -1563,7 +1564,7 @@ watch(
       <div>
         <h1 class="page-title">项目管理与系统配置</h1>
         <p class="page-desc">
-          管理测试项目的基本信息、登录方式、各端地址与代码仓库、跨端联动关系、测试账号、测试数据库与迭代版本。
+          配置项目技能、系统入口、测试账号和数据源，按版本管理测试范围与源码包。
         </p>
       </div>
       <div class="page-actions">
@@ -1681,6 +1682,10 @@ watch(
                     </el-button>
                   </div>
                 </el-form>
+              </el-tab-pane>
+
+              <el-tab-pane label="项目技能" name="skills" lazy>
+                <ProjectSkills :key="detail.id" :project="detail.id" :writable="store.user?.role !== 'viewer'" />
               </el-tab-pane>
 
               <!-- Tab 2: 系统入口 -->
@@ -1936,6 +1941,7 @@ watch(
                   </el-table-column>
                 </el-table>
               </el-tab-pane>
+
             </el-tabs>
           </div>
         </template>
