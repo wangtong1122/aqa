@@ -28,6 +28,7 @@ export interface ModelPingResp {
 }
 
 export interface DiffSelectResp {
+  impact: { apis: string[]; rules: string[]; cases: { code: string; title: string }[]; counts: Record<string, number> }
   changed_files: string[]
   matched_case_ids: string[]
   items: Array<{

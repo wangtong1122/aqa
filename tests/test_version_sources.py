@@ -110,3 +110,68 @@ def test_context_reserves_repository_index_name(version_client, tmp_path):
     repos = tmp_path / ".aqa-context/repos"
     assert (repos / "README.md").is_file()
     assert (repos / "README.md_2/intro.md").read_text() == "hello"
+
+
+def test_commit_scope_reaches_historical_rule_and_case(version_client, tmp_path):
+    import json
+
+    from aqa.context.hub import ProjectContextHub
+    from aqa.db.sources import snapshot_root
+    from aqa.db.tables import BusinessRuleRow
+    from aqa.db.tables import TestCaseRow as Case
+
+    files = {
+        "view.py": 'from fastapi import FastAPI\napp = FastAPI()\n@app.post("/apply")\ndef apply(): return True\n'
+    }
+    info = upload(version_client, "v2", files).json()
+    a, b, c = "a" * 40, "b" * 40, "c" * 40
+    revisions = [
+        {
+            "head": b,
+            "root": "",
+            "workspace": {"deleted": ["old.py"]},
+            "commits": [
+                {"sha": b, "parents": [a, c], "files": ["view.py"]},
+                {"sha": c, "parents": [a], "files": ["side.py"]},
+                {"sha": a, "parents": [], "files": []},
+            ],
+        }
+    ]
+    (snapshot_root(info["id"]) / "history.json").write_text(json.dumps(revisions))
+    with session_scope() as db:
+        rule = BusinessRuleRow(
+            project_id="demo",
+            code="BR-A",
+            title="新增",
+            content="提交",
+            trace={"api_endpoints": ["POST /apply"]},
+        )
+        db.add(rule)
+        db.flush()
+        db.add(
+            Case(
+                project_id="demo",
+                version_id="v1",
+                title="历史",
+                code="TC-A",
+                baseline_regression=True,
+                rule_ids=[rule.id],
+            )
+        )
+    url = "/api/v1/projects/demo/versions/base/regression/select-by-diff"
+
+    def select(base):
+        return version_client.post(
+            url, json={"source_version_id": "v2", "base_commit": base, "strategy": "quick"}
+        )
+
+    result = select(a[:8]).json()
+    assert result["changed_files"] == ["orders:old.py", "orders:view.py"]
+    assert result["impact"]["rules"] == ["BR-A"]
+    assert result["items"][0]["code"] == "TC-A"
+    assert select(c).status_code == 422
+    revisions[0]["commits"][0]["truncated"] = True
+    (snapshot_root(info["id"]) / "history.json").write_text(json.dumps(revisions))
+    assert select(a).status_code == 422
+    ProjectContextHub.materialize_task_context(project_id="demo", version_id="v2", workdir=tmp_path)
+    assert "TC-A" in (tmp_path / ".aqa-context/git/impact.json").read_text()

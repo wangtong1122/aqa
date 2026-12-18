@@ -104,6 +104,7 @@ def read_repo(folder, prefix, index, source, base):
                     "subject": text(c.message).split("\n")[0][:240],
                     "files": files[:100],
                     "truncated": len(files) > 100,
+                    "missing_parent": bool(c.parents and c.parents[0] not in repo),
                 }
             )
     manifest = {}

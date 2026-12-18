@@ -63,6 +63,7 @@ const diffForm = reactive({
   source_version_id: '',
   strategy: 'smart',
   base_ref: 'HEAD~1',
+  base_commit: '',
   changed_files_text: '',
   include_p0: true,
 })
@@ -85,6 +86,7 @@ async function runDiffSelect() {
     diffResult.value = await testCasesApi.selectRegressionByDiff(store.activeProjectId, baselineVersionId.value, {
       source_version_id: diffForm.source_version_id || undefined,
       strategy: diffForm.strategy,
+      base_commit: diffForm.base_commit.trim() || undefined,
       base_ref: diffForm.base_ref.trim() || 'HEAD~1',
       changed_files: manualFiles,
       include_p0: diffForm.include_p0,
@@ -732,6 +734,9 @@ function compactRef(refStr: string): string {
               <el-radio-button value="full">全量</el-radio-button>
             </el-radio-group>
           </el-form-item>
+          <el-form-item label="ZIP 基准提交（选填，比较至当前工作区）">
+            <el-input v-model="diffForm.base_commit" clearable placeholder="粘贴 7 至 40 位提交号，留空比较版本包" />
+          </el-form-item>
           <el-form-item label="对比基准（Git 分支或提交，自动读取本地仓库时生效）">
             <el-input v-model="diffForm.base_ref" placeholder="例如 HEAD~1 或 origin/main" />
           </el-form-item>
@@ -755,6 +760,13 @@ function compactRef(refStr: string): string {
       </el-form>
 
       <template v-if="diffResult">
+        <el-collapse v-if="diffResult.impact.counts.cases !== undefined">
+          <el-collapse-item :title="`影响范围 · 接口 ${diffResult.impact.counts.apis} · 规则 ${diffResult.impact.counts.rules} · 历史用例 ${diffResult.impact.counts.cases}（每类最多展示 100 条）`">
+            <div>接口 {{ diffResult.impact.apis.join('、') || '未匹配' }}</div>
+            <div>规则 {{ diffResult.impact.rules.join('、') || '未匹配' }}</div>
+            <div v-for="item in diffResult.impact.cases" :key="item.code">{{ item.code }} · {{ item.title }}</div>
+          </el-collapse-item>
+        </el-collapse>
         <div v-if="diffResult.repo_notes.length" style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px">
           {{ diffResult.repo_notes.join(' · ') }}
         </div>

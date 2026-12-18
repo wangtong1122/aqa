@@ -190,6 +190,7 @@ class SelectByDiffReq(BaseModel):
     source_version_id: str | None = None
     strategy: str = Field(default="smart", pattern="^(quick|smart|full)$")
     base_ref: str = "HEAD~1"
+    base_commit: str | None = Field(default=None, pattern="^[a-fA-F0-9]{7,40}$")
     changed_files: list[str] = Field(default_factory=list)
     include_p0: bool = True
 
@@ -918,7 +919,26 @@ def select_regression_by_diff(
     changed_surfaces: set[str] = set()
     repo_notes: list[str] = []
 
-    if not changed_files:
+    from aqa.db.sources import snapshot_root
+    from aqa.ingest.history import history
+    from aqa.ingest.impact import commit_range, impact, scan_apis
+
+    if body.base_commit:
+        if changed_files:
+            raise HTTPException(422, "提交范围和手填路径请只选择一个")
+        revisions = [(repo, history(snapshot_root(repo["snapshot_id"]))) for repo in repo_entries if repo.get("snapshot_id")]
+        try:
+            delta_info = commit_range([h for _, items in revisions for h in items], body.base_commit)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        selected = next(repo for repo, items in revisions if any(h.get("head") == delta_info["head"] for h in items))
+        tag = selected["surface_code"] or selected["name"]
+        if selected["surface_code"]:
+            changed_surfaces.add(tag)
+        changed_files = [f"{tag}:{file}" for file in delta_info["files"]]
+        repo_notes.append(f"{tag} {delta_info['base'][:8]} → {delta_info['head'][:8]}，第一父链 {delta_info['count']} 次提交触及路径与工作区改动的并集")
+        repo_entries = [selected]
+    elif not changed_files:
         for repo in repo_entries:
             if not repo["local_path"]:
                 continue
@@ -975,6 +995,8 @@ def select_regression_by_diff(
         if len(seg) >= 2 and seg.lower() not in stop_words
     }
 
+    affected = impact(db, project_id, changed_files, scan_apis(project_id, repo_entries) if changed_files else [])
+    related = set(affected.pop("case_ids", []))
     scored_items: list[tuple[int, dict[str, Any]]] = []
     for tc in reg_cases:
         reasons: list[str] = []
@@ -989,7 +1011,9 @@ def select_regression_by_diff(
                         if val not in trace_hits[k]:
                             trace_hits[k].append(val)
 
-        has_trace_hit = False
+        has_trace_hit = tc.id in related
+        if has_trace_hit:
+            reasons.append("命中改动文件、接口声明或关联规则")
         if trace_hits["code_refs"]:
             has_trace_hit = True
             reasons.append(f"命中源码溯源 trace：{', '.join(trace_hits['code_refs'][:4])}")
@@ -1037,6 +1061,7 @@ def select_regression_by_diff(
     matched_ids = [it["case_id"] for it in items]
 
     return {
+        "impact": affected,
         "changed_files": changed_files,
         "matched_case_ids": matched_ids,
         "items": items,
