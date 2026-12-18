@@ -37,8 +37,14 @@ from aqa.db.session import get_engine, session_scope
 async def _lifespan(_app: FastAPI):
     """应用启停生命周期：加载 `.env`、初始化连接池并幂等写入默认账号与基线（不自动执行 DDL 迁移）。"""
     load_dotenv(aqa_home() / ".env", override=False)
+    from aqa.coordination.queue import mode
+    if mode() == "rocketmq" and not all(os.environ.get(k) for k in ("AQA_PREFIX","AQA_MQ_ENDPOINT","AQA_REDIS_URL")):
+        raise RuntimeError("RocketMQ 模式缺少环境前缀、Proxy 地址或 Redis URL")
     get_engine()
     with session_scope() as db:
+        # 多个 API 副本首次启动时，在同一把事务锁内初始化管理员与默认模板。
+        if db.get_bind().dialect.name == "mysql":
+            db.execute(text("SELECT scope FROM resource_quotas WHERE scope='global' FOR UPDATE")).one()
         ensure_defaults(db)
         ensure_all_baselines(db)
     yield

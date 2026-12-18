@@ -154,7 +154,7 @@ def test_archive_with_git(client, tmp_path, monkeypatch):
 
 
 def test_approval_matrix_and_history(client):
-    from aqa.db.tables import VersionRow, ReleaseDecisionRow, RequirementRow
+    from aqa.db.tables import ReleaseDecisionRow, RequirementRow, VersionRow
 
     project = "/api/v1/projects/orders"
     with session_scope() as db:
