@@ -1784,14 +1784,21 @@ class BrowserExplorerSession:
             target_idx = raw_idx
 
         removed = self._tabs.pop(target_idx)
+        # 提前关闭的副标签不会出现在最终的 _tabs 中，单独登记它的录像。
+        page = removed["page"]
+        video = getattr(page, "video", None)
         with suppress(Exception):
-            removed["page"].close()
+            page.close()
         removed_ctx = removed.get("context")
         if removed.get("owns_context") and removed_ctx is not None:
             still_used = any(t.get("context") is removed_ctx for t in self._tabs)
             if not still_used:
+                self._finalize_context_trace(removed_ctx)
                 with suppress(Exception):
                     removed_ctx.close()
+        if video is not None:
+            with suppress(Exception):
+                self._recorded_video_paths.append(Path(video.path()))
 
         self._active_tab_index = 0
         self._page = self._tabs[0]["page"]

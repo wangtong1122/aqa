@@ -13,6 +13,7 @@ import {
 } from '@element-plus/icons-vue'
 import { explorationsApi, modelsApi, projectsApi, requirementsApi } from '@/api'
 import { getStoredToken } from '@/api/client'
+import RecordingPlayer from '@/components/RecordingPlayer.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 import { useAppStore } from '@/stores/app'
 import type {
@@ -484,6 +485,9 @@ watch(
               </div>
             </div>
           </div>
+
+          <RecordingPlayer v-if="activeSession.status !== 'running'" :key="activeSession.id"
+            :meta="activeSession.artifacts_meta" :project="activeSession.project_id" kind="exploration" :source="activeSession.id" />
 
           <!-- 探索步进时间线 -->
           <div class="timeline-head">

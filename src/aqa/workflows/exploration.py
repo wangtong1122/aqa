@@ -1608,22 +1608,17 @@ async def run_exploration(
                 row.summary = res.result_text[:4000] or f"共执行 {len(browser_session.steps)} 步，访问 {len(browser_session.visited_urls)} 个页面。"
                 row.error = err_text
                 row.finished_at = datetime.now(UTC)
-        _finish_task(
-            task_id,
-            final_status,
-            {
-                "session_id": session_id,
-                "steps": len(browser_session.steps),
-                "pages": len(browser_session.visited_urls),
-                "defects": len(defect_ids),
-                "sentinel_fallback_defects": len(sentinel_fallback_ids),
-                "auth_replay_defects": len(replay_created),
-                "proposed_cases": len(case_ids),
-                "spec_conflicts": spec_conflicts,
-                "agent_telemetry": _build_agent_telemetry([("自主探索", res)], ["exploration"], context_manifest=ctx_state["manifest"]),
-            },
-            error=err_text,
-        )
+        result = {
+            "session_id": session_id,
+            "steps": len(browser_session.steps),
+            "pages": len(browser_session.visited_urls),
+            "defects": len(defect_ids),
+            "sentinel_fallback_defects": len(sentinel_fallback_ids),
+            "auth_replay_defects": len(replay_created),
+            "proposed_cases": len(case_ids),
+            "spec_conflicts": spec_conflicts,
+            "agent_telemetry": _build_agent_telemetry([("自主探索", res)], ["exploration"], context_manifest=ctx_state["manifest"]),
+        }
     except Exception as exc:  # noqa: BLE001
         with session_scope() as db2:
             row = db2.get(ExplorationSessionRow, session_id)
@@ -1631,18 +1626,15 @@ async def run_exploration(
                 row.status = "failed"
                 row.error = f"{type(exc).__name__}: {exc}"
                 row.finished_at = datetime.now(UTC)
-        _finish_task(task_id, "failed", {"session_id": session_id}, error=f"{type(exc).__name__}: {exc}")
+        final_status = "failed"
+        result = {"session_id": session_id}
+        err_text = f"{type(exc).__name__}: {exc}"
     finally:
         if browser_session is not None:
-            keep_vid = bool(defect_ids) or any(
-                getattr(s, "console_errors", None) or getattr(s, "failed_requests", None) or getattr(s, "business_errors", None)
-                for s in (getattr(browser_session, "steps", None) or [])
-            )
-
             def _close_browser() -> None:
                 assert browser_session is not None
                 try:
-                    browser_session.close(keep_video=keep_vid)
+                    browser_session.close(keep_video=True)
                 except TypeError:
                     browser_session.close()
 
@@ -1655,4 +1647,7 @@ async def run_exploration(
                     if row_am:
                         row_am.artifacts_meta = ameta
         pool.shutdown(wait=False)
+
+    # Playwright 关闭上下文后才完成 WebM 封装。先保存索引，再发 done，避免首屏漏掉录像。
+    _finish_task(task_id, final_status, result, error=err_text)
 

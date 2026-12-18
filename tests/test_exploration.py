@@ -57,7 +57,7 @@ def test_browser_explorer_session_guard_capture_and_screenshots(tmp_path: Path) 
         auth=AuthConfig(strategy="static_token"),
     )
     shot_dir = tmp_path / "shots"
-    sess = BrowserExplorerSession(proj, "web", shot_dir, max_steps=10, allow_destructive=False)
+    sess = BrowserExplorerSession(proj, "web", shot_dir, max_steps=10, allow_destructive=False, record_video=True)
     try:
         s1 = sess.start(actor=None, start_path="/")
         assert s1["step"] == 1
@@ -82,8 +82,11 @@ def test_browser_explorer_session_guard_capture_and_screenshots(tmp_path: Path) 
         with pytest.raises(PermissionError, match="出口白名单"):
             sess.goto("http://example.com/")
     finally:
-        sess.close()
+        sess.close(keep_video=True)
         srv.shutdown()
+    video = sess.artifacts_meta["videos"][0]
+    assert video["status"] == "available"
+    assert (shot_dir / video["rel_path"]).read_bytes().startswith(bytes.fromhex("1a45dfa3"))
 
 
 def test_exploration_api_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

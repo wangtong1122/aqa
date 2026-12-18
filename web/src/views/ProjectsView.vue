@@ -1640,7 +1640,7 @@ watch(
                         />
                         <el-switch
                           v-model="basicForm.record_video_on_failure"
-                          active-text="失败/异常保留录屏"
+                          active-text="探索全程录屏，脚本失败保留"
                           inactive-text="关闭录屏"
                         />
                       </div>

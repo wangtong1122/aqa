@@ -2,6 +2,7 @@
 import { ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { CircleCheck, CircleClose, Refresh } from '@element-plus/icons-vue'
+import RecordingPlayer from './RecordingPlayer.vue'
 import { runsApi } from '@/api'
 import type { TestRunDetail } from '@/types/api'
 import { DIAGNOSIS_LABELS, formatTime } from '@/utils/labels'
@@ -98,6 +99,9 @@ function outcomeLabel(outcome: string): string {
             </div>
           </div>
         </div>
+
+        <RecordingPlayer v-if="detail.scope.exec_run_id && detail.artifacts_meta?.videos?.length" :key="detail.id"
+          :meta="detail.artifacts_meta" :project="detail.project_id" kind="run" :source="String(detail.scope.exec_run_id)" />
 
         <el-table :data="detail.results" border stripe row-key="id" default-expand-all>
           <el-table-column type="expand">

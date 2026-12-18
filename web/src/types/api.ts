@@ -578,7 +578,14 @@ export interface LegacyCaseImportGenerateResp {
 
 // ---- 执行记录与缺陷中心
 
+export interface RecordingMeta {
+  video_enabled?: boolean
+  videos?: Array<{ name: string; rel_path?: string; status: string; size_bytes?: number; nodeid?: string }>
+  save_errors?: string[]
+}
+
 export interface TestRunSummary {
+  artifacts_meta?: RecordingMeta
   id: string
   project_id: string
   version_id: string
@@ -1313,6 +1320,7 @@ export interface ExplorationStepLog {
 }
 
 export interface ExplorationSessionItem {
+  artifacts_meta?: RecordingMeta
   id: string
   project_id: string
   version_id: string

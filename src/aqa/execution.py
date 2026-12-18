@@ -16,7 +16,7 @@ from aqa.models import RunRecord, TestOutcome, utcnow
 from aqa.store import Store, new_id
 
 PASS_THROUGH_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH", "SSL_CERT_FILE",
-                    "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "VIRTUAL_ENV", "AQA_SANDBOX", "AQA_REWRITE_LOCALHOST")
+                    "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "VIRTUAL_ENV", "AQA_DISABLE_VIDEO", "AQA_KEEP_PASSED_VIDEO", "AQA_SANDBOX", "AQA_REWRITE_LOCALHOST")
 
 
 def _runtime_env(

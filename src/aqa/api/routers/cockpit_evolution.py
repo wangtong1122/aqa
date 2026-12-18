@@ -198,7 +198,11 @@ def get_run_artifact_file(
     base_dir = workspace_root() / project_id / "runs" / safe_rid
     target = _safe_contained_file(base_dir, rel_path)
     media_type = _ARTIFACT_MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
-    return FileResponse(str(target), media_type=media_type, filename=target.name)
+    return FileResponse(
+        str(target), media_type=media_type, filename=target.name,
+        content_disposition_type="inline" if media_type.startswith("video/") else "attachment",
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @router.get("/projects/{project_id}/artifacts/trace-info/{exec_run_id}/{rel_path:path}")
@@ -237,7 +241,11 @@ def get_exploration_artifact_file(
     base_dir = storage_root() / project_id / row.version_id / "explorations" / safe_sid
     target = _safe_contained_file(base_dir, rel_path)
     media_type = _ARTIFACT_MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
-    return FileResponse(str(target), media_type=media_type, filename=target.name)
+    return FileResponse(
+        str(target), media_type=media_type, filename=target.name,
+        content_disposition_type="inline" if media_type.startswith("video/") else "attachment",
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @router.get("/projects/{project_id}/artifacts/exploration-trace-info/{session_id}/{rel_path:path}")

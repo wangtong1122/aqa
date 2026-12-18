@@ -352,7 +352,7 @@ def page_as(request: pytest.FixtureRequest, _auth: AuthManager) -> Callable[...,
                 is_failed = node_outcome in ("failed", "error") or (
                     not node_outcome and any(v.get("outcome") in ("failed", "error") for v in _outcomes.values())
                 )
-                if is_failed:
+                if is_failed or os.environ.get("AQA_KEEP_PASSED_VIDEO") == "1":
                     with contextlib.suppress(Exception):
                         ctx.add_evidence(vp)
                     if nodeid and nodeid in _outcomes:
