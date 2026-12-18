@@ -1261,6 +1261,7 @@ const autopilotForm = reactive({
   script_kind: 'executable' as 'executable' | 'regression_api',
   run_rule_extraction: true,
   run_case_review: true,
+  defer_review: false,
   run_script_and_execute: true,
   run_exploration: true,
   exploration_personas: ['flow_walker', 'boundary_breaker', 'security_auditor', 'ux_inspector'] as string[],
@@ -1409,6 +1410,7 @@ async function openAutopilotDialog() {
   autopilotForm.script_kind = 'executable'
   autopilotForm.run_rule_extraction = true
   autopilotForm.run_case_review = true
+  autopilotForm.defer_review = false
   autopilotForm.run_script_and_execute = true
   autopilotForm.run_exploration = true
   autopilotForm.exploration_personas = ['flow_walker', 'boundary_breaker', 'security_auditor', 'ux_inspector']
@@ -1470,6 +1472,7 @@ async function triggerAutopilotRequest(force = false) {
     script_kind: autopilotForm.script_kind,
     run_rule_extraction: autopilotForm.run_rule_extraction,
     run_case_review: autopilotForm.run_case_review,
+    defer_review: autopilotForm.run_case_review && autopilotForm.defer_review,
     run_script_and_execute: autopilotForm.run_script_and_execute,
     run_exploration: autopilotForm.run_exploration,
     exploration_personas: autopilotForm.exploration_personas.length
@@ -2507,6 +2510,13 @@ watch(
                     <div class="autopilot-toggle-name"><span class="stage-idx-chip num">4</span>综合评审与自动锁定</div>
                   </div>
                   <el-switch v-model="autopilotForm.run_case_review" />
+                </div>
+                <div v-if="autopilotForm.run_case_review" class="autopilot-toggle-row">
+                  <div class="autopilot-toggle-info">
+                    <div class="autopilot-toggle-name">合并评审</div>
+                    <span class="tab-hint">省去每批生成后的单独评审。第 4 阶段统一评审，补充用例仍须复核。</span>
+                  </div>
+                  <el-switch v-model="autopilotForm.defer_review" aria-label="合并评审" />
                 </div>
                 <div class="autopilot-toggle-row autopilot-toggle-row--col">
                   <div class="autopilot-toggle-top">

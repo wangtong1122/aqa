@@ -1161,6 +1161,7 @@ export interface AutopilotTriggerPayload {
   script_kind?: 'executable' | 'regression_api'
   run_rule_extraction?: boolean
   run_case_review?: boolean
+  defer_review?: boolean
   run_script_and_execute?: boolean
   run_exploration?: boolean
   exploration_personas?: string[]

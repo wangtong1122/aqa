@@ -279,6 +279,7 @@ const genForm = reactive({
   custom_prompt: '',
   dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
   target: 0,
+  defer_review: false,
   model: '',
 })
 
@@ -296,6 +297,7 @@ function openGenerateDialog() {
   genForm.custom_prompt = ''
   genForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
   genForm.target = 0
+  genForm.defer_review = false
   genForm.model = ''
   genDialog.value = true
   void refreshAvailableModels()
@@ -317,6 +319,7 @@ async function submitGenerate() {
       custom_prompt: genForm.custom_prompt.trim(),
       dimensions: genForm.dimensions,
       target: genForm.target,
+      defer_review: genForm.defer_review,
       model: genForm.model || null,
     })
     genDialog.value = false
@@ -1488,6 +1491,15 @@ function compactRef(refStr: string): string {
           <el-checkbox-group v-model="genForm.dimensions">
             <el-checkbox v-for="d in DIMENSION_OPTIONS" :key="d.value" :value="d.value">{{ d.label }}</el-checkbox>
           </el-checkbox-group>
+        </el-form-item>
+        <el-form-item label="评审安排">
+          <el-radio-group v-model="genForm.defer_review">
+            <el-radio-button :value="false">生成并评审</el-radio-button>
+            <el-radio-button :value="true">快速生成待审用例</el-radio-button>
+          </el-radio-group>
+          <div v-if="genForm.defer_review" style="width: 100%; color: var(--el-text-color-secondary)">
+            生成后先查看用例，稍后再发起 AI 评审。用例不会自动生效。
+          </div>
         </el-form-item>
         <div class="two-col">
           <el-form-item label="生成条数">

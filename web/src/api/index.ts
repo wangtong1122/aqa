@@ -472,6 +472,7 @@ export const testCasesApi = {
       custom_prompt?: string
       dimensions: CaseDimension[]
       target?: number
+      defer_review?: boolean
       model?: string | null
     }
   ) =>
