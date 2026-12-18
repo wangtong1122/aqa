@@ -1,13 +1,16 @@
 """版本包的存储约定。API 和沙箱可使用不同挂载点，数据库永远不保存绝对路径。"""
 
 import json
+import logging
+import shutil
 from pathlib import Path
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.db.session import storage_root
-from aqa.db.tables import SourceSnapshotRow, VersionRow
+from aqa.db.tables import ProjectRow, SourceSnapshotRow, VersionRow
 from aqa.ingest.source_zip import compare_sources
 
 
@@ -85,3 +88,24 @@ def with_version_sources(db: Session, project_id: str, version_id: str, repos: l
 
 def source_changes(snapshot_id: str) -> dict[str, list[str]]:
     return json.loads((snapshot_root(snapshot_id) / "changes.json").read_text(encoding="utf-8"))
+
+
+def delete_with_snapshots(db: Session, owner: ProjectRow | VersionRow) -> None:
+    """先由数据库确认删除，再清理对应快照。新版本保有自己的差异清单。"""
+    query = select(SourceSnapshotRow.id)
+    if isinstance(owner, VersionRow):
+        query = query.where(SourceSnapshotRow.version_id == owner.id)
+    else:
+        query = query.join(VersionRow).where(VersionRow.project_id == owner.id)
+    folders = [snapshot_root(str(UUID(key))) for key in db.scalars(query)]
+    db.delete(owner)
+    db.commit()
+
+    for folder in folders:
+        try:
+            shutil.rmtree(folder)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # 删除已提交，不能让用户误认事务回滚并重复操作。
+            logging.getLogger(__name__).exception("请手动回收未清理的源码目录 %s", folder)

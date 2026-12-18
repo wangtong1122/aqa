@@ -84,3 +84,14 @@ def test_project_identifiers_work_in_api_and_sandbox():
     project = ProjectIn(id="p" * 61, code="A" * 17, name="边界项目")
     cfg = ProjectConfig(**project.model_dump(), repos=[], environment={"base_urls": {}})
     assert cfg.id == project.id and cfg.code == project.code
+
+
+def test_delete_only_own_source_folders(version_client, tmp_path):
+    root = tmp_path / "storage/_sources"
+    first = upload(version_client, "v1", {"a.py": "old"}).json()
+    second = upload(version_client, "v2", {"a.py": "new"}).json()
+    assert version_client.delete("/api/v1/projects/demo/versions/v1").status_code == 200
+    assert not (root / first["id"]).exists()
+    assert (root / second["id"] / "changes.json").is_file()
+    assert version_client.delete("/api/v1/projects/demo").status_code == 200
+    assert not (root / second["id"]).exists()

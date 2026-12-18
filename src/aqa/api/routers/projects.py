@@ -24,6 +24,7 @@ from aqa.common import clip_str, normalize_optional_model
 from aqa.config import ProjectCode, ProjectId
 from aqa.context import ProjectContextHub
 from aqa.db.session import get_session
+from aqa.db.sources import delete_with_snapshots
 from aqa.db.tables import (
     AgentTaskRow,
     AppSurfaceRow,
@@ -530,8 +531,7 @@ def start_project_autopilot(
 @router.delete("/{project_id}")
 def delete_project(project_id: str, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
     p = assert_project_access(db, user, project_id)
-    db.delete(p)
-    db.commit()
+    delete_with_snapshots(db, p)
     return {"deleted": project_id}
 
 
@@ -832,6 +832,5 @@ def delete_version(project_id: str, version_id: str, user: UserRow = Depends(req
         raise HTTPException(status_code=404, detail="版本不存在")
     if getattr(v, "is_baseline", False):
         raise HTTPException(status_code=400, detail="基线版本是项目聚合视图，不可删除")
-    db.delete(v)
-    db.commit()
+    delete_with_snapshots(db, v)
     return {"deleted": version_id}
