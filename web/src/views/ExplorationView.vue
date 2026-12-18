@@ -37,10 +37,16 @@ const requirements = ref<RequirementItem[]>([])
 
 const activeSession = ref<ExplorationSessionItem | null>(null)
 const detailLoading = ref(false)
+const recording = ref<InstanceType<typeof RecordingPlayer> | null>(null)
+const savedClips = computed(() => new Set(
+  activeSession.value?.artifacts_meta?.videos
+    ?.filter(v => v.status === 'available' && v.rel_path)
+    .map(v => v.clip)
+))
 const anomaliesOnly = ref(false)
 const visibleSteps = computed(() => {
   const steps = activeSession.value?.step_logs || []
-  return anomaliesOnly.value ? steps.filter(s => s.review?.has_anomaly || s.console_errors?.length || s.failed_requests?.length || s.business_errors?.length) : steps
+  return anomaliesOnly.value ? steps.filter(s => s.review?.has_anomaly || s.console_errors?.length || s.failed_requests?.length || s.business_errors?.length || s.ui_anomalies?.length) : steps
 })
 watch(() => activeSession.value?.id, () => { anomaliesOnly.value = false })
 const screenshotBlobs = ref<Record<string, string>>({})
@@ -492,7 +498,7 @@ watch(
             </div>
           </div>
 
-          <RecordingPlayer v-if="activeSession.status !== 'running'" :key="activeSession.id"
+          <RecordingPlayer ref="recording" v-if="activeSession.status !== 'running'" :key="activeSession.id"
             :meta="activeSession.artifacts_meta" :project="activeSession.project_id" kind="exploration" :source="activeSession.id" />
 
           <!-- 探索步进时间线 -->
@@ -508,6 +514,12 @@ watch(
                 <div class="step-top">
                   <span class="step-badge tabular-nums">#{{ st.step }}</span>
                   <span class="status-pill pill-primary">{{ st.action }}</span>
+                  <el-button
+                    v-if="st.video_clip != null && st.video_offset_s != null && savedClips.has(st.video_clip)"
+                    text type="primary" size="small" :icon="VideoPlay"
+                    :aria-label="`回放第 ${st.step} 步`"
+                    @click="recording?.replay(st.video_clip, st.video_offset_s)"
+                  >回放此步 · 约 {{ Math.floor(st.video_offset_s) }} 秒</el-button>
                   <code class="step-target">{{ st.target }}</code>
                   <span v-if="st.revisited" class="status-pill pill-muted">已访问状态</span>
                   <span v-if="st.console_errors?.length" class="status-pill pill-danger">

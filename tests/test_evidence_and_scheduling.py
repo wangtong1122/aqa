@@ -82,7 +82,7 @@ def test_video_keep_on_fail_and_prune_on_pass(tmp_path: Path) -> None:
     vp1 = d1 / "videos" / "a.webm"
     vp1.parent.mkdir(parents=True, exist_ok=True)
     vp1.write_bytes(b"WEBM-PASS")
-    sess_pass._recorded_video_paths.append(vp1)
+    sess_pass._recorded_video_paths[vp1] = 1
     sess_pass.close(keep_video=False)
     assert not vp1.exists()
     assert sess_pass.artifacts_meta["videos"][0]["status"] == "pruned"
@@ -93,7 +93,7 @@ def test_video_keep_on_fail_and_prune_on_pass(tmp_path: Path) -> None:
     vp2 = d2 / "videos" / "b.webm"
     vp2.parent.mkdir(parents=True, exist_ok=True)
     vp2.write_bytes(b"WEBM-FAIL-DATA")
-    sess_fail._recorded_video_paths.append(vp2)
+    sess_fail._recorded_video_paths[vp2] = 1
     sess_fail.close(keep_video=True)
     assert vp2.exists()
     assert sess_fail.artifacts_meta["videos"][0]["status"] == "available"

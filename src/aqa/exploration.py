@@ -235,6 +235,8 @@ class StepEvent:
     note: str = ""
     timings_ms: dict[str, float] = field(default_factory=dict)
     ts: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    video_clip: int | None = None
+    video_offset_s: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -254,6 +256,8 @@ class StepEvent:
             "note": self.note,
             "timings_ms": self.timings_ms,
             "ts": self.ts,
+            "video_clip": self.video_clip,
+            "video_offset_s": self.video_offset_s,
         }
 
 
@@ -298,7 +302,9 @@ class BrowserExplorerSession:
         }
         self._traced_contexts: dict[int, tuple[str, int]] = {}
         self._trace_seq: int = 0
-        self._recorded_video_paths: list[Path] = []
+        # 标签索引在关闭后会复用。按 Playwright 录像对象分配会话内唯一编号。
+        self._video_starts: dict[Any, tuple[int, float]] = {}
+        self._recorded_video_paths: dict[Path, int] = {}
         self._snapshot_version: int = 0
         self._snapshot_meta: dict[str, Any] = {}
         self._prev_snapshot_state: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -419,10 +425,7 @@ class BrowserExplorerSession:
             with suppress(Exception):
                 ctx.close()
         for vid in videos:
-            with suppress(Exception):
-                vp = Path(str(vid.path()))
-                if vp not in self._recorded_video_paths:
-                    self._recorded_video_paths.append(vp)
+            self._register_video_path(vid)
         self._tabs.clear()
         self._active_tab_index = 0
         self._context = None
@@ -492,7 +495,16 @@ class BrowserExplorerSession:
         ctx.route("**/*", _on_route)
         return ctx
 
+    def _register_video_path(self, video: Any) -> None:
+        try:
+            path = Path(video.path())
+            self._recorded_video_paths[path] = self._video_starts[video][0]
+        except Exception as exc:  # noqa: BLE001 - 录像缺失不能中断其他页面收尾。
+            self.artifacts_meta["save_errors"].append(f"video_path: {exc}")
+
     def _attach_page_listeners(self, page: Any, *, tab_actor: str | None) -> None:
+        if self.record_video and page.video is not None:
+            self._video_starts[page.video] = (len(self._video_starts) + 1, time.monotonic())
         page.set_default_timeout(12000)
 
         def _on_dialog(dialog: Any) -> None:
@@ -1001,7 +1013,15 @@ class BrowserExplorerSession:
             1,
         )
 
+        # 从页面创建算起，扣除定位和操作耗时。浏览器实际首帧稍有偏差，回放时预留提前量。
+        clip, offset_s = None, None
+        if self.record_video and self._page.video in self._video_starts:
+            clip, started_at = self._video_starts[self._page.video]
+            action_s = (timings["locate"] + timings["action"]) / 1000
+            offset_s = round(max(0.0, snap_t0 - started_at - action_s), 2)
         ev = StepEvent(
+            video_clip=clip,
+            video_offset_s=offset_s,
             step=step_no,
             action=action,
             target=target,
@@ -1797,8 +1817,7 @@ class BrowserExplorerSession:
                 with suppress(Exception):
                     removed_ctx.close()
         if video is not None:
-            with suppress(Exception):
-                self._recorded_video_paths.append(Path(video.path()))
+            self._register_video_path(video)
 
         self._active_tab_index = 0
         self._page = self._tabs[0]["page"]
@@ -2150,7 +2169,7 @@ class BrowserExplorerSession:
                 if keep_video is not None
                 else any(s.console_errors or s.failed_requests or s.business_errors for s in self.steps)
             )
-            for vp in self._recorded_video_paths:
+            for vp, clip in self._recorded_video_paths.items():
                 if not vp.exists():
                     self.artifacts_meta["videos"].append({"name": vp.name, "status": "missing"})
                     continue
@@ -2162,6 +2181,7 @@ class BrowserExplorerSession:
                     self.artifacts_meta["videos"].append(
                         {
                             "name": vp.name,
+                            "clip": clip,
                             "rel_path": rel,
                             "status": "available",
                             "size_bytes": vp.stat().st_size,

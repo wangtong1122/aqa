@@ -74,6 +74,13 @@ def test_browser_explorer_session_guard_capture_and_screenshots(tmp_path: Path) 
         assert any("mock-js-err" in e for e in s4["console_errors"])
         assert any(r["status"] == 500 for r in s4["failed_requests"])
 
+        primary = sess.steps[-1].to_dict()
+        assert primary["video_clip"] == 1 and primary["video_offset_s"] > 0
+        sess.open_second_tab(path="/")
+        assert sess.steps[-1].video_clip == 2
+        sess.close_tab()
+        assert sess.steps[-1].video_clip == 1
+
         # 危险按钮守卫必须拦截“清空全部数据”
         with pytest.raises(PermissionError, match="安全护栏已拦截"):
             sess.click("清空全部数据")
@@ -84,7 +91,9 @@ def test_browser_explorer_session_guard_capture_and_screenshots(tmp_path: Path) 
     finally:
         sess.close(keep_video=True)
         srv.shutdown()
-    video = sess.artifacts_meta["videos"][0]
+    videos = sess.artifacts_meta["videos"]
+    assert {v["clip"] for v in videos} == {1, 2}
+    video = next(v for v in videos if v["clip"] == primary["video_clip"])
     assert video["status"] == "available"
     assert (shot_dir / video["rel_path"]).read_bytes().startswith(bytes.fromhex("1a45dfa3"))
 

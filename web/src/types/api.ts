@@ -581,7 +581,7 @@ export interface LegacyCaseImportGenerateResp {
 
 export interface RecordingMeta {
   video_enabled?: boolean
-  videos?: Array<{ name: string; rel_path?: string; status: string; size_bytes?: number; nodeid?: string }>
+  videos?: Array<{ name: string; clip?: number; rel_path?: string; status: string; size_bytes?: number; nodeid?: string }>
   save_errors?: string[]
 }
 
@@ -1305,6 +1305,9 @@ export interface ExplorationPersona {
 }
 
 export interface ExplorationStepLog {
+  video_clip?: number | null
+  video_offset_s?: number | null
+  ui_anomalies?: Array<Record<string, unknown>>
   review?: { purpose: string; expected: string; observation: string; advice: string; has_anomaly: boolean }
   timings_ms?: { total?: number }
   step: number
