@@ -215,8 +215,12 @@ function stopStream() {
   streaming.value = false
 }
 
+function pending(status?:string) {
+  return status==='running'||status==='queued'
+}
+
 function ensureClock() {
-  if (activeTask.value?.status === 'running') {
+  if (pending(activeTask.value?.status)) {
     if (clockTimer === null) {
       clockTimer = window.setInterval(() => {
         nowTick.value = Date.now()
@@ -377,7 +381,7 @@ async function loadScopedTasks(autoSelect = true): Promise<void> {
     const filtered = raw.filter((t) => clientMatchesScope(t, props.scope, props.versionId))
     tasks.value = filtered
 
-    const running = filtered.find((t) => t.status === 'running')
+    const running = filtered.find((t) => pending(t.status))
     if (running) {
       expanded.value = true
     }
@@ -386,7 +390,7 @@ async function loadScopedTasks(autoSelect = true): Promise<void> {
       const stillExists = filtered.find((t) => t.id === activeTaskId.value)
       const target = running || stillExists || filtered[0]
       if (target) {
-        if (target.id !== activeTaskId.value || (target.status === 'running' && !streaming.value)) {
+        if (target.id !== activeTaskId.value || (pending(target.status) && !streaming.value)) {
           await selectAndWatchTask(target.id)
         }
       } else {
@@ -432,12 +436,12 @@ watch(
 )
 
 // ---- 计算属性：列表、运行状态、6 维智能体遥测
-const runningCount = computed(() => tasks.value.filter((t) => t.status === 'running').length)
-const finishedCount = computed(() => tasks.value.filter((t) => t.status !== 'running').length)
+const runningCount = computed(() => tasks.value.filter((t) => pending(t.status)).length)
+const finishedCount = computed(() => tasks.value.filter((t) => !pending(t.status)).length)
 
 const visibleTasks = computed(() => {
   if (statusFilter.value === 'all') return tasks.value
-  if (statusFilter.value === 'running') return tasks.value.filter((t) => t.status === 'running')
+  if (statusFilter.value === 'running') return tasks.value.filter((t) => pending(t.status))
   if (statusFilter.value === 'completed') return tasks.value.filter((t) => t.status === 'completed')
   return tasks.value.filter((t) => t.status === 'failed' || t.status === 'cancelled')
 })
@@ -464,7 +468,7 @@ const autopilotStages = computed<AutopilotStageItem[]>(() => {
       ? (activeTask.value.result.stages as AutopilotStageItem[])
       : null
 
-  if (activeTask.value?.status !== 'running' && resStages) {
+  if (!pending(activeTask.value?.status) && resStages) {
     return resStages
   }
   return eventStages || resStages || DEFAULT_AUTOPILOT_STAGES
@@ -1138,7 +1142,7 @@ function toggleEventExpand(idx: number) {
 // ---- 任务操作：强制终止 / 删除单条 / 批量清理
 async function handleCancelActive() {
   const t = activeTask.value
-  if (!t || t.status !== 'running') return
+  if (!t || !pending(t.status)) return
   const hint = `将立即销毁对应的独立沙箱容器（${t.container_ref || '运行中'}）并清理临时凭据。`
   try {
     await ElMessageBox.confirm(hint, '强制终止任务', {
@@ -1169,7 +1173,7 @@ async function handleCancelActive() {
 }
 
 async function handleDeleteTask(task: AgentTaskItem) {
-  if (task.status === 'running') {
+  if (pending(task.status)) {
     ElMessage.warning('运行中的任务请先强制终止后再删除')
     return
   }
@@ -1243,7 +1247,7 @@ async function handleCleanupFinished() {
     >
       <div class="wb-head-left">
         <span class="wb-icon-box">
-          <el-icon v-if="runningCount > 0 || activeTask?.status === 'running'" class="is-loading"><Loading /></el-icon>
+          <el-icon v-if="runningCount > 0 || pending(activeTask?.status)" class="is-loading"><Loading /></el-icon>
           <el-icon v-else><Cpu /></el-icon>
         </span>
         <div>
@@ -1281,7 +1285,7 @@ async function handleCleanupFinished() {
 
       <div class="wb-head-actions" @click.stop>
         <el-button
-          v-if="activeTask?.status === 'running'"
+          v-if="pending(activeTask?.status)"
           type="danger"
           plain
           size="small"
@@ -1368,7 +1372,7 @@ async function handleCleanupFinished() {
           <div class="task-card-foot">
             <span class="mono">{{ item.id.slice(0, 10) }}</span>
             <el-button
-              v-if="item.status !== 'running'"
+              v-if="!pending(item.status)"
               link
               type="danger"
               size="small"

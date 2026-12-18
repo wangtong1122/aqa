@@ -45,6 +45,8 @@ import {
   formatNumber,
   formatTime,
 } from '@/utils/labels'
+import ProjectOperations from '@/components/ProjectOperations.vue'
+import ProjectQuality from '@/components/ProjectQuality.vue'
 import ProjectSkills from '@/components/ProjectSkills.vue'
 import VersionSources from '@/components/VersionSources.vue'
 import AuthStrategyFields from '@/components/AuthStrategyFields.vue'
@@ -1689,6 +1691,12 @@ watch(
 
               <el-tab-pane label="项目技能" name="skills" lazy>
                 <ProjectSkills :key="detail.id" :project="detail.id" :writable="store.user?.role !== 'viewer'" />
+              </el-tab-pane>
+              <el-tab-pane label="任务与权限" name="operations" lazy>
+                <ProjectOperations :key="detail.id" :project="detail"/>
+              </el-tab-pane>
+              <el-tab-pane label="质量协作" name="quality" lazy>
+                <ProjectQuality :key="detail.id" :project="detail"/>
               </el-tab-pane>
 
               <!-- Tab 2: 系统入口 -->

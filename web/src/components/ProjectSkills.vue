@@ -123,6 +123,19 @@ function toggle(index: number) {
   void save(config.value.skills.map((s, i) => i === index ? { ...s, enabled: !s.enabled } : s))
 }
 
+const revisions=ref<{id:string;replaced_by:string;created_at:string;skills:Skill[]}[]>([])
+const historyOpen=ref(false)
+async function showHistory(){
+  try{
+    revisions.value=await request<typeof revisions.value>(path+'/history')
+    historyOpen.value=true
+  } catch(e){ElMessage.error((e as Error).message)}
+}
+async function restore(skills:Skill[]){
+  try {await ElMessageBox.confirm('恢复后将替换当前全部项目技能，当前配置会自动留档。','恢复历史版本')} catch{return}
+  await save(skills)
+  historyOpen.value=false
+}
 onMounted(load)
 </script>
 
@@ -134,6 +147,7 @@ onMounted(load)
         <p>仅在本项目选定环节补充团队规范。建议写清业务条件、判断标准和验收示例。</p>
       </div>
       <div class="actions">
+        <el-button link @click="showHistory">版本历史</el-button>
         <el-button link :disabled="loading || saving" @click="load">重新加载</el-button>
         <template v-if="writable && config.revision">
           <input ref="input" hidden type="file" accept=".md" @change="importMarkdown" />
@@ -142,6 +156,14 @@ onMounted(load)
         </template>
       </div>
     </header>
+    <el-dialog v-model="historyOpen" title="最近 20 次替换前的技能配置" width="min(620px,95vw)" append-to-body>
+      <el-empty v-if="!revisions.length" description="暂无旧版本"/>
+      <details v-for="rev in revisions" :key="rev.id">
+        <summary>{{ new Date(rev.created_at).toLocaleString() }} · {{ rev.replaced_by }} 更新前 · {{ rev.skills.length }} 项</summary>
+        <div v-for="skill in rev.skills" :key="skill.name"><b>{{ skill.name }}</b><p style="white-space:pre-wrap">{{ skill.content }}</p></div>
+        <el-button v-if="writable" :loading="saving" @click="restore(rev.skills)">恢复此版本</el-button>
+      </details>
+    </el-dialog>
     <el-alert v-if="error" type="error" :title="error" :closable="false" />
     <el-empty v-else-if="!config.skills.length && !loading" :image-size="68" description="当前沿用全局规范，尚未挂载项目技能">
       <p>例如，为用例生成和评审指定金额舍入方式，或让自主探索重点核对跨端状态。</p>
