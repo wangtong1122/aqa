@@ -11,3 +11,8 @@ services/provider-proxy/node_modules
 **/__pycache__
 **/*.pyc
 config/models.yaml
+
+.agents
+web/dist
+dist
+config/projects

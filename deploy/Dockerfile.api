@@ -4,7 +4,7 @@
 FROM node:20-bookworm-slim AS web-build
 WORKDIR /web
 COPY web/package.json web/package-lock.json* ./
-RUN npm ci --no-audit --no-fund 2>/dev/null || npm install --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 COPY web ./
 RUN npm run build
 
@@ -26,11 +26,12 @@ COPY pyproject.toml uv.lock README.md alembic.ini ./
 COPY migrations ./migrations
 COPY src ./src
 COPY skills ./skills
-COPY config ./config
+COPY config/models.example.yaml ./config/models.example.yaml
 COPY --from=web-build /web/dist ./web/dist
 
-RUN pip install --no-cache-dir uv \
-    && uv pip install --system --no-cache . \
+ENV PATH="/opt/aqa/.venv/bin:$PATH"
+RUN pip install --no-cache-dir uv==0.9.4 \
+    && uv sync --frozen --no-dev --no-editable \
     && rm -rf /root/.cache
 
 RUN groupadd -g 10000 runtime \

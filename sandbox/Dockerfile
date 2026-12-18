@@ -46,11 +46,12 @@ COPY pyproject.toml uv.lock README.md alembic.ini ./
 COPY migrations ./migrations
 COPY src ./src
 COPY skills ./skills
-RUN pip install --no-cache-dir uv \
-    && uv pip install --system --no-cache . \
+ENV PATH="/opt/aqa/.venv/bin:$PATH"
+RUN pip install --no-cache-dir uv==0.9.4 \
+    && uv sync --frozen --no-dev --no-editable \
     && playwright install --with-deps chromium \
     && chmod -R a+rX /opt/playwright-browsers \
-    && apt-get purge -y --auto-remove curl wget 2>/dev/null || true \
+    && apt-get purge -y --auto-remove curl wget \
     && rm -rf /var/lib/apt/lists/* /root/.cache
 
 # 3. 创建非 root 用户 10000:10000
