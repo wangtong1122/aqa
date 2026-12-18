@@ -60,6 +60,8 @@ const runningRegression = ref(false)
 const diffDialog = ref(false)
 const diffLoading = ref(false)
 const diffForm = reactive({
+  source_version_id: '',
+  strategy: 'smart',
   base_ref: 'HEAD~1',
   changed_files_text: '',
   include_p0: true,
@@ -68,6 +70,7 @@ const diffResult = ref<DiffSelectResp | null>(null)
 
 function openDiffDialog() {
   diffResult.value = null
+  diffForm.source_version_id = store.isBaselineActive ? '' : store.activeVersionId
   diffDialog.value = true
 }
 
@@ -80,6 +83,8 @@ async function runDiffSelect() {
       .map((s) => s.trim())
       .filter(Boolean)
     diffResult.value = await testCasesApi.selectRegressionByDiff(store.activeProjectId, baselineVersionId.value, {
+      source_version_id: diffForm.source_version_id || undefined,
+      strategy: diffForm.strategy,
       base_ref: diffForm.base_ref.trim() || 'HEAD~1',
       changed_files: manualFiles,
       include_p0: diffForm.include_p0,
@@ -715,11 +720,23 @@ function compactRef(refStr: string): string {
           提测时不必每次全量回归：系统会自动检查关联代码仓库的近期改动（或手动粘贴改动的文件路径），精准圈出受影响的回归用例 + P0 核心必跑用例。
         </div>
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px">
+          <el-form-item label="参考源码版本（优先使用该版 ZIP 差异）">
+            <el-select v-model="diffForm.source_version_id" clearable placeholder="项目默认仓库">
+              <el-option v-for="v in store.versions.filter(v=>!v.is_baseline)" :key="v.id" :value="v.id" :label="v.name"/>
+            </el-select>
+          </el-form-item>
+          <el-form-item label="回归范围">
+            <el-radio-group v-model="diffForm.strategy" @change="diffForm.include_p0=true">
+              <el-radio-button value="quick">直接关联 + P0</el-radio-button>
+              <el-radio-button value="smart">智能扩展</el-radio-button>
+              <el-radio-button value="full">全量</el-radio-button>
+            </el-radio-group>
+          </el-form-item>
           <el-form-item label="对比基准（Git 分支或提交，自动读取本地仓库时生效）">
             <el-input v-model="diffForm.base_ref" placeholder="例如 HEAD~1 或 origin/main" />
           </el-form-item>
           <el-form-item label="同时包含所有 P0 核心必跑用例">
-            <el-switch v-model="diffForm.include_p0" />
+            <el-switch v-model="diffForm.include_p0" :disabled="diffForm.strategy!=='smart'" />
           </el-form-item>
         </div>
         <el-form-item label="手动粘贴本次改动的文件路径（可选，每行一个；留空则自动读代码仓库）">

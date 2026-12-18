@@ -187,6 +187,8 @@ class RegressionToggleReq(BaseModel):
 
 
 class SelectByDiffReq(BaseModel):
+    source_version_id: str | None = None
+    strategy: str = Field(default="smart", pattern="^(quick|smart|full)$")
     base_ref: str = "HEAD~1"
     changed_files: list[str] = Field(default_factory=list)
     include_p0: bool = True
@@ -908,7 +910,10 @@ def select_regression_by_diff(
     """根据关联代码仓库的近期改动文件（或手动粘贴的改动文件清单）智能圈选受影响的回归用例 + P0 核心必跑用例。"""
     assert_project_access(db, user, project_id)
     _, scope = version_scope(db, project_id, version_id)
-    repo_entries = collect_project_repos(db, project_id, version_id)
+    from aqa.api.version_scope import get_version
+    source_version = body.source_version_id or version_id
+    get_version(db, project_id, source_version)
+    repo_entries = collect_project_repos(db, project_id, source_version)
     changed_files: list[str] = [f.strip() for f in body.changed_files if f.strip()]
     changed_surfaces: set[str] = set()
     repo_notes: list[str] = []
@@ -995,14 +1000,16 @@ def select_regression_by_diff(
             has_trace_hit = True
             reasons.append(f"命中库表溯源 trace：{', '.join(trace_hits['db_tables'][:4])}")
 
-        if body.include_p0 and tc.priority == "P0":
+        if body.strategy == "full":
+            reasons.append("全量回归")
+        if (body.include_p0 or body.strategy == "quick") and tc.priority == "P0":
             reasons.append("P0 核心必跑")
         hit_surfaces = [sc for sc in (tc.surfaces or []) if sc in changed_surfaces]
-        if hit_surfaces:
+        if hit_surfaces and body.strategy == "smart":
             reasons.append(f"涉及改动端：{', '.join(hit_surfaces)}")
 
         # 仅在未命中精确 trace 时回退至关键词匹配
-        if not has_trace_hit:
+        if not has_trace_hit and body.strategy == "smart":
             rule_text = " ".join(f"{rules[rid].title} {rules[rid].module} {rules[rid].content}" for rid in (tc.rule_ids or []) if rid in rules)
             haystack = f"{tc.module} {tc.title} {tc.rationale} {' '.join(tc.steps or [])} {rule_text}".lower()
             hit_tokens = sorted({t for t in tokens if t in haystack})

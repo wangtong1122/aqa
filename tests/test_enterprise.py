@@ -1,6 +1,6 @@
 from aqa.db.session import session_scope
 from aqa.db.tables import AgentTaskRow
-from tests.test_project_skills import client  # noqa: F401
+pytest_plugins = ["tests.test_project_skills"]
 
 
 def test_project_role_and_audit(client):
@@ -40,6 +40,7 @@ def test_durable_events(client, monkeypatch):
 
 def test_dispatch_claim_recovery_and_capacity(client, monkeypatch):
     from datetime import UTC, datetime
+
     from aqa.coordination.queue import claim, heartbeat, submit
     from aqa.coordination.service import recover
     from aqa.db.tables import OutboxRow
@@ -86,8 +87,9 @@ def test_outbox_failure_and_redelivery(client, monkeypatch):
 
 def test_schedule_does_not_overlap(client, monkeypatch):
     from datetime import UTC, datetime
+
     from aqa.coordination.service import schedule
-    from aqa.db.tables import VersionRow, ScheduleRow
+    from aqa.db.tables import ScheduleRow, VersionRow
 
     monkeypatch.setenv("AQA_QUEUE", "mysql")
     with session_scope() as db:
@@ -107,8 +109,9 @@ def test_archive_with_git(client, tmp_path, monkeypatch):
     import subprocess
     from io import BytesIO
     from zipfile import ZipFile
-    from aqa.db.tables import VersionRow
+
     from aqa.db.sources import snapshot_root
+    from aqa.db.tables import VersionRow
 
     monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
     root = tmp_path / "sample"

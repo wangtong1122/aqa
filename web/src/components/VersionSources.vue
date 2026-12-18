@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SourceHistory from './SourceHistory.vue'
 import { computed, ref, watch } from 'vue'
 import { UploadFilled } from '@element-plus/icons-vue'
 import { request, uploadForm } from '@/api/client'
@@ -12,7 +13,7 @@ interface Snapshot {
   created_at: string
   created_by: string
   file_count: number
-  comparison: { base_version: string | null; added: number; modified: number; deleted: number }
+  comparison: { history?:string; base_version: string | null; added: number; modified: number; deleted: number }
 }
 
 const props = defineProps<{ project: string; version: ProjectVersion; writable: boolean }>()
@@ -93,7 +94,7 @@ async function upload() {
           {{ uploading ? '正在上传和比对' : '上传源码' }}
         </el-button>
       </div>
-      <small>请从仓库根目录打包，先移除密钥和敏感配置。源码会进入模型上下文。</small>
+      <small>请从仓库根目录打包，先移除密钥和敏感配置。如包含 .git，将索引最近 200 次提交。源码与近期提交摘要会进入模型上下文。</small>
       <el-progress v-if="uploading" :percentage="100" indeterminate :show-text="false" />
     </form>
     <el-alert v-if="duplicate || error" type="error" :closable="false" :title="duplicate ? '同名包已存在，请在新版本上传修订版' : error" />
@@ -104,6 +105,7 @@ async function upload() {
         <p>{{ s.filename }} · {{ s.created_by }} · {{ formatTime(s.created_at) }}</p>
         <span v-if="s.comparison.base_version">对比 {{ s.comparison.base_version }} · 新增 {{ s.comparison.added }} · 修改 {{ s.comparison.modified }} · 删除 {{ s.comparison.deleted }}</span>
         <span v-else>首次导入，作为后续版本的比较起点</span>
+      <SourceHistory v-if="s.comparison.history" :endpoint="`${endpoint}/${s.id}/history`" />
       </article>
     </div>
     <el-button v-if="sources.length && writable && version.status === 'active'" type="primary" :disabled="uploading" @click="emit('start', version.id)">用此版本启动全自动 AI 测试</el-button>

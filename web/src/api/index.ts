@@ -570,7 +570,7 @@ export const testCasesApi = {
   selectRegressionByDiff: (
     projectId: string,
     versionId: string,
-    payload: { base_ref?: string; changed_files?: string[]; include_p0?: boolean }
+    payload: { source_version_id?: string; strategy?:string; base_ref?: string; changed_files?: string[]; include_p0?: boolean }
   ) =>
     request<DiffSelectResp>(`/projects/${projectId}/versions/${versionId}/regression/select-by-diff`, {
       method: 'POST',
