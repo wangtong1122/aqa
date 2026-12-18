@@ -87,6 +87,8 @@ def create_app() -> FastAPI:
                 conn.execute(text("SELECT id FROM source_snapshots LIMIT 0"))
                 conn.execute(text("SELECT agent_skills FROM projects LIMIT 0"))
                 conn.execute(text("SELECT id FROM ai_evaluations LIMIT 0"))
+                conn.execute(text("SELECT id FROM case_materials LIMIT 0"))
+                conn.execute(text("SELECT id FROM callback_tickets LIMIT 0"))
         except SQLAlchemyError as exc:
             raise HTTPException(503, "平台数据库未就绪，请核查连接和数据库迁移") from exc
         return {"ok": True}

@@ -1,6 +1,6 @@
 # AQA 数据库字典
 
-MySQL 共 44 张业务表、514 个字段。另有迁移表 `alembic_version`，主键 `version_num VARCHAR(32)` 记录当前修订。
+MySQL 共 46 张业务表、534 个字段。另有迁移表 `alembic_version`，主键 `version_num VARCHAR(32)` 记录当前修订。
 
 索引按业务问题组织。字段类型和可空性以 ORM 声明为准，唯一组合只列主键之外的约束。JSON 中的业务标识可能没有数据库外键。建库以 Alembic 导出的 SQL 为准。
 
@@ -38,6 +38,8 @@ MySQL 共 44 张业务表、514 个字段。另有迁移表 `alembic_version`，
 |根据什么判断对错|[test_cases](#test_cases)|测试用例|33|
 |根据什么判断对错|[test_reviews](#test_reviews)|用例评审记录|12|
 |根据什么判断对错|[test_scripts](#test_scripts)|自动化测试脚本|15|
+|根据什么判断对错|[case_materials](#case_materials)|人工测试物料与数据模板的不可变修订|10|
+|根据什么判断对错|[callback_tickets](#callback_tickets)|外部事件回调及单次消费记录|10|
 |做过什么，证据在哪里|[agent_tasks](#agent_tasks)|后台 AI 任务记录|15|
 |做过什么，证据在哪里|[exploration_sessions](#exploration_sessions)|AI 自主探索会话|26|
 |做过什么，证据在哪里|[run_manifests](#run_manifests)|不可变必测清单|13|
@@ -561,6 +563,40 @@ MySQL 共 44 张业务表、514 个字段。另有迁移表 `alembic_version`，
 |`change_reason`|`MEDIUMTEXT`|否||变更原因|
 |`created_by`|`JSON`|否||创建人|
 |`created_at`|`DATETIME(6)`|否||创建时间|
+
+## case_materials
+
+人工测试物料与数据模板的不可变修订
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`id`|`VARCHAR(36)`|否|PK|记录标识|
+|`test_case_id`|`VARCHAR(36)`|否|→ `test_cases.id`|关联测试用例|
+|`filename`|`VARCHAR(160)`|否||文件名|
+|`digest`|`VARCHAR(64)`|否||完整文件 SHA-256|
+|`size`|`INTEGER`|否||字节数|
+|`note`|`VARCHAR(500)`|否||使用说明|
+|`content`|`MEDIUMBLOB`|否||文件原文，按需读取|
+|`created_by`|`VARCHAR(128)`|否||创建人|
+|`created_at`|`DATETIME(6)`|否||创建时间|
+|`retired_at`|`DATETIME(6)`|是||替换或移除时间|
+
+## callback_tickets
+
+外部事件回调及单次消费记录
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`id`|`VARCHAR(36)`|否|PK|记录标识|
+|`test_case_id`|`VARCHAR(36)`|否|→ `test_cases.id`|关联测试用例|
+|`task_id`|`VARCHAR(128)`|否||发起会话标识|
+|`execution_id`|`VARCHAR(64)`|否||独立 pytest 运行标识|
+|`status`|`VARCHAR(24)`|否||waiting/received/consumed/expired/closed|
+|`digest`|`VARCHAR(64)`|否||去重用回调正文摘要|
+|`payload`|`MEDIUMTEXT`|否||加密事件正文，消费后擦除|
+|`created_at`|`DATETIME(6)`|否||创建时间|
+|`expires_at`|`DATETIME(6)`|否||最晚接收时间|
+|`received_at`|`DATETIME(6)`|是||首次有效回调时间|
 
 ## agent_tasks
 

@@ -16,7 +16,7 @@ GROUPS = {
         "app_surfaces surface_contracts project_accounts project_databases project_repos "
         "versions source_snapshots knowledge_docs requirements requirement_files"
     ),
-    "根据什么判断对错": "business_rules review_checklists test_cases test_reviews test_scripts",
+    "根据什么判断对错": "business_rules review_checklists test_cases test_reviews test_scripts case_materials callback_tickets",
     "做过什么，证据在哪里": (
         "agent_tasks exploration_sessions run_manifests run_manifest_items test_runs test_results"
     ),
