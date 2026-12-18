@@ -82,3 +82,22 @@ def test_outbox_failure_and_redelivery(client, monkeypatch):
         assert db.get(OutboxRow, "retry").failures == 1
     assert claim("retry", 1)
     assert not claim("retry", 1)
+
+
+def test_schedule_does_not_overlap(client, monkeypatch):
+    from datetime import UTC, datetime
+    from aqa.coordination.service import schedule
+    from aqa.db.tables import VersionRow, ScheduleRow
+
+    monkeypatch.setenv("AQA_QUEUE", "mysql")
+    with session_scope() as db:
+        db.add(VersionRow(id="v", project_id="orders", name="v1"))
+    project = "/api/v1/projects/orders"
+    response = client.post(project + "/schedules", params={"version_id": "v", "cron": "0 9 * * 1-5"})
+    response.raise_for_status()
+    for _ in range(2):
+        with session_scope() as db:
+            db.get(ScheduleRow, response.json()["id"]).next_run = datetime.now(UTC)
+        schedule()
+    ops = client.get(project + "/operations").json()
+    assert len(ops["tasks"]) == 1 and ops["schedules"][0]["note"] == "跳过重叠执行"
