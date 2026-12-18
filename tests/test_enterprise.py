@@ -191,3 +191,35 @@ def test_async_report_once(client, monkeypatch):
     render_report(tid, 1)
     render_report(tid, 1)
     assert len(client.get(path).json()) == 1
+
+
+def test_message_isolation_and_fixed_sample(client):
+    from aqa.db.tables import NotificationRow, UsageRow
+
+    with session_scope() as db:
+        db.add(
+            UsageRow(
+                id="r",
+                project_id="orders",
+                task_id="t",
+                workflow="case_design",
+                model="demo",
+                tokens=1,
+                duration_ms=32,
+                versions={},
+                status="completed",
+            )
+        )
+        for user in ["admin", "other"]:
+            db.add(NotificationRow(project_id="orders", recipient=user, message="评测"))
+    url = "/api/v1/projects/orders"
+    inbox = client.get(url + "/inbox").json()
+    assert len(inbox) == 1
+    client.post(url + "/inbox/read", json=[inbox[0]["id"]]).raise_for_status()
+    assert client.get(url + "/inbox").json()[0]["seen"]
+    sample = client.get(url + "/evaluations").json()["sample"]
+    items = [[f, v] for f, vs in sample.items() for v in vs]
+    for scope, code in [(items[:1], 422), (items, 200)]:
+        resp = client.post(url + "/evaluations/r", json={"evaluated": scope, "findings": []})
+        assert resp.status_code == code
+    assert client.get(url + "/evaluations").json()["rows"][0]["metrics"]["precision"] is None

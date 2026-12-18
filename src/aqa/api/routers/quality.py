@@ -4,17 +4,20 @@ from collections import defaultdict
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.routers.operations import owner
 from aqa.api.version_scope import get_version
+from aqa.benchmark.scorer import FLOW_VARIANTS, SubmittedFinding, score_benchmark_run
 from aqa.db.session import get_session
 from aqa.db.tables import (
     ApprovalRow,
     DefectRow,
+    EvaluationRow,
     FollowupRow,
+    NotificationRow,
     ProjectMemberRow,
     ReleaseDecisionRow,
     RequirementRow,
@@ -72,6 +75,13 @@ def sign(
         ):
             raise HTTPException(409, "当前证据已变化，请重新记录发布检查")
     record = ApprovalRow(decision_id=row.id, reviewer=user.username, **body.model_dump())
+    db.add(
+        NotificationRow(
+            project_id=project_id,
+            recipient=row.created_by,
+            message=f"发布检查 {row.id[:8]} 已由 {user.username} {'签核' if body.approved else '退回'}",
+        )
+    )
     db.add(record)
     db.commit()
     return record
@@ -98,6 +108,13 @@ def assign(
         raise HTTPException(404, "项目成员或缺陷不存在")
     entry = FollowupRow(
         defect_id=defect_id, assignee=member.username, comment=body.comment, author=user.username
+    )
+    db.add(
+        NotificationRow(
+            project_id=project_id,
+            recipient=member.username,
+            message=f"{user.username} 指派了 {defect.code} · {defect.title}",
+        )
     )
     db.add(entry)
     db.commit()
@@ -206,4 +223,83 @@ def usage(project_id: str, user: UserRow = Depends(get_current_user), db: Sessio
         "runs": db.scalars(
             select(UsageRow).filter_by(project_id=project_id).order_by(UsageRow.created_at.desc()).limit(100)
         ).all(),
+    }
+
+
+@router.get("/inbox")
+def inbox(project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)):
+    assert_project_access(db, user, project_id)
+    return db.scalars(
+        select(NotificationRow)
+        .filter_by(project_id=project_id, recipient=user.username)
+        .order_by(NotificationRow.created_at.desc())
+        .limit(100)
+    ).all()
+
+
+@router.post("/inbox/read")
+def mark_seen(
+    project_id: str,
+    ids: list[str],
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+):
+    assert_project_access(db, user, project_id)
+    db.execute(
+        update(NotificationRow)
+        .filter_by(project_id=project_id, recipient=user.username)
+        .where(NotificationRow.id.in_(ids[:100]))
+        .values(seen=True)
+    )
+    db.commit()
+    return {"ok": True}
+
+
+class BenchmarkInput(BaseModel):
+    evaluated: list[tuple[str, str]] = Field(min_length=1, max_length=100)
+    findings: list[SubmittedFinding] = Field(max_length=500)
+
+
+@router.post("/evaluations/{usage_id}")
+def evaluate(
+    project_id: str,
+    usage_id: str,
+    body: BenchmarkInput,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+):
+    assert_project_access(db, user, project_id)
+    run = db.get(UsageRow, usage_id)
+    if not run or run.project_id != project_id:
+        raise HTTPException(404, "会话不存在")
+    expected = {(flow, v) for flow, variants in FLOW_VARIANTS.items() for v in variants}
+    if set(body.evaluated) != expected or any((f.flow, f.variant) not in expected for f in body.findings):
+        raise HTTPException(422, "仅对完整固定样本评分，请核对 evaluated 和 findings")
+    result = score_benchmark_run(body.findings)
+    if not body.findings:
+        result["precision"] = None
+    row = EvaluationRow(project_id=project_id, usage_id=usage_id, result=result, created_by=user.username)
+    db.add(row)
+    db.commit()
+    return row
+
+
+@router.get("/evaluations")
+def evaluations(
+    project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)
+):
+    assert_project_access(db, user, project_id)
+    rows = db.execute(
+        select(EvaluationRow, UsageRow)
+        .join(UsageRow)
+        .where(EvaluationRow.project_id == project_id)
+        .order_by(EvaluationRow.created_at.desc())
+        .limit(50)
+    )
+    return {
+        "sample": FLOW_VARIANTS,
+        "rows": [
+            {"run": run, "metrics": evaluation.result, "time": evaluation.created_at}
+            for evaluation, run in rows
+        ],
     }

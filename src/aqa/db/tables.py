@@ -962,3 +962,27 @@ class UsageRow(Base):
     versions: Mapped[dict] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+
+
+class NotificationRow(Base):
+    __tablename__ = "notifications"
+    __table_args__ = _table_args(comment="站内通知及个人已读标记")
+
+    id: Mapped[str] = mapped_column(String(36),primary_key=True,default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id",ondelete="CASCADE"),index=True)
+    recipient: Mapped[str] = mapped_column(String(64),index=True)
+    message: Mapped[str] = mapped_column(String(500))
+    seen: Mapped[bool] = mapped_column(Boolean,default=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(),default=_now)
+
+
+class EvaluationRow(Base):
+    __tablename__ = "ai_evaluations"
+    __table_args__ = _table_args(comment="固定样本评测结果，保留会话所用技能及提示指纹")
+
+    id: Mapped[str] = mapped_column(String(36),primary_key=True,default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id",ondelete="CASCADE"),index=True)
+    usage_id: Mapped[str] = mapped_column(ForeignKey("ai_usage_records.id",ondelete="CASCADE"),index=True)
+    result: Mapped[dict] = mapped_column(JSON)
+    created_by: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(),default=_now)

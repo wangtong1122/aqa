@@ -155,6 +155,13 @@ def render_report(tid, gen):
         db.add(report)
         db.flush()
         task.status = "completed"
+        from aqa.db.tables import NotificationRow
+
+        db.add(
+            NotificationRow(
+                project_id=task.project_id, recipient=task.created_by, message=f"报告已生成 · {report.title}"
+            )
+        )
         task.result = {"report_id": report.id}
         task.finished_at = datetime.now(UTC)
 

@@ -12,7 +12,7 @@ type Plan = {id:string; version_id:string; cron:string; next_run:string; enabled
 type Ops = {role:string; mode:string; capacity:number; global:number; tasks:Task[]; schedules:Plan[]}
 type Audit = {actor:string; action:string; status:number; created_at:string}
 type Usage = {totals:{model:string;runs:number;tokens:number;cost:number|null;priced:number}[];
-  runs:{task_id:string;workflow:string;model:string;versions:Record<string,string>;tokens:number;duration_ms:number;status:string}[]}
+  runs:{id:string;task_id:string;workflow:string;model:string;versions:Record<string,string>;tokens:number;duration_ms:number;status:string}[]}
 
 const props=defineProps<{project:ProjectDetail}>()
 const store=useAppStore()
@@ -20,6 +20,27 @@ const base='/projects/'+props.project.id
 const ops=ref<Ops>()
 const usage=ref<Usage>()
 const members=ref<Member[]>([])
+type Notice={id:string;seen:boolean;message:string;created_at:string}
+type Evaluation={sample:Record<string,string[]>;rows:{time:string;run:Usage['runs'][number];metrics:{mutant_detection_rate:number;clean_false_positives:number;precision:number|null}}[]}
+const messages=ref<Notice[]>([])
+const evaluations=ref<Evaluation>()
+const selected=ref('')
+const findings=ref('')
+const unread=computed(()=>messages.value.filter(m=>!m.seen))
+async function markRead(){
+  try{
+    await request(base+'/inbox/read',{method:'POST',body:unread.value.map(m=>m.id)})
+    await load()
+  }catch(e){ElMessage.error((e as Error).message)}
+}
+async function score(){
+  try{
+    await request(base+'/evaluations/'+selected.value,{method:'POST',body:JSON.parse(findings.value)})
+    findings.value=''
+    await load()
+    ElMessage.success('评分已保存')
+  }catch(e){ElMessage.error((e as Error).message)}
+}
 const audit=ref<Audit[]>([])
 const error=ref('')
 const loading=ref(false)
@@ -35,7 +56,9 @@ async function load(){
   try {
     ops.value=await request<Ops>(base+'/operations')
     members.value=await request<Member[]>(base+'/members')
-    usage.value=await request<Usage>(base+'/agent-usage')
+    ;[usage.value,messages.value,evaluations.value]=await Promise.all([
+      request<Usage>(base+'/agent-usage'), request<Notice[]>(base+'/inbox'), request<Evaluation>(base+'/evaluations')
+    ])
     if(owner.value) audit.value=await request<Audit[]>('/audit',{query:{project_id:props.project.id}})
   } catch(e){error.value=(e as Error).message}
   finally{loading.value=false}
@@ -75,6 +98,11 @@ onMounted(load)
           </template></el-table-column>
         </el-table>
       </el-tab-pane>
+      <el-tab-pane :label="'我的消息 · '+unread.length">
+        <el-button size="small" :disabled="!unread.length" @click="markRead">本页全部已读</el-button>
+        <p v-for="m in messages" :key="m.id"><el-tag v-if="!m.seen" size="small">未读</el-tag> {{ formatTime(m.created_at) }} · {{ m.message }}</p>
+        <el-empty v-if="!messages.length" description="暂无项目消息"/>
+      </el-tab-pane>
       <el-tab-pane label="定时测试">
         <p>按北京时间执行全自动测试，项目已有活动流水线时跳过。默认每周一至周五上午 9 点执行。</p>
         <div v-if="owner" class="controls">
@@ -102,6 +130,28 @@ onMounted(load)
           <el-table-column type="expand"><template #default="{row}">{{ row.task_id }}<p v-for="(hash,label) in row.versions" :key="label">{{ label }} · {{ hash }}</p></template></el-table-column>
           <el-table-column label="环节" prop="workflow"/><el-table-column label="模型" prop="model"/>
           <el-table-column label="耗时 (ms)" prop="duration_ms"/><el-table-column label="Token" prop="tokens"/><el-table-column label="状态" prop="status"/>
+        </el-table>
+      </el-tab-pane>
+      <el-tab-pane label="效果评测">
+        <p>使用同一套固定样本。选择对应的会话，再粘贴实际执行的 evaluated 清单与 findings 发现记录。评分关联该次模型、提示和技能版本。</p>
+        <details><summary>查看必测样本与输入格式</summary>
+          <p v-for="(vs,flow) in evaluations?.sample" :key="flow">{{ flow }} · {{ vs.join('、') }}</p>
+          <code>{"evaluated":[["流程","样本"]],"findings":[{"flow":"流程","variant":"样本","assertion_id":"断言","symptom_class":"现象","repro_hits":2}]}</code>
+        </details>
+        <div v-if="ops.role!=='viewer'" class="controls">
+          <el-select v-model="selected" placeholder="选择被评测的智能体会话">
+            <el-option v-for="run in usage?.runs" :key="run.id" :value="run.id" :label="run.workflow+' · '+run.model+' · '+run.task_id+' · '+run.id.slice(0,6)"/>
+          </el-select>
+          <el-input v-model="findings" type="textarea" placeholder="粘贴评测 JSON"/>
+          <el-button type="primary" :disabled="!selected||!findings" @click="score">校验并评分</el-button>
+        </div>
+        <el-table :data="evaluations?.rows" max-height="400">
+          <el-table-column type="expand"><template #default="{row}">{{ row.run.task_id }}<p v-for="(hash,label) in row.run.versions" :key="label">{{ label }} · {{ hash }}</p></template></el-table-column>
+          <el-table-column label="模型" prop="run.model"/>
+          <el-table-column label="检出率 % " prop="metrics.mutant_detection_rate"/>
+          <el-table-column label="误报数" prop="metrics.clean_false_positives"/>
+          <el-table-column label="精确率 %"><template #default="{row}">{{ row.metrics.precision??'未评估' }}</template></el-table-column>
+          <el-table-column label="Token" prop="run.tokens"/>
         </el-table>
       </el-tab-pane>
       <el-tab-pane label="成员权限">
