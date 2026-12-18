@@ -56,6 +56,8 @@ def resolve_user_from_request(request: Request, db: Session) -> UserRow:
     user = db.get(UserRow, payload.get("sub"))
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="账号不存在或已禁用")
+    request.state.actor = user.username
+    db.info["request"] = request
     return user
 
 
@@ -83,6 +85,9 @@ def assert_project_access(db: Session, user: UserRow, project_id: str) -> Projec
     proj = db.get(ProjectRow, project_id)
     if not proj:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
+    request = db.info.get("request")
+    if request:
+        request.state.project = project_id
     if user.role == "admin":
         return proj
     member = db.scalar(
@@ -90,4 +95,11 @@ def assert_project_access(db: Session, user: UserRow, project_id: str) -> Projec
     )
     if not member:
         raise HTTPException(status_code=403, detail=f"无权访问项目 {project_id}")
+    if request and request.method not in ("GET", "HEAD", "OPTIONS"):
+        if member.role not in ("qa", "owner") or user.role != "qa":
+            raise HTTPException(403, "当前项目只读")
+        operation = request.scope["route"].name
+        config = operation in {"update_project", "delete_project"} or operation.endswith(("_database", "_account", "_repo", "_surface"))
+        if config and member.role != "owner":
+            raise HTTPException(403, "项目配置需要负责人权限")
     return proj

@@ -26,6 +26,7 @@ from aqa.api.deps import (
     assert_project_access,
     get_current_user,
     maybe_encrypt,
+    require_admin,
     require_qa,
     resolve_user_from_request,
 )
@@ -47,6 +48,7 @@ from aqa.db.tables import (
     DefectPatternRow,
     DefectRow,
     ExplorationSessionRow,
+    ProjectMemberRow,
     ProjectRow,
     ReleaseDecisionRow,
     ReportTemplateRow,
@@ -827,7 +829,7 @@ def _publish_text(target: Path, content: str) -> None:
 
 
 @router.put("/models")
-def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_qa)) -> dict[str, Any]:
+def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_admin)) -> dict[str, Any]:
     target = config_dir() / "models.yaml"
     if not target.exists():
         example = config_dir() / "models.example.yaml"
@@ -911,7 +913,7 @@ class ModelPingReq(BaseModel):
 
 
 @router.post("/models/test")
-def test_model_connection(body: ModelPingReq, _: UserRow = Depends(require_qa)) -> dict[str, Any]:
+def test_model_connection(body: ModelPingReq, _: UserRow = Depends(require_admin)) -> dict[str, Any]:
     """通过模型连接服务向指定模型发送极简探测请求，验证可用性与响应耗时。"""
     t0 = time.monotonic()
     try:
@@ -962,7 +964,7 @@ class SkillUpdateReq(BaseModel):
 
 
 @router.put("/skills/{skill_id}")
-def update_skill(skill_id: str, body: SkillUpdateReq, _: UserRow = Depends(require_qa)) -> dict[str, Any]:
+def update_skill(skill_id: str, body: SkillUpdateReq, _: UserRow = Depends(require_admin)) -> dict[str, Any]:
     if skill_id not in SKILL_META:
         raise HTTPException(status_code=404, detail="未找到对应的测试规范")
     fp = aqa_home() / "skills" / skill_id / "SKILL.md"
@@ -1241,6 +1243,10 @@ def list_tasks(
     if project_id:
         assert_project_access(db, user, project_id)
         stmt = stmt.where(AgentTaskRow.project_id == project_id)
+    elif user.role != "admin":
+        stmt = stmt.where(AgentTaskRow.project_id.in_(
+            select(ProjectMemberRow.project_id).where(ProjectMemberRow.user_id == user.id)
+        ))
     if version_id and scope not in ("rules", "autopilot") and not is_baseline_version(db, version_id):
         stmt = stmt.where(AgentTaskRow.version_id == version_id)
     if scope == "autopilot" and not workflow:
@@ -1288,7 +1294,7 @@ def delete_task(task_id: str, user: UserRow = Depends(require_qa), db: Session =
     if not t:
         raise HTTPException(status_code=404, detail="任务不存在")
     assert_project_access(db, user, t.project_id)
-    if t.status == "running":
+    if t.status in ("running", "queued"):
         raise HTTPException(status_code=409, detail="任务正在运行中，请先强制终止后再删除记录")
     db.delete(t)
     db.commit()

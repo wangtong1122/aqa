@@ -6,7 +6,7 @@ import os
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,6 +17,7 @@ from aqa.api.routers import (
     auth,
     cockpit_evolution,
     explorations,
+    operations,
     project_skills,
     projects,
     requirements,
@@ -59,6 +60,14 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def audit_mutation(request: Request, call_next):
+        from starlette.concurrency import run_in_threadpool
+        response = await call_next(request)
+        if request.method in {"POST", "PUT", "DELETE", "PATCH"}:
+            await run_in_threadpool(operations.audit_request, request, response.status_code)
+        return response
+
     @app.get("/api/v1/health", tags=["System"])
     def health() -> dict:
         return {"ok": True, "service": "aqa-v2-api", "version": "2.1.0"}
@@ -75,7 +84,7 @@ def create_app() -> FastAPI:
         return {"ok": True}
 
     prefix = "/api/v1"
-    for r in (auth.router, projects.router, project_skills.router, sources.router, rules_knowledge.router, requirements.router,
+    for r in (operations.router, auth.router, projects.router, project_skills.router, sources.router, rules_knowledge.router, requirements.router,
               test_cases.router, runs_defects.router, explorations.router, cockpit_evolution.router):
         app.include_router(r, prefix=prefix)
 

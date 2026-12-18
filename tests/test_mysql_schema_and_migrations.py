@@ -51,8 +51,9 @@ def test_alembic_mysql_offline_ddl_generation() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+    from aqa.db.session import Base
     sql = proc.stdout
-    assert sql.count("CREATE TABLE ") == 33  # 32 张业务表 + alembic_version
+    assert sql.count("CREATE TABLE ") == len(Base.metadata.tables) + 1
     assert "ENGINE=InnoDB" in sql
     assert "CHARSET=utf8mb4" in sql
     assert "utf8mb4_unicode_ci" in sql
@@ -110,7 +111,7 @@ def test_init_db_stamps_alembic_and_roundtrips_utc_datetime(tmp_path: Path, monk
         eng = init_db(db_url)
         with eng.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert rev == "0006"
+        assert rev == "0007"
 
         shanghai = timezone(timedelta(hours=8))
         local_dt = datetime(2026, 6, 1, 12, 30, 45, 123456, tzinfo=shanghai)

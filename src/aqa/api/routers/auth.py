@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -44,7 +44,7 @@ def _user_view(u: UserRow, project_ids: list[str] | None = None) -> dict:
 
 
 @router.post("/login")
-def login(body: LoginReq, response: Response, db: Session = Depends(get_session)) -> dict:
+def login(request: Request, body: LoginReq, response: Response, db: Session = Depends(get_session)) -> dict:
     user = db.scalar(select(UserRow).where(UserRow.username == body.username))
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="用户名或密码错误")
@@ -55,6 +55,7 @@ def login(body: LoginReq, response: Response, db: Session = Depends(get_session)
         # 命中历史 PBKDF2 或低强度参数时透明升级为 Argon2id
         user.password_hash = upgraded_hash
         db.commit()
+    request.state.actor = user.username
     token = create_access_token(user.id, user.username, user.role)
     response.set_cookie("aqa_session", token, httponly=True, samesite="lax", max_age=24 * 3600)
     return {"access_token": token, "token_type": "bearer", "user": _user_view(user)}
@@ -114,10 +115,10 @@ def update_user(
     if body.project_ids is not None:
         old = db.scalars(select(ProjectMemberRow).where(ProjectMemberRow.user_id == u.id)).all()
         for m in old:
-            db.delete(m)
-        db.flush()
-        for pid in body.project_ids:
-            db.add(ProjectMemberRow(project_id=pid, user_id=u.id, role=u.role))
+            if m.project_id not in body.project_ids:
+                db.delete(m)
+        for pid in set(body.project_ids) - {m.project_id for m in old}:
+            db.add(ProjectMemberRow(project_id=pid, user_id=u.id, role="viewer" if u.role == "viewer" else "qa"))
     db.commit()
     cur_pids = list(db.scalars(select(ProjectMemberRow.project_id).where(ProjectMemberRow.user_id == u.id)).all())
     return _user_view(u, cur_pids)
