@@ -1350,7 +1350,11 @@ def collect_repo_code_map(
         rp = Path(lp).resolve()
         git_info = inspect_repo_git(rp)
         head_sha = git_info.get("head_sha") or ""
-        if head_sha:
+        snapshot_id = raw_repo.get("snapshot_id") if isinstance(raw_repo, dict) else None
+        if snapshot_id:
+            # 版本包不可覆盖，用快照 ID 直接定位缓存，避免每次过一遍几万个文件。
+            cache_key = f"snapshot_{snapshot_id}"
+        elif head_sha:
             cache_key = f"{_safe_slug(repo_name)}_{head_sha}"
             if git_info.get("dirty"):
                 cache_key += f"_dirty_{_nogit_fingerprint(_walk_repo_files(rp), rp)[:8]}"
@@ -1649,8 +1653,9 @@ def get_code_map_cache_status(project_id: str, repos: list[dict[str, Any]]) -> d
                 head_sha = git_info.get("head_sha") or ""
 
         cached_data: dict[str, Any] | None = None
-        if head_sha:
-            key = f"{_safe_slug(repo_name)}_{head_sha}"
+        snapshot_id = raw_repo.get("snapshot_id") if isinstance(raw_repo, dict) else None
+        if snapshot_id or head_sha:
+            key = f"snapshot_{snapshot_id}" if snapshot_id else f"{_safe_slug(repo_name)}_{head_sha}"
             if git_info.get("dirty") and r["local_path"] and Path(r["local_path"]).exists():
                 rp_local = Path(r["local_path"]).resolve()
                 key += f"_dirty_{_nogit_fingerprint(_walk_repo_files(rp_local), rp_local)[:8]}"

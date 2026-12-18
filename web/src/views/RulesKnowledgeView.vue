@@ -327,6 +327,7 @@ async function submitColdStart() {
   try {
     const docIds = coldStartForm.use_selected_only ? selectedDocIds.value : docs.value.map((d) => d.id)
     const res = await knowledgeApi.coldStart(store.activeProjectId, {
+      version_id: store.isBaselineActive ? null : store.activeVersionId || null,
       knowledge_doc_ids: docIds,
       scan_repos: coldStartForm.scan_repos,
       model: coldStartForm.model || null,
@@ -596,7 +597,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
           AI 将以只读方式扫描项目绑定的代码仓库接口与页面结构，结合已导入的历史文档，自动整理出业务规则与知识文档。
         </div>
         <el-form-item label="代码库扫描选项">
-          <el-checkbox v-model="coldStartForm.scan_repos">同时扫描项目已绑定的本地代码仓库</el-checkbox>
+          <el-checkbox v-model="coldStartForm.scan_repos">更新本地仓库扫描摘要（当前子版本源码包会直接进入 AI 上下文）</el-checkbox>
         </el-form-item>
         <el-form-item label="参考资料范围">
           <el-radio-group v-model="coldStartForm.use_selected_only">

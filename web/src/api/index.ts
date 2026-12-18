@@ -216,11 +216,11 @@ export const projectsApi = {
     request<{ deleted: string }>(`/projects/${projectId}/versions/${versionId}`, { method: 'DELETE' }),
 
   // 智能体原生挂载上下文状态与缓存刷新 (.aqa-context/)
-  contextStatus: (projectId: string) =>
-    request<ProjectContextStatus>(`/projects/${projectId}/context-status`),
+  contextStatus: (projectId: string, version_id?: string) =>
+    request<ProjectContextStatus>(`/projects/${projectId}/context-status`, { query: { version_id } }),
   refreshContext: (
     projectId: string,
-    payload?: { db_names?: string[]; refresh_code_map?: boolean }
+    payload?: { version_id?: string; db_names?: string[]; refresh_code_map?: boolean }
   ) =>
     request<ProjectContextStatus>(`/projects/${projectId}/context-refresh`, {
       method: 'POST',
@@ -288,7 +288,7 @@ export const knowledgeApi = {
     }
     return uploadForm<{ imported: KnowledgeDoc[] }>(`/projects/${projectId}/knowledge/import-files`, form)
   },
-  coldStart: (projectId: string, payload: { knowledge_doc_ids: string[]; scan_repos: boolean; model?: string | null }) =>
+  coldStart: (projectId: string, payload: { version_id?: string | null; knowledge_doc_ids: string[]; scan_repos: boolean; model?: string | null }) =>
     request<{ task_id: string; status: string }>(`/projects/${projectId}/knowledge/cold-start`, {
       method: 'POST',
       body: payload,

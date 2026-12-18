@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
+from aqa.api.version_scope import assert_writable_version
 from aqa.common import clip_str, resolve_vision_route, safe_upload_filename
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import AgentTaskRow, BusinessRuleRow, KnowledgeDocRow, TestCaseRow, UserRow
@@ -39,6 +40,7 @@ class KnowledgeIn(BaseModel):
 
 
 class ColdStartReq(BaseModel):
+    version_id: str | None = None
     knowledge_doc_ids: list[str] = Field(default_factory=list)
     scan_repos: bool = True
     model: str | None = None
@@ -204,7 +206,10 @@ def trigger_cold_start(
 ) -> dict:
     """触发业务规则提炼：扫描项目多仓代码 + 结合已导入历史资产沉淀知识库与业务规则。"""
     assert_project_access(db, user, project_id)
+    if body.version_id:
+        assert_writable_version(db, project_id, body.version_id)
     task = AgentTaskRow(
+        version_id=body.version_id,
         project_id=project_id, workflow="rule_extraction", status="running", model=body.model or "",
         payload=body.model_dump(), created_by=user.username,
     )

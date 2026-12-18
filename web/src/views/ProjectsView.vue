@@ -66,7 +66,15 @@ const refreshingContext = ref(false)
 const contextStatus = ref<ProjectContextStatus | null>(null)
 const contextError = ref('')
 
+const contextVersion = computed(() => {
+  const v = store.activeVersion
+  return v && !v.is_baseline && v.project_id === selectedProjectId.value ? v.id : undefined
+})
+let contextSequence = 0
+watch(contextVersion, () => { void loadContextStatus(selectedProjectId.value) })
+
 async function loadContextStatus(pid: string) {
+  const seq = ++contextSequence
   if (!pid) {
     contextStatus.value = null
     contextError.value = ''
@@ -75,12 +83,14 @@ async function loadContextStatus(pid: string) {
   loadingContext.value = true
   contextError.value = ''
   try {
-    contextStatus.value = await projectsApi.contextStatus(pid)
+    const result = await projectsApi.contextStatus(pid, contextVersion.value)
+    if (seq === contextSequence) contextStatus.value = result
   } catch (err) {
+    if (seq !== contextSequence) return
     contextStatus.value = null
     contextError.value = err instanceof Error ? err.message : '加载原生上下文状态失败'
   } finally {
-    loadingContext.value = false
+    if (seq === contextSequence) loadingContext.value = false
   }
 }
 
@@ -88,7 +98,9 @@ async function handleRefreshContext() {
   if (!detail.value) return
   refreshingContext.value = true
   try {
-    const res = await projectsApi.refreshContext(detail.value.id, { refresh_code_map: true })
+    const seq = contextSequence
+    const res = await projectsApi.refreshContext(detail.value.id, { refresh_code_map: true, version_id: contextVersion.value })
+    if (seq !== contextSequence) return
     if (res && (res.repos || res.code_map || res.databases)) {
       contextStatus.value = res
     } else {
@@ -203,6 +215,7 @@ const repoStatusRows = computed(() => {
     const headRaw = String(r.head_short || r.head_sha || r.head || r.commit || '')
     return {
       name,
+      snapshot: r.snapshot_id,
       repoType: r.repo_type || '',
       path,
       exists,
@@ -356,6 +369,7 @@ async function loadProjectDetail(pid: string) {
   loadingDetail.value = true
   try {
     const res = await projectsApi.get(pid)
+    if (pid !== selectedProjectId.value) return
     detail.value = res
     syncBasicForm(res)
     void loadContextStatus(pid)
@@ -2043,7 +2057,7 @@ watch(
 
             <!-- 3. 各本地代码仓 Git 状态 -->
             <div class="ctx-section">
-              <div class="ctx-section-title">本地代码仓 Git 只读状态（{{ repoStatusRows.length }}）</div>
+              <div class="ctx-section-title">{{ contextVersion ? store.activeVersion?.name : '项目默认' }} · 源码状态（{{ repoStatusRows.length }}）</div>
               <el-table v-if="repoStatusRows.length" :data="repoStatusRows" size="small" border stripe>
                 <el-table-column label="代码库" min-width="150">
                   <template #default="{ row }">
@@ -2060,6 +2074,7 @@ watch(
                 <el-table-column label="工作区状态" width="160" align="center">
                   <template #default="{ row }">
                     <span v-if="!row.exists" class="status-pill pill-danger">路径不存在</span>
+                    <span v-else-if="row.snapshot" class="status-pill pill-success">版本源码包</span>
                     <span v-else-if="!row.isGit" class="status-pill pill-muted">非 Git 目录</span>
                     <span v-else-if="row.isDirty" class="status-pill pill-warning">
                       有未提交改动{{ row.dirtyCount ? ` (${row.dirtyCount})` : '' }}

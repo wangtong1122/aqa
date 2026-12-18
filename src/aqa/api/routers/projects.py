@@ -137,6 +137,7 @@ class VersionIn(BaseModel):
 
 
 class ContextRefreshReq(BaseModel):
+    version_id: str | None = None
     db_names: list[str] | None = None
     refresh_code_map: bool = True
 
@@ -345,12 +346,15 @@ def update_project(project_id: str, body: ProjectPatch, user: UserRow = Depends(
 @router.get("/{project_id}/context-status")
 def get_project_context_status(
     project_id: str,
+    version_id: str | None = None,
     user: UserRow = Depends(get_current_user),
     db: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """查询项目原生上下文挂载状态（多仓 Git、code_map 索引、只读库画像与脏数据、平台资产计数）。"""
     assert_project_access(db, user, project_id)
-    return ProjectContextHub.inspect_project_context_status(db, project_id)
+    if version_id:
+        assert_writable_version(db, project_id, version_id)
+    return ProjectContextHub.inspect_project_context_status(db, project_id, version_id)
 
 
 @router.post("/{project_id}/context-refresh")
@@ -363,11 +367,14 @@ def refresh_project_context(
     """强制刷新项目全仓 code_map 索引与只读数据库深层画像缓存。"""
     assert_project_access(db, user, project_id)
     # 先释放外层只读连接，再执行耗时较长的代码图谱与外部数据库画像刷新
-    db.close()
     req = body or ContextRefreshReq()
+    if req.version_id:
+        assert_writable_version(db, project_id, req.version_id)
+    db.close()
     return ProjectContextHub.refresh_project_context(
         project_id,
         db_names=req.db_names,
+        version_id=req.version_id,
         refresh_code_map=req.refresh_code_map,
         force_refresh=True,
     )

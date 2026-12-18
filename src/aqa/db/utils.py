@@ -171,8 +171,6 @@ def build_project_config(
     rw = (lambda u: rewrite_loopback_url(u, rewrite)) if rewrite else (lambda u: u)
 
     base_urls = {s.code: rw(s.base_url.strip()) for s in surfaces if s.base_url}
-    if not base_urls:
-        base_urls = {"api": rw("http://127.0.0.1:9000")}
 
     repos: list[RepoConfig] = []
     for entry in repo_entries:

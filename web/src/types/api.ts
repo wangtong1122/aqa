@@ -173,6 +173,7 @@ export interface ProjectDetail extends ProjectSummary {
 // ---- 项目原生挂载上下文状态与清单 (.aqa-context/)
 
 export interface RepoGitStatus {
+  snapshot_id?: string
   name?: string
   repo_type?: RepoType | string
   local_path?: string

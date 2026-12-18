@@ -62,6 +62,7 @@ def test_agent_and_regression_use_the_same_version(version_client, tmp_path):
     assert upload(version_client, "v2", {"a.py": "new", "c.py": "new"}).status_code == 201
     with session_scope() as db:
         cfg, _, repos = build_project_config(db, "demo", "v1")
+        assert cfg.environment.base_urls == {}
         assert len(repos) == 1 and repos[0]["surface_code"] == "api"
         assert (cfg.repos[0].path / "a.py").read_text() == "a"
     ProjectContextHub.materialize_task_context(project_id="demo", version_id="v2", workdir=tmp_path)
@@ -69,5 +70,8 @@ def test_agent_and_regression_use_the_same_version(version_client, tmp_path):
     assert (ctx / "repos/orders/a.py").read_text() == "new"
     assert "v1" in (ctx / "INDEX.md").read_text()
     assert "b.js" in (ctx / "git/orders/changes.json").read_text()
+    url = "/api/v1/projects/demo/context-status"
+    assert version_client.get(url, params={"version_id": "v2"}).json()["code_map"]["cached"]
+    assert not version_client.get(url, params={"version_id": "v1"}).json()["code_map"]["cached"]
     result = version_client.post("/api/v1/projects/demo/versions/v2/regression/select-by-diff", json={})
     assert set(result.json()["changed_files"]) == {"api:a.py", "api:b.js", "api:c.py"}
