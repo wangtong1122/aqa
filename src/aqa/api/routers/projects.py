@@ -33,6 +33,7 @@ from aqa.db.tables import (
     ProjectRepoRow,
     ProjectRow,
     RequirementRow,
+    SourceSnapshotRow,
     SurfaceContractRow,
     UserRow,
     VersionRow,
@@ -315,6 +316,12 @@ def get_project(project_id: str, user: UserRow = Depends(get_current_user), db: 
             .order_by(VersionRow.is_baseline.desc(), VersionRow.created_at.desc())
         ).all()
     )
+    source_names: dict[str, list[str]] = {}
+    for vid, name in db.execute(
+        select(SourceSnapshotRow.version_id, SourceSnapshotRow.name)
+        .join(VersionRow).where(VersionRow.project_id == project_id)
+    ):
+        source_names.setdefault(vid, []).append(name)
     return {
         **_format_project_summary(p, surfaces=surfaces, repos=repos, accounts=accounts, dbs=dbs, versions=versions),
         "surfaces": [_surface_view(s) for s in surfaces],
@@ -322,7 +329,7 @@ def get_project(project_id: str, user: UserRow = Depends(get_current_user), db: 
         "accounts": [_account_view(a) for a in accounts],
         "databases": [_db_view(d) for d in dbs],
         "contracts": [_contract_view(c) for c in contracts],
-        "versions": [_version_view(v) for v in versions],
+        "versions": [{**_version_view(v), "source_names": source_names.get(v.id, [])} for v in versions],
     }
 
 

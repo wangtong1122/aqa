@@ -45,6 +45,7 @@ import {
   formatNumber,
   formatTime,
 } from '@/utils/labels'
+import VersionSources from '@/components/VersionSources.vue'
 import AuthStrategyFields from '@/components/AuthStrategyFields.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
@@ -1335,9 +1336,19 @@ function clearAutopilotReqs() {
   autopilotForm.requirement_ids = []
 }
 
+const sourceVersion = ref<ProjectVersion | null>(null)
+const sourceDialog = ref(false)
+const versionRepos = computed(() => detail.value?.versions.find(v => v.id === resolvedAutopilotVersionId.value)?.source_names || [])
+
+function testSources(id: string) {
+  sourceDialog.value = false
+  void openAutopilotDialog()
+  autopilotForm.version_id = id
+}
+
 const autopilotReadiness = computed(() => {
   const d = detail.value
-  const repos = d?.repos || []
+  const repos = [...new Set([...(d?.repos || []).map(r => r.name), ...versionRepos.value])]
   const surfaces = d?.surfaces || []
   const accounts = d?.accounts || []
   const databases = d?.databases || []
@@ -1694,7 +1705,7 @@ watch(
               <!-- Tab 3: 多代码库 -->
               <el-tab-pane :label="`代码库 (${detail.repos?.length || 0})`" name="repos">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">一个项目可配置多个代码仓库（前端仓、多个后端微服务仓、文档仓），AI 扫描提炼规则与改动回归圈选会自动覆盖全部仓库。</span>
+                  <span class="tab-hint">未打通 Git 时，请到 <el-button link type="primary" @click="activeTab = 'versions'">版本目录上传 ZIP</el-button>。此处维护项目共用的代码库。</span>
                   <el-button type="primary" size="small" :icon="Plus" @click="openRepoModal()">新增代码库</el-button>
                 </div>
                 <el-table :data="detail.repos || []" border stripe>
@@ -1886,6 +1897,14 @@ watch(
                       <span class="status-pill" :class="VERSION_STATUS_MAP[row.status]?.pill || 'pill-muted'">
                         {{ VERSION_STATUS_MAP[row.status]?.label || row.status }}
                       </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="版本源码" width="132">
+                    <template #default="{ row }">
+                      <el-button v-if="!row.is_baseline" type="primary" link @click="sourceVersion = row; sourceDialog = true">
+                        {{ row.source_names?.length ? row.source_names.length + ' 个源码包' : '源码包 / ZIP' }}
+                      </el-button>
+                      <span v-else>聚合视图</span>
                     </template>
                   </el-table-column>
                   <el-table-column prop="description" label="版本说明" min-width="220" />
@@ -2248,6 +2267,11 @@ watch(
       </template>
     </el-dialog>
 
+    <el-dialog v-model="sourceDialog" :title="'版本源码 · ' + sourceVersion?.name" width="min(540px, 94vw)" destroy-on-close>
+      <VersionSources v-if="sourceVersion" :key="sourceVersion.id" :version="sourceVersion" :project="sourceVersion.project_id"
+        :writable="store.user?.role !== 'viewer'" @uploaded="loadProjectDetail(sourceVersion.project_id)" @start="testSources" />
+    </el-dialog>
+
     <!-- 启动项目全自动 AI 测试弹窗（AQA-09 精简首屏 + 可折叠高级配置） -->
     <el-dialog v-model="autopilotDialog" title="启动项目全自动 AI 测试" width="720px" destroy-on-close>
       <div v-if="detail" style="max-height: 68vh; overflow-y: auto; padding-right: 4px">
@@ -2271,6 +2295,7 @@ watch(
           </div>
         </div>
 
+        <p v-if="versionRepos.length">本次使用版本源码包 · {{ versionRepos.join('、') }}</p>
         <div v-if="!autopilotReadiness.hasBasicInfoSource" class="callout-box callout-warning" style="margin-bottom: 12px">
           <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
           <div>

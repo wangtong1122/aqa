@@ -151,6 +151,7 @@ export interface SurfaceContract {
 }
 
 export interface ProjectVersion {
+  source_names?: string[]
   id: string
   project_id: string
   name: string
