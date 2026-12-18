@@ -15,11 +15,13 @@ MAX_CONTENT = 300 * MIB
 MAX_ENTRIES = 20_000
 MAX_FILE = 8 * MIB
 SKIP_DIRS = {"__macosx", "node_modules", "dist", "target", "build", "__pycache__", "vendor"}
-SOURCE_TYPES = set(
-    "py pyw pyi js jsx ts tsx vue svelte mjs cjs html css scss less java kt kts groovy "
-    "go rs rb php cs fs cpp c h hpp swift dart scala sh lua sql graphql proto xml "
-    "md rst txt toml json yaml yml properties gradle mod wxml wxss".split()
-)
+SOURCE_TYPES = {
+    "py", "pyw", "pyi", "js", "jsx", "ts", "tsx", "vue", "svelte", "mjs", "cjs",
+    "html", "css", "scss", "less", "java", "kt", "kts", "groovy", "go", "rs",
+    "rb", "php", "cs", "fs", "cpp", "c", "h", "hpp", "swift", "dart", "scala",
+    "sh", "lua", "sql", "graphql", "proto", "xml", "md", "rst", "txt", "toml",
+    "json", "yaml", "yml", "properties", "gradle", "mod", "wxml", "wxss",
+}
 
 
 def _source_path(entry: ZipInfo) -> Path | None:

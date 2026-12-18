@@ -422,9 +422,9 @@ def expectation_hash(expectations: list[dict[str, Any]]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def db_to_project_config(db: Session, project_id: str) -> tuple[ProjectConfig, dict[str, str]]:
+def db_to_project_config(db: Session, project_id: str, version_id: str | None = None) -> tuple[ProjectConfig, dict[str, str]]:
     """将数据库中的项目配置转换为运行期 `ProjectConfig` 与需注入子进程的 DSN 字典。"""
-    cfg, extra_env, _ = build_project_config(db, project_id)
+    cfg, extra_env, _ = build_project_config(db, project_id, version_id)
     return cfg, extra_env
 
 

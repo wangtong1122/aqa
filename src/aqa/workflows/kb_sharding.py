@@ -425,6 +425,7 @@ async def _run_kb_sharded_rule_extraction(
     scanned_docs: list[str],
     existing_repo_paths: list[Path],
     settings: RuntimeSettings,
+    version_id: str | None = None,
 ) -> None:
     docs_by_ref = {d["doc_ref"]: d for d in all_docs}
     doc_alias_map = _build_knowledge_doc_alias_map(all_docs)
@@ -487,6 +488,7 @@ async def _run_kb_sharded_rule_extraction(
                 sub_task_id=f"{task_id}-rk{s_idx:02d}",
                 task_id=task_id,
                 workflow="rule_extraction",
+                version_id=version_id,
                 model=alias,
                 extra_files=extra_files,
                 spec_conflicts=spec_conflicts,
@@ -674,6 +676,7 @@ async def _run_kb_sharded_rule_extraction(
                     sub_task_id=sub_id,
                     task_id=task_id,
                     workflow="rule_extraction",
+                    version_id=version_id,
                     model=alias,
                     extra_files={
                         "kb_rule_gap.json": {

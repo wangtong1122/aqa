@@ -573,7 +573,7 @@ async def run_exploration(
                 raise KeyError("项目不存在")
             task_row = db.get(AgentTaskRow, task_id)
             task_payload = dict(task_row.payload or {}) if task_row and isinstance(task_row.payload, dict) else {}
-            cfg, extra_env = db_to_project_config(db, es.project_id)
+            cfg, extra_env = db_to_project_config(db, es.project_id, es.version_id)
             rules = db.scalars(
                 select(BusinessRuleRow).where(BusinessRuleRow.project_id == es.project_id, BusinessRuleRow.status == "active")
             ).all()
@@ -1467,7 +1467,7 @@ async def run_exploration(
                     )
                 ).all()
                 visited_all = [u for row in prior_es for u in (row.pages_visited or []) if u]
-                repos_rg = collect_project_repos(db_rg, project_id)
+                repos_rg = collect_project_repos(db_rg, project_id, version_id)
             ledger_rg = await asyncio.to_thread(
                 _load_project_coverage_ledger, project_id, cfg, repos_rg, visited_urls=visited_all
             )

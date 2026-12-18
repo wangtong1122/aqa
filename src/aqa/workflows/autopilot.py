@@ -2111,7 +2111,7 @@ async def run_full_auto_pipeline(
             def _call_ctx_refresh() -> dict[str, Any]:
                 try:
                     return ProjectContextHub.refresh_project_context(
-                        project_id, None, True, force_refresh=force_refresh_ctx
+                        project_id, None, True, force_refresh=force_refresh_ctx, version_id=resolved_version_id
                     )
                 except TypeError:
                     return ProjectContextHub.refresh_project_context(project_id, None, True)
@@ -2390,8 +2390,8 @@ async def run_full_auto_pipeline(
             if not custom_prompt:
                 with contextlib.suppress(Exception):
                     with session_scope() as db_sh:
-                        cfg_sh, _ = db_to_project_config(db_sh, project_id)
-                        repos_sh = collect_project_repos(db_sh, project_id)
+                        cfg_sh, _ = db_to_project_config(db_sh, project_id, resolved_version_id)
+                        repos_sh = collect_project_repos(db_sh, project_id, resolved_version_id)
                     ledger_sh = await asyncio.to_thread(_load_project_coverage_ledger, project_id, cfg_sh, repos_sh)
                     stateful_flows = list(ledger_sh.get("stateful_flows") or [])
                     uncovered_fe_for_shards = list(ledger_sh.get("uncovered_frontend_routes") or [])
@@ -3140,8 +3140,8 @@ async def run_full_auto_pipeline(
                         )
                     ).all()
                 ]
-                repos_exp = collect_project_repos(db, project_id)
-                cfg_exp, _ = db_to_project_config(db, project_id)
+                repos_exp = collect_project_repos(db, project_id, resolved_version_id)
+                cfg_exp, _ = db_to_project_config(db, project_id, resolved_version_id)
 
             if not target_surface_code:
                 exploration_sub_status = "skipped"

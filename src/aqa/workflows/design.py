@@ -86,7 +86,7 @@ async def run_case_design(
                 .where((ReviewChecklistRow.project_id == project_id) | (ReviewChecklistRow.project_id.is_(None)))
                 .order_by(ReviewChecklistRow.project_id.desc(), ReviewChecklistRow.is_default.desc())
             )
-            cfg, extra_env = db_to_project_config(db, project_id)
+            cfg, extra_env = db_to_project_config(db, project_id, version_id)
             ui_surfaces = _collect_active_web_ui_surfaces(db, project_id)
             project_code = proj.code
             req_title = req.title if req else ""

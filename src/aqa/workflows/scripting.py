@@ -64,9 +64,14 @@ async def run_script_generation(
             if not proj:
                 raise KeyError("项目不存在")
             auto_confirm = proj.auto_confirm_repro_defect
-            cfg, extra_env = db_to_project_config(db, project_id)
             ui_surfaces = _collect_active_web_ui_surfaces(db, project_id)
-            cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(case_ids))).all()
+            cases = db.scalars(select(TestCaseRow).where(
+                TestCaseRow.project_id == project_id, TestCaseRow.id.in_(case_ids)
+            )).all()
+            # 基线回归池可能包含多个子版本，各自读取自己的源码。
+            configs = {
+                vid: db_to_project_config(db, project_id, vid) for vid in {case.version_id for case in cases}
+            }
 
         alias = load_models().model_for("script_generation", model)
         _set_task_model(task_id, alias)
@@ -111,6 +116,7 @@ async def run_script_generation(
                     )
 
         async def _gen_one_body(idx: int, tc: TestCaseRow) -> None:
+            cfg, extra_env = configs[tc.version_id]
             tp = _case_to_test_point(tc)
             norm_exps_payload = [e.model_dump(mode="json") for e in tp.expectations]
             fname = f"test_{tp.id.lower().replace('-', '_')}.py"

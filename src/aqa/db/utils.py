@@ -20,6 +20,7 @@ from aqa.config import (
     ProjectConfig,
     RepoConfig,
 )
+from aqa.db.sources import with_version_sources
 from aqa.db.tables import (
     AppSurfaceRow,
     ProjectAccountRow,
@@ -97,7 +98,7 @@ def next_seq_code(db: Session, model_cls: Any, project_id: str, prefix: str, *, 
     return f"{prefix}-{max(nums) + 1:0{width}d}"
 
 
-def collect_project_repos(db: Session, project_id: str) -> list[dict[str, Any]]:
+def collect_project_repos(db: Session, project_id: str, version_id: str | None = None) -> list[dict[str, Any]]:
     """统一汇总项目下所有代码仓库：优先读取独立 `project_repos`，同时兼容端挂载仓库并去重。"""
     repo_rows = db.scalars(
         select(ProjectRepoRow).where(ProjectRepoRow.project_id == project_id).order_by(ProjectRepoRow.created_at)
@@ -148,11 +149,11 @@ def collect_project_repos(db: Session, project_id: str) -> list[dict[str, Any]]:
             }
         )
 
-    return out
+    return with_version_sources(db, project_id, version_id, out) if version_id else out
 
 
 def build_project_config(
-    db: Session, project_id: str
+    db: Session, project_id: str, version_id: str | None = None
 ) -> tuple[ProjectConfig, dict[str, str], list[dict[str, Any]]]:
     """将数据库中的项目配置组装为运行时 `ProjectConfig`、DSN 覆盖字典与仓库元数据清单。
 
@@ -164,7 +165,7 @@ def build_project_config(
     surfaces = db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
     accounts = db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == project_id)).all()
     dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == project_id)).all()
-    repo_entries = collect_project_repos(db, project_id)
+    repo_entries = collect_project_repos(db, project_id, version_id)
 
     rewrite = os.environ.get("AQA_REWRITE_LOCALHOST", "").strip()
     rw = (lambda u: rewrite_loopback_url(u, rewrite)) if rewrite else (lambda u: u)

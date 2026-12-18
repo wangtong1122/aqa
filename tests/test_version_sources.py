@@ -49,3 +49,25 @@ def test_upload_and_compare(version_client, tmp_path):
     assert [comparison[k] for k in ("added", "modified", "deleted")] == [1, 1, 1]
     assert client.get("/api/v1/projects/demo/versions/v2/sources").json() == [result.json()]
     assert len(list((tmp_path / "storage/_sources").iterdir())) == 2
+
+
+def test_agent_and_regression_use_the_same_version(version_client, tmp_path):
+    from aqa.context.hub import ProjectContextHub
+    from aqa.db.tables import ProjectRepoRow
+    from aqa.db.utils import build_project_config
+
+    with session_scope() as db:
+        db.add(ProjectRepoRow(project_id="demo", name="orders", local_path="/old", surface_code="api"))
+    assert upload(version_client, "v1", {"a.py": "a", "b.js": "b"}).status_code == 201
+    assert upload(version_client, "v2", {"a.py": "new", "c.py": "new"}).status_code == 201
+    with session_scope() as db:
+        cfg, _, repos = build_project_config(db, "demo", "v1")
+        assert len(repos) == 1 and repos[0]["surface_code"] == "api"
+        assert (cfg.repos[0].path / "a.py").read_text() == "a"
+    ProjectContextHub.materialize_task_context(project_id="demo", version_id="v2", workdir=tmp_path)
+    ctx = tmp_path / ".aqa-context"
+    assert (ctx / "repos/orders/a.py").read_text() == "new"
+    assert "v1" in (ctx / "INDEX.md").read_text()
+    assert "b.js" in (ctx / "git/orders/changes.json").read_text()
+    result = version_client.post("/api/v1/projects/demo/versions/v2/regression/select-by-diff", json={})
+    assert set(result.json()["changed_files"]) == {"api:a.py", "api:b.js", "api:c.py"}

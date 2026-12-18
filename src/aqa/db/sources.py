@@ -52,3 +52,36 @@ def write_manifest(db: Session, version: VersionRow, name: str, folder: Path, ha
         "base_snapshot_id": previous[0].id if previous else None,
         **{kind: len(paths) for kind, paths in changes.items()},
     }
+
+
+def with_version_sources(db: Session, project_id: str, version_id: str, repos: list[dict]) -> list[dict]:
+    """同名快照覆盖项目路径，保留入口绑定。缺失共享盘时显式失败，防止误测默认分支。"""
+    sources = version_sources(db, project_id, version_id)
+    by_name = {r["name"].casefold(): r for r in repos}
+    names = {s.name.casefold() for s in sources}
+    result = [r for r in repos if r["name"].casefold() not in names]
+    for source in sources:
+        folder = snapshot_root(source.id)
+        path = folder / "repo" / source.name
+        if not path.is_dir():
+            raise FileNotFoundError(f"源码包 {source.name} 未挂载，请核查 AQA_STORAGE_DIR 共享存储")
+        defaults = by_name.get(source.name.casefold(), {})
+        result.append(
+            {
+                "name": source.name,
+                "repo_type": defaults.get("repo_type", "fullstack"),
+                "surface_code": defaults.get("surface_code", ""),
+                "docs_dir": defaults.get("docs_dir", "docs"),
+                "branch": "",
+                "local_path": str(path),
+                "git_url": "",
+                "description": f"版本源码包 {source.filename}",
+                "snapshot_id": source.id,
+                "comparison": source.comparison,
+            }
+        )
+    return result
+
+
+def source_changes(snapshot_id: str) -> dict[str, list[str]]:
+    return json.loads((snapshot_root(snapshot_id) / "changes.json").read_text(encoding="utf-8"))

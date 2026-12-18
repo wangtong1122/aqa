@@ -427,23 +427,7 @@ def start_project_autopilot(
     proj = assert_project_access(db, user, project_id)
     req = body or AutopilotTriggerReq()
 
-    # 1. 前置信息充分性校验（至少具备代码库、系统入口地址、只读库、知识库、需求或项目简介之一）
-    has_repo = bool(collect_project_repos(db, project_id))
-    has_surface_url = any(
-        (s.base_url or "").strip()
-        for s in db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
-    )
-    has_db = db.scalar(select(ProjectDatabaseRow.id).where(ProjectDatabaseRow.project_id == project_id).limit(1)) is not None
-    has_doc = db.scalar(select(KnowledgeDocRow.id).where(KnowledgeDocRow.project_id == project_id).limit(1)) is not None
-    has_req = db.scalar(select(RequirementRow.id).where(RequirementRow.project_id == project_id).limit(1)) is not None
-    has_desc = bool((proj.description or "").strip())
-    if not (has_repo or has_surface_url or has_db or has_doc or has_req or has_desc):
-        raise HTTPException(
-            status_code=400,
-            detail="项目信息不足，无法启动全自动 AI 测试：请至少配置代码仓库、系统访问地址、只读数据库、知识库文档、版本需求或项目简介中的一项。",
-        )
-
-    # 2. 解析或自动创建目标版本
+    # 解析目标版本
     req_version_id = (req.version_id or "").strip() or None
     if req_version_id:
         # 全自动测试必须落到具体子版本；基线版本只做聚合展示
@@ -458,11 +442,25 @@ def start_project_autopilot(
             )
             .order_by(VersionRow.created_at.desc())
         )
-        if not ver:
-            raise HTTPException(
-                status_code=400,
-                detail="当前项目还没有可用的子版本，请先在版本目录新建子版本（如 S.2.40.1、20261216迭代）后再启动全自动测试。",
-            )
+    target_version = ver.id if ver else None
+    # 前置信息充分性校验（至少具备代码库、系统入口地址、只读库、知识库、需求或项目简介之一）
+    has_repo = bool(collect_project_repos(db, project_id, target_version))
+    has_surface_url = any(
+        (s.base_url or "").strip()
+        for s in db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == project_id)).all()
+    )
+    has_db = db.scalar(select(ProjectDatabaseRow.id).where(ProjectDatabaseRow.project_id == project_id).limit(1)) is not None
+    has_doc = db.scalar(select(KnowledgeDocRow.id).where(KnowledgeDocRow.project_id == project_id).limit(1)) is not None
+    has_req = db.scalar(select(RequirementRow.id).where(RequirementRow.project_id == project_id, RequirementRow.version_id == target_version).limit(1)) is not None
+    has_desc = bool((proj.description or "").strip())
+    if not (has_repo or has_surface_url or has_db or has_doc or has_req or has_desc):
+        raise HTTPException(
+            status_code=400,
+            detail="项目信息不足，无法启动全自动 AI 测试：请至少配置代码仓库、系统访问地址、只读数据库、知识库文档、版本需求或项目简介中的一项。",
+        )
+
+    if not ver:
+        raise HTTPException(400, "当前项目没有可用的子版本，请先在版本目录新建子版本。")
 
     # 2b. 校验显式 requirement_ids（存在性及归属当前版本）
     if req.requirement_ids:

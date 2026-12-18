@@ -463,7 +463,7 @@ async def run_case_review(
                         )
                     ).all()
             rules = db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")).all()
-            cfg, extra_env = db_to_project_config(db, project_id)
+            cfg, extra_env = db_to_project_config(db, project_id, version_id)
             ui_surfaces = _collect_active_web_ui_surfaces(db, project_id)
             project_code = proj.code
 

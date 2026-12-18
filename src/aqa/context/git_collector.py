@@ -61,6 +61,10 @@ def inspect_repo_git(repo_path: Path) -> dict[str, Any]:
         base["error"] = f"本地路径不存在或不是目录: {rp}"
         return base
     base["exists"] = True
+    # workspace 可能位于 AQA 自身 Git 树下，禁止向父目录借用提交历史。
+    if not (rp / ".git").exists():
+        base["error"] = "目录不是独立 Git 仓库"
+        return base
 
     try:
         chk = _run_git_readonly(rp, ["rev-parse", "--is-inside-work-tree"])

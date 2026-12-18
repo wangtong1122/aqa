@@ -296,6 +296,8 @@ def unified_context_tools(
         if not repo_root.exists():
             return _text(f"代码仓路径不存在：{repo_root}", is_error=True)
 
+        if not (repo_root / ".git").exists():
+            return _text("无独立 Git 历史。版本包请查看 .aqa-context/git/<仓库>/changes.json。", is_error=True)
         ref = str(args.get("ref") or "").strip()
         if ref.startswith("-"):
             return _text(f"ref 不允许以 '-' 开头：{ref!r}", is_error=True)

@@ -15,6 +15,7 @@ from aqa.common import clip_str
 from aqa.config import RuntimeSettings, load_models
 from aqa.db.session import session_scope
 from aqa.db.tables import (
+    AgentTaskRow,
     BusinessRuleRow,
     KnowledgeDocRow,
     ProjectRow,
@@ -54,11 +55,14 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
             proj = db.get(ProjectRow, project_id)
             if not proj:
                 raise KeyError(f"项目不存在: {project_id}")
-            repo_entries = collect_project_repos(db, project_id) if scan_repos else []
+            task = db.get(AgentTaskRow, task_id)
+            version_id = task.version_id if task else None
+            repo_entries = collect_project_repos(db, project_id, version_id) if scan_repos else []
 
         scanned_docs: list[str] = []
         for repo_item in repo_entries:
-            if not repo_item["local_path"]:
+            # 版本包由上下文直接读取，避免把某个版本的代码摘要写进项目共享知识库。
+            if not repo_item["local_path"] or repo_item.get("snapshot_id"):
                 continue
             summary_md = await asyncio.to_thread(scan_local_repo_summary, Path(repo_item["local_path"]))
             with session_scope() as db:
@@ -90,7 +94,7 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
             emit_task_event(task_id, "progress", f"已扫描代码库 {repo_item['name']}")
 
         with session_scope() as db:
-            cfg, extra_env = db_to_project_config(db, project_id)
+            cfg, extra_env = db_to_project_config(db, project_id, version_id)
             knowledge_docs_rows = db.scalars(
                 select(KnowledgeDocRow)
                 .where(KnowledgeDocRow.project_id == project_id)
@@ -115,6 +119,7 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
                 await _run_kb_sharded_rule_extraction(
                     task_id=task_id,
                     project_id=project_id,
+                    version_id=version_id,
                     cfg=cfg,
                     extra_env=extra_env,
                     alias=alias,
@@ -129,6 +134,7 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
 
             ctx_state, prepare_hook, base_tools, extra_read_roots = _make_context_setup(
                 project_id=project_id,
+                version_id=version_id,
                 cfg=cfg,
                 extra_env=extra_env,
                 sub_task_id=task_id,

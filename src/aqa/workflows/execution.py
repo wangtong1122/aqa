@@ -182,7 +182,7 @@ async def run_test_execution(
                     run_row.finished_at = datetime.now(UTC)
                 finalize_defect_verification(db, run_id)
             else:
-                cfg, extra_env = db_to_project_config(db, project_id)
+                cfg, extra_env = db_to_project_config(db, project_id, version_id)
                 extra_env["AQA_RECORD_VIDEO"] = "1" if record_video_on_failure else "0"
 
         for warn_msg, warn_data in exec_skip_warns:
@@ -822,7 +822,7 @@ async def _ai_diagnose_failure(
 ) -> tuple[dict[str, Any], AgentResult]:
     if cfg is None or extra_env is None:
         with session_scope() as db:
-            cfg, extra_env = db_to_project_config(db, project_id)
+            cfg, extra_env = db_to_project_config(db, project_id, version_id)
     alias = load_models().model_for("failure_triage", model)
     _set_task_model(task_id, alias)
     settings = RuntimeSettings()

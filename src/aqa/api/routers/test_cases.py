@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
 from aqa.db.session import get_session, storage_root
+from aqa.db.sources import source_changes
 from aqa.db.tables import (
     AgentTaskRow,
     BusinessRuleRow,
@@ -909,7 +910,7 @@ def select_regression_by_diff(
     """根据关联代码仓库的近期改动文件（或手动粘贴的改动文件清单）智能圈选受影响的回归用例 + P0 核心必跑用例。"""
     assert_project_access(db, user, project_id)
     _, scope = version_scope(db, project_id, version_id)
-    repo_entries = collect_project_repos(db, project_id)
+    repo_entries = collect_project_repos(db, project_id, version_id)
     changed_files: list[str] = [f.strip() for f in body.changed_files if f.strip()]
     changed_surfaces: set[str] = set()
     repo_notes: list[str] = []
@@ -918,21 +919,29 @@ def select_regression_by_diff(
         for repo in repo_entries:
             if not repo["local_path"]:
                 continue
-            rp = Path(repo["local_path"])
-            if not (rp / ".git").exists():
-                repo_notes.append(f"{repo['name']}：路径未初始化 Git 仓库（{repo['local_path']}）")
-                continue
-            r = subprocess.run(
-                ["git", "-c", "safe.directory=*", "-C", str(rp), "diff", "--name-only", body.base_ref],
-                capture_output=True, text=True, timeout=10, check=False,
-            )
-            files = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()] if r.returncode == 0 else []
-            if not files:
-                r2 = subprocess.run(
-                    ["git", "-c", "safe.directory=*", "-C", str(rp), "status", "--porcelain"],
+            if repo.get("snapshot_id"):
+                delta = source_changes(repo["snapshot_id"])
+                files = [path for paths in delta.values() for path in paths]
+                base = repo["comparison"]["base_version"] or "首次导入"
+                repo_notes.append(f"{repo['name']}：版本包对比 {base}，共 {len(files)} 个文件变化")
+                if not files:
+                    continue
+            else:
+                rp = Path(repo["local_path"])
+                if not (rp / ".git").exists():
+                    repo_notes.append(f"{repo['name']}：路径未初始化 Git 仓库（{repo['local_path']}）")
+                    continue
+                r = subprocess.run(
+                    ["git", "-c", "safe.directory=*", "-C", str(rp), "diff", "--name-only", body.base_ref],
                     capture_output=True, text=True, timeout=10, check=False,
                 )
-                files = [ln[3:].strip() for ln in r2.stdout.splitlines() if len(ln) > 3]
+                files = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()] if r.returncode == 0 else []
+                if not files:
+                    r2 = subprocess.run(
+                        ["git", "-c", "safe.directory=*", "-C", str(rp), "status", "--porcelain"],
+                        capture_output=True, text=True, timeout=10, check=False,
+                    )
+                    files = [ln[3:].strip() for ln in r2.stdout.splitlines() if len(ln) > 3]
             if files:
                 if repo["surface_code"]:
                     changed_surfaces.add(repo["surface_code"])
