@@ -185,12 +185,27 @@ ORDER BY i.priority, i.test_case_code, i.param_key, r.created_at DESC;
 
 |环节|提示入口|技能与适合改的内容|
 |---|---|---|
-|规则提炼|[rules.py](../src/aqa/workflows/rules.py) 内组装|无独立技能。核对引用的业务材料和冲突处理|
+|规则提炼|[rules.py](../src/aqa/workflows/rules.py) 内组装|默认无独立技能，可挂载项目规范核对来源和冲突|
 |用例设计与历史转化|`CASE_DESIGN_SYSTEM`、`CASE_IMPORT_DESIGN_SYSTEM`|[test-design](../skills/test-design/SKILL.md) 约定边界、数据组合和业务预期|
 |用例评审与补漏|`CASE_REVIEW_SYSTEM`|[case-review](../skills/case-review/SKILL.md) 补充强制评审项和常见遗漏|
 |脚本生成|`SCRIPT_GENERATION_SYSTEM`|[pytest-script](../skills/pytest-script/SKILL.md) 约定检查点、定位、数据准备和清理|
 |探索|`EXPLORATION_SYSTEM`|[exploration](../skills/exploration/SKILL.md) 约定角色、探索重点、操作目的与取证|
 |失败分析|`FAILURE_TRIAGE_SYSTEM`|[triage](../skills/triage/SKILL.md) 和脚本技能一起区分产品、脚本、环境和预期问题|
+
+### 挂载项目技能
+
+以优惠订单为例，先在「项目管理 → 项目技能」点「导入 Markdown」，选择[订单金额核对](../docs/examples/订单金额核对.md)，勾选「用例生成」和「用例评审」，检查正文并保存。也可以直接新增。选定项目内的各版本共用这份配置，其他项目不受影响。特定版本的活动门槛放在该版本的需求中。
+
+1. 项目成员可查看，有项目访问权限的 QA 或管理员可编辑。每项目最多 12 项，每项最多 6000 字，每个环节已启用的正文总计不超过 8000 字。保存冲突时先复制草稿，再加载最新配置合并。
+2. 项目技能只导入 Markdown 正文，不加载脚本和附件。它随对应环节的任务提示发送给模型，勿填写账号、密钥或客户信息。全局技能仍保留，短规范直接附在提示中，超过 3000 字的全局规范由智能体按需读取。
+3. 用同一需求分别启用、停用技能各跑一次。到工作台「执行沙箱与技能」核对技能名、指纹和准备耗时，再检查生成的边界和金额是否正确。准备耗时是各次智能体启动的累计值，并行时不能用来代替总时长。
+4. Kubernetes 初始化只补齐缺失文件。已有持久卷的环境要对比线上全局规范与新版 `test-design`、`case-review`，通过全局规范编辑页合并保留团队修改。项目技能保存于 `projects.agent_skills`，随数据库备份。
+
+### 何时可以减少评审调用
+
+- 想先看草稿时，在「测试用例 → AI 生成用例」选「快速生成待审用例」。知识库分片仍会检查覆盖缺口并补漏。生成后另行发起评审。
+- 全自动测试启用第 4 阶段综合评审后，可打开「高级配置 → 合并评审」，省去每批用例生成后的单独评审。新补充的用例仍须复核，关闭第 4 阶段时不能合并。
+- 默认保留分批评审。对关键流程，建议先固定需求、模型和代码版本，比较两种模式的总耗时、有效用例数和漏测项，再决定是否长期合并。
 
 ### 还原一次点击
 
