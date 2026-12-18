@@ -136,6 +136,7 @@ async def run_script_generation(
 
             materials = inputs.get(tc.code, {}).get("files", [])
             trial_env = dict(extra_env)
+            trial_env["AQA_INPUT_TASK"] = task_id
             if materials:
                 trial_env["AQA_INPUT_SPEC"] = json.dumps({tc.code: inputs[tc.code]})
             target_case_payload = {

@@ -32,6 +32,8 @@ class TestRecord:
     cleanup_results: list[dict[str, Any]] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
     frontend_invariants: list[dict[str, Any]] = field(default_factory=list)
+    callback_url: str = ""
+    callback_matched: bool = False
     data: dict[str, Any] | None = field(default=None, repr=False)
     _cleanups: list[tuple[str, Any]] = field(default_factory=list, repr=False)
 
@@ -106,6 +108,46 @@ class RunContext:
 
             self.current.data = expand(template)
         return self.current.data
+
+    def _callback_request(self, **params) -> dict:
+        import httpx
+
+        bridge = os.environ.get("AQA_CALLBACK_BRIDGE")
+        if not bridge or not self.current:
+            raise RuntimeError("当前运行未启用回调")
+        reply = httpx.post(bridge, json={"code": self.current.test_point_id, **params}, trust_env=False).json()
+        if "error" in reply:
+            raise AssertionError(reply["error"])
+        return reply
+
+    def callback_url(self) -> str:
+        """先登记再发业务请求，同一参数实例多次读取返回同一地址。"""
+        if not self.current or "callback.json" not in self.material_names():
+            raise RuntimeError("请先配置 callback.json")
+        if not self.current.callback_url:
+            self.current.callback_url = self._callback_request(execution=self.run_dir.name)["url"]
+        return self.current.callback_url
+
+    def wait_callback(self, url: str, *, match: dict | None = None) -> dict:
+        """同时核对人工配置和脚本中的动态业务编号，后者不能覆盖前者。"""
+        import time
+
+        if not url or not self.current or url != self.current.callback_url:
+            raise ValueError("需要当前用例登记的回调地址")
+        config = json.loads(self.material("callback.json").read_text(encoding="utf-8-sig"))
+        deadline = time.monotonic() + config.get("timeout_s", 30) + 2
+        while time.monotonic() < deadline:
+            reply = self._callback_request(ticket=url.rsplit("/", 1)[-1])
+            if "data" in reply:
+                data = reply["data"]
+                for fields in (config["expected"], match or {}):
+                    for name, expected in fields.items():
+                        if name not in data or json.dumps(data[name], sort_keys=True) != json.dumps(expected, sort_keys=True):
+                            raise AssertionError(f"回调字段 {name} 不匹配")
+                self.current.callback_matched = True
+                return data
+            time.sleep(0.5)
+        raise AssertionError("等待外部回调超时")
 
     def register_cleanup(self, fn: Any, label: str = "") -> None:
         """登记数据清理回调；用例结束时（无论成功失败）按后进先出顺序执行。"""

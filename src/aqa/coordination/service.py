@@ -244,9 +244,15 @@ def main(role):
             if client and not scheduler:
                 consume(client, pool)
                 return
+            last_cleanup = 0.0
             while True:
                 try:
                     if scheduler:
+                        if time.monotonic() - last_cleanup > 60:
+                            from aqa.callbacks import expire_tickets
+
+                            expire_tickets()
+                            last_cleanup = time.monotonic()
                         schedule()
                         for pair in due(["leased"]):
                             try:

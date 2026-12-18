@@ -423,6 +423,11 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):  # type: ignore[no-untyped-def]
     outcome = yield
     report = outcome.get_result()
+    if report.when == "call" and report.passed:
+        ctx = _ctx()
+        if "callback.json" in ctx.material_names() and ctx.current and not ctx.current.callback_matched:
+            report.outcome = "failed"
+            report.longrepr = "已要求外部回调，但脚本未成功等待并核对回调"
     entry = _outcomes.setdefault(item.nodeid, {"nodeid": item.nodeid, "outcome": "passed", "duration_s": 0.0, "message": ""})
     entry["duration_s"] = round(entry["duration_s"] + report.duration, 3)
     entry["test_point_id"] = getattr(getattr(item, "module", None), "TEST_POINT_ID", None)

@@ -142,3 +142,42 @@ def retire(
     row.retired_at = datetime.now(UTC)
     db.commit()
     return {"ok": True}
+
+
+@router.get("/callbacks")
+def callbacks(
+    project_id: str,
+    version_id: str,
+    case_id: str,
+    db: Session = Depends(get_session),
+    user: UserRow = Depends(get_current_user),
+):
+    import os
+
+    from aqa.db.tables import CallbackTicketRow
+
+    _case(db, user, project_id, version_id, case_id)
+    rows = db.scalars(
+        select(CallbackTicketRow)
+        .where(CallbackTicketRow.test_case_id == case_id)
+        .order_by(CallbackTicketRow.created_at.desc())
+        .limit(30)
+    )
+    return {
+        "enabled": bool(
+            os.getenv("AQA_CALLBACK_BASE_URL")
+            and len(os.getenv("AQA_CALLBACK_SIGNING_KEY", "")) >= 32
+            and os.getenv("AQA_SECRET_KEY")
+        ),
+        "events": [
+            {
+                "id": row.id,
+                "execution_id": row.execution_id,
+                "status": row.status,
+                "created_at": row.created_at,
+                "expires_at": row.expires_at,
+                "received_at": row.received_at,
+            }
+            for row in rows
+        ],
+    }

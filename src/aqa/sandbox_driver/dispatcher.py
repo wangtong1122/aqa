@@ -56,7 +56,7 @@ def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
         repo_paths = [Path(r["local_path"]) for r in collect_project_repos(db, row.project_id) if r["local_path"]]
         from aqa.coordination.events import durable
         secret_env: dict[str, str] = {"AQA_EVENT_STORE":"sql"} if durable() else {}
-        for k in ("AQA_TASK_TOKEN_SECRET", "AQA_SECRET_KEY", "AQA_DISABLE_VIDEO", "AQA_KEEP_PASSED_VIDEO"):
+        for k in ("AQA_TASK_TOKEN_SECRET", "AQA_SECRET_KEY", "AQA_DISABLE_VIDEO", "AQA_KEEP_PASSED_VIDEO", "AQA_CALLBACK_BASE_URL"):
             if os.environ.get(k):
                 secret_env[k] = os.environ[k]
         # 项目只读库 DSN（支持地址/用户名/密码自动组装与旧 DSN）与自定义鉴权插件引用的 *_env 环境变量
