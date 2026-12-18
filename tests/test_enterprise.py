@@ -224,3 +224,18 @@ def test_message_isolation_and_fixed_sample(client):
         resp = client.post(url + "/evaluations/r", json={"evaluated": scope, "findings": []})
         assert resp.status_code == code
     assert client.get(url + "/evaluations").json()["rows"][0]["metrics"]["precision"] is None
+
+
+def test_batch_ack_isolates_bad_message_and_skips_duplicate(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock, call
+
+    from aqa.coordination import service
+
+    client, pool = Mock(), Mock()
+    valid = SimpleNamespace(body=b'{"task_id":"report","generation":2}')
+    broken = SimpleNamespace(body=b'{}')
+    monkeypatch.setattr(service, "claim", Mock(side_effect=[True, False]))
+    service.handle_batch(client, pool, [broken, valid, valid])
+    pool.submit.assert_called_once_with(service.run, "report", 2)
+    assert client.ack.call_args_list == [call(valid), call(valid)]

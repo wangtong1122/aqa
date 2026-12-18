@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -202,20 +202,33 @@ def run(tid, gen):
     heartbeat(tid, gen)
 
 
-def consume(client, pool):
-    if client:
-        for msg in client.receive(1, 30):
+def handle_batch(client, pool, messages):
+    """单条异常只影响该消息，其余任务仍可领取和确认。"""
+    for msg in messages:
+        try:
             body = json.loads(msg.body)
             tid, gen = body["task_id"], body["generation"]
-            # 已持久化租约后即可确认。若此时崩溃，调度器按租约恢复，不依赖消息可见期。
             if claim(tid, gen):
                 pool.submit(run, tid, gen)
+            # 已领取的任务由租约恢复。重复、已取消或等待额度的消息也已由数据库处理。
             client.ack(msg)
-    else:
-        for tid, gen in due(["pending"]):
-            if claim(tid, gen):
-                pool.submit(run, tid, gen)
-        time.sleep(0.5)
+        except Exception:
+            log.exception("消费失败，未确认消息将重新投递")
+
+
+def consume(client, pool):
+    """SDK 每次 receive 只轮询一个主题。并行等待一轮主题，业务线程池只执行已领取的任务。"""
+    with ThreadPoolExecutor(max_workers=len(broker.TOPICS), thread_name_prefix="long-poll") as polls:
+        pending = {polls.submit(client.receive, 8, 30) for _ in broker.TOPICS}
+        while True:
+            ready, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in ready:
+                try:
+                    handle_batch(client, pool, future.result())
+                except Exception:
+                    log.exception("拉取消息失败，稍后重试")
+                    time.sleep(1)
+                pending.add(polls.submit(client.receive, 8, 30))
 
 
 def main(role):
@@ -228,6 +241,9 @@ def main(role):
     client = broker.connect(scheduler) if mode() == "rocketmq" else None
     try:
         with ThreadPoolExecutor(max_workers=32) as pool:
+            if client and not scheduler:
+                consume(client, pool)
+                return
             while True:
                 try:
                     if scheduler:
@@ -242,7 +258,10 @@ def main(role):
                                 publish(client, *pair)
                         time.sleep(1)
                     else:
-                        consume(client, pool)
+                        for tid, gen in due(["pending"]):
+                            if claim(tid, gen):
+                                pool.submit(run, tid, gen)
+                        time.sleep(0.5)
                 except Exception:
                     log.exception("调度暂时失败，稍后重试")
                     time.sleep(3)

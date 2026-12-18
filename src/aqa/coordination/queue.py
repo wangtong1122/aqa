@@ -73,7 +73,7 @@ def claim(task_id, generation):
         if busy:
             item.state = "pending"
             item.generation += 1
-            item.ready_at = now + timedelta(seconds=5)
+            item.ready_at = now + timedelta(seconds=min(10, generation))
             item.error = "等待并发额度"
             return False
         item.state = "leased"
