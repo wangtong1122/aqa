@@ -95,3 +95,18 @@ def test_delete_only_own_source_folders(version_client, tmp_path):
     assert (root / second["id"] / "changes.json").is_file()
     assert version_client.delete("/api/v1/projects/demo").status_code == 200
     assert not (root / second["id"]).exists()
+
+
+def test_context_reserves_repository_index_name(version_client, tmp_path):
+    from aqa.context.hub import ProjectContextHub
+
+    result = version_client.post(
+        "/api/v1/projects/demo/versions/v1/sources",
+        data={"name": "README.md"},
+        files={"file": ("docs.zip", make_zip({"intro.md": "hello"}))},
+    )
+    assert result.status_code == 201
+    ProjectContextHub.materialize_task_context(project_id="demo", version_id="v1", workdir=tmp_path)
+    repos = tmp_path / ".aqa-context/repos"
+    assert (repos / "README.md").is_file()
+    assert (repos / "README.md_2/intro.md").read_text() == "hello"

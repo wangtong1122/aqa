@@ -1335,16 +1335,17 @@ class ProjectContextHub:
             "| --- | --- | --- | --- | --- | --- | --- |",
         ]
         repos_manifest: list[dict[str, Any]] = []
-        used_repo_slugs: set[str] = set()
+        # README.md 是导航文件。大小写不敏感的文件系统也要保证仓库目录互不覆盖。
+        used_repo_slugs = {"readme.md", ".", ".."}
 
         for r in snap["repos"]:
             base_slug = _safe_slug(r["name"], "repo")
             slug = base_slug
             suffix = 2
-            while slug in used_repo_slugs:
+            while slug.casefold() in used_repo_slugs:
                 slug = f"{base_slug}_{suffix}"
                 suffix += 1
-            used_repo_slugs.add(slug)
+            used_repo_slugs.add(slug.casefold())
 
             lp = r.get("local_path") or ""
             git_info = {}
