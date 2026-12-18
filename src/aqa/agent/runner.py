@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import inspect
 import json
 import os
@@ -319,6 +320,8 @@ def _extract_tool_result_preview(content: Any, limit: int = 1400) -> str:
 
 
 def _jsonable(obj: Any) -> Any:
+    if isinstance(obj, ThinkingBlock):
+        return {"_type": "ThinkingBlock", "omitted": True}
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         data = {"_type": type(obj).__name__}
         for f in dataclasses.fields(obj):
@@ -453,6 +456,18 @@ def _prepare_workdir(store: Store, task: AgentTask) -> tuple[Path, Path]:
     return session_dir, work
 
 
+def _input_versions(task: AgentTask, work: Path) -> dict[str, str]:
+    """基于实际下发的副本计算短摘要，区分模板、任务内容、技能和模型路由变化。"""
+    versions = {
+        "系统提示": hashlib.sha256(task.system_append.encode()).hexdigest()[:12],
+        "任务提示": hashlib.sha256(task.prompt.encode()).hexdigest()[:12],
+    }
+    for skill in task.skills:
+        path = work / ".claude" / "skills" / skill / "SKILL.md"
+        versions[skill] = hashlib.sha256(path.read_bytes()).hexdigest()[:12] if path.is_file() else "未找到"
+    return versions
+
+
 def _dedupe_paths(paths: list[Path]) -> list[Path]:
     seen: set[str] = set()
     out: list[Path] = []
@@ -572,6 +587,7 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
             "mcp_tools": mcp_names,
             "read_roots": [str(p) for p in read_roots],
             "context_manifest": manifest,
+            "input_versions": _input_versions(task, work),
             "prompt_chars": len(task.prompt),
             "prompt_preview": task.prompt[:2400],
             "system_append": task.system_append[:1000],
@@ -593,22 +609,11 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
                     stop_reason = str(getattr(message, "stop_reason", "") or "")
                     for block in message.content:
                         if isinstance(block, ThinkingBlock):
-                            thinking_text = str(getattr(block, "thinking", "") or "")
-                            if thinking_text.strip():
-                                first_line = thinking_text.strip().splitlines()[0][:120]
-                                _emit(
-                                    "llm_thinking",
-                                    first_line,
-                                    {
-                                        "turn": turn_no,
-                                        "max_turns": task.max_turns,
-                                        "agent_label": task.label,
-                                        "model": msg_model,
-                                        "thinking": thinking_text[:3000],
-                                        "chars": len(thinking_text),
-                                        "usage": msg_usage,
-                                    },
-                                )
+                            # 复盘使用业务目标、工具结果和断言，内部推理仅记录轮次。
+                            _emit("model_turn", "模型处理本轮输入", {
+                                "turn": turn_no, "max_turns": task.max_turns,
+                                "agent_label": task.label, "model": msg_model, "usage": msg_usage,
+                            })
                         elif isinstance(block, ToolUseBlock):
                             result.tool_calls[block.name] = result.tool_calls.get(block.name, 0) + 1
                             pending_tools[block.id] = {

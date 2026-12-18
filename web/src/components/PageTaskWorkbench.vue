@@ -790,7 +790,7 @@ const liveMetrics = computed(() => {
       if (d.max_turns) maxTurns = Number(d.max_turns)
       if (d.agent_label) currentAgentLabel = String(d.agent_label)
     }
-    if (ev.type === 'llm_thinking' || ev.type === 'llm_text' || ev.type === 'tool_call') {
+    if (ev.type === 'model_turn' || ev.type === 'llm_text' || ev.type === 'tool_call') {
       const t = Number(d.turn || 0)
       if (t > currentTurn) currentTurn = t
       if (d.max_turns) maxTurns = Number(d.max_turns)
@@ -869,6 +869,7 @@ const liveMetrics = computed(() => {
     builtinTools,
     mcpTools,
     readRoots,
+    versions: Object.entries((initData.input_versions || {}) as Record<string, string>),
     promptChars: Number(initData.prompt_chars || 0),
     promptPreview: String(initData.prompt_preview || ''),
     systemAppend: String(initData.system_append || ''),
@@ -910,7 +911,7 @@ const filteredEvents = computed(() => {
     .filter(({ ev }) => {
       if (eventCategory.value === 'all') return true
       if (eventCategory.value === 'llm') {
-        return ev.type === 'llm_thinking' || ev.type === 'llm_text' || ev.type === 'agent_summary'
+        return ev.type === 'model_turn' || ev.type === 'llm_text' || ev.type === 'agent_summary'
       }
       if (eventCategory.value === 'tools') {
         return (
@@ -922,7 +923,7 @@ const filteredEvents = computed(() => {
         )
       }
       return (
-        ev.type !== 'llm_thinking' &&
+        ev.type !== 'model_turn' &&
         ev.type !== 'llm_text' &&
         ev.type !== 'tool_call' &&
         ev.type !== 'tool_result'
@@ -1058,7 +1059,7 @@ function summarizePayloadShort(task: AgentTaskItem): string {
 function eventMeta(type: string): { label: string; pill: string } {
   const map: Record<string, { label: string; pill: string }> = {
     agent_init: { label: '智能体初始化', pill: 'pill-primary' },
-    llm_thinking: { label: '大模型思考', pill: 'pill-primary' },
+    model_turn: { label: '模型轮次', pill: 'pill-primary' },
     llm_text: { label: '智能体分析结论', pill: 'pill-muted' },
     tool_call: { label: '调用工具', pill: 'pill-primary' },
     tool_result: { label: '工具返回', pill: 'pill-success' },
@@ -1640,7 +1641,7 @@ async function handleCleanupFinished() {
                   <button
                     v-for="cat in [
                       { id: 'all', label: '全部轨迹' },
-                      { id: 'llm', label: '大模型思考与结论' },
+                      { id: 'llm', label: '模型轮次与结论' },
                       { id: 'tools', label: '工具调用与守卫' },
                       { id: 'milestones', label: '业务产出与里程碑' },
                     ]"
@@ -1688,27 +1689,8 @@ async function handleCleanupFinished() {
                     <span class="trace-time num">{{ formatTime(ev.ts) }}</span>
                   </div>
 
-                  <!-- thinking 事件 -->
-                  <template v-if="ev.type === 'llm_thinking'">
-                    <div class="trace-msg thinking-box">
-                      {{
-                        expandedEvents[index]
-                          ? ev.data?.thinking
-                          : String(ev.data?.thinking || ev.message || '').slice(0, 320)
-                      }}
-                    </div>
-                    <div class="trace-foot-actions">
-                      <span v-if="ev.data?.chars" class="muted-meta num">思考长度 {{ ev.data.chars }} 字符</span>
-                      <el-button
-                        v-if="String(ev.data?.thinking || '').length > 320"
-                        link
-                        type="primary"
-                        size="small"
-                        @click="toggleEventExpand(index)"
-                      >
-                        {{ expandedEvents[index] ? '收起完整思考链' : '展开完整思考链' }}
-                      </el-button>
-                    </div>
+                  <template v-if="ev.type === 'model_turn' || ev.type === 'llm_thinking'">
+                    <span>模型处理本轮输入，操作依据与实测结果见工具记录和探索时间线。</span>
                   </template>
 
                   <!-- llm_text 事件 -->
@@ -1893,6 +1875,10 @@ async function handleCleanupFinished() {
                     <div class="kv-row">
                       <span class="kv-k">加载技能 (Skills)</span>
                       <span class="kv-v mono">{{ liveMetrics.skills.length ? liveMetrics.skills.join(', ') : '无' }}</span>
+                    </div>
+                    <div class="kv-row">
+                      <span class="kv-k">提示与技能版本</span>
+                      <span class="kv-v mono">{{ liveMetrics.versions.map(([k,v]) => k + ' ' + v).join(' · ') || '未记录' }}</span>
                     </div>
                     <div class="kv-row">
                       <span class="kv-k">内置工具</span>
@@ -2441,7 +2427,7 @@ async function handleCleanupFinished() {
   border-color: var(--warning-border);
 }
 
-.trace-row.trace-kind-llm_thinking {
+.trace-row.trace-kind-model_turn {
   background: #f5f8ff;
   border-color: var(--primary-border);
 }

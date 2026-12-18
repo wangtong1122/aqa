@@ -180,7 +180,10 @@ routes:
     assert res.tool_calls == {"Read": 1}
 
     kinds = [k for k, _, _ in captured]
-    assert kinds == ["agent_init", "llm_thinking", "tool_call", "tool_result", "llm_text", "agent_summary"]
+    assert kinds == ["agent_init", "model_turn", "tool_call", "tool_result", "llm_text", "agent_summary"]
+    assert len(captured[0][2]["input_versions"]["系统提示"]) == 12
+    assert "先检查需求" not in str(captured)
+    assert "先检查需求" not in (Path(res.session_dir) / "transcript.jsonl").read_text()
     assert captured[1][2]["turn"] == 1
     assert captured[3][2]["tool"] == "Read"
     assert captured[3][2]["output_preview"] == "file content ok"
