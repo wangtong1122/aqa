@@ -238,8 +238,54 @@ def test_batch_ack_isolates_bad_message_and_skips_duplicate(monkeypatch):
 
     client, pool = Mock(), Mock()
     valid = SimpleNamespace(body=b'{"task_id":"report","generation":2}')
-    broken = SimpleNamespace(body=b'{}')
+    broken = SimpleNamespace(body=b"{}")
     monkeypatch.setattr(service, "claim", Mock(side_effect=[True, False]))
     service.handle_batch(client, pool, [broken, valid, valid])
     pool.submit.assert_called_once_with(service.run, "report", 2)
     assert client.ack.call_args_list == [call(valid), call(valid)]
+
+
+def test_cancel_pipeline_closes_only_live_children_and_preserves_progress(client):
+    from aqa.db.tables import ExplorationSessionRow, TestRunRow, VersionRow
+    from aqa.workflows import finish_task
+
+    def task(key, workflow, status="running", **payload):
+        return AgentTaskRow(
+            id=key, project_id="orders", version_id="v", workflow=workflow, status=status, payload=payload
+        )
+
+    with session_scope() as db:
+        db.add(VersionRow(id="v", project_id="orders", name="v1"))
+        db.flush()
+        master = task("master", "full_auto")
+        master.result = {"manifest_id": "frozen", "stages": [{"key": "execution"}]}
+        db.add_all(
+            [
+                master,
+                task("exec", "test_execution", parent_task_id="master", run_id="run"),
+                task("exp", "exploration", parent_task_id="master", session_id="explore"),
+                task("done", "case_design", "completed", parent_task_id="master"),
+                task("unrelated", "case_design", parent_task_id="other"),
+                TestRunRow(id="run", project_id="orders", version_id="v", status="running"),
+                ExplorationSessionRow(
+                    id="explore",
+                    task_id="exp",
+                    project_id="orders",
+                    version_id="v",
+                    title="检查订单",
+                    charter="金额",
+                    status="running",
+                ),
+            ]
+        )
+    client.post("/api/v1/tasks/master/cancel").raise_for_status()
+    finish_task("exec", "completed", {"late": True})
+    with session_scope() as db:
+        for key in ("master", "exec", "exp"):
+            row = db.get(AgentTaskRow, key)
+            assert row.status == "cancelled" and row.finished_at
+        assert db.get(AgentTaskRow, "master").result["manifest_id"] == "frozen"
+        assert db.get(AgentTaskRow, "done").status == "completed"
+        assert db.get(AgentTaskRow, "unrelated").status == "running"
+        assert db.get(TestRunRow, "run").status == "cancelled"
+        assert db.get(ExplorationSessionRow, "explore").status == "cancelled"

@@ -975,7 +975,7 @@ def _finish_task(task_id: str, status: str, result: dict[str, Any], error: str =
     with session_scope() as db:
         row = db.get(AgentTaskRow, task_id, with_for_update=True)
         if row:
-            if row.status == "cancelled":
+            if row.status in ("cancelled", "failed", "completed"):
                 return
             row.status = status
             row.result = result

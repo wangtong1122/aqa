@@ -1488,8 +1488,8 @@ def _persist_live_progress(
             "counts": counts,
             "updated_at": updated_at,
         }
-        row = db.get(AgentTaskRow, master_task_id)
-        if row:
+        row = db.get(AgentTaskRow, master_task_id, with_for_update=True)
+        if row and row.status in ("queued", "running"):
             cur = dict(row.result or {})
             cur["live_progress"] = live_progress
             row.result = cur
@@ -1915,8 +1915,8 @@ async def run_full_auto_pipeline(
                 if resolved_version_id
                 else {"cases": 0, "scripts": 0, "defects": 0}
             )
-            row = db.get(AgentTaskRow, task_id)
-            if row:
+            row = db.get(AgentTaskRow, task_id, with_for_update=True)
+            if row and row.status in ("queued", "running"):
                 cur = dict(row.result or {})
                 cur["stages"] = snap
                 cur["child_task_ids"] = list(child_task_ids)
@@ -1948,9 +1948,23 @@ async def run_full_auto_pipeline(
             },
         )
 
-    def _create_child_task(workflow_name: str, payload: dict[str, Any], created_by_val: str) -> str:
+    def _create_child_task(
+        workflow_name: str,
+        payload: dict[str, Any],
+        created_by_val: str,
+        *,
+        run: TestRunRow | None = None,
+    ) -> str:
+        """主任务已终止时禁止派生新任务。执行批次和子任务一起提交，取消时才不会遗漏。"""
         with session_scope() as db:
-            crow = AgentTaskRow(
+            parent = db.get(AgentTaskRow, task_id, with_for_update=True)
+            if not parent or parent.status not in ("queued", "running"):
+                raise asyncio.CancelledError()
+            if run is not None:
+                db.add(run)
+                db.flush()
+                payload = {**payload, "run_id": run.id}
+            child = AgentTaskRow(
                 project_id=project_id,
                 version_id=resolved_version_id,
                 workflow=workflow_name,
@@ -1959,11 +1973,37 @@ async def run_full_auto_pipeline(
                 payload={**payload, "parent_task_id": task_id},
                 created_by=created_by_val,
             )
-            db.add(crow)
-            db.flush()
-            cid = crow.id
-        child_task_ids.append(cid)
-        return cid
+            db.add(child)
+        child_task_ids.append(child.id)
+        return child.id
+
+    def _create_execution(ids: list[str], *, smoke: bool) -> tuple[str, str]:
+        scope = {
+            "source": "smoke_first" if smoke else "full_auto",
+            "case_ids": ids,
+            "manifest_id": manifest_id,
+        }
+        if not smoke:
+            scope.update(requirement_ids=req_filter, include_regression=include_regression)
+        run = TestRunRow(
+            project_id=project_id,
+            version_id=resolved_version_id,
+            manifest_id=manifest_id,
+            build_id=build_id,
+            environment=environment,
+            kind="requirement",
+            scope=scope,
+            status="running",
+            model=model or "",
+            triggered_by=created_by,
+        )
+        child_id = _create_child_task(
+            "test_execution",
+            {**scope, "kind": run.kind, "auto_diagnose": not smoke},
+            created_by,
+            run=run,
+        )
+        return run.id, child_id
 
     try:
         # 解析项目、操作人、目标版本（为空时自动复用最新版本或创建 v1.0.0）
@@ -2186,38 +2226,7 @@ async def run_full_auto_pipeline(
                 sel_sm = select_executable_scripts(db_sm, sm_cases) if sm_cases else None
                 smoke_case_ids = [c.id for c in sm_cases if sel_sm is not None and c.id in sel_sm.ready][:20]
             if smoke_case_ids:
-                with session_scope() as db_sm:
-                    sm_run = TestRunRow(
-                        project_id=project_id,
-                        version_id=resolved_version_id,
-                        manifest_id=manifest_id,
-                        build_id=build_id,
-                        environment=environment,
-                        kind="requirement",
-                        scope={
-                            "source": "smoke_first",
-                            "case_ids": smoke_case_ids,
-                            "manifest_id": manifest_id,
-                        },
-                        status="running",
-                        model=model or "",
-                        triggered_by=created_by,
-                    )
-                    db_sm.add(sm_run)
-                    db_sm.flush()
-                    smoke_run_id = sm_run.id
-                sm_child_id = _create_child_task(
-                    "test_execution",
-                    {
-                        "run_id": smoke_run_id,
-                        "case_ids": smoke_case_ids,
-                        "kind": "requirement",
-                        "auto_diagnose": False,
-                        "manifest_id": manifest_id,
-                        "source": "smoke_first",
-                    },
-                    created_by,
-                )
+                smoke_run_id, sm_child_id = _create_execution(smoke_case_ids, smoke=True)
                 sm_status, sm_res, sm_err = await _run_child_stage(
                     task_id,
                     "test_execution",
@@ -3005,39 +3014,7 @@ async def run_full_auto_pipeline(
                     metrics={"executable_cases": 0, "missing_scripts": missing_s6, "stale_scripts": stale_s6},
                 )
             else:
-                with session_scope() as db:
-                    run_row = TestRunRow(
-                        project_id=project_id,
-                        version_id=resolved_version_id,
-                        manifest_id=manifest_id,
-                        build_id=build_id,
-                        environment=environment,
-                        kind="requirement",
-                        scope={
-                            "case_ids": exec_case_ids,
-                            "source": "full_auto",
-                            "manifest_id": manifest_id,
-                            "requirement_ids": req_filter,
-                            "include_regression": include_regression,
-                        },
-                        status="running",
-                        model=model or "",
-                        triggered_by=created_by,
-                    )
-                    db.add(run_row)
-                    db.flush()
-                    run_id = run_row.id
-                exec_child_id = _create_child_task(
-                    "test_execution",
-                    {
-                        "run_id": run_id,
-                        "case_ids": exec_case_ids,
-                        "kind": "requirement",
-                        "auto_diagnose": True,
-                        "manifest_id": manifest_id,
-                    },
-                    created_by,
-                )
+                run_id, exec_child_id = _create_execution(exec_case_ids, smoke=False)
                 _update_stage(
                     5,
                     "running",
@@ -3343,6 +3320,9 @@ async def run_full_auto_pipeline(
                             created_by,
                         )
                         with session_scope() as db_es:
+                            crow = db_es.get(AgentTaskRow, exp_child_id, with_for_update=True)
+                            if not crow or crow.status != "running":
+                                raise asyncio.CancelledError()
                             es_row = ExplorationSessionRow(
                                 project_id=project_id,
                                 version_id=resolved_version_id,
@@ -3363,9 +3343,7 @@ async def run_full_auto_pipeline(
                             db_es.add(es_row)
                             db_es.flush()
                             session_id = es_row.id
-                            crow = db_es.get(AgentTaskRow, exp_child_id)
-                            if crow:
-                                crow.payload = {**(crow.payload or {}), "session_id": session_id}
+                            crow.payload = {**(crow.payload or {}), "session_id": session_id}
 
                         warn_msg: str | None = None
                         async with exp_sem:

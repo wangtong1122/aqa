@@ -1629,8 +1629,8 @@ async def run_exploration(
         final_status = "completed" if (res.status == "completed" or partial_ok) else "failed"
         err_text = "" if partial_ok else "; ".join(res.errors)
         with session_scope() as db2:
-            row = db2.get(ExplorationSessionRow, session_id)
-            if row:
+            row = db2.get(ExplorationSessionRow, session_id, with_for_update=True)
+            if row and row.status == "running":
                 row.status = final_status
                 row.model = alias
                 row.defect_ids = list(defect_ids)
@@ -1650,8 +1650,8 @@ async def run_exploration(
         }
     except Exception as exc:  # noqa: BLE001
         with session_scope() as db2:
-            row = db2.get(ExplorationSessionRow, session_id)
-            if row:
+            row = db2.get(ExplorationSessionRow, session_id, with_for_update=True)
+            if row and row.status == "running":
                 row.status = "failed"
                 row.error = f"{type(exc).__name__}: {exc}"
                 row.finished_at = datetime.now(UTC)

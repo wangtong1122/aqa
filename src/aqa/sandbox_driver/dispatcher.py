@@ -126,14 +126,30 @@ def interrupt(db, task, status, reason):
     task.error = reason
     task.finished_at = datetime.now(UTC)
     payload = task.payload or {}
+    if task.workflow == "full_auto":
+        # 流水线共用一个沙箱，子任务没有单独的容器或租约。直接按父 ID 查，
+        # 即使最后一次进度快照尚未写入，也能结束刚启动的并行分片。
+        children = db.scalars(
+            select(AgentTaskRow)
+            .where(
+                AgentTaskRow.project_id == task.project_id,
+                AgentTaskRow.workflow != "full_auto",
+                AgentTaskRow.status.in_(("running", "queued")),
+                AgentTaskRow.payload["parent_task_id"].as_string() == task.id,
+            )
+            .order_by(AgentTaskRow.id)
+            .with_for_update()
+        ).all()
+        for child in children:
+            interrupt(db, child, status, reason)
     if task.workflow == "exploration" and payload.get("session_id"):
-        session = db.get(ExplorationSessionRow, payload["session_id"])
+        session = db.get(ExplorationSessionRow, payload["session_id"], with_for_update=True)
         if session and session.task_id == task.id and session.status == "running":
             session.status = status
             session.error = reason
             session.finished_at = task.finished_at
     if task.workflow == "test_execution" and payload.get("run_id"):
-        run = db.get(TestRunRow, payload["run_id"])
+        run = db.get(TestRunRow, payload["run_id"], with_for_update=True)
         if run and run.project_id == task.project_id and run.status in ("queued", "running"):
             run.status = status
             run.summary = {**(run.summary or {}), "note": reason}
@@ -142,7 +158,7 @@ def interrupt(db, task, status, reason):
         snapshot = db.get(SourceSnapshotRow, payload["snapshot_id"])
         if snapshot and snapshot.comparison.get("history") == "pending":
             snapshot.comparison = {**snapshot.comparison, "history": "failed"}
-    if task.created_by:
+    if task.created_by and not payload.get("parent_task_id"):
         db.add(
             NotificationRow(
                 project_id=task.project_id,
@@ -178,14 +194,14 @@ async def cancel_dispatched_task(task_id: str) -> bool:
             lease.state = "done"
         mode = row.execution_mode
         ref = row.container_ref or ""
-        row.result = {"container_ref": ref, "stopped": False}
+        row.result = {**(row.result or {}), "container_ref": ref, "stopped": False}
     event_bus.publish(f"task:{task_id}", {"type": "done", "status": "cancelled", "error": error})
     if ref and mode in SUPPORTED_EXECUTION_MODES:
         stopped = await get_sandbox_driver(SandboxConfig(mode=mode)).cancel_task(task_id, ref)
         with session_scope() as db:
             row = db.get(AgentTaskRow, task_id)
             if row:
-                row.result = {"container_ref": ref, "stopped": stopped}
+                row.result = {**(row.result or {}), "container_ref": ref, "stopped": stopped}
                 if not stopped:
                     row.error = error + "，未确认容器退出，请检查沙箱状态"
     return True
@@ -213,7 +229,7 @@ async def _execute_workflow(task_id: str) -> None:
         row = db.get(AgentTaskRow, task_id)
         if not row:
             raise KeyError(f"任务不存在: {task_id}")
-        if row.status=="cancelled":
+        if row.status not in ("queued", "running"):
             return
         wf = normalize_workflow(row.workflow)
         pid = row.project_id

@@ -246,6 +246,10 @@ async def run_test_execution(
         touched_pairs: set[tuple[str, str]] = set()
         invalid_passed_count = 0
         with session_scope() as db:
+            # pytest 返回时任务可能已取消。先锁批次再写证据，避免迟到回包参与门禁。
+            run_row = db.get(TestRunRow, run_id, with_for_update=True)
+            if run_row and run_row.status in ("cancelled", "failed"):
+                return
             m_row = db.get(RunManifestRow, manifest_id) if manifest_id else None
             m_by_pair: dict[tuple[str, str], RunManifestItemRow] = {}
             if m_row is not None:
@@ -375,7 +379,6 @@ async def run_test_execution(
                 db.flush()  # 参数化用例可能新增条目，汇总前先让查询可见。
                 finalize_manifest(db, m_row)
 
-            run_row = db.get(TestRunRow, run_id)
             if run_row:
                 run_row.status = "completed"
                 cur_scope = dict(run_row.scope or {})
@@ -794,8 +797,8 @@ async def run_test_execution(
         _finish_task(task_id, "completed", finish_payload)
     except Exception as exc:  # noqa: BLE001
         with session_scope() as db:
-            run_row = db.get(TestRunRow, run_id)
-            if run_row:
+            run_row = db.get(TestRunRow, run_id, with_for_update=True)
+            if run_row and run_row.status != "cancelled":
                 run_row.status = "failed"
                 run_row.finished_at = datetime.now(UTC)
         _finish_task(task_id, "failed", {}, error=f"{type(exc).__name__}: {exc}")
