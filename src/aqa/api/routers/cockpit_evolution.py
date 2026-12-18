@@ -1206,7 +1206,12 @@ def _task_matches_scope(t: AgentTaskRow, scope: str | None) -> bool:
 
 
 def _serialize_task(t: AgentTaskRow) -> dict[str, Any]:
+    from sqlalchemy.orm import object_session
+
+    from aqa.coordination.events import durable, recent
     events = t.events or []
+    if durable():
+        events = recent(object_session(t), t.id) or events
     return {
         "id": t.id,
         "project_id": t.project_id,
@@ -1335,6 +1340,9 @@ async def stream_task_events(task_id: str, request: Request):
         if not t:
             raise HTTPException(status_code=404, detail="任务不存在")
         assert_project_access(db, user, t.project_id)
+        from aqa.coordination.events import durable, stream
+        if durable():
+            return EventSourceResponse(stream(request, task_id), ping=20, headers={"Cache-Control":"no-cache"})
         initial_events = list(t.events or [])
         initial_status = t.status
 

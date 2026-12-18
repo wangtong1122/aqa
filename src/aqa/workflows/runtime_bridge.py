@@ -149,6 +149,8 @@ class EventBus:
         self._queues: dict[str, list[asyncio.Queue[dict[str, Any]]]] = defaultdict(list)
 
     def publish(self, channel: str, event: dict[str, Any]) -> None:
+        from aqa.coordination.events import signal
+        signal(channel)
         payload = {"ts": datetime.now(UTC).isoformat(), **event}
         for q in list(self._queues.get(channel, [])):
             try:
@@ -173,6 +175,11 @@ _SUPPRESSED_STDOUT_TASK_IDS: set[str] = set()
 def _append_task_event(session: Session, task_id: str, ev: dict[str, Any]) -> None:
     row = session.get(AgentTaskRow, task_id)
     if row:
+        from aqa.coordination.events import durable
+        from aqa.db.tables import TaskEventRow
+        if durable():
+            session.add(TaskEventRow(task_id=task_id, payload=ev))
+            return
         events = list(row.events or [])
         events.append(ev)
         row.events = events[-500:]
@@ -966,6 +973,8 @@ def _finish_task(task_id: str, status: str, result: dict[str, Any], error: str =
     with session_scope() as db:
         row = db.get(AgentTaskRow, task_id)
         if row:
+            if row.status == "cancelled":
+                return
             row.status = status
             row.result = result
             row.error = error

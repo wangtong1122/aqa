@@ -1,0 +1,101 @@
+"""事件正文只存 MySQL。Redis Stream 唤醒跨副本订阅者，掉线后凭数据库游标补读。"""
+
+import asyncio
+import json
+import os
+from functools import lru_cache
+
+import redis
+from sqlalchemy import select
+
+from aqa.db.session import session_scope
+from aqa.db.tables import AgentTaskRow, TaskEventRow
+
+
+def durable():
+    return os.getenv("AQA_EVENT_STORE") == "sql" or os.getenv("AQA_QUEUE") in {"mysql", "rocketmq"}
+
+
+def key(suffix):
+    return os.getenv("AQA_PREFIX", "aqa_dev") + ":" + suffix
+
+
+@lru_cache(maxsize=4)
+def connection(url):
+    return redis.Redis.from_url(
+        url,
+        socket_connect_timeout=0.4,
+        socket_timeout=1.5,
+        retry=redis.retry.Retry(redis.backoff.NoBackoff(), 0),
+    )
+
+
+def cache():
+    url = os.getenv("AQA_REDIS_URL")
+    return connection(url) if url else None
+
+
+def signal(channel):
+    client = cache()
+    if client is None:
+        return
+    try:
+        stream = key(channel)
+        pipe = client.pipeline(transaction=False)
+        pipe.xadd(stream, {"changed": 1}, maxlen=128)
+        pipe.expire(stream, 3600)
+        pipe.execute()
+    except redis.RedisError:
+        pass  # 消息仅用于降低延迟，读端超时会主动补读。
+
+
+def wait_for_change(task_id, offset):
+    client = cache()
+    if client is not None:
+        try:
+            rows = client.xread({key("task:" + task_id): offset}, block=650)
+            return rows[0][1][-1][0] if rows else offset
+        except redis.RedisError:
+            pass
+    import time
+
+    time.sleep(0.5)
+    return offset
+
+
+def recent(db, task_id):
+    rows = db.scalars(
+        select(TaskEventRow.payload).filter_by(task_id=task_id).order_by(TaskEventRow.id.desc()).limit(500)
+    ).all()
+    return list(reversed(rows))
+
+
+def read_page(task_id, cursor):
+    with session_scope() as db:
+        task = db.get(AgentTaskRow, task_id)
+        if not task:
+            return [], "deleted"
+        rows = db.execute(
+            select(TaskEventRow.id, TaskEventRow.payload)
+            .filter_by(task_id=task_id)
+            .where(TaskEventRow.id > cursor)
+            .order_by(TaskEventRow.id)
+            .limit(200)
+        ).all()
+        return rows, task.status
+
+
+async def stream(request, task_id):
+    raw = request.headers.get("last-event-id", "")
+    cursor = int(raw) if raw.isdigit() and len(raw) < 11 else 0
+    offset = "$"
+    while not await request.is_disconnected():
+        rows, status = await asyncio.to_thread(read_page, task_id, cursor)
+        for cursor, ev in rows:
+            yield {"id": str(cursor), "data": json.dumps(ev, ensure_ascii=False)}
+        if len(rows) == 200:
+            continue
+        if status not in ("running", "queued"):
+            yield {"data": json.dumps({"type": "done", "status": status})}
+            return
+        offset = await asyncio.to_thread(wait_for_change, task_id, offset)

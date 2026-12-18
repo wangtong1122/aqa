@@ -18,3 +18,16 @@ def test_project_role_and_audit(client):
     client.headers["Authorization"] = "Bearer " + client.post("/api/v1/auth/login", json=credentials).json()["access_token"]
     assert client.put(url + "/skills", json=client.get(url + "/skills").json()).status_code == 403
     assert [task["project_id"] for task in client.get("/api/v1/tasks").json()] == ["orders"]
+
+
+def test_durable_events(client, monkeypatch):
+    from aqa.workflows import emit_task_event, finish_task
+    monkeypatch.setenv("AQA_EVENT_STORE", "sql")
+    with session_scope() as db:
+        db.add(AgentTaskRow(id="one", project_id="orders", workflow="case_design", status="running"))
+    emit_task_event("one", "started", "first")
+    emit_task_event("one", "progress", "second")
+    finish_task("one", "completed", {})
+    assert len(client.get("/api/v1/tasks/one").json()["events"]) == 2
+    text = client.get("/api/v1/events/tasks/one", headers={"Last-Event-ID": "1"}).text
+    assert "first" not in text and "second" in text and "done" in text

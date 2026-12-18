@@ -54,7 +54,8 @@ def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
         dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == row.project_id)).all()
 
         repo_paths = [Path(r["local_path"]) for r in collect_project_repos(db, row.project_id) if r["local_path"]]
-        secret_env: dict[str, str] = {}
+        from aqa.coordination.events import durable
+        secret_env: dict[str, str] = {"AQA_EVENT_STORE":"sql"} if durable() else {}
         for k in ("AQA_TASK_TOKEN_SECRET", "AQA_SECRET_KEY", "AQA_DISABLE_VIDEO", "AQA_KEEP_PASSED_VIDEO"):
             if os.environ.get(k):
                 secret_env[k] = os.environ[k]

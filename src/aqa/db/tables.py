@@ -855,3 +855,13 @@ class AuditRow(Base):
     target: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
+
+
+class TaskEventRow(Base):
+    __tablename__ = "task_events"
+    __table_args__ = _table_args(comment="按任务追加的执行事件与断线续传游标")
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("agent_tasks.id", ondelete="CASCADE"), index=True)
+    payload: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
