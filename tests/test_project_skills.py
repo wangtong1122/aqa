@@ -62,3 +62,25 @@ def test_skill_limits_and_unknown_workflow(client):
     ):
         assert client.put(PATH, json={**config, "skills": items}).status_code == 422
     assert client.get(PATH).json() == config
+
+
+def test_skill_delivery_keeps_long_team_edits_on_disk(tmp_path, monkeypatch):
+    from aqa.agent.skills import mount_skills
+    from aqa.project_skills import SkillSet
+
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    source = tmp_path / "skills/test-design/SKILL.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("只输出可验证预期")
+    config = SkillSet(skills=[SKILL])
+    mounted = mount_skills(tmp_path / "run1", ["test-design"], config, "case_design")
+    first = mounted.prompt("设计用例")
+    assert "只输出可验证预期" in first and SKILL["content"] in first
+    assert source.read_text() == "只输出可验证预期"
+
+    long_text = "团队规范" * 1000
+    source.write_text(long_text)
+    second = mount_skills(tmp_path / "run2", ["test-design"], config, "case_import")
+    assert second.prompt("导入") == "导入"
+    assert second.versions["test-design"] != mounted.versions["test-design"]
+    assert (tmp_path / "run2/.claude/skills/test-design/SKILL.md").read_text() == long_text

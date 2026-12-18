@@ -277,14 +277,10 @@ async def run_case_design(
 项目：{cfg.name}（{project_id}）
 {target_section}
 {focus_section}{web_ui_mandate_design}
-## 原生上下文挂载导航（全量无截断）
-1. 先读 `.aqa-context/INDEX.md` 了解完整资产清单；
-2. 精读需求原文与原型图（可调 `mcp__aqa__inspect_image` 解析原图/流程图）、`.aqa-context/rules/all_rules.md`、`.aqa-context/contracts/contracts.md`、`.aqa-context/assets/defect_patterns.md`、`.aqa-context/assets/test_cases.md`（防重复）；
-3. 重点查阅 `.aqa-context/code_map/coverage_ledger.md`（未覆盖后端接口与前端路由账本）与 `.aqa-context/code_map/code_risk_hints.md`（灰盒源码静态高危验证线索，如缺鉴权路由、参数化查询边界、特权字段批量赋值防护、跳转/路径白名单），优先覆盖 0 覆盖接口并通过真实断言验证高危线索；
-4. 查阅 `.aqa-context/code_map/`（全仓接口/权限注解/DTO/前端路由）、`.aqa-context/db/`（DDL、状态枚举、账号数据归属 `account_data_map.md`）与 `.aqa-context/repos/` 源码，必要时使用 `Task` 子智能体并行深挖或调用 `probe_api` / `probe_ui_page` 实时探测。
-
-## 真值优先级铁律与设计要求
-- **怎么调看源码/`code_map`/库表，测什么严格看需求文档 + 业务规则 + 安全边界基线**：绝不可顺从有缺陷的代码降低预期；若发现需求与源码矛盾或源码缺鉴权/校验，必须按正确预期写抓 Bug 用例，并同步调用 `mcp__aqa__report_spec_conflict` 提单！
+## 本次取证顺序
+1. 从 `.aqa-context/INDEX.md` 定位当前需求、变更、规则与已有用例，优先处理本范围未覆盖项。
+2. 结合 `code_map/coverage_ledger.md` 和 `code_map/code_risk_hints.md` 选择关键路径。只读相关章节与源码，原型图按需调用 `inspect_image`。
+3. 已核对的事实复用。存在冲突时调用 `mcp__aqa__report_spec_conflict`，不得按错误实现降低预期。
 {coverage_guidance}
 - 写操作用例必须写清 `setup_steps` 与 `teardown_steps`，每条预期必须具体可判定并给出 `key_values`；
 - 每条用例必须填写真实 `trace`（`code_refs`、`api_endpoints`、`db_tables`、`doc_refs`），逐批调用 `mcp__aqa__save_test_cases` 保存。{kb_single_hint}
@@ -298,7 +294,8 @@ async def run_case_design(
             prompt=prompt,
             label="多维度测试设计智能体",
             system_append=_compose_workflow_system_append(
-                "你是资深多维度测试设计专家。先阅读 test-design 技能，充分利用 .aqa-context/ 全量资产与 Task 子智能体设计高捕获率测试用例。"
+                "你是资深多维度测试设计专家，按 test-design 技能生成并保存可验证用例。",
+                preferred_attr="CASE_DESIGN_SYSTEM",
             ),
             builtin_tools=ALL_BUILTIN_TOOLS,
             mcp_tools=[*base_tools1, save_test_cases_tool],
