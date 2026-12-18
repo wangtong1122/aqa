@@ -131,6 +131,15 @@ def interrupt(db, task, status, reason):
     task.error = reason
     task.finished_at = datetime.now(UTC)
     payload = task.payload or {}
+    if task.workflow in ("script_generation", "test_execution"):
+        from sqlalchemy import update
+
+        from aqa.db.tables import CallbackTicketRow
+
+        db.execute(update(CallbackTicketRow).where(
+            CallbackTicketRow.task_id == task.id,
+            CallbackTicketRow.status.in_(("waiting", "received")),
+        ).values(status="closed", payload=""))
     if task.workflow == "full_auto":
         # 流水线共用一个沙箱，子任务没有单独的容器或租约。直接按父 ID 查，
         # 即使最后一次进度快照尚未写入，也能结束刚启动的并行分片。

@@ -19,6 +19,16 @@ from aqa.secrets import encrypt_value
 router = APIRouter(tags=["测试回调"])
 
 
+@router.post("/callbacks")
+async def receive_fixed_callback(request: Request):
+    """仅支持固定通知地址的服务可通过透传字段将本次编号带回来。"""
+    try:
+        ticket = UUID(request.headers.get("X-AQA-Ticket", ""))
+    except ValueError as exc:
+        raise HTTPException(422, "请在 X-AQA-Ticket 传入本次回调编号") from exc
+    return await receive_callback(ticket, request)
+
+
 @router.post("/callbacks/{ticket}")
 async def receive_callback(ticket: UUID, request: Request):
     key = os.getenv("AQA_CALLBACK_SIGNING_KEY", "")

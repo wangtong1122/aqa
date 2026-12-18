@@ -75,6 +75,12 @@ class Mailbox:
             if row.status == "received":
                 data = json.loads(decrypt_value(row.payload))
                 row.status, row.payload = "consumed", ""
+                # 校验来自冻结配置的业务预期，不能让执行中的脚本改写临时文件后放宽条件。
+                for key, expected in self.configs[code][1]["expected"].items():
+                    if key not in data or json.dumps(data[key], sort_keys=True) != json.dumps(
+                        expected, sort_keys=True
+                    ):
+                        return {"error": f"回调字段 {key} 不匹配"}
                 return {"data": data}
             if row.expires_at <= datetime.now(UTC):
                 row.status = "expired"

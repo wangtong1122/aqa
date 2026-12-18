@@ -101,3 +101,54 @@ def test_missing_wait_fails_real_pytest(receiver, tmp_path):
     )
     result = _run_pytest_with_project_cfg(cfg, env, "tqg", [script], "script_trial")
     assert "未成功等待" in str(result)
+
+
+def test_fixed_receiver_and_immutable_expectation(receiver):
+    api, ctx, *_ = receiver
+    url = ctx.callback_url()
+    ticket = ctx.callback_id()
+    stamp = str(int(time.time()))
+    raw = b'{"status":"WRONG"}'
+    signature = hmac.new(KEY.encode(), f"{stamp}.{ticket}.".encode() + raw, hashlib.sha256).hexdigest()
+    response = api.post(
+        "/api/v1/callbacks",
+        content=raw,
+        headers={"X-AQA-Ticket": ticket, "X-AQA-Timestamp": stamp, "X-AQA-Signature": signature},
+    )
+    response.raise_for_status()
+    ctx.material("callback.json").write_text('{"expected":{"status":"WRONG"}}')
+    with pytest.raises(AssertionError, match="不匹配"):
+        ctx.wait_callback(url)
+
+
+def test_signed_callback_during_real_pytest(receiver, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import select
+
+    api, _, spec, version = receiver
+    with session_scope() as db:
+        cfg, env = db_to_project_config(db, "tqg", version.id)
+    env["AQA_INPUT_SPEC"] = json.dumps(spec)
+    script = tmp_path / "test_signed.py"
+    script.write_text(f"""TEST_POINT_ID={next(iter(spec))!r}
+def test_receive(aqa):
+    url=aqa.callback_url()
+    assert aqa.wait_callback(url,match={{'id':'1001'}})['status']=='OK'
+""")
+
+    def notify():
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            with session_scope() as db:
+                ticket = db.scalar(select(CallbackTicketRow.id).filter_by(status="waiting"))
+            if ticket:
+                return post(api, "/api/v1/callbacks/" + ticket).status_code
+            time.sleep(0.05)
+        raise AssertionError("未登记通知地址")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        response = pool.submit(notify)
+        run = _run_pytest_with_project_cfg(cfg, env, "tqg", [script], "script_trial")
+        assert response.result() == 200
+        assert run.exit_code == 0 and run.outcomes[0].outcome == "passed"

@@ -117,7 +117,10 @@ class RunContext:
         bridge = os.environ.get("AQA_CALLBACK_BRIDGE")
         if not bridge or not self.current:
             raise RuntimeError("当前运行未启用回调")
-        reply = httpx.post(bridge, json={"code": self.current.test_point_id, **params}, trust_env=False).json()
+        try:
+            reply = httpx.post(bridge, json={"code": self.current.test_point_id, **params}, trust_env=False).json()
+        except (httpx.HTTPError, ValueError):
+            raise RuntimeError("无法连接本次执行的回调通道") from None
         if "error" in reply:
             raise AssertionError(reply["error"])
         return reply
@@ -129,6 +132,10 @@ class RunContext:
         if not self.current.callback_url:
             self.current.callback_url = self._callback_request(execution=self.run_dir.name)["url"]
         return self.current.callback_url
+
+    def callback_id(self) -> str:
+        """固定回调地址场景，将此编号作为业务系统的透传字段。"""
+        return self.callback_url().rsplit("/", 1)[-1]
 
     def wait_callback(self, url: str, *, match: dict | None = None) -> dict:
         """同时核对人工配置和脚本中的动态业务编号，后者不能覆盖前者。"""
@@ -142,10 +149,9 @@ class RunContext:
             reply = self._callback_request(ticket=url.rsplit("/", 1)[-1])
             if "data" in reply:
                 data = reply["data"]
-                for fields in (config["expected"], match or {}):
-                    for name, expected in fields.items():
-                        if name not in data or json.dumps(data[name], sort_keys=True) != json.dumps(expected, sort_keys=True):
-                            raise AssertionError(f"回调字段 {name} 不匹配")
+                for name, expected in (match or {}).items():
+                    if name not in data or json.dumps(data[name], sort_keys=True) != json.dumps(expected, sort_keys=True):
+                        raise AssertionError(f"回调字段 {name} 不匹配")
                 self.current.callback_matched = True
                 return data
             time.sleep(0.5)

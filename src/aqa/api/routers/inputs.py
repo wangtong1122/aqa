@@ -173,7 +173,9 @@ def callbacks(
             {
                 "id": row.id,
                 "execution_id": row.execution_id,
-                "status": row.status,
+                "status": "expired"
+                if row.status == "waiting" and row.expires_at <= datetime.now(UTC)
+                else row.status,
                 "created_at": row.created_at,
                 "expires_at": row.expires_at,
                 "received_at": row.received_at,
