@@ -9,6 +9,8 @@ from aqa.db.tables import Base
 
 OUTPUT = Path(__file__).resolve().parents[1] / "docs" / "database.md"
 GROUPS = {
+    "如何调度与恢复": "task_outbox task_attempts task_events task_schedules resource_quotas",
+    "如何评测与协作": "audit_events notifications ai_usage_records ai_evaluations skill_revisions defect_followups release_approvals",
     "谁能访问哪个项目": "users projects project_members",
     "测哪套系统，使用什么资料": (
         "app_surfaces surface_contracts project_accounts project_databases project_repos "
@@ -26,6 +28,34 @@ GROUPS = {
 
 # 旧表无 comment 的同名列共用释义。外键优先展示目标表，避免手工维护两份关系。
 GLOSSARY = """
+duration_ms 执行耗时（毫秒）
+replaced_by 替换该版本的账号
+last_task 上次发起的任务 ID
+cost_usd SDK 估算费用（美元），无报价时为空
+action 操作名称
+worker 消费任务的实例
+ready_at 下次投递或检查租约的时间
+message 通知内容
+heartbeat 最近心跳时间
+failures 连续投递失败次数
+generation 消息轮次，过期消息不允许再次启动
+approved 负责人是否通过签核
+next_run 下次触发时间
+author 记录作者
+assignee 跟进人
+versions 提示词与已挂载技能指纹
+skills 替换前的项目技能列表
+capacity 并发上限
+cron 上海时区五段调度表达式
+tokens 会话消耗的 Token
+comment 处理意见
+target 目标对象标识
+state 投递状态
+reviewer 签核账号
+note 最近处理说明
+enabled 是否启用
+recipient 接收账号
+seen 是否已读
 acceptance_criteria_md 验收标准
 actor 操作角色
 actors 参与角色

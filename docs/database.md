@@ -1,6 +1,6 @@
 # AQA 数据库字典
 
-MySQL 共 32 张业务表、442 个字段。另有迁移表 `alembic_version`，主键 `version_num VARCHAR(32)` 记录当前修订。
+MySQL 共 44 张业务表、514 个字段。另有迁移表 `alembic_version`，主键 `version_num VARCHAR(32)` 记录当前修订。
 
 索引按业务问题组织。字段类型和可空性以 ORM 声明为准，唯一组合只列主键之外的约束。JSON 中的业务标识可能没有数据库外键。建库以 Alembic 导出的 SQL 为准。
 
@@ -8,6 +8,18 @@ MySQL 共 32 张业务表、442 个字段。另有迁移表 `alembic_version`，
 
 |业务问题|表|用途|字段数|
 |---|---|---|---:|
+|如何调度与恢复|[task_outbox](#task_outbox)|任务与消息同事务入库，领取时校验投递轮次|6|
+|如何调度与恢复|[task_attempts](#task_attempts)|任务执行租约和恢复记录|6|
+|如何调度与恢复|[task_events](#task_events)|按任务追加的执行事件与断线续传游标|4|
+|如何调度与恢复|[task_schedules](#task_schedules)|按上海时区执行的定时测试计划|8|
+|如何调度与恢复|[resource_quotas](#resource_quotas)|全局、项目和模型并发上限|2|
+|如何评测与协作|[audit_events](#audit_events)|管理操作与业务写入审计，不记录请求正文|7|
+|如何评测与协作|[notifications](#notifications)|站内通知及个人已读标记|6|
+|如何评测与协作|[ai_usage_records](#ai_usage_records)|单次智能体用量、成本及输入版本|11|
+|如何评测与协作|[ai_evaluations](#ai_evaluations)|固定样本评测结果，保留会话所用技能及提示指纹|6|
+|如何评测与协作|[skill_revisions](#skill_revisions)|项目技能发布前的完整快照，支持按版本回滚|5|
+|如何评测与协作|[defect_followups](#defect_followups)|缺陷指派与跟进记录|6|
+|如何评测与协作|[release_approvals](#release_approvals)|负责人对已冻结的门禁结论签核|5|
 |谁能访问哪个项目|[users](#users)|平台用户账号|7|
 |谁能访问哪个项目|[projects](#projects)|被测项目主表|14|
 |谁能访问哪个项目|[project_members](#project_members)|项目成员授权|4|
@@ -40,6 +52,162 @@ MySQL 共 32 张业务表、442 个字段。另有迁移表 `alembic_version`，
 |怎样决定能否发布|[release_decisions](#release_decisions)|版本发布门禁决策|12|
 |怎样决定能否发布|[report_templates](#report_templates)|测试报告模板|7|
 |怎样决定能否发布|[test_reports](#test_reports)|版本测试报告|10|
+
+## task_outbox
+
+任务与消息同事务入库，领取时校验投递轮次
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`task_id`|`VARCHAR(36)`|否|PK → `agent_tasks.id`|任务标识|
+|`state`|`VARCHAR(16)`|否||投递状态|
+|`generation`|`INTEGER`|否||消息轮次，过期消息不允许再次启动|
+|`failures`|`INTEGER`|否||连续投递失败次数|
+|`ready_at`|`DATETIME(6)`|否||下次投递或检查租约的时间|
+|`error`|`VARCHAR(200)`|否||错误|
+
+## task_attempts
+
+任务执行租约和恢复记录
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`task_id`|`VARCHAR(36)`|否|PK → `agent_tasks.id`|任务标识|
+|`generation`|`INTEGER`|否|PK|消息轮次，过期消息不允许再次启动|
+|`worker`|`VARCHAR(128)`|否||消费任务的实例|
+|`started_at`|`DATETIME(6)`|否||开始时间|
+|`heartbeat`|`DATETIME(6)`|否||最近心跳时间|
+|`note`|`VARCHAR(255)`|否||最近处理说明|
+
+## task_events
+
+按任务追加的执行事件与断线续传游标
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`id`|`INTEGER`|否|PK|记录标识|
+|`task_id`|`VARCHAR(36)`|否|→ `agent_tasks.id`|任务标识|
+|`payload`|`JSON`|否||任务输入参数|
+|`created_at`|`DATETIME(6)`|否||创建时间|
+
+## task_schedules
+
+按上海时区执行的定时测试计划
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`id`|`VARCHAR(36)`|否|PK|记录标识|
+|`version_id`|`VARCHAR(36)`|否|→ `versions.id`|项目版本标识|
+|`cron`|`VARCHAR(100)`|否||上海时区五段调度表达式|
+|`created_by`|`VARCHAR(64)`|否||创建人|
+|`enabled`|`BOOL`|否||是否启用|
+|`next_run`|`DATETIME(6)`|否||下次触发时间|
+|`last_task`|`VARCHAR(36)`|否||上次发起的任务 ID|
+|`note`|`VARCHAR(120)`|否||最近处理说明|
+
+## resource_quotas
+
+全局、项目和模型并发上限
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`scope`|`VARCHAR(150)`|否|PK|适用范围|
+|`capacity`|`INTEGER`|否||并发上限|
+
+## audit_events
+
+管理操作与业务写入审计，不记录请求正文
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`id`|`VARCHAR(36)`|否|PK|记录标识|
+|`project_id`|`VARCHAR(64)`|否||所属项目|
+|`actor`|`VARCHAR(64)`|否||操作角色|
+|`action`|`VARCHAR(128)`|否||操作名称|
+|`target`|`JSON`|否||目标对象标识|
+|`status`|`INTEGER`|否||当前状态|
+|`created_at`|`DATETIME(6)`|否||创建时间|
+
+## notifications
+
+站内通知及个人已读标记
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`id`|`VARCHAR(36)`|否|PK|记录标识|
+|`project_id`|`VARCHAR(64)`|否|→ `projects.id`|所属项目|
+|`recipient`|`VARCHAR(64)`|否||接收账号|
+|`message`|`VARCHAR(500)`|否||通知内容|
+|`seen`|`BOOL`|否||是否已读|
+|`created_at`|`DATETIME(6)`|否||创建时间|
+
+## ai_usage_records
+
+单次智能体用量、成本及输入版本
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`id`|`VARCHAR(36)`|否|PK|记录标识|
+|`project_id`|`VARCHAR(64)`|否|→ `projects.id`|所属项目|
+|`task_id`|`VARCHAR(160)`|否||任务标识|
+|`workflow`|`VARCHAR(48)`|否||工作流|
+|`model`|`VARCHAR(128)`|否||使用的模型|
+|`tokens`|`INTEGER`|否||会话消耗的 Token|
+|`cost_usd`|`FLOAT`|是||SDK 估算费用（美元），无报价时为空|
+|`duration_ms`|`INTEGER`|否||执行耗时（毫秒）|
+|`versions`|`JSON`|否||提示词与已挂载技能指纹|
+|`status`|`VARCHAR(32)`|否||当前状态|
+|`created_at`|`DATETIME(6)`|否||创建时间|
+
+## ai_evaluations
+
+固定样本评测结果，保留会话所用技能及提示指纹
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`id`|`VARCHAR(36)`|否|PK|记录标识|
+|`project_id`|`VARCHAR(64)`|否|→ `projects.id`|所属项目|
+|`usage_id`|`VARCHAR(36)`|否|→ `ai_usage_records.id`|关联单次智能体用量、成本及输入版本|
+|`result`|`JSON`|否||任务产出|
+|`created_by`|`VARCHAR(64)`|否||创建人|
+|`created_at`|`DATETIME(6)`|否||创建时间|
+
+## skill_revisions
+
+项目技能发布前的完整快照，支持按版本回滚
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`id`|`VARCHAR(36)`|否|PK|记录标识|
+|`project_id`|`VARCHAR(64)`|否|→ `projects.id`|所属项目|
+|`skills`|`JSON`|否||替换前的项目技能列表|
+|`replaced_by`|`VARCHAR(64)`|否||替换该版本的账号|
+|`created_at`|`DATETIME(6)`|否||创建时间|
+
+## defect_followups
+
+缺陷指派与跟进记录
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`id`|`VARCHAR(36)`|否|PK|记录标识|
+|`defect_id`|`VARCHAR(36)`|否|→ `defects.id`|关联缺陷记录|
+|`assignee`|`VARCHAR(64)`|否||跟进人|
+|`author`|`VARCHAR(64)`|否||记录作者|
+|`comment`|`VARCHAR(500)`|否||处理意见|
+|`created_at`|`DATETIME(6)`|否||创建时间|
+
+## release_approvals
+
+负责人对已冻结的门禁结论签核
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`decision_id`|`VARCHAR(36)`|否|PK → `release_decisions.id`|关联版本发布门禁决策|
+|`approved`|`BOOL`|否||负责人是否通过签核|
+|`comment`|`VARCHAR(500)`|否||处理意见|
+|`reviewer`|`VARCHAR(64)`|否||签核账号|
+|`created_at`|`DATETIME(6)`|否||创建时间|
 
 ## users
 

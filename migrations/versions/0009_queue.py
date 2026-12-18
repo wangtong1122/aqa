@@ -2,6 +2,7 @@
 
 import sqlalchemy as sa
 from alembic import op
+
 from aqa.db.tables import UTCDateTime
 
 revision = "0009"

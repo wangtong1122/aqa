@@ -16,7 +16,7 @@ docker build -f sandbox/Dockerfile -t "$REG/aqa-v2-sandbox:$TAG" .
 uv run --locked python scripts/prepare_release.py \
   --registry "$REG" --tag "$TAG" --pull-secret registry \
   --nfs-host storage.example.com --nfs-path /exports/aqa-test \
-  --cidr 192.0.2.0/24 --output "dist/$TAG"
+  --cidr 192.0.2.0/24 --queue rocketmq --output "dist/$TAG"
 cd "dist/$TAG"
 kubeconform -strict -summary .
 ```
@@ -25,7 +25,23 @@ kubeconform -strict -summary .
 
 ## 2. 数据库和配置
 
-- 空库使用 init.sql。旧库按当前修订号选择 upgrade-from-0004.sql 或 upgrade-from-0005.sql。只执行其中一份，DBA 审核后执行。核查 `SELECT version_num FROM alembic_version`。服务启动不执行 DDL。
+脚本默认 local，供单实例预览。上面的命令选择 rocketmq，生成两个 API、两个 Worker、一个 Scheduler 和两个模型代理。Worker 与 Scheduler 共用 API 镜像。选 mysql 也能独立调度，使用数据库轮询。三种模式必须显式切换，切换前暂停计划并排空运行中和待投递任务。
+
+### 中间件申请单
+
+1. RocketMQ 5 使用 gRPC Proxy。向运维确认接入协议、双向网络及代理公布的路由地址。只有 NameServer 地址的旧集群无法直接使用这个客户端。配置 AQA_MQ_ENDPOINT 如 mq-proxy.example.com:8081，按公司要求设置 AQA_MQ_TLS（1 启用）、AQA_MQ_AK、AQA_MQ_SK。
+2. 提前创建普通消息主题。测试环境前缀 AQA_TEST，对应 AQA_TEST_SOURCE、AQA_TEST_ANALYSIS、AQA_TEST_AGENT、AQA_TEST_EXECUTION、AQA_TEST_REPORT、AQA_TEST_NOTIFICATION。最后一个保留给后续外部推送，站内消息随业务写入。授权 Scheduler 发送、消费者组 AQA_TEST_WORKERS 消费。生产使用另一个前缀，禁止两套环境共用消费者组。
+3. Redis 使用独立访问凭据和前缀，支持 Streams、有序集合与 Lua。AQA_REDIS_URL 经密钥管理系统下发，AQA_MODEL_LIMITS 例如 `{"*":8,"design":3}`，按代理解析后的模型别名控制全局在途请求。超额返回 429，无法判断额度时返回 503。项目并发在平台配置，默认全局 4、每项目 2。
+4. 根据生成的 03-coordination.example.yaml 创建 aqa-control 下的 aqa-coordination Secret。只给代理传递 Redis、前缀与并发配置。沙箱不需要中间件凭据。修改环境变量后滚动更新相关进程。
+5. 上线后检查 API、Worker、Scheduler 和代理日志。独立进程启动命令分别为 `python -m aqa.coordination.service worker` 与 `python -m aqa.coordination.service scheduler`。执行节点须能访问平台数据库、共享目录和沙箱控制面。任务调度由 Worker 发起，资源与超时参数要同步给 Worker。
+
+### 消息与恢复
+
+- 任务和 task_outbox 一起提交。投递连续失败 5 次后进入 dead，可在「任务与权限 → 调度队列」重投。成功投递超过 120 秒未领取则重新投递。消息只传任务 ID 和轮次，重复消息通过数据库行锁去重。
+- Worker 确认领取租约后 ACK，随后启动沙箱。15 秒续租，60 秒检查过期。无容器引用的中断任务可重新排队，已有引用先核对容器，发现仍运行则继续监控。已消失且无结果的任务标记失败，人工核对被测数据后再发起。不会自动重复订单提交等业务动作。
+- 重点监控 task_outbox 的 dead 数量、最老 queued 时长、task_attempts 心跳、代理 429/503、MySQL 存储与 NFS 剩余容量。Redis 故障时暂停新领取，SSE 退回数据库补读，已启动任务可能因模型代理不可用失败。恢复后先用一个小型 ZIP 验证 history 状态为 ready，再验证实际沙箱任务。
+
+- 空库使用 init.sql。旧库按当前修订号选择 upgrade-from-0004.sql、upgrade-from-0005.sql 或 upgrade-from-0006.sql。只执行其中一份，DBA 审核后执行。核查 `SELECT version_num FROM alembic_version`。服务启动不执行 DDL。
 - 确认 kubectl 上下文，按顺序应用以下文件。首次申请双 PV 需要集群存储管理员权限。已有存储时可由运维提供同名的两份 RWX PVC，必须映射同一目录。禁止为两者分别动态分配空盘。
 - 将 03-secret.example.yaml 交给密钥管理系统填写并以 aqa-secrets 下发至 aqa-control，严禁直接应用示例。密钥轮换前备份加密配置。生产首次启动只创建 admin，后续修改 Secret 不会重设数据库密码。
 - 用不含明文密钥的 models.yaml 初始化模型路由。示例中的 MODEL_FILE 指向运维准备的文件。后续通过控制台修改，代理和新任务读取共享目录。保留初始化 Secret 供 Pod 重建使用。
@@ -50,4 +66,4 @@ kubectl -n aqa-control rollout status deploy/aqa-provider-proxy --timeout=5m
 3. 升级时先停发并等待任务结束，备份 MySQL 与共享目录，记录当前镜像版本。初始化只补缺失文件，团队修改过的技能和模型不会被镜像覆盖。升级内置技能时对比 SKILL.md 后按需在控制台发布。
 4. 回滚时用上一版 04-deployments.yaml 同步恢复 API、代理和沙箱镜像。确认数据库兼容后恢复流量，涉及破坏性迁移时由 DBA 按备份恢复。不要删除 PVC。监控存储增长，按团队留存周期清理过期证据，保留在用版本及缺陷引用。
 
-沙箱 Job 默认 2 核、2 GiB、1800 秒。可在 API 环境中调整 AQA_SANDBOX_CPU、AQA_SANDBOX_MEMORY、AQA_SANDBOX_TIMEOUT_S 和 AQA_AUTOPILOT_TIMEOUT_S。API 保持单副本，当前实时事件总线和取消跟踪使用进程内状态。测试与生产使用不同集群或另行隔离命名空间及 PV 名称。
+沙箱 Job 默认 2 核、2 GiB、1800 秒。可在 API 环境中调整 AQA_SANDBOX_CPU、AQA_SANDBOX_MEMORY、AQA_SANDBOX_TIMEOUT_S 和 AQA_AUTOPILOT_TIMEOUT_S。队列模式支持多副本，默认本地模式仍使用单副本。测试与生产使用不同集群或另行隔离命名空间及 PV 名称。
