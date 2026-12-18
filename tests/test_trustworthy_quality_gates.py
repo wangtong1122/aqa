@@ -1134,3 +1134,16 @@ def test_aqa_extra_edges_fastpath_hash_mismatch_and_invalid_req_pipeline(
         saved_sc = db.get(TestScriptRow, save_resp.json()["id"])
         assert saved_sc is not None and len(saved_sc.expected_hash) == 64 and len(saved_sc.script_hash) == 64
 
+
+
+def test_scope_completion_does_not_double_count_missing_scripts():
+    from aqa.quality_gates import scope_completion
+
+    summary = {
+        "planned": 8, "passed": 2, "failed": 1, "error": 1, "skipped": 1,
+        "blocked": 1, "missing_script": 1, "stale_script": 1, "stale": 1, "unverified_script": 1,
+    }
+    assert scope_completion(summary) == {
+        "planned": 8, "executed": 4, "passed": 2, "failed": 2,
+        "blocked": 2, "skipped": 1, "pending": 1,
+    }

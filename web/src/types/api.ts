@@ -1283,7 +1283,7 @@ export interface AgentTaskItem {
     gate_decision?: string
     quality_score?: number | null
     scope_level?: 'full' | 'partial' | string
-    scope_completion?: { planned: number; executed: number; passed: number; failed: number; blocked: number }
+    scope_completion?: { planned: number; executed: number; passed: number; failed: number; blocked: number; skipped?: number; pending?: number }
     ttfr_ms?: number | null
     budget_exhausted?: boolean
     smoke_run_id?: string | null

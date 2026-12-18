@@ -1412,9 +1412,12 @@ async function handleCleanupFinished() {
                 <span
                   v-if="autopilotScopeMeta?.sc && autopilotScopeMeta.sc.planned > 0"
                   class="status-pill num"
-                  :class="autopilotScopeMeta.sc.blocked > 0 ? 'pill-warning' : 'pill-success'"
+                  :class="autopilotScopeMeta.sc.failed ? 'pill-danger' : autopilotScopeMeta.sc.executed < autopilotScopeMeta.sc.planned ? 'pill-warning' : 'pill-success'"
                 >
-                  范围：{{ autopilotScopeMeta.sc.executed }}/{{ autopilotScopeMeta.sc.planned }}
+                  实跑 {{ autopilotScopeMeta.sc.executed }}/{{ autopilotScopeMeta.sc.planned }}
+                  <template v-if="autopilotScopeMeta.sc.failed"> · 失败 {{ autopilotScopeMeta.sc.failed }}</template>
+                  <template v-if="autopilotScopeMeta.sc.skipped"> · 跳过 {{ autopilotScopeMeta.sc.skipped }}</template>
+                  <template v-if="autopilotScopeMeta.sc.pending"> · 待验证 {{ autopilotScopeMeta.sc.pending }}</template>
                   <template v-if="autopilotScopeMeta.sc.blocked > 0"> · 阻塞 {{ autopilotScopeMeta.sc.blocked }}</template>
                   <template v-if="autopilotScopeMeta.isPartial"> · 局部</template>
                 </span>

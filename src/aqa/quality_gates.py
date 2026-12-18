@@ -667,6 +667,37 @@ def refresh_manifest_summary(
     return summary
 
 
+def scope_completion(summary: dict[str, int]) -> dict[str, int]:
+    """按执行状态互斥计数。缺脚本是阻塞原因，不能与阻塞条数重复累加。"""
+    planned = summary.get("planned", 0)
+    passed = summary.get("passed", 0)
+    failed = summary.get("failed", 0) + summary.get("error", 0)
+    skipped = summary.get("skipped", 0)
+    blocked = summary.get("blocked", 0) + summary.get("stale", 0)
+    executed = passed + failed
+    return {
+        "planned": planned,
+        "executed": executed,
+        "passed": passed,
+        "failed": failed,
+        "blocked": blocked,
+        "skipped": skipped,
+        "pending": planned - executed - blocked - skipped,
+    }
+
+
+def finalize_manifest(db: Session, manifest: RunManifestRow) -> dict[str, int]:
+    """执行完成只表示每个参数都拿到了结果。是否放行另由质量门禁决定。"""
+    completion = scope_completion(refresh_manifest_summary(db, manifest))
+    if not completion["planned"] or completion["blocked"] == completion["planned"]:
+        manifest.status = "blocked"
+    elif completion["executed"] < completion["planned"]:
+        manifest.status = "partial"
+    else:
+        manifest.status = "completed"
+    return completion
+
+
 def manifest_to_view(db: Session, manifest: RunManifestRow) -> dict[str, Any]:
     """序列化清单及其条目供 API 展示。"""
     items = db.scalars(

@@ -39,6 +39,7 @@ from aqa.quality_gates import (
     create_run_manifest,
     effective_expected_hash,
     extract_param_key,
+    finalize_manifest,
     has_cleanup_failure,
     refresh_manifest_summary,
     register_manifest_item,
@@ -371,12 +372,8 @@ async def run_test_execution(
                                 "reason_code": "NOT_COLLECTED",
                             }
                         )
-                m_sum = refresh_manifest_summary(db, m_row, items=list(m_by_pair.values()))
-                m_row.status = (
-                    "partial"
-                    if (m_sum.get("blocked", 0) > 0 or not_collected or missing_dicts or stale_dicts)
-                    else "completed"
-                )
+                db.flush()  # 参数化用例可能新增条目，汇总前先让查询可见。
+                finalize_manifest(db, m_row)
 
             run_row = db.get(TestRunRow, run_id)
             if run_row:

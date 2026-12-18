@@ -53,9 +53,11 @@ from aqa.quality_gates import (
     compute_script_hash,
     create_run_manifest,
     effective_expected_hash,
+    finalize_manifest,
     refresh_manifest_summary,
     register_manifest_item,
     resolve_scope_requirements,
+    scope_completion,
     select_executable_scripts,
 )
 from aqa.reports import render_version_report
@@ -3504,23 +3506,12 @@ async def run_full_auto_pipeline(
             },
             "updated_at": datetime.now(UTC).isoformat(),
         }
-        scope_completion: dict[str, int] = {"planned": 0, "executed": 0, "passed": 0, "failed": 0, "blocked": 0}
+        completion = scope_completion({})
         if manifest_id:
             with session_scope() as db:
-                m_fin = db.get(RunManifestRow, manifest_id)
-                if m_fin:
-                    m_sum = refresh_manifest_summary(db, m_fin)
-                    m_fin.status = "partial" if (m_sum.get("blocked", 0) > 0 or m_sum.get("missing_script", 0) > 0 or m_sum.get("stale_script", 0) > 0) else "completed"
-                    passed_c = int(m_sum.get("passed") or 0)
-                    failed_c = int(m_sum.get("failed") or 0) + int(m_sum.get("error") or 0)
-                    blocked_c = int(m_sum.get("blocked") or 0) + int(m_sum.get("missing_script") or 0) + int(m_sum.get("stale_script") or 0)
-                    scope_completion = {
-                        "planned": int(m_sum.get("total") or 0),
-                        "executed": passed_c + failed_c + int(m_sum.get("skipped") or 0),
-                        "passed": passed_c,
-                        "failed": failed_c,
-                        "blocked": blocked_c,
-                    }
+                manifest = db.get(RunManifestRow, manifest_id)
+                if manifest:
+                    completion = finalize_manifest(db, manifest)
 
         stage_timings_ms["total"] = int((time.monotonic() - started_mono) * 1000)
         final_result: dict[str, Any] = {
@@ -3529,7 +3520,7 @@ async def run_full_auto_pipeline(
             "manifest_id": manifest_id,
             "scope_id": manifest_id,
             "scope_level": scope_level,
-            "scope_completion": scope_completion,
+            "scope_completion": completion,
             "build_id": build_id,
             "environment": environment,
             "stages": _stages_snapshot(),
