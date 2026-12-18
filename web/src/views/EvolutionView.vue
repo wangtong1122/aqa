@@ -22,18 +22,26 @@ const activeTab = ref('patterns')
 const loading = ref(false)
 const data = ref<EvolutionData | null>(null)
 
+let requestId = 0
+const decisionDialog = ref(false)
+const reviewedGate = ref<EvolutionData['current_gate']>(null)
+
 async function loadEvolution() {
+  const id = ++requestId
+  decisionDialog.value = false
+  data.value = null
   if (!store.activeProjectId) {
     data.value = null
     return
   }
   loading.value = true
   try {
-    data.value = await evolutionApi.get(store.activeProjectId, store.activeVersionId || undefined)
+    const result = await evolutionApi.get(store.activeProjectId, store.activeVersionId || undefined)
+    if (id === requestId) data.value = result
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加载质量进化数据失败')
+    if (id === requestId) ElMessage.error(err instanceof Error ? err.message : '加载质量进化数据失败')
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
@@ -105,7 +113,6 @@ async function submitPattern() {
 }
 
 // ---- 记录本次发布门禁决策
-const decisionDialog = ref(false)
 const decisionSummary = ref('')
 const recording = ref(false)
 const promotingKey = ref('')
@@ -128,7 +135,9 @@ async function handlePromote(patternId: string, target: 'rule' | 'checklist') {
 }
 
 function openDecisionDialog() {
-  decisionSummary.value = data.value?.current_gate?.summary || ''
+  if (!data.value?.current_gate) return
+  reviewedGate.value = data.value.current_gate
+  decisionSummary.value = reviewedGate.value.summary || ''
   decisionDialog.value = true
 }
 
@@ -139,6 +148,8 @@ async function submitDecision() {
     const res = await evolutionApi.recordReleaseCheck(store.activeProjectId, {
       version_id: store.activeVersionId,
       summary: decisionSummary.value.trim(),
+      manifest_id: reviewedGate.value?.manifest_id,
+      evidence_hash: reviewedGate.value?.evidence_hash,
     })
     decisionDialog.value = false
     await loadEvolution()
@@ -267,7 +278,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
       <div class="page-actions">
         <el-button :icon="Refresh" @click="loadEvolution">刷新</el-button>
         <el-button :icon="Plus" :disabled="!store.activeProjectId" @click="openPatternDialog">新增避坑记录</el-button>
-        <el-button type="primary" :icon="Stamp" :disabled="!store.activeVersionId" @click="openDecisionDialog">
+        <el-button type="primary" :icon="Stamp" :disabled="!store.activeVersionId || !data?.current_gate" @click="openDecisionDialog">
           记录本次上线结论
         </el-button>
       </div>
@@ -355,6 +366,11 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
               </div>
             </div>
 
+            <p v-if="data.current_gate.manifest_id">
+              执行清单 {{ data.current_gate.manifest_id.slice(0, 8) }} · 构建 {{ data.current_gate.build_id || '未填写' }} · 环境 {{ data.current_gate.environment }}
+            </p>
+            <el-alert v-if="data.current_gate.approval_issue" type="warning" :closable="false"
+              :title="'仅可归档 · ' + data.current_gate.approval_issue" />
             <el-table :data="data.current_gate.checklist" size="small" border style="margin-top: 12px">
               <el-table-column prop="label" label="上线检查项" min-width="220" />
               <el-table-column label="检查结果" width="110" align="center">

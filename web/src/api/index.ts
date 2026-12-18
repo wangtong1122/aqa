@@ -797,7 +797,7 @@ export const evolutionApi = {
       method: 'POST',
       body: { target },
     }),
-  recordReleaseCheck: (projectId: string, payload: { version_id: string; summary: string; manifest_id?: string | null; build_id?: string; environment?: string }) =>
+  recordReleaseCheck: (projectId: string, payload: { version_id: string; summary: string; evidence_hash?: string; manifest_id?: string | null; build_id?: string; environment?: string }) =>
     request<{ id: string; decision: string; quality_score: number | null; scope_level?: string; manifest_id?: string | null; summary: string }>(
       `/projects/${projectId}/evolution/release-check`,
       { method: 'POST', body: payload }

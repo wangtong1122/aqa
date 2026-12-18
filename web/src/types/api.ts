@@ -899,6 +899,10 @@ export interface GateP0Summary {
 }
 
 export interface ReleaseGate {
+  build_id?: string
+  environment?: string
+  approval_issue?: string
+  evidence_hash?: string
   decision: GateDecision
   decision_cn?: string
   scope_level?: 'full' | 'partial'
