@@ -99,3 +99,33 @@ async def stream(request, task_id):
             yield {"data": json.dumps({"type": "done", "status": status})}
             return
         offset = await asyncio.to_thread(wait_for_change, task_id, offset)
+
+
+def recent_batch(db, task_ids):
+    """任务面板只查一次历史。窗口内只排事件编号，取到每个任务最近记录后再读 JSON。"""
+    from collections import defaultdict
+
+    from sqlalchemy import func
+
+    rows = defaultdict(list)
+    if not task_ids:
+        return rows
+    ranked = (
+        select(
+            TaskEventRow.id,
+            func.row_number()
+            .over(partition_by=TaskEventRow.task_id, order_by=TaskEventRow.id.desc())
+            .label("rn"),
+        )
+        .where(TaskEventRow.task_id.in_(task_ids))
+        .subquery()
+    )
+    stmt = (
+        select(TaskEventRow.task_id, TaskEventRow.payload)
+        .join(ranked, ranked.c.id == TaskEventRow.id)
+        .where(ranked.c.rn <= 500)
+        .order_by(TaskEventRow.id)
+    )
+    for tid, payload in db.execute(stmt):
+        rows[tid].append(payload)
+    return rows

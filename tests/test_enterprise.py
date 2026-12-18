@@ -35,6 +35,7 @@ def test_durable_events(client, monkeypatch):
     emit_task_event("one", "progress", "second")
     finish_task("one", "completed", {})
     assert len(client.get("/api/v1/tasks/one").json()["events"]) == 2
+    assert len(client.get("/api/v1/tasks").json()[0]["events"]) == 2
     text = client.get("/api/v1/events/tasks/one", headers={"Last-Event-ID": "1"}).text
     assert "first" not in text and "second" in text and "done" in text
 

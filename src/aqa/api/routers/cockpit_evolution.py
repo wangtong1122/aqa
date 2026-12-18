@@ -1247,13 +1247,8 @@ def _task_matches_scope(t: AgentTaskRow, scope: str | None) -> bool:
     return True
 
 
-def _serialize_task(t: AgentTaskRow) -> dict[str, Any]:
-    from sqlalchemy.orm import object_session
-
-    from aqa.coordination.events import durable, recent
-    events = t.events or []
-    if durable():
-        events = recent(object_session(t), t.id) or events
+def _serialize_task(t: AgentTaskRow, history: list | None = None) -> dict[str, Any]:
+    events = history or t.events or []
     return {
         "id": t.id,
         "project_id": t.project_id,
@@ -1306,7 +1301,9 @@ def list_tasks(
             stmt = stmt.where(AgentTaskRow.workflow.in_(wfs))
     rows = db.scalars(stmt).all()
     matched = [t for t in rows if _task_matches_scope(t, scope)][:capped_limit]
-    return [_serialize_task(t) for t in matched]
+    from aqa.coordination.events import durable, recent_batch
+    histories = recent_batch(db, [t.id for t in matched]) if durable() else {}
+    return [_serialize_task(t, histories.get(t.id)) for t in matched]
 
 
 @router.get("/tasks/{task_id}")
@@ -1315,7 +1312,8 @@ def get_task(task_id: str, user: UserRow = Depends(get_current_user), db: Sessio
     if not t:
         raise HTTPException(status_code=404, detail="任务不存在")
     assert_project_access(db, user, t.project_id)
-    return _serialize_task(t)
+    from aqa.coordination.events import durable, recent
+    return _serialize_task(t, recent(db, t.id) if durable() else None)
 
 
 @router.post("/tasks/{task_id}/cancel")
