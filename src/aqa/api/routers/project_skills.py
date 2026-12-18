@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.db.session import get_session
-from aqa.db.tables import ProjectRow, UserRow
+from aqa.db.tables import ProjectRow, SkillRevisionRow, UserRow
 from aqa.project_skills import SkillSet
 
 router = APIRouter(prefix="/projects/{project_id}/skills", tags=["Project skills"])
@@ -35,10 +35,27 @@ def save_skills(
 ) -> dict:
     assert_project_access(db, user, project_id)
     project = db.scalars(
-        select(ProjectRow).where(ProjectRow.id == project_id).with_for_update().execution_options(populate_existing=True)
+        select(ProjectRow)
+        .where(ProjectRow.id == project_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     ).one()
     if _view(project)["revision"] != body.revision:
         raise HTTPException(409, "其他人已更新项目技能，请保留当前草稿，重新加载后合并")
+    db.add(
+        SkillRevisionRow(project_id=project_id, skills=project.agent_skills or [], replaced_by=user.username)
+    )
     project.agent_skills = [skill.model_dump() for skill in body.skills]
     db.commit()
     return _view(project)
+
+
+@router.get("/history")
+def history(project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)):
+    assert_project_access(db, user, project_id)
+    return db.scalars(
+        select(SkillRevisionRow)
+        .filter_by(project_id=project_id)
+        .order_by(SkillRevisionRow.created_at.desc())
+        .limit(20)
+    ).all()

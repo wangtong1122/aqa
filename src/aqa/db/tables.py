@@ -911,3 +911,54 @@ class ScheduleRow(Base):
     next_run: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     last_task: Mapped[str] = mapped_column(String(36), default="")
     note: Mapped[str] = mapped_column(String(120), default="")
+
+
+class SkillRevisionRow(Base):
+    __tablename__ = "skill_revisions"
+    __table_args__ = _table_args(comment="项目技能发布前的完整快照，支持按版本回滚")
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    skills: Mapped[list] = mapped_column(JSON)
+    replaced_by: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+
+
+class ApprovalRow(Base):
+    __tablename__ = "release_approvals"
+    __table_args__ = _table_args(comment="负责人对已冻结的门禁结论签核")
+
+    decision_id: Mapped[str] = mapped_column(ForeignKey("release_decisions.id", ondelete="CASCADE"),primary_key=True)
+    approved: Mapped[bool] = mapped_column(Boolean)
+    comment: Mapped[str] = mapped_column(String(500))
+    reviewer: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+
+
+class FollowupRow(Base):
+    __tablename__ = "defect_followups"
+    __table_args__ = _table_args(comment="缺陷指派与跟进记录")
+
+    id: Mapped[str] = mapped_column(String(36),primary_key=True,default=_uuid)
+    defect_id: Mapped[str] = mapped_column(ForeignKey("defects.id",ondelete="CASCADE"), index=True)
+    assignee: Mapped[str] = mapped_column(String(64))
+    author: Mapped[str] = mapped_column(String(64))
+    comment: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(),default=_now)
+
+
+class UsageRow(Base):
+    __tablename__ = "ai_usage_records"
+    __table_args__ = _table_args(comment="单次智能体用量、成本及输入版本")
+
+    id: Mapped[str] = mapped_column(String(36),primary_key=True,default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id",ondelete="CASCADE"),index=True)
+    task_id: Mapped[str] = mapped_column(String(160),index=True)
+    workflow: Mapped[str] = mapped_column(String(48))
+    model: Mapped[str] = mapped_column(String(128))
+    tokens: Mapped[int] = mapped_column(Integer)
+    cost_usd: Mapped[float | None] = mapped_column(Float,nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer)
+    versions: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)

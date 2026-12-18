@@ -1,5 +1,6 @@
 from aqa.db.session import session_scope
 from aqa.db.tables import AgentTaskRow
+
 pytest_plugins = ["tests.test_project_skills"]
 
 
@@ -150,3 +151,25 @@ def test_archive_with_git(client, tmp_path, monkeypatch):
         assert repo["base_found"] == (version == "v2")
         assert not (snapshot_root(sid) / "objects").exists()
         assert not list(snapshot_root(sid).rglob(".git"))
+
+
+def test_approval_matrix_and_history(client):
+    from aqa.db.tables import VersionRow, ReleaseDecisionRow, RequirementRow
+
+    project = "/api/v1/projects/orders"
+    with session_scope() as db:
+        db.add(VersionRow(id="v", project_id="orders", name="v1"))
+        db.flush()
+        db.add(RequirementRow(project_id="orders", version_id="v", title="购物"))
+        db.add(ReleaseDecisionRow(id="blocked", project_id="orders", version_id="v", decision="BLOCK"))
+    url = project + "/decisions/blocked/sign"
+    assert client.post(url, json={"approved": True, "comment": "确认"}).status_code == 409
+    client.post(url, json={"approved": False, "comment": "退回"}).raise_for_status()
+    assert client.post(url, json={"approved": False, "comment": "重复"}).status_code == 409
+    matrix = client.get(project + "/versions/v/quality").json()
+    assert matrix["requirements"] == [{"title": "购物", "cases": []}]
+    assert not matrix["decisions"][0]["approval"]["approved"]
+    client.get(project + "/agent-usage").raise_for_status()
+    config = client.get(project + "/skills").json()
+    client.put(project + "/skills", json=config).raise_for_status()
+    assert client.get(project + "/skills/history").json()[0]["skills"] == []

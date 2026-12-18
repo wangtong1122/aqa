@@ -20,6 +20,7 @@ from aqa.api.routers import (
     operations,
     project_skills,
     projects,
+    quality,
     requirements,
     rules_knowledge,
     runs_defects,
@@ -79,12 +80,13 @@ def create_app() -> FastAPI:
             with get_engine().connect() as conn:
                 conn.execute(text("SELECT id FROM source_snapshots LIMIT 0"))
                 conn.execute(text("SELECT agent_skills FROM projects LIMIT 0"))
+                conn.execute(text("SELECT id FROM ai_usage_records LIMIT 0"))
         except SQLAlchemyError as exc:
             raise HTTPException(503, "平台数据库未就绪，请核查连接和数据库迁移") from exc
         return {"ok": True}
 
     prefix = "/api/v1"
-    for r in (operations.router, auth.router, projects.router, project_skills.router, sources.router, rules_knowledge.router, requirements.router,
+    for r in (quality.router, operations.router, auth.router, projects.router, project_skills.router, sources.router, rules_knowledge.router, requirements.router,
               test_cases.router, runs_defects.router, explorations.router, cockpit_evolution.router):
         app.include_router(r, prefix=prefix)
 

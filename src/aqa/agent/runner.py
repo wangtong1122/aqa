@@ -738,4 +738,6 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     (session_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    from aqa.coordination.usage import record_usage
+    record_usage(task,result,usage_counts["total_tokens"],_input_versions(task,skills,prompt))
     return result
