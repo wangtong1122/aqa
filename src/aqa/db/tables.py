@@ -296,6 +296,25 @@ class VersionRow(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
 
 
+class SourceSnapshotRow(Base):
+    """版本源码快照。文件清单与源码放共享盘，数据库只保存索引和比较结果。"""
+
+    __tablename__ = "source_snapshots"
+    __table_args__ = _table_args(
+        UniqueConstraint("version_id", "name", name="uq_source_version_name"),
+        comment="子版本源码包",
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    version_id: Mapped[str] = mapped_column(String(36), ForeignKey("versions.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(String(64))
+    filename: Mapped[str] = mapped_column(String(255))
+    file_count: Mapped[int] = mapped_column(Integer)
+    comparison: Mapped[dict] = mapped_column(JSON)
+    created_by: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+
 class RequirementRow(Base):
     """版本下的需求记录表。"""
 

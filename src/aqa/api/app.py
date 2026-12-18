@@ -19,6 +19,7 @@ from aqa.api.routers import (
     requirements,
     rules_knowledge,
     runs_defects,
+    sources,
     test_cases,
 )
 from aqa.api.version_scope import ensure_all_baselines
@@ -60,7 +61,7 @@ def create_app() -> FastAPI:
         return {"ok": True, "service": "aqa-v2-api", "version": "2.1.0"}
 
     prefix = "/api/v1"
-    for r in (auth.router, projects.router, rules_knowledge.router, requirements.router,
+    for r in (auth.router, projects.router, sources.router, rules_knowledge.router, requirements.router,
               test_cases.router, runs_defects.router, explorations.router, cockpit_evolution.router):
         app.include_router(r, prefix=prefix)
 
