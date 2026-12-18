@@ -149,7 +149,7 @@ onMounted(() => perform(refresh))
     <el-alert v-if="!enabled" type="warning" :closable="false" title="平台未配置完整的回调地址和密钥。可先保存配置，接通前依赖回调的测试无法通过。" />
     <template v-if="editor">
       <strong>{{ editor }}</strong>
-      <p v-if="editor === 'data.json'" v-pre>{{unique}} 生成唯一值，{{run_id}} 填入运行编号。只替换 JSON 字符串值中的占位符。</p>
+      <p v-if="editor === 'data.json'"><span v-pre>{{unique}} 生成唯一值，{{run_id}} 填入运行编号。只替换 JSON 字符串值中的占位符。</span></p>
       <p v-else>timeout_s 为等待秒数（1 至 300），expected 至少填写一个要精确匹配的顶层字段。业务单号由脚本动态核对。</p>
       <el-input v-model="content" type="textarea" :autosize="{ minRows: 5, maxRows: 12 }" />
       <div>
