@@ -26,6 +26,7 @@ from aqa.config import workspace_root
 from aqa.context.hub import _normalize_cov_path, build_coverage_ledger
 from aqa.db.session import storage_root
 from aqa.db.tables import (
+    AgentTaskRow,
     BusinessRuleRow,
     DefectRow,
     ExplorationSessionRow,
@@ -33,6 +34,7 @@ from aqa.db.tables import (
     RequirementRow,
     RunManifestItemRow,
     RunManifestRow,
+    SourceSnapshotRow,
     TestCaseRow,
     TestResultRow,
     TestRunRow,
@@ -173,6 +175,36 @@ def _read_http_jsonl_hits(path: Path) -> set[tuple[str, str]]:
     return hits
 
 
+def _coverage_map(db: Session, project_id: str, version_id: str) -> dict:
+    """只读取和当前版本源码一致的图谱。未使用 ZIP 的项目可沿用项目缓存。"""
+    root = workspace_root() / "context_cache" / project_id / "code_map"
+    folder = root / version_id
+    snapshots = db.scalars(select(SourceSnapshotRow).filter_by(version_id=version_id)).all()
+    if not snapshots and not folder.is_dir():
+        folder = root / "_latest"
+    if snapshots:
+        try:
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        expected = {"snapshot_" + (s.comparison.get("content_hash") or s.id) for s in snapshots}
+        repos = meta.get("repos") if isinstance(meta, dict) else None
+        if not isinstance(repos, list):
+            return {}
+        keys = (repo.get("cache_key") for repo in repos if isinstance(repo, dict))
+        actual = {key for key in keys if isinstance(key, str) and key.startswith("snapshot_")}
+        if actual != expected:
+            return {}
+
+    data = {}
+    for name in ("backend_apis", "frontend_routes"):
+        try:
+            data[name] = json.loads((folder / f"{name}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+    return data
+
+
 def collect_layered_coverage(
     db: Session,
     project_id: str,
@@ -218,6 +250,19 @@ def collect_layered_coverage(
     reqs = list(db.scalars(req_stmt).all())
     cases = list(db.scalars(case_stmt).all())
     runs = list(db.scalars(run_stmt.order_by(TestRunRow.started_at.desc(), TestRunRow.id.desc())).all())
+    # 不能把同一版本其他构建的探索流量混进本次清单。
+    if manifest or build_id or environment:
+        scope = select(RunManifestRow.id).filter_by(project_id=project_id)
+        if manifest:
+            scope = scope.where(RunManifestRow.id == manifest.id)
+        else:
+            if build_id:
+                scope = scope.where(RunManifestRow.build_id == build_id.strip())
+            if environment:
+                scope = scope.where(RunManifestRow.environment == environment.strip())
+        exp_stmt = exp_stmt.join(AgentTaskRow, AgentTaskRow.id == ExplorationSessionRow.task_id).where(
+            AgentTaskRow.payload["manifest_id"].as_string().in_(scope)
+        )
     exps = list(db.scalars(exp_stmt).all())
 
     if manifest is not None and manifest.scope_level == "partial":
@@ -279,7 +324,12 @@ def collect_layered_coverage(
     # 2. 收集未过期有效结果的断言命中与断言通过
     asserted_hits: set[tuple[str, str]] = set()
     passed_hits: set[tuple[str, str]] = set()
+    seen_pairs = set()
     for res in results:
+        pair = (res.test_case_id, res.param_key or "default")
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
         tc = case_by_id.get(res.test_case_id or "")
         if tc is None:
             continue
@@ -307,21 +357,10 @@ def collect_layered_coverage(
                 passed_hits.update(eps)
 
     # 3. 装载缓存的 code_map（若不存在则回退使用当前版本用例声明的接口集合）
-    cm_dir = workspace_root() / "context_cache" / project_id / "code_map" / "_latest"
-    backend_apis: list[dict[str, Any]] = []
-    frontend_routes: list[dict[str, Any]] = []
-    code_map_loaded = False
-    if (cm_dir / "backend_apis.json").is_file():
-        try:
-            backend_apis = json.loads((cm_dir / "backend_apis.json").read_text(encoding="utf-8"))
-            code_map_loaded = True
-        except (OSError, json.JSONDecodeError):
-            backend_apis = []
-    if (cm_dir / "frontend_routes.json").is_file():
-        try:
-            frontend_routes = json.loads((cm_dir / "frontend_routes.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            frontend_routes = []
+    code_map = _coverage_map(db, project_id, version_id)
+    backend_apis = code_map.get("backend_apis", [])
+    frontend_routes = code_map.get("frontend_routes", [])
+    code_map_loaded = "backend_apis" in code_map
 
     known_keys: set[tuple[str, str]] = set()
     for ep in backend_apis:

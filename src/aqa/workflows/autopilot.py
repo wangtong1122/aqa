@@ -3329,6 +3329,7 @@ async def run_full_auto_pipeline(
                         exp_child_id = _create_child_task(
                             "exploration",
                             {
+                                "manifest_id": manifest_id,
                                 "persona": persona,
                                 "area_key": mission.get("area_key") or "",
                                 "area_name": mission.get("area_name") or "",

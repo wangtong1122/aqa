@@ -222,6 +222,11 @@ def test_layered_coverage_4_tiers_and_unbounded_scope(tmp_path: Path, monkeypatc
     assert cov["api"]["assertion_hit"] == 2
     assert cov["api"]["assertion_passed"] == 1
 
+    # 单独指定构建后，未绑定该构建的探索不能算作本次执行流量。
+    with session_scope() as db:
+        scoped = collect_layered_coverage(db, "covproj", v1_id, build_id="b1")
+        assert scoped["api"]["runtime_visited"] == 1
+
     # 默认报告包含 4 层覆盖率表格与无需求提示
     with session_scope() as db:
         proj = db.get(ProjectRow, "covproj")

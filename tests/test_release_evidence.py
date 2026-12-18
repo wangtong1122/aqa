@@ -170,3 +170,35 @@ def test_sign_rechecks_unchanged_full_execution(release, change):
     assert matrix["decisions"][0]["approval_issue"]
     body = {"version_id": version.id, "manifest_id": manifest.id, "evidence_hash": gate["evidence_hash"]}
     assert client.post(PROJECT + "/evolution/release-check", json=body).status_code == 409
+
+
+def test_zip_coverage_requires_matching_version_index(release):
+    import json
+
+    from aqa.config import workspace_root
+    from aqa.db.tables import SourceSnapshotRow
+    from aqa.reports import collect_layered_coverage
+
+    _, version, _, _ = release
+    root = workspace_root() / "context_cache" / "tqg" / "code_map"
+    for directory in ("_latest", version.id):
+        folder = root / directory
+        folder.mkdir(parents=True)
+        (folder / "backend_apis.json").write_text(json.dumps([{"method": "GET", "path": "/" + directory}]))
+    with session_scope() as db:
+        db.add(
+            SourceSnapshotRow(
+                version_id=version.id,
+                name="web",
+                filename="app.zip",
+                created_by="qa",
+                file_count=1,
+                comparison={"content_hash": "current"},
+            )
+        )
+        db.flush()
+        for stamp in ("older", "current"):
+            (folder / "meta.json").write_text(json.dumps({"repos": [{"cache_key": "snapshot_" + stamp}]}))
+            report = collect_layered_coverage(db, "tqg", version.id)
+            assert report["code_map_loaded"] == (stamp == "current")
+            assert report["api"]["total"] == int(stamp == "current")
