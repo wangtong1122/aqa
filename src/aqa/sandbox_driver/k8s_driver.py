@@ -83,19 +83,32 @@ class KubernetesSandboxDriver(SandboxDriver):
         volumes: list[dict[str, Any]] = [
             {"name": "tmp", "emptyDir": {"sizeLimit": "1Gi"}},
             {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "1Gi"}},
-            {"name": "workspace", "emptyDir": {"sizeLimit": "2Gi"}},
         ]
         mounts: list[dict[str, Any]] = [
             {"name": "tmp", "mountPath": "/tmp"},
             {"name": "dshm", "mountPath": "/dev/shm"},
-            {"name": "workspace", "mountPath": "/opt/aqa/workspace"},
         ]
-        if self.cfg.k8s_models_configmap:
-            volumes.append({"name": "models-cfg", "configMap": {"name": self.cfg.k8s_models_configmap}})
-            mounts.append({"name": "models-cfg", "mountPath": "/opt/aqa/config", "readOnly": True})
         if self.cfg.k8s_data_pvc:
-            volumes.append({"name": "shared-storage", "persistentVolumeClaim": {"claimName": self.cfg.k8s_data_pvc}})
-            mounts.append({"name": "shared-storage", "mountPath": "/opt/aqa/storage"})
+            # API 与 Job 使用相同绝对路径，数据库内的附件引用和执行证据在 Pod 退出后仍可用。
+            volumes.append({"name": "data", "persistentVolumeClaim": {"claimName": self.cfg.k8s_data_pvc}})
+            for folder in ("storage", "workspace"):
+                mounts.append({"name": "data", "mountPath": f"/data/{folder}", "subPath": folder})
+            mounts.append({
+                "name": "data", "mountPath": "/data/storage/_sources",
+                "subPath": "storage/_sources", "readOnly": True,
+            })
+            for folder in ("config", "skills"):
+                mounts.append({
+                    "name": "data", "mountPath": f"/opt/aqa/{folder}", "subPath": folder, "readOnly": True,
+                })
+        else:
+            # 兼容无持久盘的临时环境，根文件系统只读，仍需提供可写目录。
+            for folder in ("storage", "workspace"):
+                volumes.append({"name": folder, "emptyDir": {"sizeLimit": "2Gi"}})
+                mounts.append({"name": folder, "mountPath": f"/data/{folder}"})
+            if self.cfg.k8s_models_configmap:
+                volumes.append({"name": "models-cfg", "configMap": {"name": self.cfg.k8s_models_configmap}})
+                mounts.append({"name": "models-cfg", "mountPath": "/opt/aqa/config", "readOnly": True})
 
         return {
             "apiVersion": "batch/v1",
@@ -124,6 +137,7 @@ class KubernetesSandboxDriver(SandboxDriver):
                         }
                     },
                     "spec": {
+                        **({"imagePullSecrets": [{"name": self.cfg.k8s_pull_secret}]} if self.cfg.k8s_pull_secret else {}),
                         "restartPolicy": "Never",
                         "automountServiceAccountToken": False,
                         "securityContext": {
@@ -139,6 +153,10 @@ class KubernetesSandboxDriver(SandboxDriver):
                                 "image": self.cfg.image,
                                 "imagePullPolicy": self.cfg.k8s_image_pull_policy,
                                 "args": ["worker-exec", "--task-id", spec.task_id],
+                                "env": [
+                                    {"name": "AQA_WORKSPACE", "value": "/data/workspace"},
+                                    {"name": "AQA_STORAGE_DIR", "value": "/data/storage"},
+                                ],
                                 "envFrom": [{"secretRef": {"name": f"{name}-env"}}],
                                 "securityContext": {
                                     "allowPrivilegeEscalation": False,

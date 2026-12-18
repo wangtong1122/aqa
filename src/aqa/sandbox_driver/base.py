@@ -53,6 +53,7 @@ class SandboxConfig(BaseSettings):
     )
     k8s_data_pvc: str = Field(default="", validation_alias="AQA_K8S_DATA_PVC")
     k8s_models_configmap: str = Field(default="aqa-models-config", validation_alias="AQA_K8S_MODELS_CONFIGMAP")
+    k8s_pull_secret: str = Field(default="", validation_alias="AQA_K8S_PULL_SECRET")
     k8s_image_pull_policy: str = Field(default="IfNotPresent", validation_alias="AQA_K8S_PULL_POLICY")
     k8s_ttl_seconds: int = Field(default=120, validation_alias="AQA_K8S_JOB_TTL_S")
 
