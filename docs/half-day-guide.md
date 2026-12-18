@@ -39,7 +39,7 @@
 ## 2. 项目架构 · 一个任务经过哪些层
 
 ```mermaid
-flowchart LR
+flowchart TB
     U[测试人员] --> W[Vue 控制台]
     W -->|HTTP| A[FastAPI 项目与任务接口]
     A -->|SSE 进度| W

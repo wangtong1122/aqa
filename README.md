@@ -117,6 +117,14 @@ uv run aqa secret encrypt "your-api-key"
 
 ## 6. 文档导航
 
+在仓库根目录执行以下命令可重新生成中文数据字典和离线手册。手册内嵌 4 张图，支持放大和查表。生成手册需要已安装的 Mermaid CLI（`mmdc`），可通过 `--browser-config` 指向本地 Puppeteer 配置。
+
+```bash
+uv run --locked python scripts/export_schema.py
+uv run --locked python scripts/export_handbook.py  # 输出 dist/aqa-handbook.html
+```
+
+
 - [架构与功能设计](docs/architecture.md)
 - [系统 AI 功能实现全览指南](docs/ai-capabilities-guide.md)
 - [基线版本与子版本](docs/baseline-version.md)

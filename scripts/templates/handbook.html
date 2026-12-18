@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AQA · 全流程 AI 测试手册</title>
+<style>
+*{box-sizing:border-box}
+html{scroll-padding-top:24px}
+body{--line:#dbe5e8;--accent:#05695f;margin:auto;max-width:1480px;display:grid;grid-template-columns:264px minmax(0,1fr);color:#203249;background:#fff;font:16px/1.83 system-ui,sans-serif}
+nav{position:sticky;top:0;align-self:start;max-height:100vh;overflow:auto;padding:40px 20px;background:#f4f8f9;border-right:1px solid var(--line);height:100vh}
+nav a{display:block;padding:10px;border-radius:6px;text-decoration:none;color:#39516a;font-size:14px;line-height:1.65}
+nav a:hover,nav a:focus-visible,nav a.active{background:#d9eeea;color:#00574d}
+nav a.brand{font-size:21px;font-weight:750;color:var(--accent);margin-bottom:16px}
+main{padding:40px clamp(18px,5vw,80px) 100px;min-width:0}
+section{padding:16px 0 28px;border-bottom:1px solid var(--line)}
+h1,h2,h3{line-height:1.45;letter-spacing:-.02em;color:#122b42}
+h1{font-size:clamp(24px,3vw,34px);margin:0 0 20px}
+h2{font-size:25px}
+h3{font-size:20px;margin:34px 0 12px}
+strong,a{color:var(--accent)}
+a{text-underline-offset:4px}
+li{margin:6px 0}
+table{width:100%;border-collapse:collapse;font-size:14px;line-height:1.65}
+td,th{border:1px solid var(--line);padding:10px 12px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
+th{background:#e8f3f2;color:#0b524b}
+tr:nth-child(even){background:#f7fafb}
+code{font: .92em/1.6 ui-monospace,monospace;background:#eef3f6;border-radius:4px;padding:2px 4px;overflow-wrap:anywhere}
+pre{background:#122b42;color:#f1fbff;padding:18px;border-radius:8px;overflow:auto}
+pre code{background:none}
+blockquote{background:#edf7f6;border-left:4px solid var(--accent);padding:4px 22px;margin:18px 0}
+button,input{font:inherit;color:inherit;cursor:pointer;border:1px solid #aacac8;border-radius:8px;padding:7px 13px;background:#fff}
+.diagram{width:100%;margin:10px 0;padding:14px;cursor:zoom-in;text-align:right;color:var(--accent);font-size:14px}
+.diagram img{display:block;max-height:620px;max-width:100%;width:100%;object-fit:contain}
+dialog{max-width:94vw;max-height:94vh;padding:0;border:0;border-radius:10px}
+dialog::backdrop{background:#102139ae}
+dialog button{position:sticky;top:8px;left:8px;display:block;margin:8px}
+dialog img{display:block}
+.search{position:sticky;top:0;background:white;padding:10px 0;display:flex;gap:12px;align-items:center}
+input{cursor:text;min-width:0;flex:1}
+output{font-size:14px;white-space:nowrap}
+article{scroll-margin-top:72px}
+article h3{font-family:ui-monospace,monospace;color:var(--accent)}
+@media(max-width:860px){
+ body{display:block}nav{position:static;height:auto;padding:12px}nav a{display:inline-block;padding:6px 8px}nav a.brand{display:block;margin:0}
+ main{padding:22px 14px}table{display:block;overflow:auto}td,th{padding:7px;min-width:94px}article td:first-child{min-width:150px}
+}
+@media print{
+ body{display:block}nav,dialog,.search,.diagram span{display:none}main{padding:0}h2,article h3{break-after:avoid}tr,.diagram{break-inside:avoid}section{break-before:page}
+}
+</style>
+<nav aria-label="章节">
+  <a href="#top" class="brand">AQA · 测试手册</a>
+  {% for s in sections %}<a href="#{{ s.id }}">{{ s.title.split(' · ')[0] }}</a>{% endfor %}
+  <a href="#schema">7. 数据库字典 · 查表和字段</a>
+</nav>
+<main id="top">
+  {{ intro|safe }}
+  {% for s in sections %}
+  <section id="{{ s.id }}"><h2>{{ s.title }}</h2>{{ s.html|safe }}</section>
+  {% endfor %}
+  <section id="schema">
+    <label class="search"><input type="search" placeholder="查表名、字段或中文含义" aria-label="查表名、字段或中文含义"><output aria-live="polite"></output></label>
+    <div id="index">{{ index|safe }}</div>
+    {% for name, body in schema.items() %}
+    <article id="{{ name }}"><h3>{{ name }}</h3>{{ body|safe }}</article>
+    {% endfor %}
+  </section>
+</main>
+<dialog aria-label="放大示意图"><button>关闭大图</button><img alt="章节示意图放大版"></dialog>
+<script>
+const dialog = document.querySelector('dialog')
+document.querySelectorAll('.diagram').forEach(button => {
+  button.onclick = () => {
+    const image = dialog.querySelector('img')
+    image.src = button.querySelector('img').src
+    image.style.width = Math.max(1200, window.innerWidth * .88, button.querySelector('img').naturalWidth) + 'px'
+    dialog.showModal()
+    dialog.scrollTo(0, 0)
+  }
+})
+dialog.querySelector('button').onclick = () => dialog.close()
+const input = document.querySelector('input')
+const tables = Array.from(document.querySelectorAll('article'))
+function filterSchema() {
+  const query = input.value.trim().toLowerCase()
+  let count = 0
+  for (const table of tables) {
+    table.hidden = !table.textContent.toLowerCase().includes(query)
+    if (!table.hidden) count++
+  }
+  document.querySelector('#index').hidden = Boolean(query)
+  document.querySelector('output').textContent = count + ' / ' + tables.length + ' 张表'
+}
+input.oninput = () => {
+  filterSchema()
+  document.querySelector('#schema').scrollIntoView()
+}
+function selectChapter() {
+  const hash = location.hash || '#top'
+  const section = tables.some(table => '#' + table.id === hash) ? '#schema' : hash
+  document.querySelectorAll('nav a').forEach(link => {
+    link.classList.toggle('active', link.hash === section)
+  })
+}
+window.addEventListener('hashchange', selectChapter)
+filterSchema()
+selectChapter()
+</script>
+</html>
