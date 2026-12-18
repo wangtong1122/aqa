@@ -138,10 +138,34 @@ def recover(tid, gen):
             task.error = attempt.note
 
 
+def render_report(tid, gen):
+    from aqa.api.routers.cockpit_evolution import GenerateReportReq, build_report
+    from aqa.db.tables import ProjectRow
+
+    with session_scope() as db:
+        task = db.get(AgentTaskRow, tid)
+        project = db.get(ProjectRow, task.project_id)
+        version = db.get(VersionRow, task.version_id)
+        report = build_report(db, project, version, GenerateReportReq(**task.payload), task.created_by)
+        # 报告与完成标记一次提交。旧租约、已取消或已完成任务不能重复写入。
+        item = db.get(OutboxRow, tid, with_for_update=True)
+        db.refresh(task, with_for_update=True)
+        if item.generation != gen or task.status != "running":
+            return
+        db.add(report)
+        db.flush()
+        task.status = "completed"
+        task.result = {"report_id": report.id}
+        task.finished_at = datetime.now(UTC)
+
+
 def run(tid, gen):
     async def execute():
         with session_scope() as db:
             task = db.get(AgentTaskRow, tid)
+        if task.workflow == "report":
+            await asyncio.to_thread(render_report, tid, gen)
+            return
         if task.workflow == "source_index":
             from aqa.ingest.history import index_snapshot
             from aqa.workflows import finish_task

@@ -657,16 +657,57 @@ def list_reports(project_id: str, version_id: str, user: UserRow = Depends(get_c
 
 
 @router.post("/projects/{project_id}/versions/{version_id}/reports/generate")
-def generate_report(project_id: str, version_id: str, body: GenerateReportReq, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)) -> dict:
+def generate_report(
+    project_id: str,
+    version_id: str,
+    body: GenerateReportReq,
+    background: bool = False,
+    user: UserRow = Depends(require_qa),
+    db: Session = Depends(get_session),
+) -> dict:
     proj = assert_project_access(db, user, project_id)
     ver = db.get(VersionRow, version_id)
     if not ver or ver.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
-    tpl = db.get(ReportTemplateRow, body.template_id) if body.template_id else db.scalar(
-        select(ReportTemplateRow)
-        .where((ReportTemplateRow.project_id == project_id) | (ReportTemplateRow.project_id.is_(None)))
-        .order_by(ReportTemplateRow.project_id.desc(), ReportTemplateRow.is_default.desc())
+    from aqa.coordination.queue import enqueue, mode
+
+    if background and mode() != "local":
+        task = AgentTaskRow(
+            project_id=project_id,
+            version_id=version_id,
+            workflow="report",
+            payload=body.model_dump(),
+            created_by=user.username,
+        )
+        db.add(task)
+        enqueue(db, task)
+        db.commit()
+        return {"task_id": task.id, "status": "queued"}
+    rep = build_report(db, proj, ver, body, user.username)
+    db.add(rep)
+    db.commit()
+    return {
+        "id": rep.id,
+        "title": rep.title,
+        "content_md": rep.content_md,
+        "stats": rep.stats,
+        "created_at": rep.created_at.isoformat(),
+    }
+
+
+def build_report(db, proj, ver, body, actor):
+    project_id, version_id = proj.id, ver.id
+    tpl = (
+        db.get(ReportTemplateRow, body.template_id)
+        if body.template_id
+        else db.scalar(
+            select(ReportTemplateRow)
+            .where((ReportTemplateRow.project_id == project_id) | (ReportTemplateRow.project_id.is_(None)))
+            .order_by(ReportTemplateRow.project_id.desc(), ReportTemplateRow.is_default.desc())
+        )
     )
+    if body.template_id and (not tpl or tpl.project_id not in (None, proj.id)):
+        raise HTTPException(404, "模板不存在")
     md_text, html_text, stats = render_version_report(
         db,
         proj,
@@ -677,13 +718,16 @@ def generate_report(project_id: str, version_id: str, body: GenerateReportReq, u
         environment=body.environment,
     )
     rep = TestReportRow(
-        project_id=project_id, version_id=version_id, template_id=tpl.id if tpl else None,
+        project_id=project_id,
+        version_id=version_id,
+        template_id=tpl.id if tpl else None,
         title=clip_str(body.title or f"{proj.name} · {ver.name} 版本测试报告", 256),
-        content_md=md_text, content_html=html_text, stats=stats, created_by=user.username,
+        content_md=md_text,
+        content_html=html_text,
+        stats=stats,
+        created_by=actor,
     )
-    db.add(rep)
-    db.commit()
-    return {"id": rep.id, "title": rep.title, "content_md": rep.content_md, "stats": rep.stats, "created_at": rep.created_at.isoformat()}
+    return rep
 
 
 @router.get("/projects/{project_id}/versions/{version_id}/reports/{report_id}/export")

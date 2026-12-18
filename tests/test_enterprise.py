@@ -173,3 +173,21 @@ def test_approval_matrix_and_history(client):
     config = client.get(project + "/skills").json()
     client.put(project + "/skills", json=config).raise_for_status()
     assert client.get(project + "/skills/history").json()[0]["skills"] == []
+
+
+def test_async_report_once(client, monkeypatch):
+    from aqa.coordination.queue import claim
+    from aqa.coordination.service import render_report
+    from aqa.db.tables import VersionRow
+
+    monkeypatch.setenv("AQA_QUEUE", "mysql")
+    with session_scope() as db:
+        db.add(VersionRow(project_id="orders", id="v", name="v1"))
+    path = "/api/v1/projects/orders/versions/v/reports"
+    response = client.post(path + "/generate?background=true", json={})
+    response.raise_for_status()
+    tid = response.json()["task_id"]
+    assert claim(tid, 1)
+    render_report(tid, 1)
+    render_report(tid, 1)
+    assert len(client.get(path).json()) == 1

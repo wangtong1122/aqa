@@ -10,6 +10,7 @@ import {
   Printer,
   Refresh,
 } from '@element-plus/icons-vue'
+import { request } from '@/api/client'
 import { reportsApi } from '@/api'
 import { useAppStore } from '@/stores/app'
 import type { ReportTemplate, TestReportItem } from '@/types/api'
@@ -74,10 +75,15 @@ async function handleGenerateReport() {
   if (!store.activeProjectId || !store.activeVersionId) return
   generating.value = true
   try {
-    const rep = await reportsApi.generate(store.activeProjectId, store.activeVersionId, {
+    const rep = await request<{id?:string; task_id?:string}>(`/projects/${store.activeProjectId}/versions/${store.activeVersionId}/reports/generate`,{
+      method:'POST', query:{background:true},body:{
       template_id: genTemplateId.value || null,
       title: genTitle.value.trim(),
-    })
+    }})
+    if(!rep.id){
+      ElMessage.success('报告已排队，可在项目调度队列跟踪，完成后刷新报告列表')
+      return
+    }
     genTitle.value = ''
     await loadData()
     selectedReportId.value = rep.id
