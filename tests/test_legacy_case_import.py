@@ -190,6 +190,8 @@ def _build_codearts_234col_workbook(dest: Path) -> Path:
 
 
 def _setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    # 导入用例只依赖静态材料。不要访问示例项目的端口或读取本机其他服务的接口定义。
+    monkeypatch.setattr("aqa.context.code_map_collector._probe_openapi_specs", lambda *_: ([], []))
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     models_data: dict[str, Any] = {
