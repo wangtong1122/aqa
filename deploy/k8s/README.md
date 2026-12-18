@@ -67,3 +67,14 @@ kubectl -n aqa-control rollout status deploy/aqa-provider-proxy --timeout=5m
 4. 回滚时用上一版 04-deployments.yaml 同步恢复 API、代理和沙箱镜像。确认数据库兼容后恢复流量，涉及破坏性迁移时由 DBA 按备份恢复。不要删除 PVC。监控存储增长，按团队留存周期清理过期证据，保留在用版本及缺陷引用。
 
 沙箱 Job 默认 2 核、2 GiB、1800 秒。可在 API 环境中调整 AQA_SANDBOX_CPU、AQA_SANDBOX_MEMORY、AQA_SANDBOX_TIMEOUT_S 和 AQA_AUTOPILOT_TIMEOUT_S。队列模式支持多副本，默认本地模式仍使用单副本。测试与生产使用不同集群或另行隔离命名空间及 PV 名称。
+
+## 4. 发布前在本机验收队列
+
+在仓库根目录执行。准备 Bash、OpenSSL、Docker 和上一节构建的 API、代理镜像。Docker 还需能取得 mysql:8.4.9、redis:7.4.9-alpine 和 apache/rocketmq:5.3.2。各环境使用相同的示例模型配置，测试过程不会请求模型。
+
+```bash
+API_IMAGE="$REG/aqa-v2-api:$TAG" PROXY_IMAGE="$REG/aqa-v2-provider-proxy:$TAG" \
+  bash scripts/smoke_enterprise.sh "dist/$TAG/init.sql"
+```
+
+脚本在独立的 Docker 内网新建空库和临时账号，不映射宿主端口，结束时移除本次容器和网络。只传入本次发布生成的空库脚本。测试用管理账号新建项目和版本，上传包含改名 Git 目录的源码，核对提交说明，再连续提交 30 份异步报告并检查标题和数量。输出的提交时间包含 HTTP 接口和数据库入队，整批耗时包含轮询等待。模型生成质量、真实沙箱和集群网络需要按第 3 节单独验收。
