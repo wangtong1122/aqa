@@ -1304,6 +1304,8 @@ export interface ExplorationPersona {
 }
 
 export interface ExplorationStepLog {
+  review?: { purpose: string; expected: string; observation: string; advice: string; has_anomaly: boolean }
+  timings_ms?: { total?: number }
   step: number
   action: string
   target: string

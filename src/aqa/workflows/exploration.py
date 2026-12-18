@@ -76,6 +76,7 @@ from aqa.workflows.runtime_bridge import (
     db_to_project_config,
     emit_task_event,
 )
+from aqa.workflows.step_review import INTENT_FIELDS, review_step
 
 
 def _get_persona_prompt_text(persona: str, default_key: str = "flow_walker") -> str:
@@ -622,16 +623,24 @@ async def run_exploration(
 
         init_snap = await loop.run_in_executor(pool, _start_locked)
 
-        def _sync_progress() -> None:
+        step_logs: list[dict[str, Any]] = []
+
+        def _sync_progress(intent: dict[str, Any] | None = None) -> None:
             assert browser_session is not None
             with session_scope() as db2:
                 row = db2.get(ExplorationSessionRow, session_id)
                 if row:
                     row.steps_executed = len(browser_session.steps)
                     row.pages_visited = list(browser_session.visited_urls)
-                    row.step_logs = [s.to_dict() for s in browser_session.steps]
+                    # 追加新步骤，批量工具产生的多个快照共享本次操作目标。
+                    for step in browser_session.steps[len(step_logs):]:
+                        entry = step.to_dict()
+                        previous = step_logs[-1] if step_logs else None
+                        entry["review"] = review_step(entry, previous, intent or {})
+                        step_logs.append(entry)
+                    row.step_logs = list(step_logs)
 
-        _sync_progress()
+        _sync_progress({"purpose": "打开探索起点", "expected": "显示目标系统页面"})
         emit_task_event(
             task_id,
             "step",
@@ -665,11 +674,19 @@ async def run_exploration(
         if shot_dir not in extra_read_roots:
             extra_read_roots.append(shot_dir)
 
-        async def _call_browser(fn: Any, label: str) -> dict[str, Any]:
+        browser_lock = asyncio.Lock()
+
+        async def _call_browser(fn: Any, label: str, intent: dict | None = None) -> dict[str, Any]:
+            # 任务可能同时发出多条工具调用。浏览器与步骤索引必须按相同顺序提交。
+            async with browser_lock:
+                return await _execute_browser_action(fn, label, intent)
+
+        async def _execute_browser_action(fn: Any, label: str, intent: dict | None) -> dict[str, Any]:
             assert browser_session is not None
             try:
+                start = len(step_logs)
                 snap = await loop.run_in_executor(pool, fn)
-                _sync_progress()
+                _sync_progress(intent)
                 snap_dict = snap if isinstance(snap, dict) else {}
                 errs = (
                     len(snap_dict.get("console_errors") or [])
@@ -679,33 +696,35 @@ async def run_exploration(
                 )
                 step_val = snap_dict.get("step", len(browser_session.steps))
                 url_val = snap_dict.get("url", "")
+                review = step_logs[-1]["review"] if len(step_logs) > start else {}
                 emit_task_event(
                     task_id,
                     "step",
                     f"第 {step_val}/{max_steps} 步 {label} -> {url_val}" + (f" [捕获 {errs} 个异常]" if errs else ""),
-                    {"step": step_val, "url": url_val, "screenshot": snap_dict.get("screenshot")},
+                    {"step": step_val, "review": review, "url": url_val, "screenshot": snap_dict.get("screenshot")},
                 )
                 return _text(snap)
             except AmbiguousLocatorError as exc:
-                _sync_progress()
+                _sync_progress(intent)
                 emit_task_event(task_id, "guard_or_err", f"{label} 定位歧义（{len(exc.candidates)} 候选）：{exc}")
                 return _text(
                     {"ok": False, "error_code": "AMBIGUOUS_LOCATOR", "message": str(exc), "candidates": exc.candidates},
                     is_error=True,
                 )
             except StaleSnapshotRefError as exc:
-                _sync_progress()
+                _sync_progress(intent)
                 emit_task_event(task_id, "guard_or_err", f"{label} 快照引用过期：{exc}")
                 return _text(
                     {"ok": False, "error_code": "STALE_SNAPSHOT_REF", "message": str(exc)},
                     is_error=True,
                 )
             except Exception as exc:  # noqa: BLE001
-                _sync_progress()
+                _sync_progress(intent)
                 emit_task_event(task_id, "guard_or_err", f"{label} 失败/被拦截：{exc}")
                 return _text(f"{label} 未执行：{exc}", is_error=True)
 
         _LOC_PROPS: dict[str, Any] = {
+            **INTENT_FIELDS,
             "target": {"type": "string"},
             "row_key": {"type": "string", "description": "表格行/列表项唯一关键字，先缩小到该行再匹配"},
             "scope": {"type": "string", "description": "容器选择器，或传 'modal' 仅在当前弹窗内查找"},
@@ -788,6 +807,7 @@ async def run_exploration(
             return await _call_browser(
                 lambda: browser_session.click(tgt, **kw) if kw else browser_session.click(tgt),
                 f"点击 {tgt or kw.get('name') or kw.get('row_key') or ''}",
+                args,
             )
 
         @tool(
@@ -796,6 +816,7 @@ async def run_exploration(
             {
                 "type": "object",
                 "properties": {
+                    **INTENT_FIELDS,
                     "x": {"type": "integer", "description": "视口 X 坐标（像素）"},
                     "y": {"type": "integer", "description": "视口 Y 坐标（像素）"},
                 },
@@ -805,7 +826,7 @@ async def run_exploration(
         async def t_click_xy(args: dict[str, Any]) -> dict[str, Any]:
             assert browser_session is not None
             xi, yi = int(args["x"]), int(args["y"])
-            return await _call_browser(lambda: browser_session.click_xy(xi, yi), f"坐标点击 ({xi},{yi})")
+            return await _call_browser(lambda: browser_session.click_xy(xi, yi), f"坐标点击 ({xi},{yi})", args)
 
         @tool(
             "browser_fill",
@@ -819,6 +840,7 @@ async def run_exploration(
             return await _call_browser(
                 lambda: browser_session.fill(tgt, args["value"], **kw) if kw else browser_session.fill(tgt, args["value"]),
                 f"填写 {tgt or kw.get('label') or ''}",
+                args,
             )
 
         @tool(
@@ -833,6 +855,7 @@ async def run_exploration(
             return await _call_browser(
                 lambda: browser_session.select_option(tgt, args["value"], **kw) if kw else browser_session.select_option(tgt, args["value"]),
                 f"下拉选择 {tgt}={args['value']}",
+                args,
             )
 
         @tool(
@@ -847,6 +870,7 @@ async def run_exploration(
             return await _call_browser(
                 lambda: browser_session.hover(tgt, **kw) if kw else browser_session.hover(tgt),
                 f"悬停 {tgt or kw.get('name') or ''}",
+                args,
             )
 
         @tool(
@@ -855,6 +879,7 @@ async def run_exploration(
             {
                 "type": "object",
                 "properties": {
+                    **INTENT_FIELDS,
                     "steps": {"type": "array", "items": {"type": "object"}, "maxItems": 25},
                     "stop_on_error": {"type": "boolean"},
                     "flow_id": {"type": "string"},
@@ -875,6 +900,7 @@ async def run_exploration(
                     fixtures=args.get("fixtures") if isinstance(args.get("fixtures"), dict) else None,
                 ),
                 f"批量执行 {len(args.get('steps') or [])} 步",
+                args,
             )
 
         @tool(
@@ -1503,6 +1529,9 @@ async def run_exploration(
 {persona_hint}
 最大步数预算：{max_steps} 步（当前已在第 1 步）
 {route_guide_section}
+## 复盘记录
+- 点击、输入、选择、悬停和批量操作时，填写 purpose（业务依据）和 expected（可观察结果），各一句话，不记录账号或输入原文。
+- 用返回的页面和接口证据核对预期。总结中按「步骤号 / 预期 / 实际 / 结论」列出已验证路径、未验证项和阻断原因。没有报错不足以证明通过。
 ## 探索执行纪律与上下文速览（`.aqa-context/`）
 - **交互优先铁律**：严禁把轮数浪费在翻阅 `.aqa-context/repos/` 后端源码文件上（前期阶段已完成源码静态审计）；如需速览路由/规则/账号画像，仅花 1 轮查阅 `.aqa-context/code_map/frontend_routes.md` 或 `.aqa-context/db/<db>/account_data_map.md`，将 **75%+ 步数预算投入真实浏览器交互**（`browser_click` / `browser_fill` / `browser_select` / `browser_upload` / `browser_press`），且严禁退回首页 `/` 泛泛观光！
 - 浏览器工具已全面升级：每次快照附带 `som_screenshot`（带 `[idx]` 编号框的视觉标注图 `step-NNN-som.jpg`）、`aria_snapshot`（无障碍语义树）与 `ui_anomalies` / `[DOM/A11y/Layout Sentinel]`（破图、空按钮、卡死 loading、脏占位符、无障碍缺失、React/Vue hydration 告警、网络请求失败）；支持 `browser_open_second_tab` / `browser_switch_tab` / `browser_close_tab`（双标签页陈旧 DOM 并发状态冲突攻击）、`browser_check_responsive_layout`（一键执行 `390x844` 移动端溢出与同排控件重叠检测并自动恢复视口）、`browser_click_xy`（Canvas/图标坐标点击兜底）、`browser_select`、`browser_hover`、`browser_handle_dialog`、`browser_upload`、`browser_network_log`（审查 HTTP 200 `business_errors` 与敏感字段越权泄露），以及 `mcp__aqa__scan_cross_actor_auth`（随时发起只读跨账号差分越权扫描，探索结束后平台也会自动复扫一次）；截图保存在 `{shot_dir}`，可随时调 `mcp__aqa__inspect_image` 结合原型图与 `som_screenshot` 视觉走查；

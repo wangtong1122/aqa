@@ -757,7 +757,7 @@ async def test_full_auto_pipeline_seven_stages_autonomous_e2e(
             if task.workflow == "exploration":
                 snap = await tools["browser_snapshot"]({})
                 assert not snap.get("is_error"), snap
-                click_res = await tools["browser_click"]({"target": "进入订单列表"})
+                click_res = await tools["browser_click"]({"target": "进入订单列表", "purpose": "核对订单", "expected": "显示列表"})
                 assert not click_res.get("is_error"), click_res
                 return AgentResult(
                     task_id=task.task_id,
@@ -922,6 +922,8 @@ async def test_full_auto_pipeline_seven_stages_autonomous_e2e(
             assert by_persona["security_auditor"].actor == "emp_b"
             assert by_persona["ux_inspector"].actor == "admin_a"
             assert all(es.status == "completed" and es.steps_executed >= 2 for es in exp_sessions)
+            assert all(es.step_logs[-1]["review"]["purpose"] == "核对订单" for es in exp_sessions)
+            assert res["scope_completion"]["planned"] > 0
 
             # Stage 7b: TestReportRow
             assert res["report_id"]

@@ -23,7 +23,7 @@ import type {
   ProjectDetail,
   RequirementItem,
 } from '@/types/api'
-import { DIMENSION_LABELS, SEVERITY_MAP, formatTime } from '@/utils/labels'
+import { DIMENSION_LABELS, SEVERITY_MAP } from '@/utils/labels'
 
 const router = useRouter()
 const store = useAppStore()
@@ -37,6 +37,12 @@ const requirements = ref<RequirementItem[]>([])
 
 const activeSession = ref<ExplorationSessionItem | null>(null)
 const detailLoading = ref(false)
+const anomaliesOnly = ref(false)
+const visibleSteps = computed(() => {
+  const steps = activeSession.value?.step_logs || []
+  return anomaliesOnly.value ? steps.filter(s => s.review?.has_anomaly || s.console_errors?.length || s.failed_requests?.length || s.business_errors?.length) : steps
+})
+watch(() => activeSession.value?.id, () => { anomaliesOnly.value = false })
 const screenshotBlobs = ref<Record<string, string>>({})
 const previewUrl = ref('')
 const previewVisible = ref(false)
@@ -492,11 +498,12 @@ watch(
           <!-- 探索步进时间线 -->
           <div class="timeline-head">
             <h3>步进操作与截图回放（{{ activeSession.step_logs?.length || 0 }} 步）</h3>
-            <span class="muted">{{ formatTime(activeSession.started_at) }}</span>
+            <el-checkbox v-model="anomaliesOnly">只看异常</el-checkbox>
           </div>
 
           <div class="steps-wrap">
-            <div v-for="st in activeSession.step_logs || []" :key="st.step" class="step-card">
+            <p v-if="anomaliesOnly && !visibleSteps.length" role="status">未记录异常信号，业务结果仍以断言为准。</p>
+            <div v-for="st in visibleSteps" :key="st.step" class="step-card">
               <div class="step-main">
                 <div class="step-top">
                   <span class="step-badge tabular-nums">#{{ st.step }}</span>
@@ -514,6 +521,12 @@ watch(
                   </span>
                 </div>
                 <div class="step-url">{{ st.title || '无标题' }} · {{ st.url }}</div>
+                <div v-if="st.review" class="review">
+                  <div v-if="st.review.purpose"><b>操作依据</b>{{ st.review.purpose }}</div>
+                  <div v-if="st.review.expected"><b>预期结果</b>{{ st.review.expected }}</div>
+                  <div><b>实际观察</b>{{ st.review.observation }} <span v-if="st.timings_ms?.total"> · {{ st.timings_ms.total }} ms</span></div>
+                  <div><b>复核建议</b>{{ st.review.advice }}</div>
+                </div>
                 <p v-if="st.note" class="step-note">{{ st.note }}</p>
                 <div v-if="st.console_errors?.length" class="err-box">
                   <div v-for="(ce, i) in st.console_errors.slice(0, 3)" :key="i" class="err-line">
@@ -862,6 +875,8 @@ watch(
   color: var(--text-muted);
   word-break: break-all;
 }
+.review { margin-top: 8px; font-size: 13px; line-height: 1.8; overflow-wrap: anywhere; }
+.review b { margin-right: 10px; }
 .step-note {
   margin: 6px 0 0;
   font-size: 13px;
