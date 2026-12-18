@@ -48,7 +48,7 @@ def _source_path(entry: ZipInfo) -> Path | None:
     return path
 
 
-def unpack_sources(stream: BinaryIO, target: Path) -> dict[str, str]:
+def unpack_sources(stream: BinaryIO, target: Path, history_dir: Path | None = None) -> dict[str, str]:
     """在调用方的临时目录展开并计算逐文件摘要。保留包内路径，以便跨版本比较。"""
     if stream.seek(0, 2) > MAX_UPLOAD:
         raise ValueError("ZIP 不能超过 100 MiB")
@@ -78,6 +78,14 @@ def unpack_sources(stream: BinaryIO, target: Path) -> dict[str, str]:
                 with dest.open("xb") as out:
                     out.write(data)
                 hashes[path.as_posix()] = hashlib.sha256(data).hexdigest()
+            if history_dir:
+                from aqa.ingest.history import stage
+                try:
+                    stage(archive, history_dir)
+                except (OSError, BadZipFile, ValueError, NotImplementedError, zlib.error, EOFError):
+                    import shutil
+                    shutil.rmtree(history_dir / "objects", ignore_errors=True)
+                    (history_dir / "history_failed").touch()
     except (BadZipFile, UnicodeError, NotImplementedError, zlib.error, EOFError) as exc:
         raise ValueError("无法读取 ZIP，请使用普通 ZIP 格式重新打包") from exc
     except (FileExistsError, NotADirectoryError, IsADirectoryError) as exc:

@@ -1334,9 +1334,9 @@ def collect_repo_code_map(
         rp = Path(lp).resolve()
         git_info = inspect_repo_git(rp)
         head_sha = git_info.get("head_sha") or ""
-        snapshot_id = raw_repo.get("snapshot_id") if isinstance(raw_repo, dict) else None
+        snapshot_id = ((raw_repo.get("comparison") or {}).get("content_hash") or raw_repo.get("snapshot_id")) if isinstance(raw_repo, dict) else None
         if snapshot_id:
-            # 版本包不可覆盖，用快照 ID 直接定位缓存，避免每次过一遍几万个文件。
+            # 同名仓库内容相同可跨版本复用，旧包沿用快照 ID。
             cache_key = f"snapshot_{snapshot_id}"
         elif head_sha:
             cache_key = f"{_safe_slug(repo_name)}_{head_sha}"
@@ -1637,7 +1637,7 @@ def get_code_map_cache_status(project_id: str, repos: list[dict[str, Any]]) -> d
                 head_sha = git_info.get("head_sha") or ""
 
         cached_data: dict[str, Any] | None = None
-        snapshot_id = raw_repo.get("snapshot_id") if isinstance(raw_repo, dict) else None
+        snapshot_id = ((raw_repo.get("comparison") or {}).get("content_hash") or raw_repo.get("snapshot_id")) if isinstance(raw_repo, dict) else None
         if snapshot_id or head_sha:
             key = f"snapshot_{snapshot_id}" if snapshot_id else f"{_safe_slug(repo_name)}_{head_sha}"
             if git_info.get("dirty") and r["local_path"] and Path(r["local_path"]).exists():

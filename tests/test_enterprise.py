@@ -101,3 +101,49 @@ def test_schedule_does_not_overlap(client, monkeypatch):
         schedule()
     ops = client.get(project + "/operations").json()
     assert len(ops["tasks"]) == 1 and ops["schedules"][0]["note"] == "跳过重叠执行"
+
+
+def test_archive_with_git(client, tmp_path, monkeypatch):
+    import subprocess
+    from io import BytesIO
+    from zipfile import ZipFile
+    from aqa.db.tables import VersionRow
+    from aqa.db.sources import snapshot_root
+
+    monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
+    root = tmp_path / "sample"
+    root.mkdir()
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-c", "user.name=Alice", "-c", "user.email=example@example.org", *args],
+            check=True,
+            cwd=root,
+        )
+
+    git("init", "-b", "main")
+    for version in ("v1", "v2"):
+        with session_scope() as db:
+            db.add(VersionRow(id=version, project_id="orders", name=version))
+        (root / "order.py").write_text(version)
+        git("add", "order.py")
+        git("commit", "-m", version)
+        git("gc", "--quiet")
+        (root / "order.py").write_text("changed")
+        data = BytesIO()
+        with ZipFile(data, "w") as archive:
+            for path in root.rglob("*"):
+                if path.is_file():
+                    archive.write(path, "sample/" + path.relative_to(root).as_posix())
+        url = f"/api/v1/projects/orders/versions/{version}/sources"
+        resp = client.post(url, data={"name": "orders"}, files={"file": ("orders.zip", data.getvalue())})
+        resp.raise_for_status()
+        sid = resp.json()["id"]
+        result = client.get(f"{url}/{sid}/history").json()
+        assert result["state"] == "ready", result
+        repo = result["repos"][0]
+        assert repo["commits"][0]["subject"] == version and repo["branch"] == "main"
+        assert repo["workspace"]["modified"] == ["order.py"]
+        assert repo["base_found"] == (version == "v2")
+        assert not (snapshot_root(sid) / "objects").exists()
+        assert not list(snapshot_root(sid).rglob(".git"))

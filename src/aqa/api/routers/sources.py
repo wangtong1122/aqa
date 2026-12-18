@@ -3,7 +3,7 @@
 import shutil
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, UploadFile
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -12,7 +12,7 @@ from aqa.api.version_scope import assert_writable_version, get_version
 from aqa.common import safe_upload_filename
 from aqa.db.session import get_session
 from aqa.db.sources import snapshot_root, version_sources, write_manifest
-from aqa.db.tables import SourceSnapshotRow, UserRow
+from aqa.db.tables import AgentTaskRow, SourceSnapshotRow, UserRow
 from aqa.ingest.source_zip import unpack_sources
 
 router = APIRouter(prefix="/projects/{project_id}/versions/{version_id}/sources", tags=["Sources"])
@@ -46,6 +46,7 @@ def list_sources(
 def upload_source(
     project_id: str,
     version_id: str,
+    bg: BackgroundTasks,
     file: UploadFile,
     name: str = Form(pattern=r"^[a-zA-Z0-9一-龥][a-zA-Z0-9一-龥_.-]{0,63}$"),
     user: UserRow = Depends(require_qa),
@@ -64,7 +65,7 @@ def upload_source(
     folder.mkdir(parents=True)
     committed = False
     try:
-        hashes = unpack_sources(file.file, folder / "repo" / name)
+        hashes = unpack_sources(file.file, folder / "repo" / name, folder)
         comparison = write_manifest(db, version, name, folder, hashes)
         row = SourceSnapshotRow(
             id=snapshot_id,
@@ -76,6 +77,25 @@ def upload_source(
             comparison=comparison,
         )
         db.add(row)
+        if (folder / "roots.json").exists():
+            from aqa.coordination.queue import enqueue, mode
+            from aqa.ingest.history import index_snapshot
+
+            row.comparison = {**comparison, "history": "pending"}
+            if mode() == "local":
+                bg.add_task(index_snapshot, snapshot_id)
+            else:
+                task = AgentTaskRow(
+                    project_id=project_id,
+                    version_id=version_id,
+                    workflow="source_index",
+                    payload={"snapshot_id": snapshot_id},
+                    created_by=user.username,
+                )
+                db.add(task)
+                enqueue(db, task)
+        elif (folder / "history_failed").exists():
+            row.comparison = {**comparison, "history": "failed"}
         db.commit()
         committed = True
         return _view(row)
@@ -89,3 +109,21 @@ def upload_source(
     finally:
         if not committed:
             shutil.rmtree(folder, ignore_errors=True)
+
+
+@router.get("/{snapshot_id}/history")
+def list_history(
+    project_id: str,
+    version_id: str,
+    snapshot_id: str,
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+):
+    from aqa.ingest.history import history
+
+    assert_project_access(db, user, project_id)
+    get_version(db, project_id, version_id)
+    row = db.get(SourceSnapshotRow, snapshot_id)
+    if not row or row.version_id != version_id:
+        raise HTTPException(404, "源码包不存在")
+    return {"state": row.comparison.get("history", "absent"), "repos": history(snapshot_root(row.id))}

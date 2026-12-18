@@ -140,6 +140,15 @@ def recover(tid, gen):
 
 def run(tid, gen):
     async def execute():
+        with session_scope() as db:
+            task = db.get(AgentTaskRow, tid)
+        if task.workflow == "source_index":
+            from aqa.ingest.history import index_snapshot
+            from aqa.workflows import finish_task
+
+            state = await asyncio.to_thread(index_snapshot, task.payload["snapshot_id"])
+            finish_task(tid, "completed" if state in {"partial", "ready"} else "failed", {"history": state})
+            return
         work = asyncio.create_task(dispatch_task(tid, generation=gen))
         while not work.done():
             await asyncio.wait([work], timeout=15)

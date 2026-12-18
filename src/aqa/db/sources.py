@@ -1,5 +1,6 @@
 """版本包的存储约定。API 和沙箱可使用不同挂载点，数据库永远不保存绝对路径。"""
 
+import hashlib
 import json
 import logging
 import shutil
@@ -51,6 +52,7 @@ def write_manifest(db: Session, version: VersionRow, name: str, folder: Path, ha
     for key, data in (("hashes", hashes), ("changes", changes)):
         (folder / f"{key}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return {
+        "content_hash": hashlib.sha256(json.dumps([name,hashes],sort_keys=True).encode()).hexdigest(),
         "base_version": previous[1] if previous else None,
         "base_snapshot_id": previous[0].id if previous else None,
         **{kind: len(paths) for kind, paths in changes.items()},
