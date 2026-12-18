@@ -84,3 +84,26 @@ def test_non_regression_failure_is_never_green(release, outcome, expected):
         row.outcome = outcome
         db.flush()
         assert collect_version_stats(db, "tqg", version.id)["gate"]["decision"] == expected
+
+
+def test_wrong_version_or_build_never_falls_back_to_other_evidence(release, monkeypatch):
+    client, version, manifest, result = release
+    monkeypatch.setenv("AQA_QUEUE", "mysql")
+    with session_scope() as db:
+        other = _make_version(db, "v2")
+    base = f"{PROJECT}/versions/{other.id}"
+    wrong = {"manifest_id": manifest.id}
+    assert client.get(base + "/coverage", params=wrong).status_code == 404
+    assert client.get(PROJECT + "/cockpit", params={"version_id": "absent"}).status_code == 404
+    assert client.get(PROJECT + "/cockpit", params={**wrong, "version_id": other.id}).status_code == 404
+    assert client.post(base + "/reports/generate?background=true", json=wrong).status_code == 404
+    assert client.post(base + "/runs", json={"case_ids": [result.test_case_id]}).status_code == 422
+    path = PROJECT + "/evolution/release-check"
+    assert client.post(path, json={**wrong, "version_id": other.id}).status_code == 404
+    for key in ("build_id", "environment"):
+        body = {**wrong, "version_id": version.id, key: "wrong"}
+        assert client.post(path, json=body).status_code == 409
+    assert (
+        client.post(f"{PROJECT}/versions/{version.id}/runs", json={**wrong, "build_id": "wrong"}).status_code
+        == 409
+    )

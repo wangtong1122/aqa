@@ -30,7 +30,13 @@ from aqa.api.deps import (
     require_qa,
     resolve_user_from_request,
 )
-from aqa.api.version_scope import assert_writable_version, is_baseline_version, scope_contains, version_scope
+from aqa.api.version_scope import (
+    assert_writable_version,
+    is_baseline_version,
+    scope_contains,
+    validate_manifest,
+    version_scope,
+)
 from aqa.common import call_proxy_messages, clip_str
 from aqa.config import (
     RuntimeSettings,
@@ -303,6 +309,7 @@ def get_layered_coverage(
     v = db.get(VersionRow, version_id)
     if not v or v.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
+    validate_manifest(db, project_id, version_id, manifest_id, build_id, environment)
     return collect_layered_coverage(
         db,
         project_id,
@@ -329,9 +336,12 @@ def get_cockpit(
         .where(VersionRow.project_id == project_id)
         .order_by(VersionRow.is_baseline.desc(), VersionRow.created_at.desc())
     ).all()
+    if version_id and not any(v.id == version_id for v in versions):
+        raise HTTPException(404, "版本不存在")
     if not versions:
         return {"project": {"id": proj.id, "name": proj.name}, "version": None, "versions": []}
     target_v = next((v for v in versions if v.id == version_id), versions[0])
+    validate_manifest(db, project_id, target_v.id, manifest_id, build_id, environment)
     ctx = collect_version_stats(
         db,
         project_id,
@@ -447,6 +457,8 @@ def get_evolution(project_id: str, version_id: str | None = None,
         .where(VersionRow.project_id == project_id)
         .order_by(VersionRow.is_baseline.desc(), VersionRow.created_at.desc())
     ).all()
+    if version_id and not any(v.id == version_id for v in versions):
+        raise HTTPException(404, "版本不存在")
     target_v = next((v for v in versions if v.id == version_id), versions[0] if versions else None)
     decisions = db.scalars(
         select(ReleaseDecisionRow).where(ReleaseDecisionRow.project_id == project_id).order_by(ReleaseDecisionRow.created_at.desc()).limit(20)
@@ -558,6 +570,7 @@ def record_release_decision(project_id: str, body: ReleaseDecisionIn, user: User
     v = db.get(VersionRow, body.version_id)
     if not v or v.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
+    validate_manifest(db, project_id, v.id, body.manifest_id, body.build_id, body.environment)
     gate = collect_version_stats(
         db,
         project_id,
@@ -671,6 +684,7 @@ def generate_report(
         raise HTTPException(status_code=404, detail="版本不存在")
     from aqa.coordination.queue import enqueue, mode
 
+    validate_manifest(db, project_id, version_id, body.manifest_id, body.build_id, body.environment)
     if background and mode() != "local":
         task = AgentTaskRow(
             project_id=project_id,
@@ -697,6 +711,7 @@ def generate_report(
 
 def build_report(db, proj, ver, body, actor):
     project_id, version_id = proj.id, ver.id
+    validate_manifest(db, project_id, version_id, body.manifest_id, body.build_id, body.environment)
     tpl = (
         db.get(ReportTemplateRow, body.template_id)
         if body.template_id

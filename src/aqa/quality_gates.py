@@ -406,6 +406,8 @@ def preview_execution_scope(
             TestCaseRow.id.in_(uniq_cids),
             TestCaseRow.status.notin_(_INACTIVE_CASE_STATUSES),
         )
+        if not is_baseline:
+            stmt = stmt.where(TestCaseRow.version_id == version_id)
         scope_type = "baseline_regression" if is_baseline else ("regression" if kind == "regression" else "custom")
         scope_level = "partial"
     elif req_filter:

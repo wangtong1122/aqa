@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
-from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
+from aqa.api.version_scope import assert_writable_version, scope_contains, validate_manifest, version_scope
 from aqa.config import workspace_root
 from aqa.coordination.queue import submit
 from aqa.db.session import get_session, storage_root
@@ -29,7 +29,6 @@ from aqa.db.tables import (
     ProjectRow,
     RequirementRow,
     RunManifestItemRow,
-    RunManifestRow,
     TestCaseRow,
     TestResultRow,
     TestRunRow,
@@ -226,10 +225,16 @@ def trigger_run(
         cases = list(
             db.scalars(
                 select(TestCaseRow)
-                .where(TestCaseRow.project_id == project_id, TestCaseRow.id.in_(uniq_cids))
+                .where(
+                    TestCaseRow.project_id == project_id,
+                    TestCaseRow.version_id == version_id,
+                    TestCaseRow.id.in_(uniq_cids),
+                )
                 .order_by(TestCaseRow.priority, TestCaseRow.code)
             ).all()
         )
+        if len(cases) != len(uniq_cids):
+            raise HTTPException(422, "所选用例不存在或不属于当前子版本")
         scope_type, scope_level = ("regression" if body.kind == "regression" else "custom"), "partial"
     elif body.kind == "regression":
         cases = list(
@@ -308,11 +313,10 @@ def trigger_run(
 
     build_id = (body.build_id or "").strip()[:128]
     environment = (body.environment or "default").strip()[:64] or "default"
-    manifest: RunManifestRow | None = None
-    if body.manifest_id:
-        cand = db.get(RunManifestRow, body.manifest_id)
-        if cand and cand.project_id == project_id and cand.version_id == version_id:
-            manifest = cand
+    manifest = validate_manifest(
+        db, project_id, version_id, body.manifest_id, body.build_id,
+        body.environment if "environment" in body.model_fields_set else None,
+    )
     blocked_ids = {i.case_id for i in [*sel.missing, *sel.stale]}
     if manifest is None:
         manifest, m_items = create_run_manifest(
@@ -333,6 +337,9 @@ def trigger_run(
         )
     else:
         m_items = list(db.scalars(select(RunManifestItemRow).where(RunManifestItemRow.manifest_id == manifest.id)).all())
+        if {c.id for c in cases} != {item.test_case_id for item in m_items}:
+            raise HTTPException(409, "执行范围与原清单不一致，请新建清单")
+        build_id, environment = manifest.build_id, manifest.environment
     for mit in m_items:
         if mit.test_case_id in blocked_ids:
             mit.execution_status = "blocked"

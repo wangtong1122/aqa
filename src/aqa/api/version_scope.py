@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aqa.db.tables import ProjectRow, VersionRow
+from aqa.db.tables import ProjectRow, RunManifestRow, VersionRow
 
 BASELINE_NAME = "develop_基线版本"
 BASELINE_DESCRIPTION = "项目基线版本：聚合所有子版本的需求、用例、缺陷与测试结果"
@@ -109,3 +109,24 @@ def assert_writable_version(db: Session, project_id: str, version_id: str) -> Ve
 def scope_contains(scope: list[str] | None, row_version_id: str | None) -> bool:
     """判断某行数据是否属于当前作用域；scope=None 表示基线全量。"""
     return scope is None or bool(row_version_id and row_version_id in scope)
+
+
+def validate_manifest(
+    db: Session,
+    project_id: str,
+    version_id: str,
+    manifest_id: str | None,
+    build_id: str | None,
+    environment: str | None,
+) -> RunManifestRow | None:
+    """显式指定清单时拒绝错版、错构建和错环境，避免查询悄悄扩大到整个版本。"""
+    if not manifest_id:
+        return None
+    row = db.get(RunManifestRow, manifest_id)
+    if not row or row.project_id != project_id or row.version_id != version_id:
+        raise HTTPException(404, "当前版本中不存在该执行清单")
+    if build_id and build_id.strip() != row.build_id:
+        raise HTTPException(409, "构建号与执行清单不一致")
+    if environment and environment.strip() != row.environment:
+        raise HTTPException(409, "环境与执行清单不一致")
+    return row
