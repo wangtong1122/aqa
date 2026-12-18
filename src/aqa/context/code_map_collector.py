@@ -21,9 +21,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-import httpx
-
 from aqa.config import workspace_root
+from aqa.context.contracts import contract_scope
 from aqa.context.git_collector import inspect_repo_git
 
 logger = logging.getLogger(__name__)
@@ -54,7 +53,6 @@ IGNORE_DIRS = {
 
 CODE_EXTENSIONS = {".py", ".java", ".kt", ".go", ".ts", ".tsx", ".js", ".jsx", ".vue"}
 
-OPENAPI_ENDPOINTS = ("/openapi.json", "/v3/api-docs", "/swagger.json")
 
 
 def _safe_slug(name: str) -> str:
@@ -1148,6 +1146,7 @@ def _probe_openapi_specs(
     base_urls: dict[str, str] | None,
     allowed_hosts: list[str] | None,
     out_dir: Path,
+    force_refresh: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not base_urls:
         return [], []
@@ -1158,57 +1157,42 @@ def _probe_openapi_specs(
     openapi_dir = out_dir / "openapi"
     specs: list[dict[str, Any]] = []
     probes: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
-
+    targets: dict[str, str] = {}
     for surface, raw_url in base_urls.items():
         base = (raw_url or "").strip().rstrip("/")
         if not base:
             continue
-        parsed = urlparse(base)
-        host = (parsed.hostname or "").lower()
+        host = (urlparse(base).hostname or "").lower()
         if not host or host not in allowed:
             probes.append({"surface": surface, "base_url": base, "ok": False, "error": "不在 allowed_hosts 白名单内，已跳过"})
             continue
-        if base in seen_urls:
-            continue
-        seen_urls.add(base)
+        targets.setdefault(base, surface)
 
-        hit = False
-        last_err = ""
-        for ep in OPENAPI_ENDPOINTS:
-            target = f"{base}{ep}"
-            try:
-                resp = httpx.get(target, timeout=4.0, follow_redirects=True)
-                if resp.status_code != 200:
-                    last_err = f"HTTP {resp.status_code}"
-                    continue
-                data = resp.json()
-                if not isinstance(data, dict) or not any(k in data for k in ("openapi", "swagger", "paths")):
-                    last_err = "响应不是有效的 OpenAPI/Swagger JSON"
-                    continue
-                openapi_dir.mkdir(parents=True, exist_ok=True)
-                fname = f"{_safe_slug(surface)}.json"
-                dest = openapi_dir / fname
-                dest.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-                paths_obj = data.get("paths") if isinstance(data.get("paths"), dict) else {}
-                item = {
-                    "surface": surface,
-                    "base_url": base,
-                    "endpoint": ep,
-                    "url": target,
-                    "ok": True,
-                    "paths_count": len(paths_obj),
-                    "file": f"openapi/{fname}",
-                    "title": (data.get("info") or {}).get("title", "") if isinstance(data.get("info"), dict) else "",
-                }
-                specs.append(item)
-                probes.append(item)
-                hit = True
-                break
-            except Exception as exc:  # noqa: BLE001
-                last_err = f"{type(exc).__name__}: {exc}"
-        if not hit:
-            probes.append({"surface": surface, "base_url": base, "ok": False, "error": last_err or "未发现 OpenAPI 端点"})
+    with contract_scope() as reader:
+        downloads = {base: reader.fetch(base, force_refresh) for base in targets}
+        for base, future in downloads.items():
+            surface = targets[base]
+            result = future.result()
+            data = result.data
+            if data is None:
+                probes.append({"surface": surface, "base_url": base, "ok": False, "error": result.error})
+                continue
+            # 每个智能体有独立工作目录，复用内容时仍要落自己的文件。
+            openapi_dir.mkdir(parents=True, exist_ok=True)
+            fname = f"{_safe_slug(surface)}.json"
+            (openapi_dir / fname).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            item = {
+                "surface": surface,
+                "base_url": base,
+                "endpoint": result.endpoint,
+                "url": base + result.endpoint,
+                "ok": True,
+                "paths_count": len(data["paths"]) if isinstance(data.get("paths"), dict) else 0,
+                "file": f"openapi/{fname}",
+                "title": data["info"].get("title", "") if isinstance(data.get("info"), dict) else "",
+            }
+            specs.append(item)
+            probes.append(item)
 
     return specs, probes
 
@@ -1398,7 +1382,7 @@ def collect_repo_code_map(
             }
         )
 
-    openapi_specs, openapi_probes = _probe_openapi_specs(base_urls, allowed_hosts, out)
+    openapi_specs, openapi_probes = _probe_openapi_specs(base_urls, allowed_hosts, out, force_refresh)
     risk_hints = collect_repo_risk_hints(repos, all_backend_apis)
 
     (out / "backend_apis.json").write_text(

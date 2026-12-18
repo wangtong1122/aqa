@@ -14,6 +14,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from aqa.config import RuntimeSettings, normalize_workflow
+from aqa.context.contracts import contract_scope
 from aqa.db.session import session_scope
 from aqa.db.tables import AgentTaskRow, ExplorationSessionRow, ProjectDatabaseRow, ProjectRow, TestRunRow
 from aqa.db.utils import build_database_dsn, collect_project_repos, db_env_key
@@ -154,7 +155,12 @@ async def cancel_dispatched_task(task_id: str) -> bool:
 
 
 async def execute_task_in_process(task_id: str) -> None:
-    """沙箱容器内根据数据库中的 AgentTaskRow 执行具体工作流。"""
+    """同一次派发的所有阶段共享短期文档缓存，任务退出后释放。"""
+    with contract_scope():
+        await _execute_workflow(task_id)
+
+
+async def _execute_workflow(task_id: str) -> None:
     from aqa.workflows import (
         run_case_design,
         run_case_review,
