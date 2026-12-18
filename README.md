@@ -34,7 +34,7 @@
 
 ## 3. 快速启动（本地开发）
 
-环境要求：Python >= 3.11、`uv`、Node.js >= 20、Docker。
+环境要求：Python >= 3.11、`uv`、Node.js >= 22、Docker。
 
 ```bash
 git clone git@github.com:wangtong1122/aqa.git && cd aqa   # 当前开发分支：v2
