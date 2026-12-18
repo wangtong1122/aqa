@@ -1886,7 +1886,7 @@ class ProjectContextHub:
                 "error": "未配置本地仓库路径",
             }
             if r.get("snapshot_id"):
-                git_info.update(snapshot_id=r["snapshot_id"], error="", note=r["description"])
+                git_info.update(snapshot_id=r["snapshot_id"], comparison=r["comparison"], error="", note=r["description"])
             repo_statuses.append(
                 {
                     **git_info,
