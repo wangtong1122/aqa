@@ -413,6 +413,7 @@ def db() -> _LoggedDB:
 # ---------------------------------------------------------------- 钩子
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item: pytest.Item) -> None:
     tp_id = getattr(item.module, "TEST_POINT_ID", None) if hasattr(item, "module") else None
     _ctx().begin_test(item.nodeid, tp_id)
@@ -443,8 +444,12 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):  # type
         entry["outcome"] = "skipped"
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_runtest_teardown(item: pytest.Item) -> None:
-    _ctx().run_cleanups()
+    # 必须在 pytest 销毁 HTTP 客户端和页面之前完成逆序清理。
+    failures = [r["label"] for r in _ctx().run_cleanups() if not r["ok"]]
+    if failures:
+        pytest.fail("测试数据清理失败 " + "、".join(failures))
 
 
 def pytest_runtest_logfinish(nodeid: str, location: Any) -> None:

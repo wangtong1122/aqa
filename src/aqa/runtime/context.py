@@ -32,6 +32,7 @@ class TestRecord:
     cleanup_results: list[dict[str, Any]] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
     frontend_invariants: list[dict[str, Any]] = field(default_factory=list)
+    data: dict[str, Any] | None = field(default=None, repr=False)
     _cleanups: list[tuple[str, Any]] = field(default_factory=list, repr=False)
 
 
@@ -47,6 +48,8 @@ class RunContext:
         self.current: TestRecord | None = None
         self.records: dict[str, TestRecord] = {}
         self.run_tag = uuid.uuid4().hex[:6]
+        root = os.getenv("AQA_INPUT_DIR")
+        self._materials = json.loads((Path(root) / "index.json").read_text()) if root else {}
         self._io_lock = threading.RLock()
         self._evidence_counters: dict[tuple[str, str], int] = {}
 
@@ -74,6 +77,35 @@ class RunContext:
 
     def end_test(self) -> None:
         self.current = None
+
+    def material_names(self) -> list[str]:
+        return list(self._materials.get(self.current.test_point_id, {})) if self.current else []
+
+    def material(self, name: str) -> Path:
+        """只能按当前用例的清单定位，不拼接用户提供的路径。"""
+        if not self.current or name not in self.material_names():
+            raise FileNotFoundError(f"当前用例未提供物料 {name}")
+        return Path(self._materials[self.current.test_point_id][name])
+
+    def data(self) -> dict:
+        """每个参数实例只展开一次，同一实例内多个字段共享唯一值。"""
+        if not self.current:
+            raise RuntimeError("请在测试用例中读取数据")
+        if self.current.data is None:
+            template = json.loads(self.material("data.json").read_text(encoding="utf-8-sig"))
+            unique = self.unique()
+
+            def expand(value):
+                if isinstance(value, str):
+                    return value.replace("{{unique}}", unique).replace("{{run_id}}", self.run_dir.name)
+                if isinstance(value, list):
+                    return [expand(v) for v in value]
+                if isinstance(value, dict):
+                    return {k: expand(v) for k, v in value.items()}
+                return value
+
+            self.current.data = expand(template)
+        return self.current.data
 
     def register_cleanup(self, fn: Any, label: str = "") -> None:
         """登记数据清理回调；用例结束时（无论成功失败）按后进先出顺序执行。"""

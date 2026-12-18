@@ -755,13 +755,20 @@ def _run_pytest_with_project_cfg(
             encoding="utf-8",
         )
         safe_kind = kind if kind in ("script_trial", "regression", "repro") else "script_trial"
+        env = dict(extra_env)
+        spec = json.loads(env.pop("AQA_INPUT_SPEC", "{}"))
+        if spec:
+            from aqa.materials import prepare_files
+
+            prepare_files(Path(tmp), spec)
+            env["AQA_INPUT_DIR"] = tmp
         return run_pytest(
             project_id,
             files,
             kind=safe_kind,
             task_id=task_id,
             config_dir_override=tmp_cfg_dir,
-            extra_env=extra_env,
+            extra_env=env,
         )
 
 

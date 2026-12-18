@@ -1,0 +1,66 @@
+from types import SimpleNamespace
+
+import pytest
+
+from aqa.db.session import session_scope
+from aqa.db.tables import TestCaseRow as Case
+from aqa.materials import prepare_files, snapshot
+from aqa.reports import collect_version_stats
+from aqa.runtime.context import RunContext
+
+pytest_plugins = ["tests.test_release_evidence"]
+
+
+@pytest.fixture
+def material_case(release):
+    client, version, manifest, result = release
+    return (
+        client,
+        f"/api/v1/projects/tqg/versions/{version.id}/test-cases/{result.test_case_id}/materials",
+        version,
+        manifest,
+        result,
+    )
+
+
+def test_frozen_inputs_and_gate(material_case, tmp_path, monkeypatch):
+    api, path, version, manifest, result = material_case
+    data = b'{"ids":["{{unique}}","{{unique}}","{{run_id}}"]}'
+    before = api.post(path, files={"file": ("data.json", data)})
+    before.raise_for_status()
+    with session_scope() as db:
+        case = db.get(Case, result.test_case_id)
+        spec = snapshot(db, [case])
+        gate = collect_version_stats(db, "tqg", version.id, manifest_id=manifest.id)["gate"]
+        assert gate["decision"] == "BLOCK"
+        assert gate["blocking_reasons"][0]["code"] == "MATERIALS_CHANGED"
+    assert api.post(path, files={"file": ("data.json", data)}).json() == before.json()
+    after = api.post(path, files={"file": ("data.json", b"{}")}).json()
+    assert len(api.get(path).json()) == 2
+    assert api.get(path + "/" + before.json()["id"]).content == data
+    assert api.delete(path + "/" + after["id"]).status_code == 200
+    assert all(f["retired_at"] for f in api.get(path).json())
+    prepare_files(tmp_path, spec)
+    monkeypatch.setenv("AQA_INPUT_DIR", str(tmp_path))
+    ctx = RunContext(SimpleNamespace(environment=SimpleNamespace(data_prefix="QA")), tmp_path / "run-x")
+    ctx.begin_test("test[1]", case.code)
+    a, b, c = ctx.data()["ids"]
+    assert a == b == ctx.data()["ids"][0] and c == "run-x"
+    ctx.begin_test("test[2]", case.code)
+    assert a != ctx.data()["ids"][0]
+    ctx.begin_test("other", "other")
+    with pytest.raises(FileNotFoundError):
+        ctx.material("data.json")
+
+
+def test_invalid_files_and_scope(material_case):
+    api, path, *_ = material_case
+    for name, data in (
+        ("tool.py", "abc"),
+        ("../x.pdf", "invalid"),
+        ("callback.json", "{}"),
+        ("data.json", "[]"),
+        ("x.pdf", ""),
+    ):
+        assert api.post(path, files={"file": (name, data)}).status_code == 422
+    assert api.get(path.replace("/tqg/", "/unknown/")).status_code == 404

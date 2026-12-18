@@ -816,6 +816,7 @@ def evaluate_release_gate(
     is_baseline: bool,
     manifest: RunManifestRow | None = None,
     manifest_items: list[RunManifestItemRow] | None = None,
+    changed_inputs: set[str] | None = None,
 ) -> dict[str, Any]:
     """统一门禁与统计引擎：检查清单与最终建议共享同一份规则和原因码。"""
     scope_level = manifest.scope_level if manifest is not None else "full"
@@ -1099,6 +1100,12 @@ def evaluate_release_gate(
     reg_pass_rate = reg_stats["pass_rate"]
 
     blocking_reasons: list[dict[str, Any]] = []
+    if changed_inputs:
+        blocking_reasons.append({
+            "code": "MATERIALS_CHANGED",
+            "label": "物料已更新，请重新执行 " + "、".join(sorted(changed_inputs)[:10]),
+            "count": len(changed_inputs),
+        })
     if open_sev["critical"] > 0:
         blocking_reasons.append(
             {

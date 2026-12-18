@@ -29,6 +29,7 @@ from aqa.db.tables import (
 )
 from aqa.execution import format_run_for_agent
 from aqa.guard.assertions import analyze_script, compare_for_heal, verify_runtime_execution
+from aqa.materials import snapshot
 from aqa.models import (
     AssertionRef,
     normalize_expectation_id,
@@ -101,7 +102,7 @@ async def run_test_execution(
             environment = str((run_row.environment if run_row else "") or "default").strip() or "default"
             triggered_by = str((run_row.triggered_by if run_row else "") or "").strip()
 
-            raw_cases = db.scalars(select(TestCaseRow).where(TestCaseRow.id.in_(case_ids))).all() if case_ids else []
+            raw_cases = db.scalars(select(TestCaseRow).where(TestCaseRow.project_id == project_id, TestCaseRow.id.in_(case_ids))).all() if case_ids else []
             cases: list[TestCaseRow] = []
             case_by_code: dict[str, TestCaseRow] = {}
             exec_skip_warns: list[tuple[str, dict[str, Any]]] = []
@@ -184,6 +185,13 @@ async def run_test_execution(
                 finalize_defect_verification(db, run_id)
             else:
                 cfg, extra_env = db_to_project_config(db, project_id, version_id)
+                inputs = (run_row.scope or {}).get("materials") if run_row else None
+                if inputs is None:
+                    inputs = snapshot(db, [case for case in cases if case.id in script_map])
+                    if run_row:
+                        run_row.scope = {**(run_row.scope or {}), "materials": inputs}
+                if inputs:
+                    extra_env["AQA_INPUT_SPEC"] = json.dumps(inputs)
                 extra_env["AQA_RECORD_VIDEO"] = "1" if record_video_on_failure else "0"
 
         for warn_msg, warn_data in exec_skip_warns:
