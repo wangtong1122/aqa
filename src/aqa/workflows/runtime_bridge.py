@@ -973,7 +973,7 @@ def _load_project_coverage_ledger(
 
 def _finish_task(task_id: str, status: str, result: dict[str, Any], error: str = "") -> None:
     with session_scope() as db:
-        row = db.get(AgentTaskRow, task_id)
+        row = db.get(AgentTaskRow, task_id, with_for_update=True)
         if row:
             if row.status == "cancelled":
                 return
@@ -981,10 +981,21 @@ def _finish_task(task_id: str, status: str, result: dict[str, Any], error: str =
             row.result = result
             row.error = error
             row.finished_at = datetime.now(UTC)
-            if row.created_by and row.workflow in {"full_auto","test_execution","case_design","exploration"}:
+            if row.created_by and row.workflow in {
+                "full_auto",
+                "test_execution",
+                "case_design",
+                "exploration",
+            }:
                 from aqa.db.tables import NotificationRow
-                db.add(NotificationRow(project_id=row.project_id,recipient=row.created_by,
-                    message=f"{row.workflow} · {row.id[:8]} · {status}"))
+
+                db.add(
+                    NotificationRow(
+                        project_id=row.project_id,
+                        recipient=row.created_by,
+                        message=f"{row.workflow} · {row.id[:8]} · {status}",
+                    )
+                )
     done_ev = {"type": "done", "status": status, "result": result, "error": error}
     event_bus.publish(f"task:{task_id}", done_ev)
     _emit_stdout_event(task_id, done_ev)

@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from croniter import croniter
 from dotenv import load_dotenv
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from aqa.coordination import broker
 from aqa.coordination.queue import claim, due, enqueue, heartbeat, mode, publish
@@ -123,19 +123,21 @@ def recover(tid, gen):
         elif alive:
             item.ready_at = now + timedelta(seconds=30)
             attempt.note = "已接管监控，等待原沙箱结束"
-        elif not task.container_ref and item.failures < 3:
+        elif (
+            not task.container_ref
+            and db.scalar(select(func.count()).select_from(AttemptRow).filter_by(task_id=tid)) <= 3
+        ):
             # 未持久化容器引用，执行器尚未触发外部操作。
             item.state = "pending"
             item.generation += 1
-            item.failures += 1
             task.status = "queued"
             attempt.note = "启动前中断，重新排队"
         else:
             attempt.note = "沙箱已消失，需核对执行结果"
             item.state = "done"
-            task.status = "failed"
-            task.finished_at = now
-            task.error = attempt.note
+            from aqa.sandbox_driver.dispatcher import interrupt
+
+            interrupt(db, task, "failed", attempt.note)
 
 
 def render_report(tid, gen):
@@ -184,7 +186,12 @@ def run(tid, gen):
         while not work.done():
             await asyncio.wait([work], timeout=15)
             if not work.done():
-                await asyncio.to_thread(heartbeat, tid, gen)
+                from sqlalchemy.exc import SQLAlchemyError
+
+                try:
+                    await asyncio.to_thread(heartbeat, tid, gen)
+                except SQLAlchemyError:
+                    log.warning("暂时无法续租，保留运行中的沙箱 %s", tid)
         await work
 
     try:
@@ -226,7 +233,10 @@ def main(role):
                     if scheduler:
                         schedule()
                         for pair in due(["leased"]):
-                            recover(*pair)
+                            try:
+                                recover(*pair)
+                            except (httpx.HTTPError, subprocess.SubprocessError, OSError):
+                                log.exception("暂时无法查询沙箱 %s，保留原租约", pair[0])
                         if client:
                             for pair in due(["pending", "sent", "sending"]):
                                 publish(client, *pair)

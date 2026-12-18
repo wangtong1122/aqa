@@ -87,6 +87,7 @@ async def dispatch_task(task_id: str, *, generation: int | None = None) -> None:
         with session_scope() as db:
             if generation is not None:
                 from aqa.db.tables import OutboxRow
+
                 lease = db.get(OutboxRow, task_id, with_for_update=True)
                 if not lease or lease.state != "leased" or lease.generation != generation:
                     return
@@ -115,56 +116,78 @@ async def dispatch_task(task_id: str, *, generation: int | None = None) -> None:
         _fail_dispatch(task_id, f"{type(exc).__name__}: {exc}")
 
 
+def interrupt(db, task, status, reason):
+    """中断时同步业务记录。只允许结束仍活跃的任务，避免迟到的通知覆盖结果。"""
+    from aqa.db.tables import NotificationRow, SourceSnapshotRow
+
+    if task.status not in ("running", "queued"):
+        return False
+    task.status = status
+    task.error = reason
+    task.finished_at = datetime.now(UTC)
+    payload = task.payload or {}
+    if task.workflow == "exploration" and payload.get("session_id"):
+        session = db.get(ExplorationSessionRow, payload["session_id"])
+        if session and session.task_id == task.id and session.status == "running":
+            session.status = status
+            session.error = reason
+            session.finished_at = task.finished_at
+    if task.workflow == "test_execution" and payload.get("run_id"):
+        run = db.get(TestRunRow, payload["run_id"])
+        if run and run.project_id == task.project_id and run.status in ("queued", "running"):
+            run.status = status
+            run.summary = {**(run.summary or {}), "note": reason}
+            run.finished_at = task.finished_at
+    if task.workflow == "source_index":
+        snapshot = db.get(SourceSnapshotRow, payload["snapshot_id"])
+        if snapshot and snapshot.comparison.get("history") == "pending":
+            snapshot.comparison = {**snapshot.comparison, "history": "failed"}
+    if task.created_by:
+        db.add(
+            NotificationRow(
+                project_id=task.project_id,
+                recipient=task.created_by,
+                message=f"{task.workflow} · {task.id[:8]} · {status}",
+            )
+        )
+    return True
+
+
 def _fail_dispatch(task_id: str, error: str) -> None:
-    """同步收尾任务与已创建的执行记录，保留先完成或已取消的状态。"""
     from aqa.workflows import event_bus
 
     with session_scope() as db:
-        task = db.get(AgentTaskRow, task_id)
-        if not task or task.status not in ("running", "queued"):
+        task = db.get(AgentTaskRow, task_id, with_for_update=True)
+        if not task or not interrupt(db, task, "failed", error):
             return
-        task.status = "failed"
-        task.error = error
-        task.finished_at = datetime.now(UTC)
-        payload = task.payload or {}
-        if task.workflow == "exploration" and payload.get("session_id"):
-            session = db.get(ExplorationSessionRow, payload["session_id"])
-            if session and session.task_id == task.id and session.status == "running":
-                session.status = "failed"
-                session.error = error
-                session.finished_at = task.finished_at
-        if task.workflow == "test_execution" and payload.get("run_id"):
-            run = db.get(TestRunRow, payload["run_id"])
-            if run and run.project_id == task.project_id and run.status in ("queued", "running"):
-                run.status = "failed"
-                run.summary = {**(run.summary or {}), "note": error}
-                run.finished_at = task.finished_at
     event_bus.publish(f"task:{task_id}", {"type": "done", "status": "failed", "error": error})
 
 
 async def cancel_dispatched_task(task_id: str) -> bool:
-    """取消运行中的任务并销毁其一次性容器/Job。"""
-    from aqa.workflows import finish_task as _finish_task
+    """先撤销领取资格，避免尚未消费的消息在取消后创建容器。"""
+    from aqa.db.tables import OutboxRow
+    from aqa.workflows import event_bus
 
+    error = "任务已被用户手动终止"
     with session_scope() as db:
-        row = db.get(AgentTaskRow, task_id)
-        if not row:
+        lease = db.get(OutboxRow, task_id, with_for_update=True)
+        row = db.get(AgentTaskRow, task_id, with_for_update=True)
+        if not row or not interrupt(db, row, "cancelled", error):
             return False
-        if row.status not in ("running", "queued"):
-            return False
-        if not row.container_ref and row.status == "queued":
-            row.status = "cancelled"
-            row.finished_at = datetime.now(UTC)
-            return True
-        mode = (row.execution_mode or "").strip().lower() or SandboxConfig().mode
+        if lease:
+            lease.state = "done"
+        mode = row.execution_mode
         ref = row.container_ref or ""
-
-    if mode in SUPPORTED_EXECUTION_MODES:
-        drv = get_sandbox_driver(SandboxConfig(mode=mode))
-        stopped = await drv.cancel_task(task_id, ref)
-    else:
-        stopped = False
-    _finish_task(task_id, "cancelled", {"container_ref": ref, "stopped": stopped}, error="任务已被用户手动终止并清理容器")
+        row.result = {"container_ref": ref, "stopped": False}
+    event_bus.publish(f"task:{task_id}", {"type": "done", "status": "cancelled", "error": error})
+    if ref and mode in SUPPORTED_EXECUTION_MODES:
+        stopped = await get_sandbox_driver(SandboxConfig(mode=mode)).cancel_task(task_id, ref)
+        with session_scope() as db:
+            row = db.get(AgentTaskRow, task_id)
+            if row:
+                row.result = {"container_ref": ref, "stopped": stopped}
+                if not stopped:
+                    row.error = error + "，未确认容器退出，请检查沙箱状态"
     return True
 
 
@@ -190,6 +213,8 @@ async def _execute_workflow(task_id: str) -> None:
         row = db.get(AgentTaskRow, task_id)
         if not row:
             raise KeyError(f"任务不存在: {task_id}")
+        if row.status=="cancelled":
+            return
         wf = normalize_workflow(row.workflow)
         pid = row.project_id
         vid = row.version_id or ""
