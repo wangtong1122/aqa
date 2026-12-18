@@ -6,10 +6,12 @@ import os
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from aqa.api.routers import (
     auth,
@@ -59,6 +61,16 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/health", tags=["System"])
     def health() -> dict:
         return {"ok": True, "service": "aqa-v2-api", "version": "2.1.0"}
+
+    @app.get("/api/v1/ready", tags=["System"])
+    def ready() -> dict:
+        """独立检查当前镜像依赖的表，数据库暂不可用时只摘流量，避免重启风暴。"""
+        try:
+            with get_engine().connect() as conn:
+                conn.execute(text("SELECT id FROM source_snapshots LIMIT 0"))
+        except SQLAlchemyError as exc:
+            raise HTTPException(503, "平台数据库未就绪，请核查连接和数据库迁移") from exc
+        return {"ok": True}
 
     prefix = "/api/v1"
     for r in (auth.router, projects.router, sources.router, rules_knowledge.router, requirements.router,

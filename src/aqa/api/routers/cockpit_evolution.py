@@ -9,6 +9,7 @@ import os
 import re
 import time
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 from urllib.parse import quote, unquote
 
@@ -810,6 +811,21 @@ def get_models_config(_: UserRow = Depends(get_current_user)) -> dict[str, Any]:
     }
 
 
+def _publish_text(target: Path, content: str) -> None:
+    """在目标目录原子替换，避免读到一半的模型配置或技能文件。"""
+    with NamedTemporaryFile(dir=target.parent, delete=False, mode="w", encoding="utf-8") as fp:
+        tmp = Path(fp.name)
+        try:
+            fp.write(content)
+            fp.flush()
+            # 保留已有文件的读取权限，开发机上的 Docker worker 可能与 API 使用不同 UID。
+            if target.exists():
+                tmp.chmod(target.stat().st_mode & 0o777)
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 @router.put("/models")
 def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_qa)) -> dict[str, Any]:
     target = config_dir() / "models.yaml"
@@ -883,7 +899,7 @@ def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_qa
         routes["default"] = next(iter(models_dict.keys()))
     raw["routes"] = routes
 
-    target.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    _publish_text(target, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
     load_models.cache_clear()
     providers_info = {k: _sanitize_provider(v) for k, v in providers.items()}
     models_info = {k: _sanitize_model(v, providers_info) for k, v in (raw.get("models") or {}).items()}
@@ -951,7 +967,7 @@ def update_skill(skill_id: str, body: SkillUpdateReq, _: UserRow = Depends(requi
         raise HTTPException(status_code=404, detail="未找到对应的测试规范")
     fp = aqa_home() / "skills" / skill_id / "SKILL.md"
     fp.parent.mkdir(parents=True, exist_ok=True)
-    fp.write_text(body.content, encoding="utf-8")
+    _publish_text(fp, body.content)
     return {"id": skill_id, "name": SKILL_META[skill_id]["name"], "saved": True, "length": len(body.content)}
 
 

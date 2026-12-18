@@ -21,10 +21,10 @@ const usernameInputRef = ref<InputInstance | null>(null)
 const passwordInputRef = ref<InputInstance | null>(null)
 const submitBtnRef = ref<ButtonInstance | null>(null)
 
-const demoAccounts = [
+const demoAccounts = import.meta.env.DEV ? [
   { username: 'admin', password: 'Admin@123456', role: '平台管理员（全项目权限）' },
   { username: 'qa_wang', password: 'Qa@123456', role: '质量工程师（读写权限）' },
-]
+] : []
 
 watch(
   () => [form.username, form.password],
@@ -120,7 +120,7 @@ async function handleLogin() {
         </el-button>
       </el-form>
 
-      <div class="hint-card">
+      <div v-if="demoAccounts.length" class="hint-card">
         <div class="hint-head">
           <el-icon><Key /></el-icon>
           <span>本地演示账号（点击快速填充）</span>

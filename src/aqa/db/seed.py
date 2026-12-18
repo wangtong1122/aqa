@@ -18,13 +18,16 @@ from aqa.reports import DEFAULT_REPORT_TEMPLATE
 def ensure_defaults(db: Session) -> list[str]:
     """幂等确保默认登录账号（`admin` / `qa_wang`）、默认评审清单与默认报告模板存在。"""
     created_users: list[str] = []
+    production = os.environ.get("AQA_PROFILE") == "production"
 
     if not db.scalar(select(UserRow).where(UserRow.username == "admin")):
-        admin_pw = os.environ.get("AQA_ADMIN_PASSWORD", "Admin@123456")
+        admin_pw = os.environ.get("AQA_ADMIN_PASSWORD") or "Admin@123456"
+        if production and (admin_pw == "Admin@123456" or admin_pw.startswith("REPLACE_")):
+            raise RuntimeError("生产环境首次初始化前请设置 AQA_ADMIN_PASSWORD")
         db.add(UserRow(username="admin", display_name="平台管理员", role="admin", password_hash=hash_password(admin_pw)))
         created_users.append("admin")
 
-    if not db.scalar(select(UserRow).where(UserRow.username == "qa_wang")):
+    if not production and not db.scalar(select(UserRow).where(UserRow.username == "qa_wang")):
         db.add(UserRow(username="qa_wang", display_name="王测试", role="qa", password_hash=hash_password("Qa@123456")))
         created_users.append("qa_wang")
 
