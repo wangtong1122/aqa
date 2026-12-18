@@ -1,3 +1,4 @@
+import { reserveModel } from "./limits.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -470,8 +471,22 @@ async function forward(ctx: ProxyContext, p: ForwardParams) {
   res.once("close", onClose);
   const timer = setTimeout(() => abort("timeout"), ctx.upstreamTimeoutMs);
   let forwardHeaders: Headers | undefined;
+  let release: (()=>Promise<void>) | null = null;
 
   try {
+    try {
+      release = await reserveModel(ctx.env, resolved.alias, ctx.upstreamTimeoutMs);
+    } catch {
+      state.error = "Model quota service unavailable";
+      sendError(res, 503, state.error);
+      return;
+    }
+    if (!release) {
+      state.error = "Model concurrency limit reached";
+      res.setHeader("Retry-After","2");
+      sendError(res, 429, state.error);
+      return;
+    }
     forwardHeaders = buildForwardHeaders(rc.req.headers, {
       provider: resolved.provider,
       providerName: resolved.providerName,
@@ -537,6 +552,7 @@ async function forward(ctx: ProxyContext, p: ForwardParams) {
   } finally {
     clearTimeout(timer);
     res.off("close", onClose);
+    if (release) await release();
     finalizeForward(ctx, p, state, {
       startedAt,
       upstreamUrl,

@@ -94,6 +94,16 @@ def prepare(args: argparse.Namespace) -> None:
         if args.queue == "rocketmq":
             connection = {"secretRef": {"name": "aqa-coordination"}}
             container["envFrom"].append(connection)
+            proxy = next(
+                doc
+                for doc in deployments
+                if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "aqa-provider-proxy"
+            )
+            proxy_env = proxy["spec"]["template"]["spec"]["containers"][0]["env"]
+            for field in ("AQA_REDIS_URL", "AQA_PREFIX", "AQA_MODEL_LIMITS"):
+                proxy_env.append(
+                    {"name": field, "valueFrom": {"secretKeyRef": {"name": "aqa-coordination", "key": field}}}
+                )
             write_yaml(
                 output / "03-coordination.example.yaml",
                 [
@@ -104,6 +114,7 @@ def prepare(args: argparse.Namespace) -> None:
                         "metadata": {"name": "aqa-coordination", "namespace": "aqa-control"},
                         "stringData": {
                             "AQA_PREFIX": "AQA_TEST",
+                            "AQA_MODEL_LIMITS": '{"*":8}',
                             "AQA_REDIS_URL": "redis://REPLACE_HOST:6379/0",
                             "AQA_MQ_ENDPOINT": "REPLACE_PROXY:8081",
                             "AQA_MQ_AK": "",
