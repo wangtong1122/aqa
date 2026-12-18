@@ -41,7 +41,7 @@ kubeconform -strict -summary .
 - Worker 确认领取租约后 ACK，随后启动沙箱。15 秒续租，60 秒检查过期。无容器引用的中断任务可重新排队，已有引用先核对容器，发现仍运行则继续监控。已消失且无结果的任务标记失败，人工核对被测数据后再发起。不会自动重复订单提交等业务动作。
 - 重点监控 task_outbox 的 dead 数量、最老 queued 时长、task_attempts 心跳、代理 429/503、MySQL 存储与 NFS 剩余容量。Redis 故障时暂停新领取，SSE 退回数据库补读，已启动任务可能因模型代理不可用失败。恢复后先用一个小型 ZIP 验证 history 状态为 ready，再验证实际沙箱任务。
 
-- 空库使用 init.sql。旧库按当前修订号选择 upgrade-from-0004.sql、upgrade-from-0005.sql 或 upgrade-from-0006.sql。只执行其中一份，DBA 审核后执行。核查 `SELECT version_num FROM alembic_version`。服务启动不执行 DDL。
+- 空库使用 init.sql。旧库按当前修订号选择 upgrade-from-0004.sql、upgrade-from-0005.sql、upgrade-from-0006.sql 或 upgrade-from-0011.sql。只执行其中一份，DBA 审核后执行。核查 `SELECT version_num FROM alembic_version`。服务启动不执行 DDL。
 - 确认 kubectl 上下文，按顺序应用以下文件。首次申请双 PV 需要集群存储管理员权限。已有存储时可由运维提供同名的两份 RWX PVC，必须映射同一目录。禁止为两者分别动态分配空盘。
 - 将 03-secret.example.yaml 交给密钥管理系统填写并以 aqa-secrets 下发至 aqa-control，严禁直接应用示例。密钥轮换前备份加密配置。生产首次启动只创建 admin，后续修改 Secret 不会重设数据库密码。
 - 用不含明文密钥的 models.yaml 初始化模型路由。示例中的 MODEL_FILE 指向运维准备的文件。后续通过控制台修改，代理和新任务读取共享目录。保留初始化 Secret 供 Pod 重建使用。
@@ -78,3 +78,42 @@ API_IMAGE="$REG/aqa-v2-api:$TAG" PROXY_IMAGE="$REG/aqa-v2-provider-proxy:$TAG" \
 ```
 
 脚本在独立的 Docker 内网新建空库和临时账号，不映射宿主端口，结束时移除本次容器和网络。只传入本次发布生成的空库脚本。测试用管理账号新建项目和版本，上传包含改名 Git 目录的源码，核对提交说明，再连续提交 30 份异步报告并检查标题和数量。输出的提交时间包含 HTTP 接口和数据库入队，整批耗时包含轮询等待。模型生成质量、真实沙箱和集群网络需要按第 3 节单独验收。
+
+## 5. 物料与外部通知接入
+
+平台库目标版本为 `0012`。从 `0011` 升级只执行 `upgrade-from-0011.sql`。新表 `case_materials` 保存历史文件原文，`callback_tickets` 保存收件状态和短时密文。数据库和备份按项目数据要求管理。MySQL 的 `max_allowed_packet` 需容纳 8 MiB 文件和插入语句，网关需允许 multipart 开销。为沙箱按一批用例的生效文件总量预留临时盘，账号互斥会为每个执行中的 pytest 批次占用一个专用 MySQL 连接。
+
+通知功能默认关闭。需要时在 `aqa-secrets` 设置以下值，重启读取配置的 API 和 Worker，再启动新任务。
+
+|配置|用途|
+|---|---|
+|`AQA_CALLBACK_BASE_URL`|被测服务可访问的平台根地址，例如 `https://aqa.qa.example.com`，不带 `/api/v1`。网关仅需为通知开放下面两个 POST 路径|
+|`AQA_CALLBACK_SIGNING_KEY`|至少 32 字符的独立随机签名密钥，由回调发送方或公司转发层与平台接收端共享。不要交给被测脚本或写入物料|
+|`AQA_SECRET_KEY`|已有 32 字节主密钥的 Base64 值。API 与沙箱需保持一致，用于暂存回调正文|
+
+动态通知用 `POST /api/v1/callbacks/{ticket}`。固定通知用 `POST /api/v1/callbacks`，额外设置 `X-AQA-Ticket`。编号使用登记返回的 32 位小写十六进制字符串。请求体为不超过 64 KiB 的 UTF-8 JSON 对象。发送方使用下面的签名方式，发送时直接使用同一份 body 字节。重试不能改变正文，时间戳采用 Unix 秒，允许前后 300 秒。
+
+```python
+import hashlib
+import hmac
+import json
+import os
+import time
+
+def signed_notification(ticket, event):
+    body = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode()
+    ts = str(int(time.time()))
+    key = os.environ["AQA_CALLBACK_SIGNING_KEY"].encode()
+    signature = hmac.new(key, f"{ts}.{ticket}.".encode() + body, hashlib.sha256).hexdigest()
+    headers = {
+        "Content-Type": "application/json",
+        "X-AQA-Timestamp": ts,
+        "X-AQA-Ticket": ticket,
+        "X-AQA-Signature": signature,
+    }
+    return headers, body
+```
+
+验收时分别发送正常通知、完全相同的重送、冲突正文和迟到通知。检查 HTTP 200、200、409、410。时间或签名不符返回 401。回调到达与业务断言分开，HTTP 200 仅说明已收件或已去重。平台当前使用一套环境级签名密钥，对接多个供应商时建议由公司网关分别完成供应商验签和路由，再由网关统一签名转交。外部服务只使用固定地址且不能透传编号时，适配层须在发起业务之前建立唯一关联关系。
+
+企业模式 Scheduler 每分钟检查一次，回调到期 15 分钟后清除意外中断任务残留的正文。正常取件、任务取消和沙箱正常结束会主动清除。单机模式如未启用 Scheduler，可在平台环境定时执行 `python -c 'from aqa.callbacks import expire_tickets; expire_tickets()'`。

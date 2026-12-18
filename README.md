@@ -2,11 +2,13 @@
 
 [半天上手指南](docs/half-day-guide.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
 
-企业部署可选 RocketMQ 5 Proxy、Redis 与独立 Worker，详见[中间件申请和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0011`。新增「任务与权限」「质量协作」分别用于调度、审计、模型评测和发布签核。
+企业部署可选 RocketMQ 5 Proxy、Redis 与独立 Worker，详见[中间件申请和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0012`。新增「任务与权限」「质量协作」分别用于调度、审计、模型评测和发布签核。
 
 从「项目管理 → 版本目录 → 源码包 / ZIP」上传不同子版本的同名仓库，即可查看文件增删改并进入全自动测试。上传只提供分析材料，点击测试需另配已部署的测试入口。
 
 在「项目管理 → 项目技能」可按测试环节挂载专属 Markdown 规范。可用[订单金额核对示例](docs/examples/订单金额核对.md)试跑，参见[挂载与调优](docs/half-day-guide.md#挂载项目技能)。快速生成和合并评审均需主动选择。
+
+在「测试用例 → 详情 → 物料与回调」配置样本、数据模板和真实外部通知。任务工作台支持按阶段续跑或单独补报告。「任务与权限 → 效果评测」支持双组模型盲测。详见[操作示例](docs/half-day-guide.md#给用例提供物料准备数据)。
 
 平台按项目和子版本组织规则、用例、脚本、回归与探索。全自动模式可以锁定符合条件的用例。请重点复核验收标准、未测项、缺陷证据和发布建议。
 
@@ -105,7 +107,7 @@ uv run pytest -q
 
 # 数据库迁移（离线导出 SQL 交由运维手动执行，或直接调用原生 alembic）
 uv run aqa db sql              # 离线输出全量 MySQL 8.0 建表 DDL（不连库）
-uv run aqa db sql 0006:0011    # 离线输出增量迁移 DDL
+uv run aqa db sql 0006:0012    # 离线输出增量迁移 DDL
 
 # 离线加密敏感配置为 enc:v1:...（需设置 AQA_SECRET_KEY）
 uv run aqa secret encrypt "your-api-key"
