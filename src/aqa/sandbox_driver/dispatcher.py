@@ -15,7 +15,7 @@ from sqlalchemy import select
 
 from aqa.config import RuntimeSettings, normalize_workflow
 from aqa.db.session import session_scope
-from aqa.db.tables import AgentTaskRow, ProjectDatabaseRow, ProjectRow
+from aqa.db.tables import AgentTaskRow, ExplorationSessionRow, ProjectDatabaseRow, ProjectRow, TestRunRow
 from aqa.db.utils import build_database_dsn, collect_project_repos, db_env_key
 from aqa.sandbox_driver.base import SUPPORTED_EXECUTION_MODES, SandboxConfig, SandboxDriver, TaskLaunchSpec
 from aqa.sandbox_driver.docker_driver import DockerSandboxDriver
@@ -78,22 +78,23 @@ async def dispatch_task(task_id: str) -> None:
     """控制面统一调度入口：按 AQA_EXECUTION_MODE 派发到 docker / kubernetes。"""
     from aqa.workflows import finish_task as _finish_task
 
-    drv = get_sandbox_driver()
-    spec = _build_launch_spec(task_id)
-    with session_scope() as db:
-        row = db.get(AgentTaskRow, task_id)
-        if row:
-            row.execution_mode = drv.mode
-            if drv.mode == "docker":
-                from aqa.sandbox_driver.docker_driver import _container_name
-
-                row.container_ref = _container_name(task_id)
-            elif drv.mode == "kubernetes":
-                from aqa.sandbox_driver.k8s_driver import _job_name
-
-                row.container_ref = f"{SandboxConfig().k8s_namespace}/{_job_name(task_id)}"
-
     try:
+        # 镜像配置、任务参数解析也可能失败，必须走同一套失败收尾逻辑。
+        drv = get_sandbox_driver()
+        spec = _build_launch_spec(task_id)
+        with session_scope() as db:
+            row = db.get(AgentTaskRow, task_id)
+            if row:
+                row.execution_mode = drv.mode
+                if drv.mode == "docker":
+                    from aqa.sandbox_driver.docker_driver import _container_name
+
+                    row.container_ref = _container_name(task_id)
+                elif drv.mode == "kubernetes":
+                    from aqa.sandbox_driver.k8s_driver import _job_name
+
+                    row.container_ref = f"{SandboxConfig().k8s_namespace}/{_job_name(task_id)}"
+
         ref = await drv.run_task(spec)
         with session_scope() as db:
             row = db.get(AgentTaskRow, task_id)
@@ -102,12 +103,34 @@ async def dispatch_task(task_id: str) -> None:
     except asyncio.CancelledError:
         _finish_task(task_id, "cancelled", {}, error="任务已手动取消")
     except Exception as exc:  # noqa: BLE001
-        with session_scope() as db:
-            row = db.get(AgentTaskRow, task_id)
-            if row and row.status == "running":
-                row.status = "failed"
-                row.error = f"{type(exc).__name__}: {exc}"
-                row.finished_at = datetime.now(UTC)
+        _fail_dispatch(task_id, f"{type(exc).__name__}: {exc}")
+
+
+def _fail_dispatch(task_id: str, error: str) -> None:
+    """同步收尾任务与已创建的执行记录，保留先完成或已取消的状态。"""
+    from aqa.workflows import event_bus
+
+    with session_scope() as db:
+        task = db.get(AgentTaskRow, task_id)
+        if not task or task.status not in ("running", "queued"):
+            return
+        task.status = "failed"
+        task.error = error
+        task.finished_at = datetime.now(UTC)
+        payload = task.payload or {}
+        if task.workflow == "exploration" and payload.get("session_id"):
+            session = db.get(ExplorationSessionRow, payload["session_id"])
+            if session and session.task_id == task.id and session.status == "running":
+                session.status = "failed"
+                session.error = error
+                session.finished_at = task.finished_at
+        if task.workflow == "test_execution" and payload.get("run_id"):
+            run = db.get(TestRunRow, payload["run_id"])
+            if run and run.project_id == task.project_id and run.status in ("queued", "running"):
+                run.status = "failed"
+                run.summary = {**(run.summary or {}), "note": error}
+                run.finished_at = task.finished_at
+    event_bus.publish(f"task:{task_id}", {"type": "done", "status": "failed", "error": error})
 
 
 async def cancel_dispatched_task(task_id: str) -> bool:

@@ -29,7 +29,7 @@ def test_job_and_control_share_data_paths():
     from aqa.sandbox_driver.base import SandboxConfig, TaskLaunchSpec
     from aqa.sandbox_driver.k8s_driver import KubernetesSandboxDriver
 
-    cfg = SandboxConfig(k8s_data_pvc="data-pvc", k8s_pull_secret="registry")
+    cfg = SandboxConfig(mode="kubernetes", k8s_data_pvc="data-pvc", k8s_pull_secret="registry")
     spec = TaskLaunchSpec(task_id="abc", project_id="orders", workflow="case_design")
     pod = KubernetesSandboxDriver(cfg).build_job_manifest(spec, "example")["spec"]["template"]["spec"]
     assert pod["imagePullSecrets"] == [{"name": "registry"}]

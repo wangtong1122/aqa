@@ -362,3 +362,23 @@ def test_runtime_status_and_task_cancel_api(tmp_path: Path, monkeypatch: pytest.
         proj_cfg, _ = db_to_project_config(db, "finops")
         assert all("127.0.0.1" not in u and "localhost" not in u for u in proj_cfg.environment.base_urls.values())
         assert "host.docker.internal" in proj_cfg.environment.allowed_hosts
+
+
+async def test_dispatch_configuration_failure_ends_task(tmp_path, monkeypatch):
+    from aqa.sandbox_driver import dispatcher
+
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'dispatch.db'}")
+    monkeypatch.setenv("AQA_EXECUTION_MODE", "local")
+    reset_engine()
+    try:
+        init_db()
+        with session_scope() as db:
+            seed_demo_projects(db)
+            db.add(AgentTaskRow(id="check", project_id="finops", status="running", workflow="case_design"))
+        await dispatcher.dispatch_task("check")
+        with session_scope() as db:
+            task = db.get(AgentTaskRow, "check")
+            assert task.status == "failed"
+            assert task.finished_at and "不支持的沙箱执行模式" in task.error
+    finally:
+        reset_engine()
