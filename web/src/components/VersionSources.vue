@@ -94,7 +94,7 @@ async function upload() {
           {{ uploading ? '正在上传和比对' : '上传源码' }}
         </el-button>
       </div>
-      <small>请从仓库根目录打包，先移除密钥和敏感配置。如包含 .git，将索引最近 200 次提交。源码与近期提交摘要会进入模型上下文。</small>
+      <small>请从仓库根目录打包，先移除密钥和敏感配置。如包含 .git 或改名后的 .gjt，将索引最近 200 次提交。源码与近期提交摘要会进入模型上下文。</small>
       <el-progress v-if="uploading" :percentage="100" indeterminate :show-text="false" />
     </form>
     <el-alert v-if="duplicate || error" type="error" :closable="false" :title="duplicate ? '同名包已存在，请在新版本上传修订版' : error" />

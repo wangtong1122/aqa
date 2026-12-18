@@ -14,6 +14,7 @@ from zipfile import ZipInfo
 
 from aqa.ingest.source_zip import _source_path, compare_sources
 
+GIT_DIR = re.compile(r"(?:^|/)(\.git|\.gjt)/")
 META = re.compile(
     r"HEAD|shallow|packed-refs|refs/(?:heads|tags)/.+|objects/(?:[0-9a-f]{2}/[0-9a-f]{38}|pack/pack-[0-9a-f]{40}\.(?:pack|idx))"
 )
@@ -23,11 +24,24 @@ def stage(archive, folder):
     """调用方已校验每个路径；额外限制 Git 解压总量。根目录和嵌套仓库分别编号。"""
     roots = {}
     total = 0
+    # 部分打包工具会改名为 .gjt。同一工作树只读一套元数据，与 ZIP 排列顺序无关。
+    candidates = []
+    native_roots = set()
     for entry in archive.infolist():
-        prefix, sep, name = ("/" + entry.filename).partition("/.git/")
-        if not sep or entry.is_dir() or not META.fullmatch(name):
+        directory = GIT_DIR.search(entry.filename)
+        if not directory or entry.is_dir():
             continue
-        prefix = prefix.lstrip("/")
+        prefix = entry.filename[: directory.start()]
+        name = entry.filename[directory.end() :]
+        if not META.fullmatch(name):
+            continue
+        if directory[1] == ".git":
+            native_roots.add(prefix)
+        candidates.append((prefix, directory[1], name, entry))
+
+    for prefix, directory_name, name, entry in candidates:
+        if directory_name == ".gjt" and prefix in native_roots:
+            continue
         index = roots.setdefault(prefix, len(roots))
         total += entry.file_size
         if total > 300 * 1024**2 or len(roots) > 12:

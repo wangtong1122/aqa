@@ -139,7 +139,10 @@ def test_archive_with_git(client, tmp_path, monkeypatch):
         with ZipFile(data, "w") as archive:
             for path in root.rglob("*"):
                 if path.is_file():
-                    archive.write(path, "sample/" + path.relative_to(root).as_posix())
+                    relative = path.relative_to(root).as_posix()
+                    if version == "v2":
+                        relative = relative.replace(".git/", ".gjt/", 1)
+                    archive.write(path, "sample/" + relative)
         url = f"/api/v1/projects/orders/versions/{version}/sources"
         resp = client.post(url, data={"name": "orders"}, files={"file": ("orders.zip", data.getvalue())})
         resp.raise_for_status()
@@ -152,6 +155,7 @@ def test_archive_with_git(client, tmp_path, monkeypatch):
         assert repo["base_found"] == (version == "v2")
         assert not (snapshot_root(sid) / "objects").exists()
         assert not list(snapshot_root(sid).rglob(".git"))
+        assert not list(snapshot_root(sid).rglob(".gjt"))
 
 
 def test_approval_matrix_and_history(client):
