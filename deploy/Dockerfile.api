@@ -22,22 +22,26 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/aqa
-COPY pyproject.toml uv.lock README.md alembic.ini ./
+# 只根据依赖声明和锁文件安装第三方包，业务代码改动可复用这一层。
+COPY pyproject.toml uv.lock ./
+ENV PATH="/opt/aqa/.venv/bin:$PATH"
+RUN pip install --no-cache-dir uv==0.9.4 \
+    && uv sync --frozen --no-dev --no-editable --no-install-project \
+    && rm -rf /root/.cache
+
+COPY README.md alembic.ini ./
 COPY migrations ./migrations
 COPY src ./src
 COPY skills ./skills
 COPY config/models.example.yaml ./config/models.example.yaml
 COPY --from=web-build /web/dist ./web/dist
 
-ENV PATH="/opt/aqa/.venv/bin:$PATH"
-RUN pip install --no-cache-dir uv==0.9.4 \
-    && uv sync --frozen --no-dev --no-editable \
-    && rm -rf /root/.cache
+RUN uv sync --frozen --no-dev --no-editable --no-cache
 
 RUN groupadd -g 10000 runtime \
     && useradd -u 10000 -g 10000 -M -d /tmp/aqa-home -s /bin/bash runtime \
     && mkdir -p /data/workspace /data/storage /opt/aqa/.aqa \
-    && chown -R 10000:10000 /data /opt/aqa
+    && chown -R 10000:10000 /data /opt/aqa/.aqa /opt/aqa/config /opt/aqa/skills
 
 USER 10000:10000
 EXPOSE 4810

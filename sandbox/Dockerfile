@@ -42,23 +42,27 @@ RUN apt-get update \
 WORKDIR /opt/aqa
 
 # 2. 安装 Python 依赖（包含 claude-agent-sdk 及其内置 Claude Code CLI）
-COPY pyproject.toml uv.lock README.md alembic.ini ./
-COPY migrations ./migrations
-COPY src ./src
-COPY skills ./skills
+# 只根据依赖声明和锁文件安装第三方包，业务代码改动可复用这一层。
+COPY pyproject.toml uv.lock ./
 ENV PATH="/opt/aqa/.venv/bin:$PATH"
 RUN pip install --no-cache-dir uv==0.9.4 \
-    && uv sync --frozen --no-dev --no-editable \
+    && uv sync --frozen --no-dev --no-editable --no-install-project \
     && playwright install --with-deps chromium \
     && chmod -R a+rX /opt/playwright-browsers \
     && apt-get purge -y --auto-remove curl wget \
     && rm -rf /var/lib/apt/lists/* /root/.cache
 
+COPY README.md alembic.ini ./
+COPY migrations ./migrations
+COPY src ./src
+COPY skills ./skills
+RUN uv sync --frozen --no-dev --no-editable --no-cache
+
 # 3. 创建非 root 用户 10000:10000
 RUN groupadd -g 10000 runtime \
     && useradd -u 10000 -g 10000 -M -d /tmp/aqa-home -s /bin/bash runtime \
     && mkdir -p /opt/aqa/config /opt/aqa/workspace /opt/aqa/storage \
-    && chown -R 10000:10000 /opt/aqa
+    && chown 10000:10000 /opt/aqa/config /opt/aqa/workspace /opt/aqa/storage
 
 USER 10000:10000
 WORKDIR /opt/aqa/workspace
