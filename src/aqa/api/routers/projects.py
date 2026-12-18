@@ -491,6 +491,7 @@ def start_project_autopilot(
                 },
             )
 
+    db.get(ProjectRow, project_id, with_for_update=True)
     # 3. 并发保护：默认禁止同一项目并发执行多个全自动流水线
     if not req.force:
         running_task = db.scalar(
@@ -498,7 +499,7 @@ def start_project_autopilot(
                 AgentTaskRow.project_id == project_id,
                 AgentTaskRow.workflow == "full_auto",
                 AgentTaskRow.status.in_(["queued","running"]),
-            )
+            ).with_for_update()
         )
         if running_task:
             raise HTTPException(
@@ -525,6 +526,47 @@ def start_project_autopilot(
         "version_name": ver.name,
         "status": task.status if task else "running",
     }
+
+
+class ResumeRequest(BaseModel):
+    from_stage: int = Field(ge=1, le=7)
+    confirm_effects: bool = False
+    report_only: bool = False
+
+
+@router.post("/{project_id}/autopilot/{task_id}/resume")
+def resume_autopilot(
+    project_id: str, task_id: str, body: ResumeRequest, bg: BackgroundTasks,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    """新任务只继承服务端保存的参数，不能在续跑时替换构建、环境或测试范围。"""
+    from aqa.workflows.checkpoints import checkpoint
+
+    assert_project_access(db, user, project_id)
+    db.get(ProjectRow, project_id, with_for_update=True)
+    parent = db.get(AgentTaskRow, task_id)
+    if not parent or parent.project_id != project_id or parent.workflow != "full_auto" or not parent.version_id:
+        raise HTTPException(404, "原任务不存在或未绑定版本")
+    if body.report_only and body.from_stage != 7:
+        raise HTTPException(422, "仅第 7 阶段可选择只生成报告")
+    if not body.report_only and not body.confirm_effects:
+        raise HTTPException(409, "续跑可能新增用例、执行脚本或点击业务页面，请明确确认")
+    if db.scalar(select(AgentTaskRow.id).filter_by(project_id=project_id, workflow="full_auto").where(
+        AgentTaskRow.status.in_(("queued", "running"))
+    ).with_for_update()):
+        raise HTTPException(409, "已有进行中的全自动任务")
+    try:
+        checkpoint(db, project_id, parent.version_id, parent.id, body.from_stage)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    options = AutopilotTriggerReq.model_validate(parent.payload or {}).model_dump()
+    options.update(version_id=parent.version_id, force=False, created_by=user.username,
+                   resume_from=parent.id, from_stage=body.from_stage, report_only=body.report_only)
+    task = AgentTaskRow(project_id=project_id, version_id=parent.version_id, workflow="full_auto",
+                        status="running", model=parent.model, payload=options, created_by=user.username)
+    db.add(task)
+    submit(db, bg, dispatch_task, task)
+    return {"task_id": task.id, "resume_from": parent.id, "from_stage": body.from_stage}
 
 
 @router.delete("/{project_id}")

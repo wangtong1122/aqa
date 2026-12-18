@@ -27,7 +27,7 @@ import {
   WarningFilled,
 } from '@element-plus/icons-vue'
 import { tasksApi } from '@/api'
-import { subscribeTaskStream } from '@/api/client'
+import { request, subscribeTaskStream } from '@/api/client'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import { useAppStore } from '@/stores/app'
 import type {
@@ -473,6 +473,28 @@ const autopilotStages = computed<AutopilotStageItem[]>(() => {
   }
   return eventStages || resStages || DEFAULT_AUTOPILOT_STAGES
 })
+
+const resumeBusy = ref(false)
+
+async function resumeStage(stage: number, reportOnly = false) {
+  const task = activeTask.value
+  if (!task || resumeBusy.value) return
+  resumeBusy.value = true
+  try {
+    await ElMessageBox.confirm(reportOnly
+      ? '沿用原批次的执行清单生成新报告，跳过浏览器探索和业务请求。'
+      : '将创建新任务，沿用原范围和环境。从所选阶段开始可能再次新增用例、操作业务数据或点击页面。',
+      reportOnly ? '仅生成报告' : `从第 ${stage} 阶段续跑`)
+    const result = await request<{ task_id: string }>(`/projects/${task.project_id}/autopilot/${task.id}/resume`, {
+      method: 'POST', body: { from_stage: stage, confirm_effects: !reportOnly, report_only: reportOnly },
+    })
+    await watchTask(result.task_id)
+  } catch (error) {
+    if (error instanceof Error) ElMessage.error(error.message)
+  } finally {
+    resumeBusy.value = false
+  }
+}
 
 const autopilotProgress = computed(() => {
   const stages = autopilotStages.value
@@ -1390,6 +1412,21 @@ async function handleCleanupFinished() {
       <template v-if="activeTask">
         <!-- 7 阶段全自动智能体流水线进度条（仅 full_auto 展示） -->
         <div v-if="isFullAutoTask" class="autopilot-pipeline-panel">
+          <div v-if="!pending(activeTask.status)" style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
+            <el-dropdown :disabled="resumeBusy" @command="resumeStage">
+              <el-button type="primary" plain :loading="resumeBusy">从指定阶段续跑 ▾</el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item v-for="(stage, i) in autopilotStages" :key="stage.key" :command="i + 1"
+                    :disabled="autopilotStages.slice(0,i).some(s => !['completed','skipped'].includes(s.status) || !!s.metrics?.budget_exhausted)">
+                    {{ i + 1 }} · {{ stage.label }}
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <el-button v-if="activeTask.result?.run_id" :disabled="resumeBusy" @click="resumeStage(7, true)">仅补报告</el-button>
+          </div>
+          <small v-if="activeTask.payload?.resume_from">续自 {{ activeTask.payload.resume_from }} · 第 {{ activeTask.payload.from_stage }} 阶段开始</small>
           <div class="autopilot-pipeline-head">
             <div class="autopilot-pipeline-title-wrap">
               <div class="autopilot-pipeline-title">

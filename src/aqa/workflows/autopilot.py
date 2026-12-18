@@ -1853,6 +1853,11 @@ async def run_full_auto_pipeline(
         }
         for key, label in _AUTOPILOT_STAGE_DEFS
     ]
+    resume_from = options.get("resume_from")
+    start = int(options["from_stage"]) if resume_from else 1
+    previous: dict[str, Any] = {}
+    if start == 7 and options.get("report_only"):
+        options = {**options, "run_exploration": False, "generate_report": True}
     child_task_ids: list[str] = []
     run_id: str | None = None
     report_id: str | None = None
@@ -1898,6 +1903,8 @@ async def run_full_auto_pipeline(
         child_task_id: str | None = None,
         metrics: dict[str, Any] | None = None,
     ) -> None:
+        if idx + 1 < start:
+            return
         st = stages[idx]
         st["status"] = status
         if summary:
@@ -2048,6 +2055,22 @@ async def run_full_auto_pipeline(
             if master_row and not master_row.version_id:
                 master_row.version_id = resolved_version_id
 
+            from aqa.workflows.checkpoints import checkpoint, inputs_digest
+
+            if resume_from:
+                previous = checkpoint(db, project_id, resolved_version_id, resume_from, start)
+                for idx, saved in enumerate(previous.get("stages", [])[:start - 1]):
+                    if stages[idx]["key"] != saved["key"]:
+                        raise ValueError("阶段定义已更新，请从第 1 阶段重新运行")
+                    stages[idx] = {**saved, "reused_from": resume_from}
+                if start == 7:
+                    run_id = previous["run_id"]
+            if master_row:
+                master_row.payload = {
+                    **(master_row.payload or {}),
+                    "input_digest": inputs_digest(db, project_id, resolved_version_id),
+                }
+
             # AQA-02: 显式 requirement_ids 严格校验；无效/越界 ID 立即终止
             invalid_reqs: list[str] = []
             scope_error = ""
@@ -2087,21 +2110,24 @@ async def run_full_auto_pipeline(
                             regression_extra_ids.append(rc.id)
                 scope_type = "requirement" if req_filter else "version"
                 scope_level = "partial" if req_filter else "full"
-                manifest_row, _ = create_run_manifest(
-                    db,
-                    project_id=project_id,
-                    version_id=resolved_version_id,
-                    cases=initial_manifest_cases,
-                    scope_type=scope_type,
-                    scope_level=scope_level,
-                    requirement_ids=req_filter,
-                    include_regression=include_regression,
-                    origin_by_case_id=origin_map,
-                    build_id=build_id,
-                    environment=environment,
-                    created_by=created_by,
-                )
-                manifest_id = manifest_row.id
+                if start == 7:
+                    manifest_id = previous["manifest_id"]
+                else:
+                    manifest_row, _ = create_run_manifest(
+                        db,
+                        project_id=project_id,
+                        version_id=resolved_version_id,
+                        cases=initial_manifest_cases,
+                        scope_type=scope_type,
+                        scope_level=scope_level,
+                        requirement_ids=req_filter,
+                        include_regression=include_regression,
+                        origin_by_case_id=origin_map,
+                        build_id=build_id,
+                        environment=environment,
+                        created_by=created_by,
+                    )
+                    manifest_id = manifest_row.id
                 if master_row:
                     cur_m = dict(master_row.result or {})
                     cur_m.update(
@@ -2131,7 +2157,7 @@ async def run_full_auto_pipeline(
             )
             return
 
-        master_alias = load_models().model_for("full_auto", model)
+        master_alias = "仅生成报告" if options.get("report_only") else load_models().model_for("full_auto", model)
         _set_task_model(task_id, master_alias)
 
         emit_task_event(
@@ -2158,7 +2184,7 @@ async def run_full_auto_pipeline(
                 except TypeError:
                     return ProjectContextHub.refresh_project_context(project_id, None, True)
 
-            ctx_status = await asyncio.to_thread(_call_ctx_refresh)
+            ctx_status = await asyncio.to_thread(_call_ctx_refresh) if start == 1 else {}
             refreshed = ctx_status.get("refreshed") or {}
             cache_hit = bool(refreshed.get("cache_hit", False))
             cm_apis = int(refreshed.get("backend_apis_count") or 0)
@@ -2207,7 +2233,8 @@ async def run_full_auto_pipeline(
 
         # ---- 前置冒烟（AQA-10）：若当前范围已有合格脚本，优先快速跑通以缩短首条结果时间（TTFR）
         if (
-            options.get("run_smoke_first", True)
+            not resume_from
+            and options.get("run_smoke_first", True)
             and options.get("run_script_and_execute", True)
             and not _is_budget_exhausted()
         ):
@@ -2263,7 +2290,7 @@ async def run_full_auto_pipeline(
                 )
 
         # ---- Stage 2: 业务规则与多端契约提炼
-        if options.get("run_rule_extraction", True):
+        if start <= 2 and options.get("run_rule_extraction", True):
             rule_child_id = _create_child_task(
                 "rule_extraction",
                 {"knowledge_doc_ids": [], "scan_repos": True},
@@ -2323,7 +2350,7 @@ async def run_full_auto_pipeline(
         # 仅当第 4 阶段确定执行综合评审时才允许合并。锁定条件和证据校验保持不变。
         review_enabled = bool(options.get("run_case_review", True))
         defer_review = review_enabled and bool(options.get("defer_review", False))
-        if defer_review:
+        if start <= 3 and defer_review:
             stages[2]["label"] = "五维用例生成（第 4 阶段统一评审）"
         review_plan = "第 4 阶段统一评审" if defer_review else "生成后评审补漏"
         stage3_created_ids: list[str] = []
@@ -2333,7 +2360,9 @@ async def run_full_auto_pipeline(
         stage3_coverage: dict[str, Any] | None = None
         s3_t0 = time.monotonic()
 
-        if req_targets:
+        if start > 3:
+            stage3_coverage = previous.get("coverage")
+        elif req_targets:
             req_conc = max(1, min(4, int(options.get("req_concurrency") or 2)))
             per_req_target = (
                 max(1, (target_cases + len(req_targets) - 1) // len(req_targets))
@@ -2646,7 +2675,7 @@ async def run_full_auto_pipeline(
                 scope_case_ids.update(c.id for c in candidate_cases)
             else:
                 candidate_cases = []
-            candidate_ids = [c.id for c in candidate_cases]
+            candidate_ids = [c.id for c in candidate_cases] if start <= 4 else []
 
         review_child_id: str | None = None
         review_warning = ""
@@ -2831,7 +2860,7 @@ async def run_full_auto_pipeline(
         review_metrics["unapproved_case_ids"] = unapproved_case_ids
         review_metrics["unapproved"] = len(unapproved_case_ids)
 
-        if total_approved == 0:
+        if start != 7 and total_approved == 0:
             err_msg = "当前范围经设计与评审后无有效可锁定的测试用例（0 条通过），流水线已提前终止"
             if review_warning:
                 err_msg = f"{err_msg}（{review_warning[:140]}）"
@@ -2891,9 +2920,10 @@ async def run_full_auto_pipeline(
         # ---- Stage 5: 自动化脚本生成与双跑幂等验证
         script_kind = str(options.get("script_kind") or "executable")
         preferred_script_kind = "regression_api" if script_kind == "regression_api" else None
-        if options.get("run_script_and_execute", True) and _is_budget_exhausted():
+        run_stage_5 = start <= 5 and options.get("run_script_and_execute", True)
+        if run_stage_5 and _is_budget_exhausted():
             _update_stage(4, "skipped", "已达时间预算上限，跳过自动化脚本生成", metrics={"budget_exhausted": True})
-        elif options.get("run_script_and_execute", True):
+        elif run_stage_5:
             with session_scope() as db:
                 s5_stmt = select(TestCaseRow).where(
                     TestCaseRow.project_id == project_id,
@@ -2967,9 +2997,10 @@ async def run_full_auto_pipeline(
             _update_stage(4, "skipped", "已按配置跳过自动化脚本生成")
 
         # ---- Stage 6: 沙箱测试执行与失败根因自愈诊断
-        if options.get("run_script_and_execute", True) and _is_budget_exhausted():
+        run_stage_6 = start <= 6 and options.get("run_script_and_execute", True)
+        if run_stage_6 and _is_budget_exhausted():
             _update_stage(5, "skipped", "已达时间预算上限，跳过沙箱测试执行", metrics={"budget_exhausted": True})
-        elif options.get("run_script_and_execute", True):
+        elif run_stage_6:
             with session_scope() as db:
                 s6_stmt = select(TestCaseRow).where(
                     TestCaseRow.project_id == project_id,
@@ -3499,10 +3530,12 @@ async def run_full_auto_pipeline(
             with session_scope() as db:
                 manifest = db.get(RunManifestRow, manifest_id)
                 if manifest:
-                    completion = finalize_manifest(db, manifest)
+                    completion = scope_completion(manifest.summary or {}) if start == 7 else finalize_manifest(db, manifest)
 
         stage_timings_ms["total"] = int((time.monotonic() - started_mono) * 1000)
         final_result: dict[str, Any] = {
+            "resume_from": resume_from,
+            "from_stage": start,
             "version_id": resolved_version_id,
             "version_name": version_name,
             "manifest_id": manifest_id,
