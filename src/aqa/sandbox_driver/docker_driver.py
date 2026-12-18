@@ -54,6 +54,8 @@ class DockerSandboxDriver(SandboxDriver):
         st = storage_root()
         st.mkdir(parents=True, exist_ok=True)
         cfg_d = config_dir()
+        sources = st / "_sources"
+        sources.mkdir(exist_ok=True)
 
         container_db_url = _rewrite_loopback(database_url())
 
@@ -76,8 +78,10 @@ class DockerSandboxDriver(SandboxDriver):
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g",
             "--add-host", "host.docker.internal:host-gateway",
             "-v", f"{cfg_d}:/opt/aqa/config:ro",
-            "-v", f"{ws}:/opt/aqa/workspace:rw",
-            "-v", f"{st}:/opt/aqa/storage:rw",
+            # 文件引用以绝对路径入库，容器内沿用宿主机路径。版本源码独立只读挂载。
+            "-v", f"{ws}:{ws}:rw",
+            "-v", f"{st}:{st}:rw",
+            "-v", f"{sources}:{sources}:ro",
             "-v", f"{root / 'skills'}:/opt/aqa/skills:ro",
         ]
 
@@ -94,8 +98,8 @@ class DockerSandboxDriver(SandboxDriver):
         env_vars: dict[str, str] = {
             "AQA_HOME": "/opt/aqa",
             "AQA_CONFIG_DIR": "/opt/aqa/config",
-            "AQA_WORKSPACE": "/opt/aqa/workspace",
-            "AQA_STORAGE_DIR": "/opt/aqa/storage",
+            "AQA_WORKSPACE": str(ws),
+            "AQA_STORAGE_DIR": str(st),
             "AQA_DATABASE_URL": container_db_url,
             "AQA_PROXY_URL": proxy,
             "AQA_REWRITE_LOCALHOST": "host.docker.internal",
@@ -125,14 +129,14 @@ class DockerSandboxDriver(SandboxDriver):
         emit_task_event(spec.task_id, "sandbox_started", f"已分配独立 Docker 沙箱容器 {cname}（镜像 {self.cfg.image}）",
                         {"container_ref": cname, "mode": "docker"})
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-        )
         tail_lines: list[str] = []
-        timeout_s = self.cfg.timeout_s
-        if spec.workflow == "full_auto":
-            timeout_s = max(self.cfg.timeout_s, int(os.environ.get("AQA_AUTOPILOT_TIMEOUT_S", "7200")))
         try:
+            timeout_s = self.cfg.task_timeout(spec.workflow)
+            # 一条带上下文清单的 SSE 事件可能超过 asyncio 默认的 64 KiB。
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, limit=8 * 1024 * 1024
+            )
+
             async def _read_stream() -> None:
                 if proc.stdout is None:
                     return

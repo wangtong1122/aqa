@@ -126,7 +126,7 @@ class KubernetesSandboxDriver(SandboxDriver):
             },
             "spec": {
                 "backoffLimit": 0,
-                "activeDeadlineSeconds": self.cfg.timeout_s,
+                "activeDeadlineSeconds": self.cfg.task_timeout(spec.workflow),
                 "ttlSecondsAfterFinished": self.cfg.k8s_ttl_seconds,
                 "template": {
                     "metadata": {
@@ -185,25 +185,22 @@ class KubernetesSandboxDriver(SandboxDriver):
         ns = self.cfg.k8s_namespace
         name = _job_name(spec.task_id)
         ref = f"{ns}/{name}"
-        self._active[spec.task_id] = ref
-
+        timeout = self.cfg.task_timeout(spec.workflow)
         async with httpx.AsyncClient(base_url=base, headers=self._headers(), verify=self._verify_ssl(), timeout=30.0) as client:
-            # 1. 创建一次性任务 Secret 与 Job
-            r_sec = await client.post(f"/api/v1/namespaces/{ns}/secrets", json=self.build_secret_manifest(spec, name))
-            if r_sec.status_code not in (200, 201, 409):
-                raise RuntimeError(f"创建 K8s 临时 Secret 失败: HTTP {r_sec.status_code} {r_sec.text[:200]}")
-
-            r_job = await client.post(f"/apis/batch/v1/namespaces/{ns}/jobs", json=self.build_job_manifest(spec, name))
-            if r_job.status_code not in (200, 201):
-                await client.delete(f"/api/v1/namespaces/{ns}/secrets/{name}-env")
-                raise RuntimeError(f"创建 K8s 沙箱 Job 失败: HTTP {r_job.status_code} {r_job.text[:200]}")
-
-            emit_task_event(spec.task_id, "sandbox_started", f"已创建一次性 K8s 沙箱 Job {ref}", {"container_ref": ref, "mode": "kubernetes"})
-
-            # 2. 轮询 Job 与 Pod，转发日志事件直到终态
-            seen_lines = 0
+            # 只在本次请求成功创建 Secret 后接管清理，重复调度不能误删其他任务的 Secret。
+            response = await client.post(f"/api/v1/namespaces/{ns}/secrets", json=self.build_secret_manifest(spec, name))
+            if response.status_code not in (200, 201):
+                raise RuntimeError(f"创建 K8s 临时 Secret 失败: HTTP {response.status_code}")
+            self._active[spec.task_id] = ref
             try:
-                deadline = asyncio.get_running_loop().time() + self.cfg.timeout_s
+                job = self.build_job_manifest(spec, name)
+                r_job = await client.post(f"/apis/batch/v1/namespaces/{ns}/jobs", json=job)
+                if r_job.status_code not in (200, 201):
+                    raise RuntimeError(f"创建 K8s 沙箱 Job 失败: HTTP {r_job.status_code} {r_job.text[:200]}")
+
+                emit_task_event(spec.task_id, "sandbox_started", f"已创建一次性 K8s 沙箱 Job {ref}", {"container_ref": ref, "mode": "kubernetes"})
+                seen_lines = 0
+                deadline = asyncio.get_running_loop().time() + timeout
                 while asyncio.get_running_loop().time() < deadline:
                     # 拉取关联 Pod 日志增量
                     pods_resp = await client.get(f"/api/v1/namespaces/{ns}/pods", params={"labelSelector": f"job-name={name}"})
@@ -221,6 +218,8 @@ class KubernetesSandboxDriver(SandboxDriver):
                                 seen_lines = len(lines)
 
                     jr = await client.get(f"/apis/batch/v1/namespaces/{ns}/jobs/{name}")
+                    if jr.status_code == 404:
+                        raise RuntimeError(f"K8s 沙箱 Job {ref} 已删除")
                     if jr.status_code == 200:
                         st = jr.json().get("status") or {}
                         if st.get("succeeded", 0) >= 1:
@@ -229,7 +228,7 @@ class KubernetesSandboxDriver(SandboxDriver):
                             raise RuntimeError(f"K8s 沙箱 Job {ref} 执行失败")
                     await asyncio.sleep(1.5)
                 await client.delete(f"/apis/batch/v1/namespaces/{ns}/jobs/{name}", params={"propagationPolicy": "Background"})
-                raise RuntimeError(f"K8s 沙箱 Job {ref} 超时（{self.cfg.timeout_s}s）")
+                raise RuntimeError(f"K8s 沙箱 Job {ref} 超时（{timeout}s）")
             finally:
                 self._active.pop(spec.task_id, None)
                 # 无论成功或失败，立刻销毁一次性 Secret 避免密钥滞留集群

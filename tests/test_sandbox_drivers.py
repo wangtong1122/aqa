@@ -63,6 +63,9 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
     assert cmd[cmd.index("--cpus") + 1] == "2"
     assert cmd[cmd.index("--shm-size") + 1] == "1g"
     assert f"{repo}:{repo}:ro" in cmd
+    assert f"AQA_WORKSPACE={ws.resolve()}" in cmd
+    source_dir = (tmp_path / "storage/_sources").resolve()
+    assert f"{source_dir}:{source_dir}:ro" in cmd
     assert "AQA_WORKER_STDOUT_EVENTS=1" in cmd
     assert "AQA_REWRITE_LOCALHOST=host.docker.internal" in cmd
     assert "AQA_PROXY_URL=http://host.docker.internal:8790" in cmd

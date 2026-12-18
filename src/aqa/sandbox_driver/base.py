@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,6 +57,12 @@ class SandboxConfig(BaseSettings):
     k8s_pull_secret: str = Field(default="", validation_alias="AQA_K8S_PULL_SECRET")
     k8s_image_pull_policy: str = Field(default="IfNotPresent", validation_alias="AQA_K8S_PULL_POLICY")
     k8s_ttl_seconds: int = Field(default=120, validation_alias="AQA_K8S_JOB_TTL_S")
+
+    def task_timeout(self, workflow: str) -> int:
+        """多阶段任务包含多个智能体，两个驱动使用同一个超时口径。"""
+        if workflow == "full_auto":
+            return max(self.timeout_s, int(os.environ.get("AQA_AUTOPILOT_TIMEOUT_S", "7200")))
+        return self.timeout_s
 
     @field_validator("mode", mode="before")
     @classmethod
