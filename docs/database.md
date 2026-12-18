@@ -1,6 +1,6 @@
 # AQA 数据库字典
 
-MySQL 共 32 张业务表、441 个字段。另有迁移表 `alembic_version`，主键 `version_num VARCHAR(32)` 记录当前修订。
+MySQL 共 32 张业务表、442 个字段。另有迁移表 `alembic_version`，主键 `version_num VARCHAR(32)` 记录当前修订。
 
 索引按业务问题组织。字段类型和可空性以 ORM 声明为准，唯一组合只列主键之外的约束。JSON 中的业务标识可能没有数据库外键。建库以 Alembic 导出的 SQL 为准。
 
@@ -9,7 +9,7 @@ MySQL 共 32 张业务表、441 个字段。另有迁移表 `alembic_version`，
 |业务问题|表|用途|字段数|
 |---|---|---|---:|
 |谁能访问哪个项目|[users](#users)|平台用户账号|7|
-|谁能访问哪个项目|[projects](#projects)|被测项目主表|13|
+|谁能访问哪个项目|[projects](#projects)|被测项目主表|14|
 |谁能访问哪个项目|[project_members](#project_members)|项目成员授权|4|
 |测哪套系统，使用什么资料|[app_surfaces](#app_surfaces)|项目系统入口（端）|12|
 |测哪套系统，使用什么资料|[surface_contracts](#surface_contracts)|跨端交互契约|9|
@@ -73,6 +73,7 @@ MySQL 共 32 张业务表、441 个字段。另有迁移表 `alembic_version`，
 |`allowed_hosts`|`JSON`|否||出口域名白名单|
 |`timeout_s`|`FLOAT`|否||默认请求超时秒数|
 |`auto_confirm_repro_defect`|`BOOL`|否||复现成功是否自动确认缺陷|
+|`agent_skills`|`JSON`|是||项目专属技能及生效环节|
 |`record_video_on_failure`|`BOOL`|否||失败或异常时是否保留 Playwright 录屏|
 |`created_at`|`DATETIME(6)`|否||创建时间|
 |`updated_at`|`DATETIME(6)`|否||最后更新时间|

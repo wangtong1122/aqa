@@ -123,6 +123,7 @@ class ProjectRow(Base):
     allowed_hosts: Mapped[list] = mapped_column(JSON, default=list, comment="出口域名白名单")
     timeout_s: Mapped[float] = mapped_column(Float, default=20.0, comment="默认请求超时秒数")
     auto_confirm_repro_defect: Mapped[bool] = mapped_column(Boolean, default=False, comment="复现成功是否自动确认缺陷")
+    agent_skills: Mapped[list | None] = mapped_column(JSON, nullable=True, comment="项目专属技能及生效环节")
     record_video_on_failure: Mapped[bool] = mapped_column(Boolean, default=True, comment="失败或异常时是否保留 Playwright 录屏")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, onupdate=_now)

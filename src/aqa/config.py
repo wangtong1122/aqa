@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from aqa.common import rewrite_loopback_url
+from aqa.project_skills import SkillSet
 
 
 def aqa_home() -> Path:
@@ -148,6 +149,7 @@ class ProjectConfig(BaseModel):
     databases: dict[str, DatabaseConfig] = Field(default_factory=dict)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     accounts: list[Account] = Field(default_factory=list)
+    agent_skills: SkillSet = Field(default_factory=SkillSet, exclude=True)
     knowledge_files: list[str] = Field(default_factory=list, description="可选知识库 Markdown 路径")
 
     # 运行期注入的源配置文件路径

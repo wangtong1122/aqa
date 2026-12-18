@@ -85,8 +85,10 @@ def prepare(args: argparse.Namespace) -> None:
                     container["env"].append({"name": "AQA_K8S_PULL_SECRET", "value": args.pull_secret})
     write_yaml(output / "04-deployments.yaml", deployments)
 
-    # 生成两份互斥的 SQL。使用固定 MySQL 方言，避免引用开发机上的数据库。
-    for filename, revision in (("init.sql", "head"), ("upgrade-from-0004.sql", "0004:head")):
+    # 生成按起始版本互斥的 SQL。使用固定 MySQL 方言，避免引用开发机上的数据库。
+    for filename, revision in (
+        ("init.sql", "head"), ("upgrade-from-0004.sql", "0004:head"), ("upgrade-from-0005.sql", "0005:head")
+    ):
         with (output / filename).open("wb") as sql:
             subprocess.run(
                 [sys.executable, "-m", "aqa.cli", "db", "sql", revision],

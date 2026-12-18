@@ -101,7 +101,7 @@ uv run pytest -q
 
 # 数据库迁移（离线导出 SQL 交由运维手动执行，或直接调用原生 alembic）
 uv run aqa db sql              # 离线输出全量 MySQL 8.0 建表 DDL（不连库）
-uv run aqa db sql 0004:0005    # 离线输出增量迁移 DDL
+uv run aqa db sql 0005:0006    # 离线输出增量迁移 DDL
 
 # 离线加密敏感配置为 enc:v1:...（需设置 AQA_SECRET_KEY）
 uv run aqa secret encrypt "your-api-key"

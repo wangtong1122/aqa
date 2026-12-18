@@ -25,7 +25,7 @@ kubeconform -strict -summary .
 
 ## 2. 数据库和配置
 
-- 空库使用 init.sql。当前修订为 0004 的库仅执行 upgrade-from-0004.sql。两者择一，DBA 审核后执行。核查 `SELECT version_num FROM alembic_version`。服务启动不执行 DDL。
+- 空库使用 init.sql。旧库按当前修订号选择 upgrade-from-0004.sql 或 upgrade-from-0005.sql。只执行其中一份，DBA 审核后执行。核查 `SELECT version_num FROM alembic_version`。服务启动不执行 DDL。
 - 确认 kubectl 上下文，按顺序应用以下文件。首次申请双 PV 需要集群存储管理员权限。已有存储时可由运维提供同名的两份 RWX PVC，必须映射同一目录。禁止为两者分别动态分配空盘。
 - 将 03-secret.example.yaml 交给密钥管理系统填写并以 aqa-secrets 下发至 aqa-control，严禁直接应用示例。密钥轮换前备份加密配置。生产首次启动只创建 admin，后续修改 Secret 不会重设数据库密码。
 - 用不含明文密钥的 models.yaml 初始化模型路由。示例中的 MODEL_FILE 指向运维准备的文件。后续通过控制台修改，代理和新任务读取共享目录。保留初始化 Secret 供 Pod 重建使用。
@@ -45,7 +45,7 @@ kubectl -n aqa-control rollout status deploy/aqa-provider-proxy --timeout=5m
 
 ## 3. 验收、升级与回滚
 
-1. 检查 /api/v1/health 和 /api/v1/ready。前者查进程，后者确认数据库可查询源码快照表。到模型管理页测连通。
+1. 检查 /api/v1/health 和 /api/v1/ready。前者查进程，后者确认数据库可查询源码快照表和项目技能列。到模型管理页测连通。
 2. 上传一个测试 ZIP，跑一条受控用例。看 aqa-sandbox 中 Job 的日志与状态，Pod 退出后验证源码、截图、录像仍可读。缺失时分别核查两个 PVC 的 NFS server/path、子目录权限与空间。API 读写 /data，沙箱仅写 workspace 和 storage，模型配置、技能和源码快照只读挂载。
 3. 升级时先停发并等待任务结束，备份 MySQL 与共享目录，记录当前镜像版本。初始化只补缺失文件，团队修改过的技能和模型不会被镜像覆盖。升级内置技能时对比 SKILL.md 后按需在控制台发布。
 4. 回滚时用上一版 04-deployments.yaml 同步恢复 API、代理和沙箱镜像。确认数据库兼容后恢复流量，涉及破坏性迁移时由 DBA 按备份恢复。不要删除 PVC。监控存储增长，按团队留存周期清理过期证据，保留在用版本及缺陷引用。

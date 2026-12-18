@@ -236,5 +236,6 @@ def build_project_config(
         databases=db_cfgs,
         auth=auth_cfg,
         accounts=acc_models,
+        agent_skills={"skills": proj.agent_skills or []},
     )
     return cfg, extra_env, repo_entries
