@@ -63,8 +63,10 @@ async def run_case_design(
     model: str | None,
     custom_prompt: str = "",
     enable_kb_sharding: bool = True,
+    defer_review: bool = False,
 ) -> None:
-    emit_task_event(task_id, "started", "开始 AI 多维度测试用例生成（含红蓝对抗评审与补漏闭环）")
+    mode = "先生成待审用例，评审另行执行" if defer_review else "生成后独立评审和补漏"
+    emit_task_event(task_id, "started", f"开始生成用例，{mode}")
     try:
         with session_scope() as db:
             proj = db.get(ProjectRow, project_id)
@@ -128,6 +130,7 @@ async def run_case_design(
                 existing_repo_paths=existing_repo_paths,
                 spec_conflicts=spec_conflicts,
                 settings=RuntimeSettings(),
+                defer_review=defer_review,
             )
             return
 
@@ -311,12 +314,12 @@ async def run_case_design(
         agent_runs: list[tuple[str, AgentResult]] = [("多维度测试设计", res1)]
         used_skills: list[str] = ["test-design"]
         critic_review_saved: dict[str, Any] = {}
-        critic_status = "skipped"
+        critic_status = "deferred" if defer_review else "skipped"
         critic_error = ""
         final_manifest = ctx_state1["manifest"]
 
         # 阶段二：内嵌独立红蓝对抗评审与补漏智能体
-        if len(created_ids) > 0:
+        if created_ids and not defer_review:
             review_cases_payload: list[dict[str, Any]] = []
             with session_scope() as db:
                 stage1_cases = db.scalars(

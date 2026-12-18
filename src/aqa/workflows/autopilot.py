@@ -2311,6 +2311,12 @@ async def run_full_auto_pipeline(
             req_targets = [(r.id, r.title) for r in req_rows]
             stage3_ui_surfaces = _collect_active_web_ui_surfaces(db, project_id)
 
+        # 仅当第 4 阶段确定执行综合评审时才允许合并。锁定条件和证据校验保持不变。
+        review_enabled = bool(options.get("run_case_review", True))
+        defer_review = review_enabled and bool(options.get("defer_review", False))
+        if defer_review:
+            stages[2]["label"] = "五维用例生成（第 4 阶段统一评审）"
+        review_plan = "第 4 阶段统一评审" if defer_review else "生成后评审补漏"
         stage3_created_ids: list[str] = []
         stage3_child_ids: list[str] = []
         stage3_errors: list[str] = []
@@ -2343,7 +2349,7 @@ async def run_full_auto_pipeline(
                     _update_stage(
                         2,
                         "running",
-                        f"正在为需求 [{req_idx}/{len(req_targets)}]「{req_title}」设计五维用例并执行红蓝对抗补漏（并发 {req_conc}）…",
+                        f"正在为需求 [{req_idx}/{len(req_targets)}]「{req_title}」设计五维用例，{review_plan}（并发 {req_conc}）…",
                         child_task_id=design_child_id,
                     )
                     d_status, d_res, d_err = await _run_child_stage(
@@ -2360,6 +2366,7 @@ async def run_full_auto_pipeline(
                             per_req_target,
                             model,
                             custom_prompt=custom_prompt,
+                            defer_review=defer_review,
                         ),
                         stage_index=3,
                         project_id=project_id,
@@ -2485,6 +2492,7 @@ async def run_full_auto_pipeline(
                                 model,
                                 custom_prompt=shard_prompt,
                                 enable_kb_sharding=False,
+                                defer_review=defer_review,
                             ),
                             stage_index=3,
                             project_id=project_id,
@@ -2518,7 +2526,7 @@ async def run_full_auto_pipeline(
                 _update_stage(
                     2,
                     "running",
-                    "未上传版本需求，已启用项目自主全量分析模式设计五维用例并执行红蓝对抗补漏…",
+                    f"未上传版本需求，已启用项目自主全量分析模式，{review_plan}…",
                     child_task_id=design_child_id,
                 )
                 d_status, d_res, d_err = await _run_child_stage(
@@ -2535,6 +2543,7 @@ async def run_full_auto_pipeline(
                         target_cases,
                         model,
                         custom_prompt=full_auto_prompt,
+                        defer_review=defer_review,
                     ),
                     stage_index=3,
                     project_id=project_id,
@@ -2550,7 +2559,7 @@ async def run_full_auto_pipeline(
 
         stage3_status = "completed" if not stage3_errors else ("warning" if stage3_created_ids else "failed")
         stage3_summary = (
-            f"共生成 {len(stage3_created_ids)} 条五维用例（含红蓝对抗补漏，模式={'按需求' if req_targets else '自主全量'}）"
+            f"共生成 {len(stage3_created_ids)} 条五维用例（{review_plan}，模式={'按需求' if req_targets else '自主全量'}）"
             if not stage3_errors
             else f"生成 {len(stage3_created_ids)} 条用例，部分存在告警：{'; '.join(stage3_errors)[:180]}"
         )
@@ -2563,6 +2572,7 @@ async def run_full_auto_pipeline(
                 "mode": "requirements" if req_targets else "autonomous",
                 "requirements_count": len(req_targets),
                 "created_cases": len(stage3_created_ids),
+                "review_deferred": defer_review,
                 "child_task_ids": stage3_child_ids,
                 **(
                     {
@@ -2634,7 +2644,6 @@ async def run_full_auto_pipeline(
         review_metrics: dict[str, Any] = {"candidates": len(candidate_ids)}
         rv_status = "skipped"
         rv_res: dict[str, Any] = {}
-        review_enabled = bool(options.get("run_case_review", True))
         review_req_id = req_filter[0] if len(req_filter) == 1 else None
         if review_enabled and candidate_ids:
             review_child_id = _create_child_task(

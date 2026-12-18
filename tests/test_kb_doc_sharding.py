@@ -79,7 +79,8 @@ def _case_payload(title: str, doc_ref: str, actor: str, rule_codes: list[str] | 
     }
 
 
-def test_kb_doc_sharding_coverage_dedupe_and_gap_fill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("defer_review", [False, True])
+def test_kb_doc_sharding_coverage_dedupe_and_gap_fill(defer_review: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _setup_env(tmp_path, monkeypatch)
     with session_scope() as db:
         db.add(ProjectRow(id="kbproj", code="KB", name="知识库分片项目"))
@@ -113,6 +114,7 @@ def test_kb_doc_sharding_coverage_dedupe_and_gap_fill(tmp_path: Path, monkeypatc
         manifest = await task.prepare_workdir_hook(work) if task.prepare_workdir_hook else None
         tools = {t.name: t.handler for t in task.mcp_tools}
         if task.workflow == "case_review":
+            assert not defer_review
             return AgentResult(task_id=task.task_id, status="completed", model="test-model", num_turns=1, context_manifest=manifest)
 
         if task.label.startswith("知识库分片"):
@@ -151,7 +153,7 @@ def test_kb_doc_sharding_coverage_dedupe_and_gap_fill(tmp_path: Path, monkeypatc
         return AgentResult(task_id=task.task_id, status="completed", model="test-model", num_turns=1, context_manifest=manifest)
 
     monkeypatch.setattr(agent_runner, "run_agent", _fake_run_agent)
-    asyncio.run(workflows.run_case_design(tid, "kbproj", vid, None, ["functional", "security"], 0, None))
+    asyncio.run(workflows.run_case_design(tid, "kbproj", vid, None, ["functional", "security"], 0, None, defer_review=defer_review))
 
     with session_scope() as db:
         task_row = db.get(AgentTaskRow, tid)
@@ -162,6 +164,7 @@ def test_kb_doc_sharding_coverage_dedupe_and_gap_fill(tmp_path: Path, monkeypatc
     assert res["sharding"]["enabled"] is True
     assert res["sharding"]["shards_total"] == 2
     assert res["sharding"]["dedupe"]["merged_duplicates"] >= 1
+    assert res["review_deferred"] == defer_review
     assert len(res["stage1_case_ids"]) == 11
     assert len(res["gap_fill_case_ids"]) == 1
     assert res["count"] == 12

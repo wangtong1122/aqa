@@ -88,6 +88,7 @@ class TestCaseIn(BaseModel):
 
 
 class GenerateReq(BaseModel):
+    defer_review: bool = False
     requirement_id: str | None = None
     custom_prompt: str = ""
     dimensions: list[str] = Field(default_factory=lambda: ["functional", "ux", "unit", "security", "integration"])

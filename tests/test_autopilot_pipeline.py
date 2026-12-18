@@ -963,8 +963,9 @@ async def test_full_auto_pipeline_seven_stages_autonomous_e2e(
 # ---------------------------------------------------------------- 3. Repo-only project skips exploration cleanly
 
 
+@pytest.mark.parametrize("defer_review", [False, True])
 async def test_full_auto_pipeline_repo_only_skips_exploration_and_generates_report(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_review: bool
 ) -> None:
     _setup_env(tmp_path, monkeypatch, seed_demo=False)
     try:
@@ -989,6 +990,8 @@ async def test_full_auto_pipeline_repo_only_skips_exploration_and_generates_repo
             db.add(master_task)
             db.flush()
             master_task_id, vid = master_task.id, ver.id
+
+        review_calls = []
 
         async def _fake_repo_only_agent(task: AgentTask, settings: RuntimeSettings) -> AgentResult:
             work = Store(task.project.id).session_dir(task.task_id) / "work"
@@ -1018,6 +1021,7 @@ async def test_full_auto_pipeline_repo_only_skips_exploration_and_generates_repo
                 )
                 assert not r.get("is_error"), r
             elif task.workflow == "case_review":
+                review_calls.append(task.task_id)
                 rev_in = json.loads((work / ".aqa-context" / "review_input.json").read_text(encoding="utf-8"))
                 r = await tools["submit_review"](
                     {
@@ -1049,6 +1053,7 @@ async def test_full_auto_pipeline_repo_only_skips_exploration_and_generates_repo
                 {
                     "run_rule_extraction": False,
                     "run_case_review": True,
+                    "defer_review": defer_review,
                     "run_script_and_execute": False,
                     "run_exploration": True,
                     "generate_report": True,
@@ -1068,6 +1073,8 @@ async def test_full_auto_pipeline_repo_only_skips_exploration_and_generates_repo
             m_row = db.get(AgentTaskRow, master_task_id)
             assert m_row is not None and m_row.status == "completed", m_row.error
             res = m_row.result
+            assert len(review_calls) == (1 if defer_review else 2)
+            assert res["stages"][2]["metrics"]["review_deferred"] is defer_review
             assert res["exploration_status"] == "skipped"
             assert res["exploration_session_ids"] == []
             stage7 = res["stages"][6]

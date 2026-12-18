@@ -1745,6 +1745,7 @@ async def _run_kb_sharded_case_design(
     existing_repo_paths: list[Path],
     spec_conflicts: list[dict[str, Any]],
     settings: RuntimeSettings,
+    defer_review: bool = False,
 ) -> None:
     docs_by_ref = {d["doc_ref"]: d for d in docs_catalog}
     rules_by_id = {r["id"]: r for r in rules_meta}
@@ -1954,7 +1955,7 @@ async def _run_kb_sharded_case_design(
     emit_task_event(
         task_id,
         "kb_sharding_completed",
-        f"{shards_total} 个知识库分片阶段一完成：生成 {len(stage1_ids)} 条用例，开始逐分片红蓝对抗评审…",
+        f"{shards_total} 个知识库分片阶段一完成：生成 {len(stage1_ids)} 条用例",
         {
             "stage1_count": len(stage1_ids),
             "shards_total": shards_total,
@@ -1963,11 +1964,10 @@ async def _run_kb_sharded_case_design(
         },
     )
 
-    critic_alias = load_models().model_for("case_review", model)
+    critic_alias = "" if defer_review else load_models().model_for("case_review", model)
     critic_reviews: dict[int, dict[str, Any]] = {}
     critic_sem = asyncio.Semaphore(_KB_SHARD_CONCURRENCY)
     critic_db_lock = asyncio.Lock()
-    covered_after_stage1, _, _, _ = _collect_kb_coverage_sets(stage1_ids, doc_alias_map, rule_alias_map)
 
     async def _run_one_critic(shard: dict[str, Any]) -> None:
         s_idx = int(shard["shard_index"])
@@ -2036,9 +2036,11 @@ async def _run_kb_sharded_case_design(
                 },
             )
 
-    if critic_alias and any(shard_case_ids.get(s["shard_index"]) for s in shards):
+    # 延后评审只省去逐片模型调用，去重、缺口检查与补漏继续执行。
+    if not defer_review and stage1_ids:
+        covered_after_stage1, _, _, _ = _collect_kb_coverage_sets(stage1_ids, doc_alias_map, rule_alias_map)
         emit_task_event(task_id, "critic_started", f"启动逐分片红蓝对抗评审与补漏（模型 {critic_alias}）…")
-    await asyncio.gather(*(_run_one_critic(sh) for sh in shards))
+        await asyncio.gather(*(_run_one_critic(sh) for sh in shards))
 
     review_ids: list[str] = []
     supplemented_ids: list[str] = []
@@ -2351,6 +2353,7 @@ async def _run_kb_sharded_case_design(
         "count": len(all_created_ids),
         "turns": sum(r.num_turns for _, r in agent_runs),
         "critic_review": critic_review_saved,
+        "review_deferred": defer_review,
         "coverage": final_cov,
         "coverage_before_gap_fill": coverage_before_gap,
         "sharding": {
@@ -2367,7 +2370,7 @@ async def _run_kb_sharded_case_design(
         "shard_errors": [*shard_errors, *gap_fill_errors],
         "spec_conflicts": spec_conflicts,
         "agent_telemetry": _build_agent_telemetry(
-            agent_runs, ["test-design", "case-review"], context_manifest=final_manifest
+            agent_runs, ["test-design"] if defer_review else ["test-design", "case-review"], context_manifest=final_manifest
         ),
     }
     emit_task_event(
@@ -2387,4 +2390,3 @@ async def _run_kb_sharded_case_design(
         },
     )
     _finish_task(task_id, final_status, result_payload, error=err_text)
-

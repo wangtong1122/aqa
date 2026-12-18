@@ -158,6 +158,7 @@ class AutopilotTriggerReq(BaseModel):
     script_kind: str = Field(default="executable", pattern="^(executable|regression_api)$")
     run_rule_extraction: bool = True
     run_case_review: bool = True
+    defer_review: bool = False
     run_script_and_execute: bool = True
     run_exploration: bool = True
     exploration_personas: list[str] = Field(

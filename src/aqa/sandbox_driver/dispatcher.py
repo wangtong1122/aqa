@@ -191,6 +191,7 @@ async def _execute_workflow(task_id: str) -> None:
             int(p.get("target") or 0), model,
             custom_prompt=str(p.get("custom_prompt") or ""),
             enable_kb_sharding=bool(p.get("enable_kb_sharding", True)),
+            defer_review=bool(p.get("defer_review", False)),
         )
     elif wf == "case_import":
         await run_imported_case_design(
