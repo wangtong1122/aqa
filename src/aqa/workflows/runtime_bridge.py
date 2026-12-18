@@ -173,13 +173,15 @@ _SUPPRESSED_STDOUT_TASK_IDS: set[str] = set()
 
 
 def _append_task_event(session: Session, task_id: str, ev: dict[str, Any]) -> None:
+    from aqa.coordination.events import durable
+    from aqa.db.tables import TaskEventRow
+    if durable():
+        # 同任务事件串行提交，避免并发提交时较早分配的游标被 SSE 跳过。
+        if session.scalar(select(AgentTaskRow.id).filter_by(id=task_id).with_for_update()):
+            session.add(TaskEventRow(task_id=task_id, payload=ev))
+        return
     row = session.get(AgentTaskRow, task_id)
     if row:
-        from aqa.coordination.events import durable
-        from aqa.db.tables import TaskEventRow
-        if durable():
-            session.add(TaskEventRow(task_id=task_id, payload=ev))
-            return
         events = list(row.events or [])
         events.append(ev)
         row.events = events[-500:]
@@ -195,13 +197,13 @@ def emit_task_event(
 ) -> None:
     """向内存 SSE 总线、沙箱 stdout（容器模式）与 `agent_tasks.events` 广播任务进度事件。"""
     ev = {"type": kind, "message": message, "data": data or {}, "ts": datetime.now(UTC).isoformat()}
-    event_bus.publish(f"task:{task_id}", ev)
-    _emit_stdout_event(task_id, ev)
     if db is not None:
         _append_task_event(db, task_id, ev)
-        return
-    with session_scope() as s:
-        _append_task_event(s, task_id, ev)
+    else:
+        with session_scope() as s:
+            _append_task_event(s, task_id, ev)
+    event_bus.publish(f"task:{task_id}", ev)
+    _emit_stdout_event(task_id, ev)
 
 
 def _set_task_model(task_id: str, alias: str) -> None:

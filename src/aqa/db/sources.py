@@ -89,7 +89,8 @@ def with_version_sources(db: Session, project_id: str, version_id: str, repos: l
 
 
 def source_changes(snapshot_id: str) -> dict[str, list[str]]:
-    return json.loads((snapshot_root(snapshot_id) / "changes.json").read_text(encoding="utf-8"))
+    from aqa.coordination.artifacts import read_index
+    return read_index(snapshot_root(snapshot_id), "changes.json")
 
 
 def delete_with_snapshots(db: Session, owner: ProjectRow | VersionRow) -> None:

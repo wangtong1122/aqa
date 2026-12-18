@@ -119,11 +119,17 @@ def list_history(
     user: UserRow = Depends(get_current_user),
     db: Session = Depends(get_session),
 ):
-    from aqa.ingest.history import history
+    from aqa.coordination.artifacts import read_index
 
     assert_project_access(db, user, project_id)
     get_version(db, project_id, version_id)
     row = db.get(SourceSnapshotRow, snapshot_id)
     if not row or row.version_id != version_id:
         raise HTTPException(404, "源码包不存在")
-    return {"state": row.comparison.get("history", "absent"), "repos": history(snapshot_root(row.id))}
+    state = row.comparison.get("history", "absent")
+    if state not in {"ready", "partial"}:
+        return {"state": state, "repos": []}
+    try:
+        return {"state": state, "repos": read_index(snapshot_root(row.id), "history.json")}
+    except (OSError, ValueError) as exc:
+        raise HTTPException(503, "历史摘要不可用，请检查共享存储") from exc

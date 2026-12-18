@@ -72,8 +72,8 @@ def recent(db, task_id):
 
 def read_page(task_id, cursor):
     with session_scope() as db:
-        task = db.get(AgentTaskRow, task_id)
-        if not task:
+        status = db.scalar(select(AgentTaskRow.status).where(AgentTaskRow.id == task_id))
+        if not status:
             return [], "deleted"
         rows = db.execute(
             select(TaskEventRow.id, TaskEventRow.payload)
@@ -82,7 +82,7 @@ def read_page(task_id, cursor):
             .order_by(TaskEventRow.id)
             .limit(200)
         ).all()
-        return rows, task.status
+        return rows, status
 
 
 async def stream(request, task_id):
