@@ -32,6 +32,7 @@ class TestRecord:
     cleanup_results: list[dict[str, Any]] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
     frontend_invariants: list[dict[str, Any]] = field(default_factory=list)
+    used_materials: set[str] = field(default_factory=set)
     callback_url: str = ""
     callback_matched: bool = False
     data: dict[str, Any] | None = field(default=None, repr=False)
@@ -87,6 +88,7 @@ class RunContext:
         """只能按当前用例的清单定位，不拼接用户提供的路径。"""
         if not self.current or name not in self.material_names():
             raise FileNotFoundError(f"当前用例未提供物料 {name}")
+        self.current.used_materials.add(name)
         return Path(self._materials[self.current.test_point_id][name])
 
     def data(self) -> dict:
@@ -230,4 +232,4 @@ class RunContext:
     def unique(self, label: str = "") -> str:
         """生成带统一前缀的测试数据名，便于巡检和清理。"""
         prefix = self.project.environment.data_prefix
-        return f"{prefix}{label}-{self.run_tag}-{uuid.uuid4().hex[:4]}"
+        return f"{prefix}{label}-{self.run_tag}-{uuid.uuid4().hex[:12]}"

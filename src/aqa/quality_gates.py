@@ -273,6 +273,10 @@ def select_executable_scripts(
     if not cases:
         return result
 
+    from aqa.materials import by_case as inputs_by_case
+    from aqa.materials import filenames
+
+    inputs = inputs_by_case(db, cases)
     case_ids = [c.id for c in cases]
     all_scripts = db.scalars(
         select(TestScriptRow)
@@ -308,9 +312,15 @@ def select_executable_scripts(
             for s in same_ver
             if not (s.expected_hash or "").strip() or (s.expected_hash or "").strip() in target_hashes
         ]
-        if not matching:
+        # 同名换内容只需重跑。新增或移除文件（包括回调配置）必须重新适配脚本。
+        names = filenames(inputs.get(tc.id))
+        compatible = [s for s in matching if (s.created_by or {}).get("materials", []) == names]
+        if not compatible:
             newest = candidates[0]
-            if same_ver:
+            if matching:
+                reason = "SCRIPT_STALE_MATERIALS"
+                detail = f"用例 {tc.code} 的物料文件名已变更，请重新生成或适配脚本"
+            elif same_ver:
                 reason = "SCRIPT_STALE_HASH"
                 detail = f"用例 {tc.code} (v{target_ver}) 预期内容已变更，现有脚本 v{newest.version} 预期哈希不匹配，请重新生成"
             else:
@@ -338,7 +348,7 @@ def select_executable_scripts(
             st_pen = status_rank.get(str(s.verification_status or "passed"), 3)
             return (kind_pen, st_pen, -int(s.version or 0))
 
-        best = min(matching, key=_sort_key)
+        best = min(compatible, key=_sort_key)
         if str(best.verification_status or "passed") == "unverified":
             result.unverified[tc.id] = best
         else:

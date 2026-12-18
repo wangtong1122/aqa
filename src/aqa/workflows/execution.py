@@ -544,6 +544,10 @@ async def run_test_execution(
                     }
                 ]
 
+                # 单条隔离复现、自愈不应重复下载整批文件，也不暴露其他用例的物料。
+                case_env = dict(extra_env)
+                if inputs:
+                    case_env["AQA_INPUT_SPEC"] = json.dumps({tc.code: inputs[tc.code]} if tc.code in inputs else {})
                 for attempt in range(2, repro_total + 1):
                     with tempfile.TemporaryDirectory(prefix="aqa-repro-") as rtmp:
                         rf = Path(rtmp) / sc.filename
@@ -551,7 +555,7 @@ async def run_test_execution(
                         r_rec = await asyncio.to_thread(
                             _run_pytest_locked,
                             cfg,
-                            extra_env,
+                            case_env,
                             project_id,
                             [rf],
                             "repro",
@@ -650,7 +654,7 @@ async def run_test_execution(
                         model,
                         version_id=version_id,
                         cfg=cfg,
-                        extra_env=extra_env,
+                        extra_env=case_env,
                         repro_count=repro_count,
                         repro_total=repro_total,
                         repro_summaries=repro_summaries,
@@ -1058,7 +1062,7 @@ async def _ai_diagnose_failure(
                         verification_status="passed",
                         verification_note=f"AI 自愈连续 {required_runs} 次幂等实跑 100% 命中通过",
                         change_reason=f"AI 自动自愈：{args['root_cause'][:120]}",
-                        created_by={"task_id": task_id, "model": alias},
+                        created_by={"task_id": task_id, "model": alias, "materials": (sc.created_by or {}).get("materials", [])},
                     )
                 )
                 healed_ver = ver

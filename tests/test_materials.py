@@ -104,3 +104,35 @@ def test_account_lock_partial_timeout_closes_session(monkeypatch):
     ):
         pytest.fail("should not enter")
     assert len(calls) == 3 and calls[-1] == "closed"
+
+
+def test_new_file_needs_adapter_same_name_only_needs_rerun(material_case, tmp_path):
+    import json
+
+    from sqlalchemy import select
+
+    from aqa.db.tables import TestScriptRow as Script
+    from aqa.quality_gates import select_executable_scripts
+    from aqa.workflows.runtime_bridge import _run_pytest_with_project_cfg, db_to_project_config
+
+    api, path, version, _, result = material_case
+    api.post(path, files={"file": ("a.csv", "first")}).raise_for_status()
+    with session_scope() as db:
+        case = db.get(Case, result.test_case_id)
+        assert select_executable_scripts(db, [case]).stale[0].reason_code == "SCRIPT_STALE_MATERIALS"
+        script = db.scalar(select(Script).filter_by(test_case_id=case.id))
+        script.created_by = {"materials": ["a.csv"]}
+    api.post(path, files={"file": ("a.csv", "second")}).raise_for_status()
+    with session_scope() as db:
+        assert case.id in select_executable_scripts(db, [case]).runnable
+        cfg, env = db_to_project_config(db, "tqg", version.id)
+        env["AQA_INPUT_SPEC"] = json.dumps(snapshot(db, [case]))
+    fp = tmp_path / "test_ignore.py"
+    fp.write_text(f"TEST_POINT_ID={case.code!r}\ndef test_ignore(aqa):\n    pass\n")
+    run = _run_pytest_with_project_cfg(cfg, env, "tqg", [fp], "script_trial")
+    assert run.exit_code != 0 and "未读取指定物料" in run.outcomes[0].message
+    fp.write_text(
+        f"TEST_POINT_ID={case.code!r}\ndef test_use(aqa):\n    assert aqa.material('a.csv').read_text()=='second'\n"
+    )
+    run = _run_pytest_with_project_cfg(cfg, env, "tqg", [fp], "script_trial")
+    assert run.exit_code == 0 and run.outcomes[0].outcome == "passed"

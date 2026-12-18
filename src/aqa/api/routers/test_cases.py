@@ -52,6 +52,7 @@ from aqa.ingest.legacy_cases import (
     parse_legacy_cases_files,
     render_legacy_cases_markdown,
 )
+from aqa.materials import by_case, filenames
 from aqa.quality_gates import (
     compute_script_hash,
     create_run_manifest,
@@ -877,7 +878,8 @@ def inherit_regression_cases(
                     filename=prev_script.filename, source_code=prev_script.source_code, assertions=prev_script.assertions,
                     verification_status=prev_script.verification_status or "passed",
                     verification_note=prev_script.verification_note or "",
-                    change_reason=f"继承自版本 {body.from_version_id}", created_by={"user": user.username},
+                    change_reason=f"继承自版本 {body.from_version_id}",
+                    created_by={"user": user.username, "materials": (prev_script.created_by or {}).get("materials", [])},
                 )
             )
         copied.append(old.code)
@@ -1375,7 +1377,8 @@ def save_manual_script(
         kind=body.kind, version=(prev or 0) + 1,
         filename=body.filename, source_code=body.source_code, assertions=[a.model_dump() for a in analysis.assertions],
         verification_status="unverified", verification_note="人工手动编辑保存，待执行验证",
-        change_reason=body.change_reason, created_by={"user": user.username},
+        change_reason=body.change_reason,
+        created_by={"user": user.username, "materials": filenames(by_case(db, [tc]).get(tc.id))},
     )
     db.add(row)
     db.commit()

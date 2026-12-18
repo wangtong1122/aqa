@@ -22,7 +22,7 @@ from aqa.db.tables import (
 )
 from aqa.execution import format_run_for_agent
 from aqa.guard.assertions import analyze_script, verify_runtime_execution
-from aqa.materials import snapshot
+from aqa.materials import by_case, filenames
 from aqa.models import (
     TestPoint,
 )
@@ -70,7 +70,7 @@ async def run_script_generation(
             cases = db.scalars(select(TestCaseRow).where(
                 TestCaseRow.project_id == project_id, TestCaseRow.id.in_(case_ids)
             )).all()
-            inputs = snapshot(db, cases)
+            inputs = by_case(db, cases)
             # 基线回归池可能包含多个子版本，各自读取自己的源码。
             configs = {
                 vid: db_to_project_config(db, project_id, vid) for vid in {case.version_id for case in cases}
@@ -134,11 +134,12 @@ async def run_script_generation(
                 {"index": idx, "total": len(cases), "case_code": tc.code, "case_title": tc.title},
             )
 
-            materials = inputs.get(tc.code, {}).get("files", [])
+            materials = inputs.get(tc.id, {}).get("files", [])
+            provenance = {"task_id": task_id, "model": alias, "materials": filenames(inputs.get(tc.id))}
             trial_env = dict(extra_env)
             trial_env["AQA_INPUT_TASK"] = task_id
             if materials:
-                trial_env["AQA_INPUT_SPEC"] = json.dumps({tc.code: inputs[tc.code]})
+                trial_env["AQA_INPUT_SPEC"] = json.dumps({tc.code: inputs[tc.id]})
             target_case_payload = {
                 "materials": [{"filename": m["filename"], "note": m["note"]} for m in materials],
                 "id": tc.id,
@@ -379,7 +380,7 @@ async def run_script_generation(
                             verification_status="passed",
                             verification_note=ver_note,
                             change_reason=args.get("change_reason") or "AI 生成并通过双跑幂等验证",
-                            created_by={"task_id": task_id, "model": alias},
+                            created_by=provenance,
                         )
                         db2.add(row)
                     _out.append({"version": ver, "verification_status": "passed", "verification_note": ver_note})
@@ -497,7 +498,7 @@ async def run_script_generation(
                             verification_status="product_defect",
                             verification_note=ver_note,
                             change_reason=args.get("change_reason") or ver_note,
-                            created_by={"task_id": task_id, "model": alias},
+                            created_by=provenance,
                         )
                         db2.add(row)
                         defect_row, is_new_defect = _upsert_case_defect(
@@ -575,7 +576,7 @@ async def run_script_generation(
                         verification_status="unverified",
                         verification_note=ver_note,
                         change_reason=args.get("change_reason") or "AI 生成脚本（待执行验证）",
-                        created_by={"task_id": task_id, "model": alias},
+                        created_by=provenance,
                     )
                     db2.add(row)
                 _out.append({"version": ver, "verification_status": "unverified", "verification_note": ver_note})

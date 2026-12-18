@@ -474,5 +474,16 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         ctx = _ctx()
     except RuntimeError:
         return
+    # 一个参数化测试的不同实例可使用不同文件，按用例合并检查，防止脚本忽略整份输入。
+    used: dict[str, set[str]] = {}
+    for record in ctx.records.values():
+        if record.test_point_id:
+            used.setdefault(record.test_point_id, set()).update(record.used_materials)
+    for entry in _outcomes.values():
+        code = entry.get("test_point_id")
+        missing = set(ctx._materials.get(code, {})) - used.get(code, set())
+        if missing and entry["outcome"] == "passed":
+            entry.update(outcome="error", message="脚本未读取指定物料 " + "、".join(sorted(missing)))
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
     out = Path(ctx.run_dir) / "outcomes.json"
     out.write_text(json.dumps(list(_outcomes.values()), ensure_ascii=False, indent=2, default=str), encoding="utf-8")

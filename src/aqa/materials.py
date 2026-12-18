@@ -48,22 +48,33 @@ def describe(row: CaseMaterialRow) -> dict:
     return {"id": row.id, "filename": row.filename, "digest": row.digest, "size": row.size, "note": row.note}
 
 
-def snapshot(db: Session, cases: Iterable[TestCaseRow]) -> dict:
-    codes = {case.id: case.code for case in cases}
-    if not codes:
+def by_case(db: Session, cases: Iterable[TestCaseRow]) -> dict:
+    case_ids = [case.id for case in cases]
+    if not case_ids:
         return {}
     result = {}
     rows = db.scalars(
         select(CaseMaterialRow)
-        .where(CaseMaterialRow.test_case_id.in_(codes), CaseMaterialRow.retired_at.is_(None))
+        .where(CaseMaterialRow.test_case_id.in_(case_ids), CaseMaterialRow.retired_at.is_(None))
         .order_by(CaseMaterialRow.id)
     )
     for row in rows:
-        group = result.setdefault(codes[row.test_case_id], {"case_id": row.test_case_id, "files": []})
-        if group["case_id"] != row.test_case_id:
-            raise ValueError("用例编号重复，无法区分物料")
+        group = result.setdefault(row.test_case_id, {"case_id": row.test_case_id, "files": []})
         group["files"].append(describe(row))
     return result
+
+
+def snapshot(db: Session, cases: Iterable[TestCaseRow]) -> dict:
+    # 各版本继承用例时可能沿用编号。只有同一次 pytest 执行必须保证编号唯一。
+    cases = list(cases)
+    if len({c.code for c in cases}) != len(cases):
+        raise ValueError("同一批次存在同编号的跨版本用例，请分批执行")
+    groups = by_case(db, cases)
+    return {c.code:groups[c.id] for c in cases if c.id in groups}
+
+
+def filenames(group: dict | None) -> list[str]:
+    return sorted(f["filename"] for f in (group or {}).get("files", []))
 
 
 def prepare_files(root: Path, spec: dict) -> dict:

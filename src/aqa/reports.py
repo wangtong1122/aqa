@@ -563,15 +563,15 @@ def collect_version_stats(
         by_type[d.defect_type] = by_type.get(d.defect_type, 0) + 1
 
     # 仅最新结果参与判定，历史报告仍保留原始结果和所用修订。
-    from aqa.materials import snapshot
+    from aqa.materials import by_case
 
-    current_inputs = snapshot(db, scoped_cases)
+    current_inputs = by_case(db, scoped_cases)
     run_inputs = {r.id: (r.scope or {}).get("materials", {}) for r in runs}
     changed_inputs = {
         case_by_id[cid].code
         for (cid, _), result in latest_by_pair.items()
         if cid in case_by_id
-        and run_inputs.get(result.run_id, {}).get(case_by_id[cid].code) != current_inputs.get(case_by_id[cid].code)
+        and run_inputs.get(result.run_id, {}).get(case_by_id[cid].code) != current_inputs.get(cid)
     }
     gate_eval = evaluate_release_gate(
         db,
