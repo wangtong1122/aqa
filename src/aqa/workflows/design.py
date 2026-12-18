@@ -11,6 +11,7 @@ from aqa.agent import runner as _agent_runner
 from aqa.agent.runner import AgentResult, AgentTask
 from aqa.common import clip_str
 from aqa.config import RuntimeSettings, load_models
+from aqa.db.case_batch import CaseBatch
 from aqa.db.session import session_scope
 from aqa.db.tables import (
     BusinessRuleRow,
@@ -42,7 +43,6 @@ from aqa.workflows.runtime_bridge import (
     _compose_workflow_system_append,
     _finish_task,
     _make_context_setup,
-    _next_code,
     _repair_case_expectations_in_memory,
     _resolve_rule_ids_from_codes,
     _set_task_model,
@@ -199,8 +199,8 @@ async def run_case_design(
 
             saved: list[dict[str, str]] = []
             with session_scope() as db2:
+                batch = CaseBatch(db2, project_id, project_code)
                 for raw in raw_list:
-                    code = _next_code(db2, TestCaseRow, project_id, f"TP-{project_code}")
                     r_ids = _resolve_rule_ids_from_codes(raw.get("rule_codes"), rule_code_to_id)
                     raw_surfaces = [str(s).strip() for s in (raw.get("surfaces") or []) if str(s).strip()]
                     ui_codes_low = {s["code"].lower() for s in ui_surfaces}
@@ -217,9 +217,7 @@ async def run_case_design(
                     kinds = raw.get("kinds") or default_kinds
                     actor_val = raw["actor"]
                     actors_val = raw.get("actors") or ([actor_val] if actor_val else [])
-                    row = TestCaseRow(
-                        code=code,
-                        project_id=project_id,
+                    row = batch.add(
                         version_id=version_id,
                         requirement_id=requirement_id,
                         title=clip_str(raw["title"], 300),
@@ -242,10 +240,9 @@ async def run_case_design(
                         regression_kind=("ui" if kinds == ["ui"] else "api"),
                         created_by={"task_id": task_id, "workflow": "case_design", "model": alias},
                     )
-                    db2.add(row)
-                    db2.flush()
-                    created_ids.append(row.id)
+                    code = row.code
                     saved.append({"id": row.id, "code": code, "title": row.title})
+            created_ids.extend(item["id"] for item in saved)
             emit_task_event(task_id, "cases_saved", f"已保存 {len(saved)} 条测试用例", {"items": saved})
             return _text({"saved": saved})
 

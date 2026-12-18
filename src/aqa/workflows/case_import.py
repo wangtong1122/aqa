@@ -18,6 +18,7 @@ from aqa.agent.runner import AgentResult, AgentTask
 from aqa.common import clip_str
 from aqa.config import ProjectConfig, RuntimeSettings, load_models
 from aqa.context import verify_asset_trace
+from aqa.db.case_batch import CaseBatch
 from aqa.db.session import session_scope, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -47,7 +48,6 @@ from aqa.workflows.runtime_bridge import (
     _compose_workflow_system_append,
     _finish_task,
     _make_context_setup,
-    _next_code,
     _repair_case_expectations_in_memory,
     _resolve_rule_ids_from_codes,
     _set_task_model,
@@ -549,8 +549,8 @@ async def run_imported_case_design(
                 saved: list[dict[str, Any]] = []
                 with db_save_lock:
                     with session_scope() as db2:
+                        batch = CaseBatch(db2, project_id, project_code)
                         for raw, src_codes, trace_obj in prepared_rows:
-                            code = _next_code(db2, TestCaseRow, project_id, f"TP-{project_code}")
                             r_ids = _resolve_rule_ids_from_codes(raw.get("rule_codes"), rule_code_to_id)
                             raw_surfaces = [str(s).strip() for s in (raw.get("surfaces") or []) if str(s).strip()]
                             ui_codes_low = {s["code"].lower() for s in ui_surfaces}
@@ -583,9 +583,7 @@ async def run_imported_case_design(
                             if prio_val not in _VALID_PRIORITIES:
                                 prio_val = "P1"
 
-                            row = TestCaseRow(
-                                code=code,
-                                project_id=project_id,
+                            row = batch.add(
                                 version_id=version_id,
                                 requirement_id=resolved_req_id,
                                 title=clip_str(raw["title"], 300),
@@ -615,8 +613,7 @@ async def run_imported_case_design(
                                     "source_legacy_codes": src_codes,
                                 },
                             )
-                            db2.add(row)
-                            db2.flush()
+                            code = row.code
                             target_id_bucket.append(row.id)
                             for sc in src_codes:
                                 if sc in ref_to_title:

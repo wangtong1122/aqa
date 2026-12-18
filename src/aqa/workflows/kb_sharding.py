@@ -22,6 +22,7 @@ from aqa.agent.runner import AgentResult, AgentTask
 from aqa.common import clip_str
 from aqa.config import ProjectConfig, RuntimeSettings, load_models
 from aqa.context.hub import knowledge_doc_filename
+from aqa.db.case_batch import CaseBatch
 from aqa.db.session import session_scope
 from aqa.db.tables import BusinessRuleRow, SurfaceContractRow, TestCaseRow
 from aqa.models import normalize_business_rule_code
@@ -1382,6 +1383,7 @@ def _make_kb_case_save_tool(
         skipped: list[dict[str, Any]] = []
 
         with db_lock, session_scope() as db2:
+            batch = CaseBatch(db2, project_id, project_code)
             for item in prepared:
                 raw = item["raw"]
                 title = item["title"]
@@ -1398,7 +1400,7 @@ def _make_kb_case_save_tool(
                 ckey = _case_content_dedup_key(module, steps, norm_exps)
                 dup_id = dedupe_state["by_title"].get(tkey) or dedupe_state["by_content"].get(ckey)
                 if dup_id:
-                    tc = db2.get(TestCaseRow, dup_id)
+                    tc = batch.get(dup_id)
                     if tc is not None and tc.status not in ("rejected", "deprecated"):
                         old_trace = dict(tc.trace or {}) if isinstance(tc.trace, dict) else {}
                         old_refs = [str(x) for x in (old_trace.get("doc_refs") or []) if str(x).strip()]
@@ -1431,7 +1433,6 @@ def _make_kb_case_save_tool(
                     dedupe_state["skipped"].append({**rec, "scope": scope_label})
                     continue
 
-                code = _next_code(db2, TestCaseRow, project_id, f"TP-{project_code}")
                 raw_surfaces = [str(s).strip() for s in (raw.get("surfaces") or []) if str(s).strip()]
                 try:
                     _, norm_exps_saved = _repair_case_expectations_in_memory(norm_exps)
@@ -1449,9 +1450,7 @@ def _make_kb_case_save_tool(
                 actor_val = clip_str(raw.get("actor") or default_actor or "default", 64, default="default")
                 actors_val = raw.get("actors") if isinstance(raw.get("actors"), list) and raw.get("actors") else [actor_val]
 
-                row = TestCaseRow(
-                    code=code,
-                    project_id=project_id,
+                row = batch.add(
                     version_id=version_id,
                     requirement_id=None,
                     title=title,
@@ -1479,8 +1478,7 @@ def _make_kb_case_save_tool(
                         "kb_shard_scope": scope_label,
                     },
                 )
-                db2.add(row)
-                db2.flush()
+                code = row.code
                 dedupe_state["by_title"][tkey] = row.id
                 dedupe_state["by_content"][ckey] = row.id
                 dedupe_state["case_codes"][row.id] = code

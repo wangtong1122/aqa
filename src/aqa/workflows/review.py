@@ -13,6 +13,7 @@ from aqa.agent import runner as _agent_runner
 from aqa.agent.runner import AgentTask
 from aqa.common import clip_str
 from aqa.config import RuntimeSettings, load_models
+from aqa.db.case_batch import CaseBatch
 from aqa.db.session import session_scope
 from aqa.db.tables import (
     BusinessRuleRow,
@@ -39,7 +40,6 @@ from aqa.workflows.runtime_bridge import (
     _compose_workflow_system_append,
     _finish_task,
     _make_context_setup,
-    _next_code,
     _normalize_check_kind,
     _repair_case_expectations_in_memory,
     _resolve_rule_ids_from_codes,
@@ -278,6 +278,7 @@ def _make_submit_review_tool(
                     rejected_case_ids.append(tc.id)
 
             if auto_fix and allow_missing_instantiation and raw_missing:
+                batch = CaseBatch(db2, project_id, project_code)
                 for ms in raw_missing:
                     if not isinstance(ms, dict):
                         continue
@@ -324,10 +325,7 @@ def _make_submit_review_tool(
                             doc_refs.append("imported_cases/legacy_cases.md")
                         trace_val["doc_refs"] = doc_refs
                         trace_val["legacy_codes"] = src_legacy
-                    code = _next_code(db2, TestCaseRow, project_id, f"TP-{project_code}")
-                    new_row = TestCaseRow(
-                        code=code,
-                        project_id=project_id,
+                    new_row = batch.add(
                         version_id=version_id,
                         requirement_id=resolved_req_id,
                         title=title,
@@ -356,8 +354,7 @@ def _make_submit_review_tool(
                             **({"source_legacy_codes": src_legacy} if src_legacy else {}),
                         },
                     )
-                    db2.add(new_row)
-                    db2.flush()
+                    code = new_row.code
                     supplemented_ids.append(new_row.id)
                     supplemented_items.append({"id": new_row.id, "code": code, "title": title})
 
