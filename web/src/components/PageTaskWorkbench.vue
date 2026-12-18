@@ -766,7 +766,12 @@ const liveMetrics = computed(() => {
   const routeSource = String(initData.route_source || '')
 
   // 技能与工具清单
-  const skills = (tel?.skills?.length ? tel.skills : (initData.skills as string[]) || []) as string[]
+  // 主设计、评审、补漏可能挂载不同项目技能，保留每次启动时的实际清单。
+  const starts = events.filter(e => e.type === 'agent_init')
+  const skills = [...new Set([...(tel?.skills || []), ...starts.flatMap(e =>
+    Array.isArray(e.data?.skills) ? e.data.skills.map(String) : []
+  )])]
+  const preparationMs = starts.reduce((sum, e) => sum + Number(e.data?.preparation_ms || 0), 0)
   const builtinTools = ((initData.builtin_tools as string[]) || []) as string[]
   const mcpTools = ((initData.mcp_tools as string[]) || []) as string[]
   const readRoots = ((initData.read_roots as string[]) || []) as string[]
@@ -866,6 +871,7 @@ const liveMetrics = computed(() => {
     protocol,
     routeSource,
     skills,
+    preparationMs,
     builtinTools,
     mcpTools,
     readRoots,
@@ -1877,7 +1883,11 @@ async function handleCleanupFinished() {
                       <span class="kv-v mono">{{ liveMetrics.skills.length ? liveMetrics.skills.join(', ') : '无' }}</span>
                     </div>
                     <div class="kv-row">
-                      <span class="kv-k">提示与技能版本</span>
+                      <span class="kv-k">准备耗时合计</span>
+                      <span class="kv-v mono">{{ formatDurationMs(liveMetrics.preparationMs) }}</span>
+                    </div>
+                    <div class="kv-row">
+                      <span class="kv-k">最近一次提示与技能版本</span>
                       <span class="kv-v mono">{{ liveMetrics.versions.map(([k,v]) => k + ' ' + v).join(' · ') || '未记录' }}</span>
                     </div>
                     <div class="kv-row">

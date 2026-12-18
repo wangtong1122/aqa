@@ -112,7 +112,11 @@ routes:
             return None
 
         async def query(self, prompt: str) -> None:
-            return None
+            assert prompt.count("金额保留两位小数") == 1
+            assert "只在评审检查" not in prompt
+            assert len(self.options.skills) == 1
+            entry = Path(self.options.cwd) / ".claude/skills" / self.options.skills[0] / "SKILL.md"
+            assert "金额保留两位小数" in entry.read_text(encoding="utf-8")
 
         async def receive_response(self):
             yield AssistantMessage(
@@ -152,6 +156,10 @@ routes:
         id="demo",
         code="DEMO",
         name="演示项目",
+        agent_skills={"skills": [
+            {"name": "金额", "content": "金额保留两位小数", "workflows": ["case_design"]},
+            {"name": "评审", "content": "只在评审检查", "workflows": ["case_review"]},
+        ]},
         repos=[],
         environment=EnvironmentConfig(base_urls={"web": "http://127.0.0.1:3000"}),
     )
@@ -182,6 +190,9 @@ routes:
     kinds = [k for k, _, _ in captured]
     assert kinds == ["agent_init", "model_turn", "tool_call", "tool_result", "llm_text", "agent_summary"]
     assert len(captured[0][2]["input_versions"]["系统提示"]) == 12
+    assert len(captured[0][2]["input_versions"]["项目技能 · 金额"]) == 12
+    assert captured[0][2]["preparation_ms"] >= 0
+    assert task.prompt == "请生成测试" and task.skills == []
     assert "先检查需求" not in str(captured)
     assert "先检查需求" not in (Path(res.session_dir) / "transcript.jsonl").read_text()
     assert captured[1][2]["turn"] == 1

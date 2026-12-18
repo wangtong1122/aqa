@@ -16,7 +16,6 @@ import hashlib
 import inspect
 import json
 import os
-import shutil
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -38,7 +37,8 @@ from claude_agent_sdk import (
     create_sdk_mcp_server,
 )
 
-from aqa.config import ModelsConfig, ProjectConfig, RuntimeSettings, aqa_home, load_models, normalize_workflow
+from aqa.agent.skills import MountedSkills, mount_skills
+from aqa.config import ModelsConfig, ProjectConfig, RuntimeSettings, load_models, normalize_workflow
 from aqa.guard.hooks import GuardPolicy
 from aqa.secrets import sign_task_token
 from aqa.store import Store, new_id
@@ -445,27 +445,18 @@ def _prepare_workdir(store: Store, task: AgentTask) -> tuple[Path, Path]:
     session_dir = store.session_dir(task.task_id)
     work = session_dir / "work"
     work.mkdir(parents=True, exist_ok=True)
-    skills_src = aqa_home() / "skills"
-    skills_dst = work / ".claude" / "skills"
-    for name in task.skills:
-        src = skills_src / name
-        if src.exists():
-            shutil.copytree(src, skills_dst / name, dirs_exist_ok=True)
     cfg_dir = session_dir / ".claude-config"
     (cfg_dir / "home").mkdir(parents=True, exist_ok=True)
     return session_dir, work
 
 
-def _input_versions(task: AgentTask, work: Path) -> dict[str, str]:
+def _input_versions(task: AgentTask, skills: MountedSkills, prompt: str) -> dict[str, str]:
     """基于实际下发的副本计算短摘要，区分模板、任务内容、技能和模型路由变化。"""
-    versions = {
+    return {
         "系统提示": hashlib.sha256(task.system_append.encode()).hexdigest()[:12],
-        "任务提示": hashlib.sha256(task.prompt.encode()).hexdigest()[:12],
+        "任务提示": hashlib.sha256(prompt.encode()).hexdigest()[:12],
+        **skills.versions,
     }
-    for skill in task.skills:
-        path = work / ".claude" / "skills" / skill / "SKILL.md"
-        versions[skill] = hashlib.sha256(path.read_bytes()).hexdigest()[:12] if path.is_file() else "未找到"
-    return versions
 
 
 def _dedupe_paths(paths: list[Path]) -> list[Path]:
@@ -485,7 +476,10 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
     meta = resolve_model_metadata(models, task.workflow, task.model)
     model = meta["alias"]
     store = Store(task.project.id)
+    preparation_start = time.monotonic()
     session_dir, work = _prepare_workdir(store, task)
+    skills = mount_skills(work, task.skills, task.project.agent_skills, task.workflow)
+    prompt = skills.prompt(task.prompt)
 
     manifest: dict[str, Any] | None = task.context_manifest
     if task.prepare_workdir_hook is not None:
@@ -553,7 +547,7 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
         env=build_agent_env(settings, token, model, session_dir / ".claude-config"),
         hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[policy.make_hook()])]},
         setting_sources=["project"],
-        skills=task.skills,
+        skills=skills.sdk_names,
         cli_path=settings.claude_cli_path,
         stderr=lambda line: (stderr_fh.write(line + "\n"), stderr_fh.flush()),
     )
@@ -582,14 +576,15 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
             "protocol": meta["protocol"],
             "route_source": meta["route_source"],
             "max_turns": task.max_turns,
-            "skills": list(task.skills),
+            "skills": list(skills.versions),
+            "preparation_ms": round((time.monotonic() - preparation_start) * 1000),
             "builtin_tools": list(task.builtin_tools),
             "mcp_tools": mcp_names,
             "read_roots": [str(p) for p in read_roots],
             "context_manifest": manifest,
-            "input_versions": _input_versions(task, work),
-            "prompt_chars": len(task.prompt),
-            "prompt_preview": task.prompt[:2400],
+            "input_versions": _input_versions(task, skills, prompt),
+            "prompt_chars": len(prompt),
+            "prompt_preview": prompt[:2400],
             "system_append": task.system_append[:1000],
         },
     )
@@ -598,7 +593,7 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
     pending_tools: dict[str, dict[str, Any]] = {}
     try:
         async with ClaudeSDKClient(options=options) as client:
-            await client.query(task.prompt)
+            await client.query(prompt)
             async for message in client.receive_response():
                 transcript.write(json.dumps(_jsonable(message), ensure_ascii=False) + "\n")
                 transcript.flush()
