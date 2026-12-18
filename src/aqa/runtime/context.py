@@ -149,6 +149,14 @@ class RunContext:
             time.sleep(0.5)
         raise AssertionError("等待外部回调超时")
 
+    def prepare(self, create, remove, label: str = "回收测试数据"):
+        """创建业务记录后立即登记清理，即使后续断言失败也会尝试回收。"""
+        if not self.current or not callable(create) or not callable(remove):
+            raise ValueError("需要在测试中提供创建和回收函数")
+        record = create()
+        self.register_cleanup(lambda: remove(record), label)
+        return record
+
     def register_cleanup(self, fn: Any, label: str = "") -> None:
         """登记数据清理回调；用例结束时（无论成功失败）按后进先出顺序执行。"""
         with self._io_lock:

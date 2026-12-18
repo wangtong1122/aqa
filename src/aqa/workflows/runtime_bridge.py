@@ -45,7 +45,7 @@ from aqa.models import (
     normalize_business_rule_code,
     normalize_expectation_id,
 )
-from aqa.runtime.db import actor_session_lock
+from aqa.runtime.db import execution_accounts
 from aqa.sandbox_driver.base import EVENT_LINE_PREFIX
 from aqa.store import Store
 
@@ -784,9 +784,10 @@ def _run_pytest_locked(
     kind: str,
     *,
     actor: str | None = None,
+    actors: list[str] | None = None,
     task_id: str | None = None,
 ) -> Any:
-    with actor_session_lock(project_id, actor):
+    with execution_accounts(project_id, [actor, *(actors or [])]):
         return _run_pytest_with_project_cfg(cfg, extra_env, project_id, files, kind, task_id=task_id)
 
 

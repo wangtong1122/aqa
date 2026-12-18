@@ -46,7 +46,7 @@ from aqa.quality_gates import (
     register_manifest_item,
     select_executable_scripts,
 )
-from aqa.runtime.db import actor_session_lock
+from aqa.runtime.db import execution_accounts
 from aqa.runtime.trace_dissector import dissect_trace_zip
 from aqa.store import Store
 from aqa.workflows.defects import (
@@ -217,12 +217,10 @@ async def run_test_execution(
             )
             return
 
-        involved_actors = sorted({c.actor or "" for c in cases if c.id in script_map})
+        involved_actors = [actor for c in cases if c.id in script_map for actor in [c.actor, *(c.actors or [])]]
 
         def _exec_main_batch(batch_files: list[Path]) -> Any:
-            with contextlib.ExitStack() as stack:
-                for act in involved_actors:
-                    stack.enter_context(actor_session_lock(project_id, act or None))
+            with execution_accounts(project_id, involved_actors):
                 return _run_pytest_with_project_cfg(cfg, extra_env, project_id, batch_files, run_kind, task_id=task_id)
 
         with tempfile.TemporaryDirectory(prefix="aqa-run-") as tmp:
@@ -558,6 +556,7 @@ async def run_test_execution(
                             [rf],
                             "repro",
                             actor=tc.actor,
+                            actors=tc.actors,
                             task_id=task_id,
                         )
                     evidence_dirs[r_rec.id] = Store(project_id).run_dir(r_rec.id)
@@ -905,6 +904,7 @@ async def _ai_diagnose_failure(
                 [fp],
                 run_kind,
                 actor=tc.actor,
+                actors=tc.actors,
                 task_id=diag_task_id,
             )
         ev_dir = _copy_run_evidence(project_id, rec.id, ctx_state["workdir"])

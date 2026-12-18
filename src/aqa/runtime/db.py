@@ -127,3 +127,30 @@ class ReadonlyDB:
     def describe(self) -> list[dict[str, str]]:
         """返回项目已登记只读数据库的公开名称与说明（不含 DSN 与密钥）。"""
         return [{"name": n, "description": c.description} for n, c in self.project.databases.items()]
+
+
+@contextlib.contextmanager
+def execution_accounts(project_id: str, aliases: list[str | None]) -> Iterator[None]:
+    """先按统一顺序获取进程锁，再用一个独立的 MySQL 会话跨沙箱互斥。
+
+    不占用平台的业务连接池。关闭专用连接会释放全部命名锁，包括中途只获取了一部分的场景。
+    """
+    import hashlib
+
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.pool import NullPool
+
+    from aqa.db.session import database_url
+
+    names = sorted({(actor or "").strip() for actor in aliases if isinstance(actor, str) or actor is None})
+    with contextlib.ExitStack() as stack:
+        for name in names:
+            stack.enter_context(actor_session_lock(project_id, name))
+        if os.getenv("AQA_DATABASE_URL") and make_url(database_url()).get_backend_name() == "mysql":
+            engine = create_engine(database_url(), poolclass=NullPool, connect_args={"connect_timeout": 10})
+            conn = stack.enter_context(engine.connect())
+            for name in names:
+                key = hashlib.sha256(f"aqa-actor/{project_id}/{name}".encode()).hexdigest()
+                if conn.scalar(text("SELECT GET_LOCK(:key, 60)"), {"key":key}) != 1:
+                    raise TimeoutError(f"等待测试账号 {name or '默认账号'} 超时，未执行任何业务操作")
+        yield

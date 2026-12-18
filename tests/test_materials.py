@@ -64,3 +64,43 @@ def test_invalid_files_and_scope(material_case):
     ):
         assert api.post(path, files={"file": (name, data)}).status_code == 422
     assert api.get(path.replace("/tqg/", "/unknown/")).status_code == 404
+
+
+def test_data_cleanup_continues_after_error(tmp_path):
+    ctx = RunContext(SimpleNamespace(), tmp_path)
+    ctx.begin_test("create", "test")
+    removed = []
+    assert ctx.prepare(lambda: "parent", removed.append) == "parent"
+    ctx.prepare(lambda: "child", removed.append)
+    ctx.register_cleanup(lambda: int("invalid"), "broken")
+    assert [r["ok"] for r in ctx.run_cleanups()] == [False, True, True]
+    assert removed == ["child", "parent"]
+    assert ctx.run_cleanups() == []
+
+
+def test_account_lock_partial_timeout_closes_session(monkeypatch):
+    import sqlalchemy
+
+    from aqa.runtime.db import execution_accounts
+
+    calls = []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def scalar(self, sql, params):
+            calls.append(params["key"])
+            return int(len(calls) == 1)
+
+        def __exit__(self, *args):
+            calls.append("closed")
+
+    monkeypatch.setenv("AQA_DATABASE_URL", "mysql+pymysql://localhost/test")
+    monkeypatch.setattr(sqlalchemy, "create_engine", lambda *a, **kw: SimpleNamespace(connect=Connection))
+    with (
+        pytest.raises(TimeoutError, match="seller"),
+        execution_accounts("orders", ["seller", "buyer", "buyer"]),
+    ):
+        pytest.fail("should not enter")
+    assert len(calls) == 3 and calls[-1] == "closed"

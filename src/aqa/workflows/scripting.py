@@ -193,6 +193,7 @@ async def run_script_generation(
                         [fp],
                         run_kind,
                         actor=_tc.actor,
+                        actors=_tc.actors,
                         task_id=_sub_tid,
                     )
                 ev_dir = _copy_run_evidence(project_id, rec.id, _ctx_state["workdir"])
