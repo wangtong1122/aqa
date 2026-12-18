@@ -155,7 +155,7 @@ def interrupt(db, task, status, reason):
             run.summary = {**(run.summary or {}), "note": reason}
             run.finished_at = task.finished_at
     if task.workflow == "source_index":
-        snapshot = db.get(SourceSnapshotRow, payload["snapshot_id"])
+        snapshot = db.get(SourceSnapshotRow, payload["snapshot_id"], with_for_update=True)
         if snapshot and snapshot.comparison.get("history") == "pending":
             snapshot.comparison = {**snapshot.comparison, "history": "failed"}
     if task.created_by and not payload.get("parent_task_id"):
@@ -188,7 +188,11 @@ async def cancel_dispatched_task(task_id: str) -> bool:
     with session_scope() as db:
         lease = db.get(OutboxRow, task_id, with_for_update=True)
         row = db.get(AgentTaskRow, task_id, with_for_update=True)
-        if not row or not interrupt(db, row, "cancelled", error):
+        if not row:
+            return False
+        # 排队中取消时没有 Worker 执行清理；运行中的任务由索引器在 finally 中清理。
+        queued_index = row.workflow == "source_index" and row.status == "queued"
+        if not interrupt(db, row, "cancelled", error):
             return False
         if lease:
             lease.state = "done"
@@ -196,6 +200,10 @@ async def cancel_dispatched_task(task_id: str) -> bool:
         ref = row.container_ref or ""
         row.result = {**(row.result or {}), "container_ref": ref, "stopped": False}
     event_bus.publish(f"task:{task_id}", {"type": "done", "status": "cancelled", "error": error})
+    if queued_index:
+        from aqa.ingest.history import discard_objects
+
+        await asyncio.to_thread(discard_objects, row.payload["snapshot_id"])
     if ref and mode in SUPPORTED_EXECUTION_MODES:
         stopped = await get_sandbox_driver(SandboxConfig(mode=mode)).cancel_task(task_id, ref)
         with session_scope() as db:

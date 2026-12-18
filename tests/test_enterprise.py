@@ -289,3 +289,44 @@ def test_cancel_pipeline_closes_only_live_children_and_preserves_progress(client
         assert db.get(AgentTaskRow, "unrelated").status == "running"
         assert db.get(TestRunRow, "run").status == "cancelled"
         assert db.get(ExplorationSessionRow, "explore").status == "cancelled"
+
+
+def test_cancel_source_index_or_resume_after_worker_exit(client, tmp_path, monkeypatch):
+    import json
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from aqa.db.sources import snapshot_root
+    from aqa.db.tables import VersionRow
+    from aqa.ingest.history import index_snapshot
+
+    monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setenv("AQA_QUEUE", "mysql")
+    with session_scope() as db:
+        db.add(VersionRow(id="v", project_id="orders", name="v"))
+    url = "/api/v1/projects/orders/versions/v/sources"
+    data = BytesIO()
+    with ZipFile(data, "w") as archive:
+        archive.writestr("test.py", "hello")
+        archive.writestr(".git/HEAD", "ref: refs/heads/main")
+
+    def upload(name):
+        files = {"file": ("app.zip", data.getvalue())}
+        return client.post(url, data={"name": name}, files=files).raise_for_status().json()["id"]
+
+    sid = upload("cancel")
+    task_id = client.get("/api/v1/projects/orders/operations").json()["tasks"][0]["id"]
+    client.post(f"/api/v1/tasks/{task_id}/cancel").raise_for_status()
+    assert not (snapshot_root(sid) / "objects").exists()
+    assert (snapshot_root(sid) / "repo/cancel/test.py").is_file()
+    assert index_snapshot(sid) == "failed"
+
+    sid = upload("resume")
+    # 模拟子进程已原子写入摘要，Worker 尚未提交状态时重启。
+    path = snapshot_root(sid) / "history.json"
+    saved = [{"root": "", "head": "done", "commits": []}]
+    path.write_text(json.dumps(saved))
+    assert index_snapshot(sid) == "ready"
+    assert index_snapshot(sid) == "ready"
+    assert json.loads(path.read_text()) == saved
+    assert not (snapshot_root(sid) / "objects").exists()

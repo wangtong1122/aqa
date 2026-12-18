@@ -145,7 +145,14 @@ def analyze(folder):
     os.replace(folder / "history.tmp", folder / "history.json")
 
 
-def index_snapshot(snapshot_id):
+def discard_objects(snapshot_id: str) -> None:
+    """只清理为解析暂存的对象，不改变源码、版本差异和已经生成的摘要。"""
+    from aqa.db.sources import snapshot_root
+
+    shutil.rmtree(snapshot_root(snapshot_id) / "objects", ignore_errors=True)
+
+
+def index_snapshot(snapshot_id: str) -> str | None:
     from aqa.db.session import session_scope
     from aqa.db.sources import snapshot_root
     from aqa.db.tables import SourceSnapshotRow
@@ -154,28 +161,40 @@ def index_snapshot(snapshot_id):
     with session_scope() as db:
         row = db.get(SourceSnapshotRow, snapshot_id)
         if not row:
-            return
+            return None
+        state = row.comparison.get("history")
+        if state != "pending":
+            return state
         base = row.comparison.get("base_snapshot_id")
     try:
-        previous = history(snapshot_root(base)) if base else []
-        (folder / "previous.json").write_text(json.dumps({r["root"]: r.get("head") for r in previous}))
-        subprocess.run(
-            [sys.executable, "-m", "aqa.ingest.history", str(folder)],
-            timeout=45,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        # 子进程用 os.replace 一次发布整个摘要。若上次中断在数据库提交前，
+        # 直接使用已发布的文件，避免重试时用已清理的对象目录覆盖有效结果。
+        if not (folder / "history.json").is_file():
+            previous = history(snapshot_root(base)) if base else []
+            previous_heads = {r["root"]: r.get("head") for r in previous}
+            (folder / "previous.json").write_text(json.dumps(previous_heads))
+            subprocess.run(
+                [sys.executable, "-m", "aqa.ingest.history", str(folder)],
+                timeout=45,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         result = history(folder)
+        if not result:
+            raise ValueError("未生成 Git 历史摘要")
         status = "partial" if any(r.get("error") or r.get("partial") for r in result) else "ready"
     except (OSError, subprocess.SubprocessError, ValueError):
         status = "failed"
     finally:
-        shutil.rmtree(folder / "objects", ignore_errors=True)
+        discard_objects(snapshot_id)
     with session_scope() as db:
-        row = db.get(SourceSnapshotRow, snapshot_id)
-        if row:
-            row.comparison = {**row.comparison, "history": status}
+        row = db.get(SourceSnapshotRow, snapshot_id, with_for_update=True)
+        if not row:
+            return None
+        if row.comparison.get("history") != "pending":
+            return row.comparison.get("history")
+        row.comparison = {**row.comparison, "history": status}
     return status
 
 
