@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CaseMaterials from "@/components/CaseMaterials.vue"
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -2076,6 +2077,9 @@ function compactRef(refStr: string): string {
         </el-tab-pane>
 
         <!-- Tab 2: 自动化脚本 -->
+        <el-tab-pane label="物料与回调" name="materials" :disabled="isNewCase" lazy>
+          <CaseMaterials v-if="drawerCase" :key="drawerCase.id" :project="store.activeProjectId" :version="drawerCase.version_id" :case-id="drawerCase.id" />
+        </el-tab-pane>
         <el-tab-pane label="自动化脚本与检查点保护" name="script" :disabled="isNewCase">
           <div
             v-if="drawerCase?.latest_script"
