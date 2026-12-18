@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from aqa.api.routers import (
     auth,
+    benchmarks,
     callbacks,
     cockpit_evolution,
     explorations,
@@ -96,7 +97,7 @@ def create_app() -> FastAPI:
         return {"ok": True}
 
     prefix = "/api/v1"
-    for r in (callbacks.router, inputs.router, quality.router, operations.router, auth.router, projects.router, project_skills.router, sources.router, rules_knowledge.router, requirements.router,
+    for r in (benchmarks.router, callbacks.router, inputs.router, quality.router, operations.router, auth.router, projects.router, project_skills.router, sources.router, rules_knowledge.router, requirements.router,
               test_cases.router, runs_defects.router, explorations.router, cockpit_evolution.router):
         app.include_router(r, prefix=prefix)
 

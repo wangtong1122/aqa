@@ -50,6 +50,11 @@ def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
         row = db.get(AgentTaskRow, task_id)
         if not row:
             raise KeyError(f"任务不存在: {task_id}")
+        if row.workflow == "benchmark":
+            # 盲测只使用内置本地业务样本，无需挂载项目仓库、业务凭据和只读库。
+            env = {key: os.environ[key] for key in ("AQA_TASK_TOKEN_SECRET", "AQA_EVENT_STORE") if key in os.environ}
+            return TaskLaunchSpec(task_id=task_id, project_id=row.project_id, workflow=row.workflow,
+                                  repo_paths=[], secret_env=env, proxy_url=settings.proxy_url)
         proj = db.get(ProjectRow, row.project_id)
         dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == row.project_id)).all()
 
@@ -284,6 +289,10 @@ async def _execute_workflow(task_id: str) -> None:
         )
     elif wf == "exploration":
         await run_exploration(task_id, p["session_id"], model)
+    elif wf == "benchmark":
+        from aqa.workflows.benchmark import evaluate
+
+        await evaluate(task_id, pid, p)
     elif wf == "full_auto":
         await run_full_auto_pipeline(task_id, pid, vid, p, model)
     else:

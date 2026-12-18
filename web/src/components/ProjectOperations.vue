@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BlindComparison from '@/components/BlindComparison.vue'
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { request } from '@/api/client'
@@ -132,7 +133,9 @@ onMounted(load)
           <el-table-column label="耗时 (ms)" prop="duration_ms"/><el-table-column label="Token" prop="tokens"/><el-table-column label="状态" prop="status"/>
         </el-table>
       </el-tab-pane>
-      <el-tab-pane label="效果评测">
+      <el-tab-pane label="效果评测" lazy>
+        <BlindComparison :key="project.id" :project-id="project.id" :writable="ops.role !== 'viewer'" />
+        <el-divider content-position="left">手工提交评测结果</el-divider>
         <p>使用同一套固定样本。选择对应的会话，再粘贴实际执行的 evaluated 清单与 findings 发现记录。评分关联该次模型、提示和技能版本。</p>
         <details><summary>查看必测样本与输入格式</summary>
           <p v-for="(vs,flow) in evaluations?.sample" :key="flow">{{ flow }} · {{ vs.join('、') }}</p>
