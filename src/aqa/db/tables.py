@@ -865,3 +865,49 @@ class TaskEventRow(Base):
     task_id: Mapped[str] = mapped_column(ForeignKey("agent_tasks.id", ondelete="CASCADE"), index=True)
     payload: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+
+
+class OutboxRow(Base):
+    __tablename__ = "task_outbox"
+    __table_args__ = _table_args(comment="任务与消息同事务入库，领取时校验投递轮次")
+
+    task_id: Mapped[str] = mapped_column(ForeignKey("agent_tasks.id", ondelete="CASCADE"), primary_key=True)
+    state: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    generation: Mapped[int] = mapped_column(Integer, default=1)
+    failures: Mapped[int] = mapped_column(Integer, default=0)
+    ready_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
+    error: Mapped[str] = mapped_column(String(200), default="")
+
+
+class AttemptRow(Base):
+    __tablename__ = "task_attempts"
+    __table_args__ = _table_args(comment="任务执行租约和恢复记录")
+
+    task_id: Mapped[str] = mapped_column(ForeignKey("agent_tasks.id", ondelete="CASCADE"), primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, primary_key=True)
+    worker: Mapped[str] = mapped_column(String(128))
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    heartbeat: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now)
+    note: Mapped[str] = mapped_column(String(255), default="")
+
+
+class QuotaRow(Base):
+    __tablename__ = "resource_quotas"
+    __table_args__ = _table_args(comment="全局、项目和模型并发上限")
+
+    scope: Mapped[str] = mapped_column(String(150), primary_key=True)
+    capacity: Mapped[int] = mapped_column(Integer)
+
+
+class ScheduleRow(Base):
+    __tablename__ = "task_schedules"
+    __table_args__ = _table_args(comment="按上海时区执行的定时测试计划")
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    version_id: Mapped[str] = mapped_column(ForeignKey("versions.id", ondelete="CASCADE"), index=True)
+    cron: Mapped[str] = mapped_column(String(100))
+    created_by: Mapped[str] = mapped_column(String(64))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    next_run: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    last_task: Mapped[str] = mapped_column(String(36), default="")
+    note: Mapped[str] = mapped_column(String(120), default="")

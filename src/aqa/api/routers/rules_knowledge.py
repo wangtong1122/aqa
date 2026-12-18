@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from typing import Any
 
@@ -14,6 +13,7 @@ from sqlalchemy.orm import Session
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version
 from aqa.common import clip_str, resolve_vision_route, safe_upload_filename
+from aqa.coordination.queue import submit
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import AgentTaskRow, BusinessRuleRow, KnowledgeDocRow, TestCaseRow, UserRow
 from aqa.db.utils import next_seq_code
@@ -214,6 +214,5 @@ def trigger_cold_start(
         payload=body.model_dump(), created_by=user.username,
     )
     db.add(task)
-    db.commit()
-    bg.add_task(asyncio.run, dispatch_task(task.id))
-    return {"task_id": task.id, "status": "running"}
+    submit(db, bg, dispatch_task, task)
+    return {"task_id": task.id, "status": task.status if task else "running"}

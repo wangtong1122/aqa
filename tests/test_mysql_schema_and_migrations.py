@@ -111,7 +111,7 @@ def test_init_db_stamps_alembic_and_roundtrips_utc_datetime(tmp_path: Path, monk
         eng = init_db(db_url)
         with eng.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert rev == "0008"
+        assert rev == "0009"
 
         shanghai = timezone(timedelta(hours=8))
         local_dt = datetime(2026, 6, 1, 12, 30, 45, 123456, tzinfo=shanghai)

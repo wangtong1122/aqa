@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 from urllib.parse import urlparse
 
@@ -23,6 +22,7 @@ from aqa.api.version_scope import BASELINE_NAME, assert_writable_version, ensure
 from aqa.common import clip_str, normalize_optional_model
 from aqa.config import ProjectCode, ProjectId
 from aqa.context import ProjectContextHub
+from aqa.coordination.queue import submit
 from aqa.db.session import get_session
 from aqa.db.sources import delete_with_snapshots
 from aqa.db.tables import (
@@ -497,7 +497,7 @@ def start_project_autopilot(
             select(AgentTaskRow).where(
                 AgentTaskRow.project_id == project_id,
                 AgentTaskRow.workflow == "full_auto",
-                AgentTaskRow.status == "running",
+                AgentTaskRow.status.in_(["queued","running"]),
             )
         )
         if running_task:
@@ -517,15 +517,13 @@ def start_project_autopilot(
         created_by=user.username,
     )
     db.add(task)
-    db.commit()
-
-    bg.add_task(asyncio.run, dispatch_task(task.id))
+    submit(db, bg, dispatch_task, task)
     return {
         "task_id": task.id,
         "project_id": project_id,
         "version_id": ver.id,
         "version_name": ver.name,
-        "status": "running",
+        "status": task.status if task else "running",
     }
 
 

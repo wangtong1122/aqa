@@ -1,0 +1,205 @@
+"""独立调度与消费进程。消息只负责唤醒，执行资格由数据库租约确定。"""
+
+import asyncio
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import httpx
+from croniter import croniter
+from dotenv import load_dotenv
+from sqlalchemy import select
+
+from aqa.coordination import broker
+from aqa.coordination.queue import claim, due, enqueue, heartbeat, mode, publish
+from aqa.db.session import session_scope
+from aqa.db.tables import (
+    AgentTaskRow,
+    AttemptRow,
+    OutboxRow,
+    ProjectMemberRow,
+    ScheduleRow,
+    UserRow,
+    VersionRow,
+)
+from aqa.sandbox_driver.dispatcher import _fail_dispatch, dispatch_task, get_sandbox_driver
+
+log = logging.getLogger(__name__)
+
+
+def next_run(expr):
+    if len(expr.split()) != 5:
+        raise ValueError("需要五段 Cron 表达式")
+    return croniter(expr, datetime.now(ZoneInfo("Asia/Shanghai"))).get_next(datetime).astimezone(UTC)
+
+
+def schedule():
+    with session_scope() as db:
+        plans = db.scalars(
+            select(ScheduleRow)
+            .where(ScheduleRow.enabled.is_(True), ScheduleRow.next_run <= datetime.now(UTC))
+            .with_for_update(skip_locked=True)
+        ).all()
+        for plan in plans:
+            plan.next_run = next_run(plan.cron)
+            version = db.get(VersionRow, plan.version_id)
+            user = db.scalar(select(UserRow).filter_by(username=plan.created_by, is_active=True))
+            role = user and db.scalar(
+                select(ProjectMemberRow.role).filter_by(project_id=version.project_id, user_id=user.id)
+            )
+            if (
+                not user
+                or not (user.role == "admin" or (user.role == "qa" and role in ("owner", "qa")))
+                or version.status != "active"
+                or version.is_baseline
+            ):
+                plan.enabled = False
+                plan.note = "版本或创建人权限变化，已暂停"
+                continue
+            if db.scalar(
+                select(AgentTaskRow.id)
+                .filter_by(project_id=version.project_id, workflow="full_auto")
+                .where(AgentTaskRow.status.in_(["running", "queued"]))
+            ):
+                plan.note = "跳过重叠执行"
+                continue
+            task = AgentTaskRow(
+                project_id=version.project_id,
+                version_id=version.id,
+                workflow="full_auto",
+                payload={"schedule_id": plan.id, "created_by": plan.created_by},
+                created_by=plan.created_by,
+            )
+            db.add(task)
+            enqueue(db, task)
+            plan.last_task = task.id
+            plan.note = "已入队"
+
+
+def is_active(task):
+    """查询失败时抛出异常，避免把网络故障当作容器消失。"""
+    if task.execution_mode == "docker":
+        result = subprocess.run(
+            ["docker", "ps", "-q", "--filter", f"label=aqa.task_id={task.id}"],
+            capture_output=True,
+            timeout=5,
+            check=True,
+        )
+        return bool(result.stdout.strip())
+    driver = get_sandbox_driver()
+    ns, name = task.container_ref.split("/", 1)
+    resp = httpx.get(
+        f"{driver._api_base()}/apis/batch/v1/namespaces/{ns}/jobs/{name}",
+        headers=driver._headers(),
+        verify=driver._verify_ssl(),
+        timeout=5,
+    )
+    if resp.status_code == 404:
+        return False
+    resp.raise_for_status()
+    status = resp.json().get("status", {})
+    return not (status.get("succeeded") or status.get("failed"))
+
+
+def recover(tid, gen):
+    with session_scope() as db:
+        task = db.get(AgentTaskRow, tid)
+    alive = task and task.status == "running" and task.container_ref and is_active(task)
+    with session_scope() as db:
+        item = db.get(OutboxRow, tid, with_for_update=True)
+        now = datetime.now(UTC)
+        if not item or item.state != "leased" or item.generation != gen or item.ready_at > now:
+            return
+        task = db.get(AgentTaskRow, tid, with_for_update=True)
+        attempt = db.get(AttemptRow, (tid, gen))
+        if task.status != "running":
+            item.state = "done"
+        elif alive:
+            item.ready_at = now + timedelta(seconds=30)
+            attempt.note = "已接管监控，等待原沙箱结束"
+        elif not task.container_ref and item.failures < 3:
+            # 未持久化容器引用，执行器尚未触发外部操作。
+            item.state = "pending"
+            item.generation += 1
+            item.failures += 1
+            task.status = "queued"
+            attempt.note = "启动前中断，重新排队"
+        else:
+            attempt.note = "沙箱已消失，需核对执行结果"
+            item.state = "done"
+            task.status = "failed"
+            task.finished_at = now
+            task.error = attempt.note
+
+
+def run(tid, gen):
+    async def execute():
+        work = asyncio.create_task(dispatch_task(tid, generation=gen))
+        while not work.done():
+            await asyncio.wait([work], timeout=15)
+            if not work.done():
+                await asyncio.to_thread(heartbeat, tid, gen)
+        await work
+
+    try:
+        asyncio.run(execute())
+    except Exception as exc:
+        log.exception("执行中断 %s", tid)
+        _fail_dispatch(tid, type(exc).__name__)
+    heartbeat(tid, gen)
+
+
+def consume(client, pool):
+    if client:
+        for msg in client.receive(1, 30):
+            body = json.loads(msg.body)
+            tid, gen = body["task_id"], body["generation"]
+            # 已持久化租约后即可确认。若此时崩溃，调度器按租约恢复，不依赖消息可见期。
+            if claim(tid, gen):
+                pool.submit(run, tid, gen)
+            client.ack(msg)
+    else:
+        for tid, gen in due(["pending"]):
+            if claim(tid, gen):
+                pool.submit(run, tid, gen)
+        time.sleep(0.5)
+
+
+def main(role):
+    load_dotenv()
+    if role not in ("worker", "scheduler") or mode() == "local":
+        raise SystemExit("设置 AQA_QUEUE=mysql 或 rocketmq，并选择 worker / scheduler")
+    scheduler = role == "scheduler"
+    if mode() == "rocketmq" and not (os.getenv("AQA_REDIS_URL") and os.getenv("AQA_PREFIX")):
+        raise SystemExit("需要 Redis 和独立的 AQA_PREFIX")
+    client = broker.connect(scheduler) if mode() == "rocketmq" else None
+    try:
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            while True:
+                try:
+                    if scheduler:
+                        schedule()
+                        for pair in due(["leased"]):
+                            recover(*pair)
+                        if client:
+                            for pair in due(["pending", "sent", "sending"]):
+                                publish(client, *pair)
+                        time.sleep(1)
+                    else:
+                        consume(client, pool)
+                except Exception:
+                    log.exception("调度暂时失败，稍后重试")
+                    time.sleep(3)
+    finally:
+        if client:
+            client.shutdown()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

@@ -40,6 +40,7 @@ from aqa.config import (
     normalize_workflow,
     workspace_root,
 )
+from aqa.coordination.queue import submit
 from aqa.db.auth_hash import decode_access_token
 from aqa.db.session import get_session, session_scope, storage_root
 from aqa.db.tables import (
@@ -1050,9 +1051,7 @@ def webhook_trigger_run(
                     **v_details,
                 }
             )
-        db.commit()
-        for tid in dispatched_ver_tasks:
-            bg.add_task(asyncio.run, dispatch_task(tid))
+        submit(db, bg, dispatch_task, *(db.get(AgentTaskRow, tid) for tid in dispatched_ver_tasks))
         if not body.changed_files:
             return {
                 "version_id": ver.id,
@@ -1147,8 +1146,7 @@ def webhook_trigger_run(
         created_by=body.triggered_by,
     )
     db.add(task)
-    db.commit()
-    bg.add_task(asyncio.run, dispatch_task(task.id))
+    submit(db, bg, dispatch_task, task)
     return {
         "run_id": run.id,
         "task_id": task.id,

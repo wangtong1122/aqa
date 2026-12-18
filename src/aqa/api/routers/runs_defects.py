@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from pathlib import Path
@@ -17,6 +16,7 @@ from sqlalchemy.orm import Session
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
 from aqa.config import workspace_root
+from aqa.coordination.queue import submit
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -368,8 +368,7 @@ def trigger_run(
         created_by=user.username,
     )
     db.add(task)
-    db.commit()
-    bg.add_task(asyncio.run, dispatch_task(task.id))
+    submit(db, bg, dispatch_task, task)
     return {
         "run_id": run.id,
         "task_id": task.id,
@@ -380,7 +379,7 @@ def trigger_run(
         "skipped_count": len(blocked_ids),
         "missing_scripts": missing_dicts,
         "stale_scripts": stale_dicts,
-        "status": "running",
+        "status": task.status if task else "running",
     }
 
 
@@ -745,9 +744,7 @@ def verify_defect_fix(
         triggered_by=user.username,
         model=body.model,
     )
-    db.commit()
-    if task is not None:
-        bg.add_task(asyncio.run, dispatch_task(task.id))
+    submit(db, bg, dispatch_task, task)
     return {
         "verification": defect_verification_to_view(ver),
         "defect": _defect_view(db, d),
@@ -1318,9 +1315,7 @@ def reproduce_defect_endpoint(
         created_by=user.username,
     )
     db.add(task)
-    db.commit()
-    if bg is not None:
-        bg.add_task(asyncio.run, dispatch_task(task.id))
+    submit(db, bg, dispatch_task, task)
     return {
         "defect_id": d.id,
         "run_id": run.id,
@@ -1329,5 +1324,5 @@ def reproduce_defect_endpoint(
         "case_ids": runnable_ids,
         "missing_scripts": missing_dicts,
         "stale_scripts": stale_dicts,
-        "status": "running",
+        "status": task.status if task else "running",
     }

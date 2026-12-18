@@ -76,7 +76,7 @@ def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
         )
 
 
-async def dispatch_task(task_id: str) -> None:
+async def dispatch_task(task_id: str, *, generation: int | None = None) -> None:
     """控制面统一调度入口：按 AQA_EXECUTION_MODE 派发到 docker / kubernetes。"""
     from aqa.workflows import finish_task as _finish_task
 
@@ -85,7 +85,14 @@ async def dispatch_task(task_id: str) -> None:
         drv = get_sandbox_driver()
         spec = _build_launch_spec(task_id)
         with session_scope() as db:
-            row = db.get(AgentTaskRow, task_id)
+            if generation is not None:
+                from aqa.db.tables import OutboxRow
+                lease = db.get(OutboxRow, task_id, with_for_update=True)
+                if not lease or lease.state != "leased" or lease.generation != generation:
+                    return
+            row = db.get(AgentTaskRow, task_id, with_for_update=True)
+            if not row or row.status in {"cancelled", "completed", "failed"}:
+                return
             if row:
                 row.execution_mode = drv.mode
                 if drv.mode == "docker":
@@ -143,6 +150,12 @@ async def cancel_dispatched_task(task_id: str) -> bool:
         row = db.get(AgentTaskRow, task_id)
         if not row:
             return False
+        if row.status not in ("running", "queued"):
+            return False
+        if not row.container_ref and row.status == "queued":
+            row.status = "cancelled"
+            row.finished_at = datetime.now(UTC)
+            return True
         mode = (row.execution_mode or "").strip().lower() or SandboxConfig().mode
         ref = row.container_ref or ""
 

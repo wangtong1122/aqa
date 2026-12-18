@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
@@ -13,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
+from aqa.coordination.queue import submit
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -211,10 +211,8 @@ def start_exploration(
     db.add(session)
     db.flush()
     task.payload = {**body.model_dump(), "session_id": session.id}
-    db.commit()
-
-    bg.add_task(asyncio.run, dispatch_task(task.id))
-    return {"session_id": session.id, "task_id": task.id, "status": "running"}
+    submit(db, bg, dispatch_task, task)
+    return {"session_id": session.id, "task_id": task.id, "status": task.status if task else "running"}
 
 
 @router.get("/{session_id}")
