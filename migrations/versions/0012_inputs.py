@@ -11,7 +11,7 @@ down_revision = "0011"
 
 
 def upgrade():
-    common = dict(mysql_charset="utf8mb4", mysql_collate="utf8mb4_unicode_ci", mysql_engine="InnoDB")
+    common = {"mysql_charset": "utf8mb4", "mysql_collate": "utf8mb4_unicode_ci", "mysql_engine": "InnoDB"}
     op.create_table(
         "case_materials",
         sa.Column("id", sa.String(36), primary_key=True),
