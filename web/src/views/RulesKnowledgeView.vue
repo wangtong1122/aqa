@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import { BookOpen, Sparkles } from '@lucide/vue'
+import { useLatestRequest } from '@/utils/useLatestRequest'
 import { useMedia } from '@/utils/useMedia'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -63,61 +64,66 @@ const filteredRules = computed(() => {
   )
 })
 
+const beginRules = useLatestRequest()
+const beginKnowledge = useLatestRequest()
+const beginSurfaces = useLatestRequest()
+
 async function loadRules() {
+  const current = beginRules()
   if (!store.activeProjectId) {
+    loadingRules.value = false
     rules.value = []
     return
   }
   loadingRules.value = true
   try {
-    rules.value = await rulesApi.list(store.activeProjectId, {
+    const rows = await rulesApi.list(store.activeProjectId, {
       category: filterCategory.value || undefined,
       status: filterStatus.value || undefined,
     })
+    if (current()) rules.value = rows
   } catch (err) {
+    if (!current()) return
+    rules.value = []
     ElMessage.error(err instanceof Error ? err.message : '加载业务规则失败')
   } finally {
-    loadingRules.value = false
+    if (current()) loadingRules.value = false
   }
 }
 
 async function loadKnowledge() {
+  const current = beginKnowledge()
   if (!store.activeProjectId) {
+    loadingKnowledge.value = false
     docs.value = []
     return
   }
   loadingKnowledge.value = true
   try {
-    docs.value = await knowledgeApi.list(store.activeProjectId)
+    const rows = await knowledgeApi.list(store.activeProjectId)
+    if (current()) docs.value = rows
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加载知识库文档失败')
+    if (current()) ElMessage.error(err instanceof Error ? err.message : '加载知识库文档失败')
   } finally {
-    loadingKnowledge.value = false
+    if (current()) loadingKnowledge.value = false
   }
 }
 
 async function loadSurfaces() {
+  const current = beginSurfaces()
   if (!store.activeProjectId) {
     surfaces.value = []
     return
   }
   try {
     const proj = await projectsApi.get(store.activeProjectId)
-    surfaces.value = proj.surfaces || []
+    if (current()) surfaces.value = proj.surfaces || []
   } catch {
+    if (!current()) return
     surfaces.value = []
+    ElMessage.error('系统入口加载失败，请刷新页面后重试')
   }
 }
-
-watch(
-  () => store.activeProjectId,
-  () => {
-    void loadRules()
-    void loadKnowledge()
-    void loadSurfaces()
-  },
-  { immediate: true }
-)
 
 watch([filterCategory, filterStatus], () => {
   void loadRules()
@@ -355,6 +361,24 @@ function onTaskDone() {
 function onDocSelectionChange(rows: KnowledgeDoc[]) {
   selectedDocIds.value = rows.map((r) => r.id)
 }
+watch(
+  () => store.activeProjectId,
+  () => {
+    rules.value = []
+    docs.value = []
+    surfaces.value = []
+    selectedDocIds.value = []
+    uploadFileList.value = []
+    impactedCases.value = []
+    ruleDialog.value = false
+    docDrawerOpen.value = false
+    coldStartDialog.value = false
+    void loadRules()
+    void loadKnowledge()
+    void loadSurfaces()
+  },
+  { immediate: true }
+)
 </script>
 
 <template>

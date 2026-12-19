@@ -10,7 +10,8 @@
 |04|P1 源码索引 coordination/service.py、workflows/runtime_bridge.py|索引结束只检查终态，过期 Worker 可能结束新一轮任务|完成前锁定并核对租约。中，遵循现有锁序|旧轮次、新轮次及取消|已修复|
 |05|P1 报告 views/ReportsView.vue|切换后模板 ID 仍属前项目，保存新模板后再次保存重复创建|请求序号、选择校对、保存后沿用 ID。中，防止意外清除当前输入|模拟乱序、浏览器新建后再保存|已修复|
 |05a|P1 项目 views/ProjectsView.vue|A→B→A 迟到详情覆盖编辑，旧资料状态残留|详情序号及跨项目清理。低|模拟乱序|已修复|
-|06|P1 规则与执行详情 views/RulesKnowledgeView.vue、components/RunDetailDrawer.vue|晚到的规则、文档、批次结果替换最新内容，失败时残留旧详情|隔离并发加载，切换清旧数据，支持重试。中|乱序、失败、关闭、重开|已确认|
+|06|P1 规则 views/RulesKnowledgeView.vue|晚到的规则、文档替换最新内容，切换后旧选择残留|隔离并发加载，切换清旧数据，支持重试。中|乱序、失败、关闭、重开|已修复|
+|06a|P1 执行批次 components/RunDetailDrawer.vue|切换批次后旧请求覆盖当前详情，失败时残留旧内容|按批次隔离并提供重试。低|乱序、关闭、重开|已确认|
 |07|P2 Web 请求 api/client.ts|请求断网直接显示英文异常，网关 HTML 被当提示，过期 401 可能清除后续登录|统一传输错误，保留业务详情、主动取消和鉴权语义。中|网络错误、非 JSON、业务校验、会话切换|已确认|
 |08|P2 项目列表 api/routers/projects.py|每个项目查五次关联并加载账号等整行，仅用数量及版本摘要|按项目聚合，批量投影版本。低，核对返回字段与顺序|SQL 计数及列表与详情对照|已确认|
 |09|P2 图表 components/EChartBox.vue|驾驶舱、复盘、设置共用整个 ECharts 包，实际只用三类图|按需注册。中，保留图例、提示、ARIA、雷达坐标|前后构建与浏览器图表|已确认|

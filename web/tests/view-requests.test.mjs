@@ -94,3 +94,30 @@ test('returning to the same project keeps the latest form and ignores stale fail
   assert.equal(view.detail.value.name, 'latest')
   assert.equal(error.mock.callCount(), 0)
 })
+
+test('rules, surfaces and selected documents belong to the current project and filter', async t => {
+  const rules = defer(t, api.rulesApi, 'list')
+  const docs = defer(t, api.knowledgeApi, 'list')
+  const projects = defer(t, api.projectsApi, 'get')
+  const view = await setup(t, 'views/RulesKnowledgeView')
+  view.store.activeProjectId = 'a'
+  await tick()
+  view.selectedDocIds.value = ['old']
+  view.store.activeProjectId = 'b'
+  await tick()
+  view.filterStatus.value = 'active'
+  await tick()
+  rules[2].resolve([{ id: 'filtered' }])
+  docs[1].resolve([{ id: 'current' }])
+  projects[1].resolve({ surfaces: [{ id: 'new' }] })
+  await tick()
+  rules[0].resolve([])
+  rules[1].resolve([])
+  docs[0].resolve([])
+  projects[0].reject(new Error('old failure'))
+  await tick()
+  assert.deepEqual(view.selectedDocIds.value, [])
+  assert.equal(view.rules.value[0].id, 'filtered')
+  assert.equal(view.docs.value[0].id, 'current')
+  assert.equal(view.surfaces.value[0].id, 'new')
+})
