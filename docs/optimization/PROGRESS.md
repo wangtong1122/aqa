@@ -13,3 +13,5 @@
 - 04 复现旧轮次将 queued 覆盖为 completed，租约校验后索引、取消、领取及事件 5 项与 Ruff 通过。
 
 - 05 Vue setup 回归先复现 stale 覆盖 latest，再验证迟到响应、模板切换及连续保存。2 项通过，vue-tsc 通过。
+
+- 05a 原 A→B→A 测试显示 stale 覆盖 draft。请求和媒体监听随作用域失效后，3 项页面测试及类型检查通过。

@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { ElMessage } from 'element-plus'
 import { createPinia } from 'pinia'
 import { createSSRApp, effectScope, ssrContextKey } from 'vue'
+import { routeLocationKey, routerKey } from 'vue-router'
 import { loadModule } from './app-environment.mjs'
 
 const api = await loadModule('/src/api/index.ts')
@@ -12,7 +13,12 @@ const tick = () => new Promise(resolve => setImmediate(resolve))
 async function setup(t, path, props = {}) {
   const component = (await loadModule('/src/' + path + '.vue')).default
   const app = createSSRApp(component).use(createPinia()).provide(ssrContextKey, {})
+  app.provide(routeLocationKey, { query: {} }).provide(routerKey, {})
   const scope = effectScope()
+  if (!globalThis.window) {
+    globalThis.window = { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) }
+    t.after(() => { delete globalThis.window })
+  }
   t.after(() => scope.stop())
   return app.runWithContext(() => scope.run(() => component.setup(props, { expose() {} })))
 }
@@ -67,4 +73,24 @@ test('saving a new template twice updates the first template', async t => {
   await view.saveTemplate()
   assert.equal(create.mock.callCount(), 1)
   assert.equal(update.mock.calls[0].arguments[1], 'new')
+})
+
+test('returning to the same project keeps the latest form and ignores stale failures', async t => {
+  const calls = defer(t, api.projectsApi, 'get')
+  const error = t.mock.method(ElMessage, 'error', () => {})
+  t.mock.method(api.projectsApi, 'contextStatus', async () => ({}))
+  const view = await setup(t, 'views/ProjectsView')
+  for (const project of ['a', 'b', 'a']) {
+    view.store.activeProjectId = project
+    await tick()
+  }
+  calls[2].resolve({ id: 'a', name: 'latest' })
+  await tick()
+  view.basicForm.name = 'draft'
+  calls[0].resolve({ id: 'a', name: 'stale' })
+  calls[1].reject(new Error('old failure'))
+  await tick()
+  assert.equal(view.basicForm.name, 'draft')
+  assert.equal(view.detail.value.name, 'latest')
+  assert.equal(error.mock.callCount(), 0)
 })

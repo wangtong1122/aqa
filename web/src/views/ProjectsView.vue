@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useLatestRequest } from '@/utils/useLatestRequest'
 import { useMedia } from '@/utils/useMedia'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import { Ellipsis, Folder, Package, BriefcaseBusiness, Users, ChevronDown, CircleCheck } from '@lucide/vue'
@@ -389,7 +390,11 @@ function syncBasicForm(d: ProjectDetail) {
   }
 }
 
+const beginDetail = useLatestRequest()
+
 async function loadProjectDetail(pid: string) {
+  if (pid !== selectedProjectId.value) return
+  const current = beginDetail()
   if (!pid) {
     loadingDetail.value = false
     detail.value = null
@@ -401,20 +406,24 @@ async function loadProjectDetail(pid: string) {
   loadingDetail.value = true
   try {
     const res = await projectsApi.get(pid)
-    if (pid !== selectedProjectId.value) return
+    if (!current()) return
     detail.value = res
     syncBasicForm(res)
     void loadContextStatus(pid)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加载项目详情失败')
+    if (current()) ElMessage.error(err instanceof Error ? err.message : '加载项目详情失败')
   } finally {
-    if (pid === selectedProjectId.value) loadingDetail.value = false
+    if (current()) loadingDetail.value = false
   }
 }
 
 watch(
   selectedProjectId,
   (pid) => {
+    contextSequence++
+    contextStatus.value = null
+    contextError.value = ''
+    loadingContext.value = false
     void loadProjectDetail(pid)
   },
   { immediate: true }
@@ -442,6 +451,7 @@ async function saveBasicInfo() {
     .map((s) => s.trim())
     .filter(Boolean)
 
+  const original = detail.value
   savingBasic.value = true
   try {
     const updated = await projectsApi.update(detail.value.id, {
@@ -455,6 +465,7 @@ async function saveBasicInfo() {
       default_headers: parsedHeaders,
       default_auth: basicForm.default_auth,
     })
+    if (detail.value !== original) return
     detail.value = updated
     syncBasicForm(updated)
     await store.loadProjects()
