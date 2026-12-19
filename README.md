@@ -1,6 +1,6 @@
 # AQA v2 — AI 原生智能测试平台
 
-[半天上手指南](docs/half-day-guide.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
+[手动接入三个示例项目](demos/README.md) · [半天上手指南](docs/half-day-guide.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
 
 任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，Scheduler 负责定时计划和异常恢复。Redis 可选，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0012`。新增「任务与权限」「质量协作」分别用于调度、审计、模型评测和发布签核。
 
@@ -152,6 +152,8 @@ Kubernetes 双命名空间生产部署清单与说明见 [deploy/k8s/README.md](
 ---
 
 ## 5. 自测与常用运维命令
+
+手动体验请打开[三个示例项目的接入指南](demos/README.md)。开发时可单独运行 `uv run --locked pytest -v tests/test_demo_projects.py`。这组测试仅使用临时 SQLite 和内存接口，不连接手动体验环境。
 
 ```bash
 # Python 代码检查与全量单测

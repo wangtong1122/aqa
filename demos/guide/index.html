@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AQA · 手动接入资料</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f8fa;color:#182839;font:15px/1.5 system-ui,"PingFang SC",sans-serif}
+:root{--accent:#12624d;--pale:#e6f4eb;--line:#e2e7ed}
+body.stock{--accent:#244ca8;--pale:#eaf1ff}body.tickets{--accent:#6745a8;--pale:#f2edff}
+header{background:white;border-bottom:1px solid var(--line)}
+nav,main{width:min(1120px,100% - 48px);margin:auto}
+nav,.top,.links,button,a,.brand,.tabs{display:flex;align-items:center;gap:10px}
+nav,.top,.links{justify-content:space-between}
+nav{height:68px}
+.brand{font-weight:650}.brand b{font-size:21px;letter-spacing:-1px}.brand span{color:#9eacbc;font-weight:400}
+a,button{font:inherit;font-weight:550;color:inherit;text-decoration:none;cursor:pointer;border:0;background:transparent;padding:0;justify-content:center}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+main{padding:32px 0 42px}
+h1,h2,p,dl,dd{margin:0}
+h1{font-size:30px;letter-spacing:-.8px;margin-bottom:6px}h2{font-size:17px;margin-bottom:12px}
+p,dt{color:#56667a}p{line-height:1.75;font-size:14px}
+.tabs{margin:24px 0 20px;border-bottom:1px solid #dce1e8;gap:32px}
+.tabs button{padding:0 2px 13px 2px;color:#59687b;border-bottom:3px solid transparent}
+.tabs [aria-pressed=true]{color:var(--accent);border-color:var(--accent);font-weight:700}
+.tabs svg{width:20px;height:20px}
+.primary{background:var(--accent);color:white;padding:11px 18px;border-radius:9px;font-size:14px;white-space:nowrap}
+.primary:hover{filter:brightness(.9)}
+.workspace{display:grid;grid-template-columns:1.62fr 1fr;gap:22px;align-items:start}
+section{background:white;border:1px solid var(--line);border-radius:14px;padding:22px 24px;box-shadow:0 2px 4px #18283904}
+section+section{margin-top:18px}
+dl{display:grid;grid-template-columns:130px 1fr;align-items:center;font-size:14px}
+dt,dd{padding:6px 0}
+dd{min-width:0}dd button{font-size:14px;text-align:left;justify-content:space-between;width:100%;min-height:27px}
+dd svg{width:16px;height:16px;color:#71829a}
+dd button:hover,dd button:hover svg,.links a:hover{color:var(--accent)}
+code{font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+.number{font-size:12px;display:inline-block;margin-right:10px;color:var(--accent);background:var(--pale);padding:4px 7px;border-radius:6px;vertical-align:2px}
+.links{border-top:1px solid var(--line);padding-top:14px;margin-top:12px;font-size:14px;color:var(--accent)}
+.download{justify-content:space-between;padding:12px 0;font-size:14px;border-bottom:1px solid var(--line)}
+.download:hover{color:var(--accent)}
+.download span{margin-right:auto}
+.download b{font-size:11px;color:var(--accent);background:var(--pale);border-radius:5px;width:38px;text-align:center;padding:5px}
+aside p{margin:10px 0}aside p:last-child{margin-bottom:0}
+.note{background:var(--pale);border-color:transparent}.note h2{color:var(--accent)}.note p{color:#3a4b5d}
+#toast{position:fixed;bottom:30px;left:50%;transform:translateX(-50%);background:#182839;color:white;border-radius:8px;padding:10px 18px;font-size:14px}
+#toast:empty{display:none}
+:focus-visible{outline:3px solid #5784db;outline-offset:3px}
+@media(max-width:870px){.workspace{grid-template-columns:1fr}.tabs{gap:18px}}
+@media(max-width:590px){nav,main{width:calc(100% - 28px)}main{padding:18px 0}h1{font-size:25px}.tabs{gap:0;justify-content:space-between}.tabs button{font-size:14px}.tabs svg,.brand span,.brand small{display:none}section{padding:17px}.top{display:block}.top .primary{margin-top:12px}dl{grid-template-columns:98px 1fr}code,dt{font-size:13px}nav{height:56px}}
+</style>
+</head>
+<body>
+<svg style="display:none" xmlns="http://www.w3.org/2000/svg">
+<symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h1"/></symbol>
+<symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></symbol>
+<symbol id="link" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+</svg>
+<header><nav><div class="brand"><b>AQA</b><span>/</span><small>本地练习环境</small></div>
+<a target="_blank" rel="noopener" href="http://127.0.0.1:4811/projects">打开项目管理 <svg><use href="#link"/></svg></a></nav></header>
+<main>
+<div class="top"><div><h1>手动接入资料</h1>
+<p>点击字段值即可复制。在 AQA 填写配置后，选择「创建项目」，测试由你手动发起。</p></div>
+<a class="primary" id="open" target="_blank" rel="noopener"><span></span><svg><use href="#link"/></svg></a></div>
+<div class="tabs" role="group" aria-label="选择项目">
+<button data-id="shop"><svg viewBox="0 0 24 24"><path d="M3 8h18l-1 13H4zM8 10V6a4 4 0 0 1 8 0v4"/></svg>青禾商城</button>
+<button data-id="stock"><svg viewBox="0 0 24 24"><path d="M12 2 2 7v10l10 5 10-5V7L12 2Zm0 20V12L2 7m20 0-10 5M7 4.5l10 5"/></svg>方格仓储</button>
+<button data-id="tickets"><svg viewBox="0 0 24 24"><path d="M21 5v12H10l-6 4v-4H2V5a2 2 0 0 1 2-2h15a2 2 0 0 1 2 2ZM6 8h11M6 12h7"/></svg>回声客服</button>
+</div>
+<div class="workspace"><div>
+<section><h2><span class="number">01</span>项目与系统入口</h2><dl id="project"></dl>
+<p>留空测试账号。创建后已有 web 入口，再添加代号 api 的接口入口，地址相同。</p></section>
+<section><h2><span class="number">02</span>代码库</h2><dl id="repo"></dl>
+<p id="pathHint" hidden>未读取到本机路径。请在 AQA 填写所示目录的绝对路径。</p>
+<p>选择「前后端一体」，Git 地址留空。独立本地仓库当前为 main 分支，已部署 v1.1。</p></section>
+<section><h2><span class="number">03</span>测试数据库 · MySQL</h2><dl id="db"></dl>
+<p>库名和别名填相同值。保存后进入「测试数据库（只读）」点击「测连通」。</p></section>
+</div><aside>
+<section><h2><span class="number">04</span>需求与版本文件</h2>
+<p>创建 v1.1 子版本，在「需求文档」上传对应的 Markdown 文件。</p>
+<div id="files"></div><p>可选的源码比对：依次创建 v1.0、v1.1 两个子版本，在「版本目录」上传同名仓库的两个 ZIP。每个版本上传一次。</p></section>
+<section class="note"><h2>手动体验</h2><p id="story"></p><p id="tables"></p>
+<div class="links"><a id="api" target="_blank" rel="noopener">接口文档 <svg><use href="#link"/></svg></a>
+<a href="http://127.0.0.1:4811/requirements" target="_blank" rel="noopener">需求文档 <svg><use href="#link"/></svg></a></div></section>
+</aside></div>
+</main><div id="toast" role="status"></div>
+<script>
+const byId = id=>document.getElementById(id);
+const data = {
+  shop:['青禾商城',4821,'SHOP','输入商品小计 100 元、运费 3 元，重新计算并提交。核对试算、实付金额与最近订单。','orders'],
+  stock:['方格仓储',4822,'STOCK','新建商品，用同一订单号连续两次预留 3 件。对照库存变动和预留明细。','products、reservations'],
+  tickets:['回声客服',4823,'TICKET','提交一张新工单，客服标记为已解决，刷新客户进度。比较两侧状态和事件记录。','tickets、ticket_events']
+};
+let timer;
+function fields(id, rows) {
+  const dl=byId(id);
+  dl.replaceChildren();
+  for (const [label,value] of rows) {
+    const dt=document.createElement('dt'), dd=document.createElement('dd'), button=document.createElement('button');
+    dt.textContent=label;
+    button.innerHTML='<code></code><svg aria-hidden="true"><use href="#copy"/></svg>';
+    button.firstChild.textContent=value;
+    button.setAttribute('aria-label','复制'+label+' '+value);
+    button.onclick=async ()=>{
+      try {await navigator.clipboard.writeText(value); byId('toast').textContent=label+'已复制';}
+      catch {window.getSelection().selectAllChildren(button.firstChild);byId('toast').textContent='已选中，请手动复制';}
+      clearTimeout(timer);timer=setTimeout(()=>byId('toast').textContent='',1500);
+    };
+    dd.append(button);dl.append(dt,dd);
+  }
+}
+// 本地及 IDE 预览中，files 与 guide 同级。Docker 把首页和 files 挂在站点根目录。
+const files = new URL('../files/', location.href);
+async function projectPaths(){
+  if (location.protocol === 'file:') {
+    const root = decodeURIComponent(new URL('../', location.href).pathname);
+    const base = location.host ? '//' + location.host + root : root.replace(/^\/(?=[A-Za-z]:\/)/, '');
+    return Object.fromEntries(Object.keys(data).map(key => [key, base + key]));
+  }
+  try {
+    const response = await fetch(new URL('paths.json', files), {cache:'no-store'});
+    if (response.ok) return await response.json();
+  } catch {
+    // 没有生成路径清单时，仍可查看项目参数和下载资料。
+  }
+  return {};
+}
+async function init(){
+  const paths=await projectPaths();
+  const buttons=[...document.querySelectorAll('.tabs button')];
+  function render(){
+    const key=buttons.find(b=>b.dataset.id===location.hash.slice(1))?.dataset.id||'shop';
+    const [name,port,code,story,tables]=data[key];
+    const url='http://127.0.0.1:'+port;
+    document.body.className=key;
+    buttons.forEach(btn=>btn.setAttribute('aria-pressed',btn.dataset.id===key));
+    byId('open').href=url;byId('open').firstElementChild.textContent='打开'+name;
+    byId('api').href=url+'/docs';byId('story').textContent=story;byId('tables').textContent='核对数据表：'+tables+'。';
+    fields('project',[['项目名称',name],['项目 ID','demo-'+key],['用例编号前缀',code],['测试环境地址',url]]);
+    const path=paths?.[key];
+    byId('pathHint').hidden=Boolean(path);
+    fields('repo',[['代码库名称',key],['本地代码路径',path || 'demos/'+key]]);
+    fields('db',[['数据库地址','127.0.0.1'],['端口','3318'],['库名 / 别名','demo_'+key],['只读用户名',key+'_ro'],['本地演示密码','DemoRead_2026']]);
+    byId('files').replaceChildren();
+    for(const file of [key+'.md',key+'-v1.0.zip',key+'-v1.1.zip']){
+      const a=document.createElement('a');
+      a.className='download';a.href=new URL(file,files);a.download=file;
+      a.innerHTML='<b>'+file.split('.').pop().toUpperCase()+'</b><span>'+file+'</span><svg><use href="#download"/></svg>';
+      byId('files').append(a);
+    }
+  }
+  buttons.forEach(b=>b.onclick=()=>location.hash=b.dataset.id);
+  window.onhashchange=render;render();
+}
+init();
+</script>
+</body></html>

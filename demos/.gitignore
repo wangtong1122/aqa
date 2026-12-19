@@ -1,0 +1,5 @@
+# 独立仓库自行管理版本，AQA 保存用于初始化和上传的 ZIP。
+/shop/
+/stock/
+/tickets/
+/files/paths.json
