@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from aqa.api.deps import get_current_user, require_admin
 from aqa.db.auth_hash import create_access_token, hash_password, verify_and_update_password
 from aqa.db.session import get_session
-from aqa.db.tables import ProjectMemberRow, UserRow
+from aqa.db.tables import ProjectMemberRow, ProjectRow, UserRow
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
@@ -82,17 +82,27 @@ def list_users(_: UserRow = Depends(require_admin), db: Session = Depends(get_se
     return [_user_view(u, by_user.get(u.id, [])) for u in users]
 
 
+def _project_ids(db: Session, requested: list[str]) -> list[str]:
+    ids = list(dict.fromkeys(requested))
+    if ids:
+        existing = set(db.scalars(select(ProjectRow.id).where(ProjectRow.id.in_(ids))))
+        if existing != set(ids):
+            raise HTTPException(404, "部分项目已不存在，请刷新项目列表后重试")
+    return ids
+
+
 @router.post("/users")
 def create_user(body: CreateUserReq, _: UserRow = Depends(require_admin), db: Session = Depends(get_session)) -> dict:
     if db.scalar(select(UserRow).where(UserRow.username == body.username)):
         raise HTTPException(status_code=409, detail="用户名已存在")
+    project_ids = _project_ids(db, body.project_ids)
     u = UserRow(username=body.username, display_name=body.display_name, role=body.role, password_hash=hash_password(body.password))
     db.add(u)
     db.flush()
-    for pid in body.project_ids:
+    for pid in project_ids:
         db.add(ProjectMemberRow(project_id=pid, user_id=u.id, role=body.role))
     db.commit()
-    return _user_view(u, body.project_ids)
+    return _user_view(u, project_ids)
 
 
 @router.patch("/users/{user_id}")
@@ -104,6 +114,7 @@ def update_user(
         raise HTTPException(status_code=404, detail="账号不存在")
     if u.id == admin.id and body.is_active is False:
         raise HTTPException(status_code=400, detail="不能停用当前登录的管理员账号")
+    project_ids = set(_project_ids(db, body.project_ids)) if body.project_ids is not None else None
     if body.display_name is not None:
         u.display_name = body.display_name
     if body.role is not None:
@@ -113,12 +124,12 @@ def update_user(
     if body.password:
         u.password_hash = hash_password(body.password)
     # 省略项目列表时不调整成员关系，显式传空列表则清空。保留已有成员行，避免重置单独授予的项目角色。
-    if body.project_ids is not None:
+    if project_ids is not None:
         old = db.scalars(select(ProjectMemberRow).where(ProjectMemberRow.user_id == u.id)).all()
         for m in old:
-            if m.project_id not in body.project_ids:
+            if m.project_id not in project_ids:
                 db.delete(m)
-        for pid in set(body.project_ids) - {m.project_id for m in old}:
+        for pid in project_ids - {m.project_id for m in old}:
             db.add(ProjectMemberRow(project_id=pid, user_id=u.id, role="viewer" if u.role == "viewer" else "qa"))
     db.commit()
     cur_pids = list(db.scalars(select(ProjectMemberRow.project_id).where(ProjectMemberRow.user_id == u.id)).all())

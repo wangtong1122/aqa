@@ -385,3 +385,18 @@ def test_cancel_source_index_or_resume_after_worker_exit(client, tmp_path, monke
     assert index_snapshot(sid) == "ready"
     assert json.loads(path.read_text()) == saved
     assert not (snapshot_root(sid) / "objects").exists()
+
+
+def test_user_projects_validate_before_writing(client):
+    path = "/api/v1/auth/users"
+    body = {"username": "projectqa", "password": "testpass", "display_name": "Tester"}
+    assert client.post(path, json={**body, "project_ids": ["missing"]}).status_code == 404
+    created = client.post(path, json={**body, "project_ids": ["orders", "orders"]})
+    created.raise_for_status()
+    assert created.json()["project_ids"] == ["orders"]
+    url = path + "/" + created.json()["id"]
+    invalid = client.patch(url, json={"display_name": "Changed", "project_ids": ["other", "missing"]})
+    assert invalid.status_code == 404
+    unchanged = client.patch(url, json={}).json()
+    assert unchanged["display_name"] == "Tester" and unchanged["project_ids"] == ["orders"]
+    assert client.patch(url, json={"project_ids": []}).json()["project_ids"] == []
