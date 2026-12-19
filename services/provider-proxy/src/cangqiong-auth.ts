@@ -4,8 +4,9 @@
 // （编码方式同 data-agent/apps/api/src/config/cangqiong-data-return.ts）。
 import { randomUUID } from "node:crypto";
 
+const CANGQIONG_APP_ID = "nlzxglfx";
+
 export type CangqiongOpenAISettings = {
-  appId: string;
   authorizationPrefix: "bearer" | "none";
   /** 数据回流头原始值（未编码），例如 { x_systemname: "集中运营平台" }。 */
   dataReturnHeaders?: Record<string, string>;
@@ -28,8 +29,7 @@ export function buildCangqiongOpenAIHeaders(
   uuidFactory = () => randomUUID().replace(/-/g, ""),
   nowFactory = () => new Date()
 ) {
-  // appId 是 csid 与授权载荷的共同身份字段，先去除配置两端的空白。
-  const appId = settings.appId.trim();
+  const appId = CANGQIONG_APP_ID;
   // csid 对每次上游请求唯一，避免复用请求标识导致网关拒绝鉴权。
   const csid = buildCangqiongCsid(appId, upstreamUrl, uuidFactory(), nowFactory());
   // 网关协议要求将紧凑 JSON 的 UTF-8 字节编码为标准 Base64。

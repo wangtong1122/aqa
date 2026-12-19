@@ -501,7 +501,6 @@ async function forward(ctx: ProxyContext, p: ForwardParams) {
     }
     forwardHeaders = buildForwardHeaders(rc.req.headers, {
       provider: resolved.provider,
-      providerName: resolved.providerName,
       model: resolved.model,
       upstreamUrl,
       env: ctx.env,

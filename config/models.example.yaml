@@ -22,10 +22,9 @@ proxy:
     max_preview_bytes: 65536
 
 providers:
-  # 苍穹 AI 平台（OpenAI Chat Completions 兼容，动态 csid 签名鉴权）
+  # 苍穹 AI 平台（OpenAI Chat Completions 兼容，由代理使用固定 AppID 和动态 csid 鉴权）
   cangqiong:
     type: cangqiong
-    app_id_env: CANGQIONG_APP_ID
     authorization_prefix: none        # none | bearer
     # 苍穹数据回流头：原始业务值，Proxy 发送前做 UTF-8 Base64 编码。请按 AQA 实际备案信息修改。
     data_return_headers:
@@ -39,12 +38,10 @@ providers:
   # 任意 OpenAI 兼容服务（本机开发可接其他模型）
   local-openai:
     type: openai
-    api_key_env: LOCAL_OPENAI_API_KEY
 
   # 原生 Anthropic 协议服务（官方 API 或厂商的 Anthropic 兼容端点），透传不转换
   local-anthropic:
     type: anthropic
-    api_key_env: LOCAL_ANTHROPIC_API_KEY
 
 models:
   # supports_vision（布尔，默认 false）：标识该模型端点是否原生支持多模态识图。
@@ -85,6 +82,7 @@ models:
   # ---- 专用多模态视觉模型（仅 routes.vision 识图使用；其他所有工作流统一走苍穹模型）----
   qwen3.8-flash:
     provider: local-openai
+    api_key_env: LOCAL_OPENAI_API_KEY
     protocol: openai_chat
     upstream_url: https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions
     upstream_model: qwen3.8-flash
@@ -94,6 +92,7 @@ models:
   # ---- 本机开发示例（按需修改/删除）----
   local-model:
     provider: local-openai
+    api_key_env: LOCAL_OPENAI_API_KEY
     protocol: openai_chat
     upstream_url: https://api.example.com/v1/chat/completions
     upstream_model: your-model-name

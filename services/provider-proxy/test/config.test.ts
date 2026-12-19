@@ -14,13 +14,23 @@ test("models.example.yaml from the repo passes validation", () => {
   assert.equal(loaded.port, 8790);
   assert.equal(loaded.usageLogPath, "/tmp/aqa-home/.aqa/usage/usage.jsonl");
   assert.equal(loaded.trace.dir, "/tmp/aqa-home/.aqa/traces");
-  // 未设置 CANGQIONG_APP_ID 等变量时只告警，不阻止启动
-  assert.ok(loaded.warnings.some((w) => w.includes("CANGQIONG_APP_ID")));
+  assert.ok(!loaded.warnings.some((w) => w.includes("CANGQIONG_APP_ID")));
   const cq = loaded.config.providers.cangqiong;
   assert.equal(cq?.type, "cangqiong");
   if (cq?.type === "cangqiong") {
     assert.equal(cq.data_return_headers.x_systemname, "集中运营平台");
   }
+});
+
+test("legacy provider credentials are ignored by the proxy", () => {
+  const raw = baseRawConfig("http://u");
+  Object.assign(raw.providers["local-openai"], { api_key: "old", api_key_env: "OLD_KEY" });
+  Object.assign(raw.providers.cangqiong, { app_id: "old", app_id_env: "OLD_APP_ID" });
+  const { config, warnings } = buildLoadedConfig(raw, env);
+  assert.deepEqual(config.providers["local-openai"], { type: "openai" });
+  assert.ok(!("app_id" in config.providers.cangqiong!));
+  assert.ok(!warnings.some(w => w.includes("OLD_")));
+  assert.ok(warnings.some(w => w.includes("TEST_OPENAI_KEY")));
 });
 
 test("missing or short task token secret fails fast", () => {
@@ -106,8 +116,8 @@ test("defaults are applied (enable_thinking=false, supports_vision=false, author
   const loaded = buildLoadedConfig(
     {
       providers: {
-        cq: { type: "cangqiong", app_id_env: "APP" },
-        an: { type: "anthropic", api_key_env: "KEY" },
+        cq: { type: "cangqiong" },
+        an: { type: "anthropic" },
       },
       models: {
         a: { provider: "cq", protocol: "openai_chat", upstream_url: "http://x/v1/chat/completions", upstream_model: "m" },

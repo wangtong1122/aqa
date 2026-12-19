@@ -764,11 +764,9 @@ def export_report(
 # ---------------------------------------------------------------- 模型路由配置 & 后台任务 SSE
 
 
-class ModelsRoutePatch(BaseModel):
+class ModelsRoutePatch(BaseModel, extra="forbid"):
     routes: dict[str, str]
     models: dict[str, dict[str, Any]] | None = None
-    provider_keys: dict[str, str] | None = None
-    clear_provider_keys: list[str] | None = None
 
 
 def _mask_secret(raw_val: str | None) -> str:
@@ -786,40 +784,24 @@ def _mask_secret(raw_val: str | None) -> str:
     return f"{plain[:4]}****{plain[-4:]}"
 
 
-def _sanitize_provider(p: dict[str, Any]) -> dict[str, Any]:
-    ptype = str(p.get("type") or "openai")
-    inline_key = p.get("app_id") if ptype == "cangqiong" else p.get("api_key")
-    env_name = str((p.get("app_id_env") if ptype == "cangqiong" else p.get("api_key_env")) or "")
-    has_env = bool(env_name and os.environ.get(env_name, "").strip())
-    return {
-        "type": ptype,
-        "key_env": env_name,
-        "has_inline_key": bool(inline_key and str(inline_key).strip()),
-        "has_env_key": has_env,
-        "has_key": bool((inline_key and str(inline_key).strip()) or has_env),
-        "key_masked": _mask_secret(inline_key) if inline_key else "",
-    }
-
-
-def _sanitize_model(m: dict[str, Any], providers_info: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    prov = str(m.get("provider") or "")
-    inline_key = m.get("api_key")
-    env_name = str(m.get("api_key_env") or "")
-    has_env = bool(env_name and os.environ.get(env_name, "").strip())
-    prov_info = providers_info.get(prov) or {}
-    return {
-        "provider": prov,
-        "protocol": str(m.get("protocol") or "openai_chat"),
-        "upstream_url": str(m.get("upstream_url") or ""),
-        "upstream_model": str(m.get("upstream_model") or ""),
-        "enable_thinking": bool(m.get("enable_thinking", False)),
-        "supports_vision": bool(m.get("supports_vision", False)),
-        "api_key_env": env_name,
-        "has_api_key": bool(inline_key and str(inline_key).strip()),
-        "has_env_key": has_env,
-        "api_key_masked": _mask_secret(inline_key) if inline_key else "",
-        "provider_has_key": bool(prov_info.get("has_key")),
-    }
+def _public_models(config: ModelsConfig) -> dict[str, Any]:
+    providers = {name: {"type": provider["type"]} for name, provider in config.providers.items()}
+    models = {}
+    for alias, model in config.models.items():
+        provider = str(model.get("provider") or "")
+        entry = {
+            "provider": provider,
+            "protocol": model.get("protocol", "openai_chat"),
+            "upstream_url": model.get("upstream_url", ""),
+            "upstream_model": model.get("upstream_model", ""),
+            "enable_thinking": bool(model.get("enable_thinking")),
+            "supports_vision": bool(model.get("supports_vision")),
+        }
+        if providers.get(provider, {}).get("type") != "cangqiong":
+            key = model.get("api_key")
+            entry.update(api_key_env=model.get("api_key_env", ""), has_api_key=bool(key), api_key_masked=_mask_secret(key))
+        models[alias] = entry
+    return {"providers": providers, "models": models, "routes": config.routes}
 
 
 def _aggregate_usage(project_id: str | None = None) -> dict[str, Any]:
@@ -858,12 +840,9 @@ def get_models_config(
         proxy_ok = httpx.get(f"{settings.proxy_url.rstrip('/')}/health", timeout=2.0).status_code == 200
     except Exception:  # noqa: BLE001
         proxy_ok = False
-    providers_info = {k: _sanitize_provider(v) for k, v in cfg.providers.items()}
-    models_info = {k: _sanitize_model(v, providers_info) for k, v in cfg.models.items()}
     return {
         "proxy_url": settings.proxy_url, "proxy_healthy": proxy_ok,
-        "providers": providers_info,
-        "models": models_info, "routes": cfg.routes, "usage": _aggregate_usage(),
+        **_public_models(cfg), "usage": _aggregate_usage(),
     }
 
 
@@ -892,35 +871,18 @@ def update_models_config(
     providers: dict[str, dict[str, Any]] = raw.setdefault("providers", {})
     existing_models: dict[str, dict[str, Any]] = raw.get("models") or {}
 
-    # 1. 更新平台级共享密钥（保存时统一加密）
-    if body.clear_provider_keys:
-        for pname in body.clear_provider_keys:
-            p = providers.get(pname)
-            if p:
-                p.pop("app_id" if p.get("type") == "cangqiong" else "api_key", None)
-    if body.provider_keys:
-        for pname, secret_val in body.provider_keys.items():
-            if not secret_val or not secret_val.strip():
-                continue
-            p = providers.get(pname)
-            if not p:
-                continue
-            field_name = "app_id" if p.get("type") == "cangqiong" else "api_key"
-            p[field_name] = secret_val.strip()
-
-    # 2. 更新模型清单（保留未重填的已有加密 api_key，永不把前端只读脱敏字段写回数据库）
     if body.models is not None:
         cleaned_models: dict[str, dict[str, Any]] = {}
         for alias, m in body.models.items():
             prev = existing_models.get(alias) or {}
             prov_name = str(m.get("provider") or prev.get("provider") or "local-openai").strip()
-            protocol = str(m.get("protocol") or prev.get("protocol") or "openai_chat").strip()
             if prov_name not in providers:
-                providers[prov_name] = {
-                    "type": "anthropic" if protocol == "anthropic_messages" else "openai",
-                }
-            # 确保 protocol 与 provider 类型一致，避免 Proxy 校验失败
-            ptype = providers[prov_name].get("type")
+                if prov_name == "cangqiong":
+                    providers[prov_name] = {"type": "cangqiong"}
+                else:
+                    native = m.get("protocol") == "anthropic_messages"
+                    providers[prov_name] = {"type": "anthropic" if native else "openai"}
+            ptype = providers[prov_name]["type"]
             protocol = "anthropic_messages" if ptype == "anthropic" else "openai_chat"
 
             entry: dict[str, Any] = {
@@ -931,7 +893,6 @@ def update_models_config(
                 "enable_thinking": bool(m.get("enable_thinking", False)),
                 "supports_vision": bool(m.get("supports_vision", prev.get("supports_vision", False))),
             }
-            api_key_env = str(m.get("api_key_env") or "").strip()
             # 代理会整份校验配置，避免单个无效模型导致所有请求不可用。
             if not alias.strip() or not prov_name or not entry["upstream_model"]:
                 raise HTTPException(422, "请填写模型别名、供应商和上游模型名称")
@@ -943,17 +904,17 @@ def update_models_config(
                     raise ValueError
             except ValueError as exc:
                 raise HTTPException(422, "请填写不含用户名和密码的 HTTP(S) 上游地址") from exc
-            if api_key_env:
-                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env):
-                    raise HTTPException(422, "API Key 环境变量名无效")
-                entry["api_key_env"] = api_key_env
-
-            new_key = str(m.get("api_key") or "").strip()
-            clear_key = bool(m.get("clear_api_key"))
-            if new_key:
-                entry["api_key"] = new_key
-            elif not clear_key and prev.get("api_key"):
-                entry["api_key"] = prev["api_key"]
+            if ptype != "cangqiong":
+                api_key_env = str(m.get("api_key_env") or "").strip()
+                if api_key_env:
+                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env):
+                        raise HTTPException(422, "API Key 环境变量名无效")
+                    entry["api_key_env"] = api_key_env
+                new_key = str(m.get("api_key") or "").strip()
+                if new_key:
+                    entry["api_key"] = new_key
+                elif not m.get("clear_api_key") and prev.get("provider") == prov_name and prev.get("api_key"):
+                    entry["api_key"] = prev["api_key"]
 
             cleaned_models[alias] = entry
         raw["models"] = cleaned_models
@@ -972,9 +933,7 @@ def update_models_config(
     except SecretError as exc:
         raise HTTPException(422, str(exc)) from exc
     db.commit()
-    providers_info = {k: _sanitize_provider(v) for k, v in config.providers.items()}
-    models_info = {k: _sanitize_model(v, providers_info) for k, v in config.models.items()}
-    return {"ok": True, "routes": raw["routes"], "models": models_info, "providers": providers_info}
+    return {"ok": True, **_public_models(config)}
 
 
 class ModelPingReq(BaseModel):

@@ -23,7 +23,6 @@ test("buildCangqiongOpenAIHeaders builds the applied Cangqiong Authorization pay
   const upstreamUrl = "http://10.20.9.52:9050/groupaceBwaXq/api/v1/qwen3/chat/completions";
   const { csid, headers } = buildCangqiongOpenAIHeaders(
     {
-      appId,
       authorizationPrefix: "none",
       dataReturnHeaders: dataAgentDataReturnHeaders,
     },
@@ -63,7 +62,6 @@ test("buildCangqiongOpenAIHeaders builds the applied Cangqiong Authorization pay
 test("buildCangqiongCsid falls back to raw Authorization when configured", () => {
   const { headers } = buildCangqiongOpenAIHeaders(
     {
-      appId: "app2",
       authorizationPrefix: "none",
     },
     "https://example.com/chat/completions",
@@ -75,7 +73,7 @@ test("buildCangqiongCsid falls back to raw Authorization when configured", () =>
 
 test("buildCangqiongOpenAIHeaders adds Bearer prefix when authorizationPrefix=bearer", () => {
   const { headers } = buildCangqiongOpenAIHeaders(
-    { appId: "app2", authorizationPrefix: "bearer" },
+    { authorizationPrefix: "bearer" },
     "https://example.com/chat/completions",
     () => "abcdef"
   );

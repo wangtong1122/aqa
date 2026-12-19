@@ -312,7 +312,7 @@ def test_multi_repos_and_structured_multi_databases(tmp_path: Path, monkeypatch:
 
 
 def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证模型级与平台级 API Key 加密写入主库、接口仅返回脱敏值、编辑留空不丢密钥与清除生效。"""
+    """验证模型独立密钥加密、脱敏、保留和清除，苍穹不接收模型密钥。"""
     import yaml
 
     from aqa.secrets import generate_master_key
@@ -323,7 +323,6 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
         yaml.safe_dump(
             {
                 "providers": {
-                    "cangqiong": {"type": "cangqiong", "app_id_env": "CANGQIONG_APP_ID"},
                     "local-openai": {"type": "openai", "api_key_env": "LOCAL_OPENAI_API_KEY"},
                     "local-anthropic": {"type": "anthropic", "api_key_env": "LOCAL_ANTHROPIC_API_KEY"},
                 },
@@ -356,14 +355,25 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
         tok = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"}).json()["access_token"]
         headers = {"Authorization": f"Bearer {tok}"}
 
-        # 1. 保存模型独立 API Key + 平台共享密钥
+        # 旧配置入口已移除，不允许请求静默成功。
+        for field, value in [("provider_keys", {"cangqiong": "old"}), ("clear_provider_keys", ["cangqiong"])]:
+            rejected = client.put("/api/v1/models", headers=headers, json={"routes": {}, field: value})
+            assert rejected.status_code == 422
+
+        # 1. 空平台配置也能新建苍穹模型，模型密钥不能覆盖固定鉴权。
         upd = client.put(
             "/api/v1/models",
             headers=headers,
             json={
                 "routes": {"default": "my-deepseek"},
-                "provider_keys": {"cangqiong": "cq-app-live-8899"},
                 "models": {
+                    "cq": {
+                        "provider": "cangqiong",
+                        "upstream_url": "https://cq.example.com/v1/chat/completions",
+                        "upstream_model": "q",
+                        "api_key": "cq-app-live-8899",
+                        "api_key_env": "OLD_CQ_KEY",
+                    },
                     "m-base": {
                         "provider": "local-openai",
                         "protocol": "openai_chat",
@@ -395,7 +405,9 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
         cfg = load_models()
         assert cfg.model_for("case_design") == "my-deepseek"
         assert cfg.models["my-deepseek"]["api_key"].startswith("enc:v1:")
-        assert cfg.providers["cangqiong"]["app_id"].startswith("enc:v1:")
+        assert cfg.providers["cangqiong"] == {"type": "cangqiong"}
+        assert cfg.models["cq"]["protocol"] == "openai_chat"
+        assert "api_key" not in cfg.models["cq"] and "api_key_env" not in cfg.models["cq"]
 
         # 校验 GET 接口脱敏返回，无明文也无原始密文
         got = client.get("/api/v1/models", headers=headers).json()
@@ -403,8 +415,8 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
         assert ds["has_api_key"] is True
         assert ds["api_key_masked"] == "sk-t****9876"
         assert "api_key" not in ds
-        assert got["providers"]["cangqiong"]["has_inline_key"] is True
-        assert got["providers"]["cangqiong"]["key_masked"] == "cq-a****8899"
+        assert got["providers"]["cangqiong"] == {"type": "cangqiong"}
+        assert not any("key" in field for field in got["models"]["cq"])
 
         bad = client.put(
             "/api/v1/models", headers=headers,
@@ -434,13 +446,12 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
         assert upd2.json()["models"]["my-deepseek"]["has_api_key"] is True
         assert upd2.json()["models"]["my-deepseek"]["api_key_masked"] == "sk-t****9876"
 
-        # 3. 显式清除模型独立密钥与平台密钥
+        # 3. 清除模型密钥后不再回退到旧环境变量
         upd3 = client.put(
             "/api/v1/models",
             headers=headers,
             json={
                 "routes": {"default": "my-deepseek"},
-                "clear_provider_keys": ["cangqiong"],
                 "models": {
                     "my-deepseek": {
                         "provider": "local-openai",
@@ -454,7 +465,7 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
         )
         assert upd3.status_code == 200
         assert upd3.json()["models"]["my-deepseek"]["has_api_key"] is False
-        assert upd3.json()["providers"]["cangqiong"]["has_inline_key"] is False
+        assert not upd3.json()["models"]["my-deepseek"]["api_key_env"]
         assert not (cfg_dir / "models.yaml").exists()
 
     reset_engine()

@@ -44,12 +44,11 @@ export function baseRawConfig(upstreamBase: string, extra: { trace?: boolean } =
     providers: {
       cangqiong: {
         type: "cangqiong",
-        app_id_env: "TEST_CANGQIONG_APP_ID",
         authorization_prefix: "none",
         data_return_headers: TEST_DATA_RETURN_HEADERS,
       },
-      "local-openai": { type: "openai", api_key_env: "TEST_OPENAI_KEY" },
-      "local-anthropic": { type: "anthropic", api_key_env: "TEST_ANTHROPIC_KEY" },
+      "local-openai": { type: "openai" },
+      "local-anthropic": { type: "anthropic" },
     },
     models: {
       "glm-5.1": {
@@ -61,6 +60,7 @@ export function baseRawConfig(upstreamBase: string, extra: { trace?: boolean } =
       },
       "local-model": {
         provider: "local-openai",
+        api_key_env: "TEST_OPENAI_KEY",
         protocol: "openai_chat",
         upstream_url: `${upstreamBase}/oa/v1`,
         upstream_model: "local-upstream-model",
@@ -68,6 +68,7 @@ export function baseRawConfig(upstreamBase: string, extra: { trace?: boolean } =
       },
       "native-claude": {
         provider: "local-anthropic",
+        api_key_env: "TEST_ANTHROPIC_KEY",
         protocol: "anthropic_messages",
         upstream_url: `${upstreamBase}/anthropic/v1`,
         upstream_model: "claude-sonnet-4-5-upstream",
@@ -142,7 +143,6 @@ export async function startProxy(
     NODE_ENV: "test",
     AQA_HOME: home,
     AQA_TASK_TOKEN_SECRET: TEST_SECRET,
-    TEST_CANGQIONG_APP_ID: "nlzxglfx",
     TEST_OPENAI_KEY: "sk-test-openai-key-1234567890",
     TEST_ANTHROPIC_KEY: "sk-ant-real-secret-1234567890",
     ...envExtra,

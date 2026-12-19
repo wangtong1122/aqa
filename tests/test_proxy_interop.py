@@ -89,10 +89,11 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path) -> None:
             "usage_log": usage_rel,
             "trace": {"enabled": False, "dir": ".aqa/traces", "max_preview_bytes": 4096},
         },
-        "providers": {"local-openai": {"type": "openai", "api_key_env": "LOCAL_OPENAI_API_KEY"}},
+        "providers": {"local-openai": {"type": "openai"}},
         "models": {
             "glm-5.1": {
                 "provider": "local-openai",
+                "api_key_env": "LOCAL_OPENAI_API_KEY",
                 "protocol": "openai_chat",
                 "upstream_url": f"http://127.0.0.1:{up_port}/v1/chat/completions",
                 "upstream_model": "GLM-5.1",

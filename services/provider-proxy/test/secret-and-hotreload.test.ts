@@ -30,16 +30,15 @@ test("decryptSecretValue decrypts Python enc:v1 AES-256-GCM ciphertext and passe
   assert.throws(() => decryptSecretValue(enc, {}), /AQA_SECRET_KEY/);
 });
 
-test("buildForwardHeaders resolves model api_key > provider api_key > env for openai, anthropic and cangqiong", () => {
+test("model keys are isolated and Cangqiong always uses its fixed AppID", () => {
   const keyB64 = randomBytes(32).toString("base64");
   const env = { AQA_SECRET_KEY: keyB64, FALLBACK_KEY: "sk-env-fallback" };
 
-  // OpenAI：模型独立加密 api_key 优先于 provider 环境变量
+  // OpenAI：模型加密 api_key 优先于模型环境变量
   const openaiHeaders = buildForwardHeaders(
     {},
     {
-      providerName: "local-openai",
-      provider: { type: "openai", api_key_env: "FALLBACK_KEY" },
+      provider: { type: "openai" },
       model: {
         provider: "local-openai",
         protocol: "openai_chat",
@@ -47,6 +46,7 @@ test("buildForwardHeaders resolves model api_key > provider api_key > env for op
         upstream_model: "qwen-max",
         enable_thinking: false,
         api_key: encryptLikePython("sk-model-own-key", keyB64),
+        api_key_env: "FALLBACK_KEY",
       },
       upstreamUrl: "https://api.example.com/v1/chat/completions",
       env,
@@ -55,14 +55,14 @@ test("buildForwardHeaders resolves model api_key > provider api_key > env for op
   );
   assert.equal(openaiHeaders.get("authorization"), "Bearer sk-model-own-key");
 
-  // Anthropic：无 api_key_env 时直接用 provider.api_key
+  // Anthropic：使用模型独立环境变量
   const anthHeaders = buildForwardHeaders(
     {},
     {
-      providerName: "local-anthropic",
-      provider: { type: "anthropic", api_key: encryptLikePython("sk-ant-provider", keyB64), anthropic_version: "2023-06-01" },
+      provider: { type: "anthropic", anthropic_version: "2023-06-01" },
       model: {
         provider: "local-anthropic",
+        api_key_env: "FALLBACK_KEY",
         protocol: "anthropic_messages",
         upstream_url: "https://api.anthropic.com/v1/messages",
         upstream_model: "claude-sonnet-4-5",
@@ -73,22 +73,22 @@ test("buildForwardHeaders resolves model api_key > provider api_key > env for op
       hasBody: true,
     }
   );
-  assert.equal(anthHeaders.get("x-api-key"), "sk-ant-provider");
+  assert.equal(anthHeaders.get("x-api-key"), "sk-env-fallback");
   assert.equal(anthHeaders.get("anthropic-version"), "2023-06-01");
 
-  // Cangqiong：直接从 provider.app_id 密文解密并签名
+  // Cangqiong：即使旧模型带有无效密钥也不会读取它
   const cqHeaders = buildForwardHeaders(
     {},
     {
-      providerName: "cangqiong",
       provider: {
         type: "cangqiong",
-        app_id: encryptLikePython("cq-app-secret-01", keyB64),
         authorization_prefix: "none",
         data_return_headers: {},
       },
       model: {
         provider: "cangqiong",
+        api_key: "enc:v1:ignored",
+        api_key_env: "UNSET",
         protocol: "openai_chat",
         upstream_url: "http://10.0.0.1:9050/v1/chat/completions",
         upstream_model: "GLM-5.1",
@@ -99,7 +99,10 @@ test("buildForwardHeaders resolves model api_key > provider api_key > env for op
       hasBody: true,
     }
   );
-  assert.ok(cqHeaders.get("csid")?.includes("cq-app-secret-01") || Boolean(cqHeaders.get("authorization")));
+  const payload = JSON.parse(Buffer.from(cqHeaders.get("authorization")!, "base64").toString());
+  assert.equal(payload.appid, "nlzxglfx");
+  assert.ok(payload.csid.startsWith(payload.appid));
+  assert.equal(cqHeaders.has("x-api-key"), false);
 });
 
 test("proxy hot-reloads models.yaml when a new model with encrypted api_key is saved", async () => {

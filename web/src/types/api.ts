@@ -1084,11 +1084,6 @@ export interface TestReportItem {
 
 export interface ProviderSummary {
   type: string
-  key_env?: string
-  has_inline_key?: boolean
-  has_env_key?: boolean
-  has_key?: boolean
-  key_masked?: string
 }
 
 export interface ModelDef {
@@ -1100,9 +1095,7 @@ export interface ModelDef {
   supports_vision?: boolean
   api_key_env?: string
   has_api_key?: boolean
-  has_env_key?: boolean
   api_key_masked?: string
-  provider_has_key?: boolean
   [k: string]: unknown
 }
 

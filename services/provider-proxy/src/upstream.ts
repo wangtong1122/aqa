@@ -54,7 +54,6 @@ export function buildForwardHeaders(
   inbound: IncomingHttpHeaders,
   options: {
     provider: ProviderConfig;
-    providerName: string;
     model: ModelConfig;
     upstreamUrl: string;
     env: Env;
@@ -82,101 +81,37 @@ export function buildForwardHeaders(
   // 避免上游返回压缩内容后，fetch 自动解压与透传响应头不一致。
   headers.set("accept-encoding", "identity");
 
-  const resolveDirectSecret = (raw: string | undefined): string | undefined => {
-    if (!raw?.trim()) return undefined;
+  if (provider.type === "cangqiong") {
+    const { headers: gatewayHeaders } = buildCangqiongOpenAIHeaders(
+      {
+        authorizationPrefix: provider.authorization_prefix,
+        dataReturnHeaders: provider.data_return_headers,
+      },
+      options.upstreamUrl
+    );
+    for (const [key, value] of Object.entries(gatewayHeaders)) headers.set(key, value);
+    return headers;
+  }
+
+  let apiKey: string | undefined;
+  if (model.api_key) {
     try {
-      const val = decryptSecretValue(raw, env).trim();
-      return val || undefined;
+      apiKey = decryptSecretValue(model.api_key, env).trim();
     } catch (error) {
-      if (error instanceof SecretDecryptError) {
-        throw new ProviderAuthError(error.message);
-      }
+      if (error instanceof SecretDecryptError) throw new ProviderAuthError(error.message);
       throw error;
     }
-  };
+  } else if (model.api_key_env) {
+    apiKey = env[model.api_key_env]?.trim();
+    if (!apiKey) throw new ProviderAuthError(`模型 "${model.upstream_model}" 缺少环境变量 ${model.api_key_env}`);
+  }
 
-  const resolveCredential = (
-    inlineModelVal: string | undefined,
-    modelEnvName: string | undefined,
-    inlineProviderVal: string | undefined,
-    providerEnvName: string | undefined,
-    purpose: string,
-    required: boolean
-  ): string | undefined => {
-    const fromModelInline = resolveDirectSecret(inlineModelVal);
-    if (fromModelInline) return fromModelInline;
-    if (modelEnvName) {
-      const v = env[modelEnvName]?.trim();
-      if (v) return v;
-      throw new ProviderAuthError(`模型 "${model.upstream_model}" 缺少环境变量 ${modelEnvName}（${purpose}）`);
-    }
-    const fromProviderInline = resolveDirectSecret(inlineProviderVal);
-    if (fromProviderInline) return fromProviderInline;
-    if (providerEnvName) {
-      const v = env[providerEnvName]?.trim();
-      if (v) return v;
-      throw new ProviderAuthError(`provider "${options.providerName}" 缺少环境变量 ${providerEnvName}（${purpose}）`);
-    }
-    if (required) {
-      throw new ProviderAuthError(
-        `provider "${options.providerName}" 与模型 "${model.upstream_model}" 均未配置 ${purpose}`
-      );
-    }
-    return undefined;
-  };
-
-  switch (provider.type) {
-    case "cangqiong": {
-      const appId = resolveCredential(
-        model.api_key,
-        model.api_key_env,
-        provider.app_id,
-        provider.app_id_env,
-        "苍穹 app_id",
-        true
-      )!;
-      const { headers: gatewayHeaders } = buildCangqiongOpenAIHeaders(
-        {
-          appId,
-          authorizationPrefix: provider.authorization_prefix,
-          dataReturnHeaders: provider.data_return_headers,
-        },
-        options.upstreamUrl
-      );
-      for (const [key, value] of Object.entries(gatewayHeaders)) {
-        headers.set(key, value);
-      }
-      break;
-    }
-    case "openai": {
-      const apiKey = resolveCredential(
-        model.api_key,
-        model.api_key_env,
-        provider.api_key,
-        provider.api_key_env,
-        "API key",
-        false
-      );
-      if (apiKey) {
-        headers.set("authorization", `Bearer ${apiKey}`);
-      }
-      break;
-    }
-    case "anthropic": {
-      const apiKey = resolveCredential(
-        model.api_key,
-        model.api_key_env,
-        provider.api_key,
-        provider.api_key_env,
-        "API key",
-        true
-      )!;
-      headers.set("x-api-key", apiKey);
-      if (!headers.has("anthropic-version")) {
-        headers.set("anthropic-version", provider.anthropic_version);
-      }
-      break;
-    }
+  if (provider.type === "anthropic") {
+    if (!apiKey) throw new ProviderAuthError(`模型 "${model.upstream_model}" 未配置 API Key`);
+    headers.set("x-api-key", apiKey);
+    if (!headers.has("anthropic-version")) headers.set("anthropic-version", provider.anthropic_version);
+  } else if (apiKey) {
+    headers.set("authorization", `Bearer ${apiKey}`);
   }
   return headers;
 }
