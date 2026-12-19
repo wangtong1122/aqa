@@ -1,4 +1,4 @@
-# 控制面核心服务：Provider Proxy (:8790) + Platform API & Web (:4810)
+# 控制面核心服务：Provider Proxy (:8790) + Platform API (:4810)
 apiVersion: apps/v1
 kind: Deployment
 metadata:

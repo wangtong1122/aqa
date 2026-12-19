@@ -1,4 +1,4 @@
-"""FastAPI 应用装配：/api/v1 路由、健康检查、数据库连接池初始化、前端静态产物托管。"""
+"""FastAPI 应用装配：/api/v1 路由、健康检查、数据库连接池初始化。"""
 
 from __future__ import annotations
 
@@ -8,8 +8,6 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -43,7 +41,7 @@ async def _lifespan(_app: FastAPI):
 
 
 def create_app() -> FastAPI:
-    """装配 FastAPI 实例：注册 CORS、健康检查、`/api/v1` 业务路由及前端 SPA 静态托管。"""
+    """装配 FastAPI 实例：注册 CORS、健康检查、`/api/v1` 业务路由。"""
     app = FastAPI(
         title="AQA v2 Platform API",
         version="2.1.0",
@@ -92,30 +90,6 @@ def create_app() -> FastAPI:
     for r in (benchmarks.router, callbacks.router, inputs.router, quality.router, operations.router, auth.router, projects.router, project_skills.router, sources.router, rules_knowledge.router, requirements.router,
               test_cases.router, runs_defects.router, explorations.router, cockpit_evolution.router):
         app.include_router(r, prefix=prefix)
-
-    # 生产/打包模式：如果 web/dist 存在，直接由 FastAPI 托管 Vue 3 前端 SPA
-    web_dist = aqa_home() / "web" / "dist"
-    if web_dist.exists():
-        assets_dir = web_dist / "assets"
-        if assets_dir.exists():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
-
-        web_dist_resolved = web_dist.resolve()
-
-        @app.get("/{full_path:path}", include_in_schema=False)
-        def spa_fallback(full_path: str):
-            # 未匹配的 API 请求不能回退到前端首页。
-            if full_path == "api" or full_path.startswith("api/"):
-                raise HTTPException(status_code=404, detail="接口不存在")
-            if full_path:
-                try:
-                    candidate = (web_dist_resolved / full_path).resolve()
-                    if candidate.is_relative_to(web_dist_resolved) and candidate.is_file():
-                        return FileResponse(str(candidate), headers={"Cache-Control": "no-cache"})
-                except (OSError, ValueError):
-                    pass
-            # index.html 不缓存，避免前端重新构建后浏览器仍引用旧 hash 资源
-            return FileResponse(str(web_dist_resolved / "index.html"), headers={"Cache-Control": "no-cache"})
 
     return app
 

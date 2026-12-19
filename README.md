@@ -36,7 +36,7 @@
 | 服务 | 本机地址 | 说明 |
 | :--- | :--- | :--- |
 | **Web 控制台（开发模式）** | `http://127.0.0.1:4811` | Vue 3 + Element Plus + ECharts（自动代理 `/api` 到 `:4810`） |
-| **Platform API（含生产静态托管）** | `http://127.0.0.1:4810` | FastAPI + SSE（Swagger 文档：`/api/v1/docs`；构建 `web/dist` 后可直接访问页面） |
+| **Platform API** | `http://127.0.0.1:4810` | FastAPI + SSE（Swagger 文档：`/api/v1/docs`） |
 | **Worker** | 无监听端口 | 每 0.5 秒轮询 MySQL，领取任务并执行，支持多副本 |
 | **Scheduler** | 无监听端口 | 触发定时测试、恢复过期租约并清理过期回调 |
 | **模型连接服务（Provider Proxy）** | `http://127.0.0.1:8790` | Node 协议转换代理（复用 `data-agent`，Anthropic ⇄ OpenAI + 苍穹签名 + 用量统计） |
@@ -57,7 +57,7 @@ git clone git@github.com:wangtong1122/aqa.git && cd aqa   # 当前开发分支�
 uv sync --locked
 uv run playwright install chromium
 (cd services/provider-proxy && npm ci && npm run build)
-(cd web && npm ci && npm run build)
+(cd web && npm ci)
 
 # 2. 复制配置并替换占位符。密钥可用 openssl rand -base64 32 生成
 cp -n .env.example .env
@@ -119,7 +119,7 @@ uv run python -m aqa.coordination.service scheduler
 npm --prefix web run dev -- --host 127.0.0.1 --port 4811
 ```
 
-打开浏览器访问 `http://127.0.0.1:4811`（或 `http://127.0.0.1:4810`），执行开发账号脚本后，可使用以下本地账号登录。
+打开浏览器访问 `http://127.0.0.1:4811`，执行开发账号脚本后，可使用以下本地账号登录。
 - 管理员：`admin` / `Admin@123456`
 - 测试工程师：`qa_wang` / `Qa@123456`
 
@@ -152,7 +152,8 @@ docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
 # 2. 本地/单机保持 AQA_EXECUTION_MODE=docker 并启动平台 API
 # （生产集群设为 AQA_EXECUTION_MODE=kubernetes，详见 deploy/k8s/README.md）
 
-# 仅预览控制台时可用以下命令。Compose 预览不启动 Worker 和 Scheduler，完整测试请用第 3 节。
+# Compose 预览启动 MySQL、API 和模型代理。控制台另按第 3 节终端 5 启动。
+# 预览不启动 Worker 和 Scheduler，完整测试请用第 3 节。
 docker compose --profile preview up -d --build
 ```
 

@@ -219,20 +219,22 @@ def test_async_report_once(client):
     assert len(client.get(path).json()) == 1
 
 
-def test_spa_fallback_does_not_mask_missing_api(tmp_path, monkeypatch):
+def test_api_does_not_serve_frontend_even_when_built(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
     from aqa.api.app import create_app
 
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     dist = tmp_path / "web" / "dist"
-    dist.mkdir(parents=True)
+    (dist / "assets").mkdir(parents=True)
+    (dist / "assets" / "app.js").write_text("console.log(1)", encoding="utf-8")
     (dist / "index.html").write_text("<html>app</html>", encoding="utf-8")
     client = TestClient(create_app())
-    assert client.get("/projects").text == "<html>app</html>"
-    missing = client.get("/api/v1/unknown-inbox")
-    assert missing.status_code == 404
-    assert missing.json()["detail"] == "接口不存在"
+    assert client.get("/api/v1/health").status_code == 200
+    for path in ("/", "/projects", "/index.html", "/assets/app.js", "/api/v1/unknown-inbox"):
+        response = client.get(path)
+        assert response.status_code == 404, path
+        assert "detail" in response.json()
 
 
 def test_personal_inbox_scope_and_pagination(client):
