@@ -1,0 +1,63 @@
+import { readFileSync } from "node:fs";
+import { createPool, type PoolOptions, type RowDataPacket } from "mysql2/promise";
+import { buildLoadedConfig, ConfigError, type Env, type LoadedConfig } from "./config.js";
+
+const LOCAL_DATABASE = "mysql://aqa:aqa_local_2026@127.0.0.1:3311/aqa_platform";
+
+export function databaseOptions(env: Env): PoolOptions {
+  const dsn = env.AQA_PROXY_DATABASE_URL?.trim() || env.AQA_DATABASE_URL?.trim();
+  if (!dsn && env.NODE_ENV === "production") throw new ConfigError("生产环境需要配置 AQA_DATABASE_URL");
+  let url: URL;
+  try {
+    url = new URL(dsn || LOCAL_DATABASE);
+  } catch {
+    throw new ConfigError("平台数据库连接地址无效");
+  }
+  if (!["mysql:", "mysql+pymysql:"].includes(url.protocol) || !url.hostname || url.pathname.length <= 1) {
+    throw new ConfigError("模型配置需要 MySQL 平台库");
+  }
+  const ca = url.searchParams.get("ssl_ca");
+  return {
+    host: url.hostname.replace(/^\[|\]$/g, ""),
+    port: Number(url.port || 3306),
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    database: decodeURIComponent(url.pathname.slice(1)),
+    charset: "utf8mb4",
+    ssl: ca ? { ca: readFileSync(ca), rejectUnauthorized: true } : undefined,
+    connectTimeout: 5000,
+    connectionLimit: 4,
+    queueLimit: 100,
+  };
+}
+
+/** 读取一次完整快照。只复用相同内容的校验结果，查询失败时不使用过期密钥。 */
+export function databaseLoader(env: Env, read: () => Promise<string | undefined>) {
+  let previous: { json: string; loaded: LoadedConfig } | undefined;
+  return async (): Promise<LoadedConfig> => {
+    const json = await read();
+    if (!json) throw new ConfigError("平台模型配置尚未初始化，请先启动 API");
+    if (previous?.json === json) return previous.loaded;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(json);
+    } catch {
+      throw new ConfigError("model_configs 中的 JSON 无效");
+    }
+    const loaded = buildLoadedConfig(raw, env, "mysql:model_configs");
+    previous = { json, loaded };
+    return loaded;
+  };
+}
+
+export function openModelDatabase(env: Env) {
+  const pool = createPool(databaseOptions(env));
+  const load = databaseLoader(env, async () => {
+    const [rows] = await pool.query<RowDataPacket[]>({
+      sql: "SELECT config_json FROM model_configs WHERE scope = 'global'",
+      timeout: 5000,
+    });
+    return rows[0]?.config_json;
+  });
+  return { load, close: () => pool.end() };
+}

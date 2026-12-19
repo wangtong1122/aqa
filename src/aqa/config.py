@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import os
-from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
@@ -212,7 +211,7 @@ def normalize_workflow(workflow: str) -> str:
 
 
 class ModelsConfig(BaseModel):
-    """`config/models.yaml` 对应的模型供应商、模型别名与工作流路由配置。"""
+    """平台模型供应商、模型别名与工作流路由配置。"""
 
     proxy: dict[str, Any] = Field(default_factory=dict)
     providers: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -239,16 +238,13 @@ class ModelsConfig(BaseModel):
         return alias
 
 
-@lru_cache(maxsize=1)
 def load_models() -> ModelsConfig:
-    """加载模型配置（优先 `AQA_MODELS_CONFIG`，缺失时回退 `models.example.yaml`）。"""
-    path = Path(os.environ.get("AQA_MODELS_CONFIG", config_dir() / "models.yaml"))
-    if not path.exists():
-        example = config_dir() / "models.example.yaml"
-        if not example.exists():
-            raise FileNotFoundError(f"找不到模型配置 {path}")
-        path = example
-    return ModelsConfig.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+    """按次读取主库，长驻 Worker 无需重启即可使用新路由。"""
+    from aqa.db.model_configs import read_models
+    from aqa.db.session import session_scope
+
+    with session_scope() as db:
+        return read_models(db)
 
 
 # ---------------------------------------------------------------- 运行器环境变量设置

@@ -13,7 +13,7 @@ from sqlalchemy import select
 from aqa import workflows
 from aqa.agent import runner as agent_runner
 from aqa.agent.runner import AgentResult, AgentTask
-from aqa.config import RuntimeSettings, load_models
+from aqa.config import RuntimeSettings
 from aqa.coordination.events import recent
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import (
@@ -57,7 +57,6 @@ def _setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
     monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
-    load_models.cache_clear()
     reset_engine()
     init_db()
     return cfg_dir
@@ -182,7 +181,6 @@ def test_kb_doc_sharding_coverage_dedupe_and_gap_fill(defer_review: bool, tmp_pa
     assert any(c.startswith("知识库分片") for c in calls)
     assert any(c.startswith("覆盖率补漏") for c in calls)
     reset_engine()
-    load_models.cache_clear()
 
 
 def test_kb_doc_sharding_rule_extraction_coverage_and_gap_fill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -271,4 +269,3 @@ def test_kb_doc_sharding_rule_extraction_coverage_and_gap_fill(tmp_path: Path, m
     assert any(c.startswith("业务规则分片") for c in calls)
     assert any(c.startswith("规则补漏") for c in calls)
     reset_engine()
-    load_models.cache_clear()

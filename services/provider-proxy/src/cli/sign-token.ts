@@ -2,27 +2,26 @@
  * 手工签发任务 token（本地调试用）：
  *   npm run sign-token -- --tid t1 --prj demo --wf case_design --mdl glm-5.1 --ttl 3600
  *
- * 密钥读取顺序：--secret-env 指定的环境变量 > 配置文件 proxy.task_token_secret_env > AQA_TASK_TOKEN_SECRET。
+ * 密钥读取顺序：--secret-env 指定的环境变量 > 模型配置 proxy.task_token_secret_env > AQA_TASK_TOKEN_SECRET。
  */
-import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { parse as parseYaml } from "yaml";
-import { resolveConfigPath } from "../config.js";
+import { loadConfig } from "../config.js";
+import { openModelDatabase } from "../database.js";
 import { signTaskToken, type TaskTokenPayload } from "../task-token.js";
 
-function secretEnvFromConfig(): string | undefined {
+async function secretEnvFromConfig(): Promise<string> {
+  if (process.env.AQA_PROXY_CONFIG_SOURCE === "file") {
+    return loadConfig().config.proxy.task_token_secret_env;
+  }
+  const database = openModelDatabase(process.env);
   try {
-    const raw = parseYaml(readFileSync(resolveConfigPath(process.env), "utf8")) as {
-      proxy?: { task_token_secret_env?: unknown };
-    };
-    const name = raw?.proxy?.task_token_secret_env;
-    return typeof name === "string" && name.trim() ? name.trim() : undefined;
-  } catch {
-    return undefined;
+    return (await database.load()).config.proxy.task_token_secret_env;
+  } finally {
+    await database.close();
   }
 }
 
-function main() {
+async function main() {
   const { values } = parseArgs({
     options: {
       tid: { type: "string" },
@@ -52,7 +51,7 @@ function main() {
     return;
   }
 
-  const secretEnv = values["secret-env"] || secretEnvFromConfig() || "AQA_TASK_TOKEN_SECRET";
+  const secretEnv = values["secret-env"] || await secretEnvFromConfig().catch(() => "AQA_TASK_TOKEN_SECRET");
   const secret = process.env[secretEnv];
   if (!secret || secret.length < 32) {
     process.stderr.write(`环境变量 ${secretEnv} 未设置或长度不足 32 字符\n`);
@@ -71,4 +70,4 @@ function main() {
   process.stdout.write(values.json ? `${JSON.stringify({ token, payload })}\n` : `${token}\n`);
 }
 
-main();
+void main();

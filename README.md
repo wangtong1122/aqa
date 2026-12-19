@@ -2,7 +2,7 @@
 
 [手动接入三个示例项目](demos/README.md) · [半天上手指南](docs/half-day-guide.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
 
-任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，Scheduler 负责定时计划和异常恢复。Redis 可选，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0012`。在「任务管理」查看队列与定时测试，在「项目管理 → 权限与审计」维护成员权限和查看审计记录，在「项目管理 → 质量协作」完成发布签核。顶栏「我的消息」汇总各项目的个人通知。
+任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，Scheduler 负责定时计划和异常恢复。Redis 可选，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0013`。在「任务管理」查看队列与定时测试，在「项目管理 → 权限与审计」维护成员权限和查看审计记录，在「项目管理 → 质量协作」完成发布签核。顶栏「我的消息」汇总各项目的个人通知。
 
 从「项目管理 → 版本目录 → 源码包 / ZIP」上传不同子版本的同名仓库，即可查看文件增删改并进入全自动测试。上传只提供分析材料，点击测试需另配已部署的测试入口。
 
@@ -61,7 +61,6 @@ uv run playwright install chromium
 
 # 2. 复制配置并替换占位符。密钥可用 openssl rand -base64 32 生成
 cp -n .env.example .env
-cp -n config/models.example.yaml config/models.yaml
 
 # 3. 确认 .env 中 AQA_EXECUTION_MODE=docker，构建本地沙箱镜像
 docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
@@ -78,18 +77,24 @@ docker compose up -d --wait
 uv run alembic upgrade head   # 首次建库或升级时执行，先确认 .env 指向本地 AQA 库
 ```
 
+平台将模型、供应商、工作流路由和代理设置一起保存在 MySQL 的 `model_configs` 表（`scope='global'`）。首次启动 API 时，空表从 `AQA_MODELS_CONFIG` 指定的文件或 `config/models.yaml` 导入。开发环境没有默认文件时会使用 `config/models.example.yaml`。后续请在「AI 模型」页面维护，修改原文件不会覆盖数据库。
+
+升级时先停止旧版服务，保留原配置，执行迁移并重新构建代理。API、Worker 和代理需要连接同一个平台库。代理可通过 `AQA_PROXY_DATABASE_URL` 单独使用仅有 `model_configs` 查询权限的账号。备份数据库时请另外保管 `AQA_SECRET_KEY` 和供应商环境变量。导入和保存内联密钥时需要有效的主密钥。
+
 以下服务都在宿主机前台运行。每条命令各用一个终端，工作目录均为仓库根目录。
 
-**终端 1 · 模型代理（8790）**
-
-```bash
-node --env-file=.env services/provider-proxy/dist/server.js
-```
-
-**终端 2 · 平台 API（4810）**
+**终端 1 · 平台 API（4810）**
 
 ```bash
 uv run aqa serve --host 127.0.0.1 --port 4810
+```
+
+**终端 2 · 模型代理（8790）**
+
+等 API 初始化模型配置后再启动代理。
+
+```bash
+node --env-file=.env services/provider-proxy/dist/server.js
 ```
 
 **终端 3 · Worker，领取并执行任务**
@@ -162,7 +167,7 @@ uv run pytest -q
 
 # 数据库迁移（离线导出 SQL 交由运维手动执行，或直接调用原生 alembic）
 uv run aqa db sql              # 离线输出全量 MySQL 8.0 建表 DDL（不连库）
-uv run aqa db sql 0006:0012    # 离线输出增量迁移 DDL
+uv run aqa db sql 0006:0013    # 离线输出增量迁移 DDL
 
 # 离线加密敏感配置为 enc:v1:...（需设置 AQA_SECRET_KEY）
 uv run aqa secret encrypt "your-api-key"

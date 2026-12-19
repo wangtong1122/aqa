@@ -4,7 +4,7 @@ AQA v2 的模型 Provider Proxy。沙箱里运行的 Claude Agent SDK / Claude C
 本服务负责：
 
 1. 校验每个任务的 **任务 token**（HMAC，Python 侧签发）；
-2. 按 `config/models.yaml` 中的 **模型别名** 路由到上游；
+2. 按 MySQL 的 `model_configs` 表中的 **模型别名** 路由到上游；
 3. 对 OpenAI Chat Completions 兼容上游（含公司 **苍穹** 网关的动态签名鉴权）做 **Anthropic ⇄ OpenAI Chat 协议转换**（流式 + 非流式）；
    对原生 Anthropic 上游 **原样透传**；
 4. 按任务记录 token **用量 JSONL**，可选写入 **脱敏 trace**。
@@ -43,14 +43,15 @@ provider-proxy ──(openai_chat：翻译为 /chat/completions；anthropic_mess
 
 ## 配置
 
-配置文件与 Python 侧共用，schema 见仓库 [`config/models.example.yaml`](../../config/models.example.yaml)（`proxy` / `providers` / `models` / `routes`）。
+模型配置与 Python 侧共用，schema 见仓库 [`config/models.example.yaml`](../../config/models.example.yaml)（`proxy` / `providers` / `models` / `routes`）。
 
-- 路径：环境变量 `AQA_MODELS_CONFIG`；未设置时使用 `<repo>/config/models.yaml`；若不存在且 `NODE_ENV != production`，回退到 `models.example.yaml`。
+- 首次运行请先迁移数据库并启动平台 API，等待它将配置导入 `model_configs`。生产代理需要设置 `AQA_DATABASE_URL` 或 `AQA_PROXY_DATABASE_URL`。
 - 启动时用 zod 校验，任何错误都会打印明确的字段路径并 **拒绝启动**（未知 provider、协议与 provider 类型不匹配、URL 非法、routes 指向不存在的别名、任务 token 密钥缺失/过短等）。
 - 相对路径（`proxy.usage_log`、`proxy.trace.dir`）相对 `AQA_HOME`（未设置时为仓库根目录）解析。
 - 密钥有两种配法：① `*_env` 指定环境变量名，**每次请求实时读取**（支持轮换）；② 直接写 `api_key` / `app_id`（推荐由 Web 控制台加密写入 `enc:v1:<base64(nonce12 + ciphertext + tag16)>`，AES-256-GCM，AAD=`aqa-credential`；本地也可写明文）。解密使用环境变量 `AQA_SECRET_KEY`（必须与平台后端同一把，Base64 解码后 32 字节）。
 - 密钥解析优先级：模型 `api_key` → 模型 `api_key_env` → provider `api_key`（苍穹为 `app_id`）→ provider `api_key_env`（苍穹为 `app_id_env`）。provider 密钥缺失只在启动时告警，对应模型的请求返回 500。
-- **热重载**：每个已知路由的请求到达时检查配置文件 `mtime`，变化即重新加载并校验（校验失败则告警并继续使用上一份有效配置）；若启动时回退到了 `models.example.yaml` 且未设 `AQA_MODELS_CONFIG`，之后一旦生成 `config/models.yaml` 会自动切换过去。Web 控制台改模型配置后无需重启 Proxy。
+- 每个通过鉴权的请求读取主库中最新的模型、供应商和路由。读取或校验失败返回 503，避免继续使用已撤销的密钥。监听端口、任务鉴权和日志设置在启动时加载。
+- 独立调试代理可设置 `AQA_PROXY_CONFIG_SOURCE=file`，此时只读 YAML，平台控制台修改不会同步到独立代理。
 
 Provider 类型：
 
@@ -68,7 +69,9 @@ Provider 类型：
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `AQA_MODELS_CONFIG` | `<repo>/config/models.yaml` | 配置文件路径 |
+| `AQA_DATABASE_URL` | 开发环境为本地 3311 端口的 aqa_platform | 与平台 API 连接同一 MySQL 库 |
+| `AQA_PROXY_DATABASE_URL` | 同上 | 可选，代理专用只读账号连接串 |
+| `AQA_MODELS_CONFIG` | `<repo>/config/models.yaml` | 仅在独立文件模式下使用 |
 | `AQA_HOME` | 仓库根目录 | 相对路径解析基准（容器内为 `/data`） |
 | `AQA_TASK_TOKEN_SECRET` | — | 任务 token HMAC 密钥（≥ 32 字符；变量名由 `proxy.task_token_secret_env` 决定） |
 | `AQA_SECRET_KEY` | — | 解密 `enc:v1:` 密文 API Key 的主密钥（Base64，32 字节；与平台后端共用）。配置中没有密文时可不设 |
@@ -157,14 +160,14 @@ Agent SDK 中同样通过 `env` 传入上述变量（或 `model: "glm-5.1"`）�
 ```bash
 docker build -t aqa/provider-proxy:dev services/provider-proxy
 docker run --rm -p 8790:8790 --read-only \
-  -v $PWD/config/models.yaml:/etc/aqa/models.yaml:ro \
+  -e AQA_DATABASE_URL \
   -v $PWD/.aqa:/data/.aqa \
   -e AQA_TASK_TOKEN_SECRET=... -e AQA_SECRET_KEY=... -e CANGQIONG_APP_ID=... \
   aqa/provider-proxy:dev
 ```
 
 镜像基于 `node:20-bookworm-slim` 多阶段构建，以 uid `10000` 非 root 运行，兼容 `readOnlyRootFilesystem`（只写挂载的 `/data`）；
-默认 `AQA_HOME=/data`、`AQA_MODELS_CONFIG=/etc/aqa/models.yaml`，`HEALTHCHECK` 访问 `/health`。
+默认 `AQA_HOME=/data`，`HEALTHCHECK` 访问 `/health`。
 
 ## 与 data-agent 的行为差异
 

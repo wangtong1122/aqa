@@ -25,7 +25,7 @@ from aqa.agent.runner import (
     resolve_model_metadata,
     run_agent,
 )
-from aqa.config import EnvironmentConfig, ModelsConfig, ProjectConfig, RuntimeSettings, load_models
+from aqa.config import EnvironmentConfig, ModelsConfig, ProjectConfig, RuntimeSettings
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import AgentTaskRow
 from aqa.guard.hooks import GuardPolicy
@@ -97,9 +97,10 @@ routes:
     )
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'models.db'}")
+    init_db()
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "workspace"))
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
-    load_models.cache_clear()
 
     class _FakeClient:
         def __init__(self, options: Any) -> None:
@@ -177,7 +178,6 @@ routes:
     )
 
     res = await run_agent(task, RuntimeSettings(task_token_secret="s" * 40))
-    load_models.cache_clear()
 
     assert res.status == "completed"
     assert res.upstream_model == "GLM-5.1"

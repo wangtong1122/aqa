@@ -31,11 +31,15 @@ done
 docker exec -i "$db" sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -uaqa aqa' < "$sql"
 common=(--network "$network" --read-only --tmpfs "/data:uid=10000,gid=10000" --tmpfs /tmp
     -e AQA_TASK_TOKEN_SECRET -e AQA_SECRET_KEY)
-proxy=$(docker run -d "${common[@]}" --network-alias proxy -e AQA_PROXY_HOST=0.0.0.0 \
-    -v "$PWD/config/models.example.yaml:/etc/aqa/models.yaml:ro" "${PROXY_IMAGE:-aqa-v2-provider-proxy:enterprise}")
 api=$(docker run -d "${common[@]}" -e AQA_PROFILE=production -e AQA_DATABASE_URL -e AQA_ADMIN_PASSWORD \
     -e AQA_PROXY_URL=http://proxy:8790 -v "$PWD/config/models.example.yaml:/opt/aqa/config/models.yaml:ro" \
     "${API_IMAGE:-aqa-v2-api:enterprise}")
+for ((n=0; n<60; n++)); do
+    if docker exec "$api" python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4810/api/v1/ready')" >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+proxy=$(docker run -d "${common[@]}" --network-alias proxy -e AQA_PROXY_HOST=0.0.0.0 \
+    -e AQA_DATABASE_URL "${PROXY_IMAGE:-aqa-v2-provider-proxy:enterprise}")
 # 两个独立 Worker 竞争同一批任务，验证数据库租约可防止重复执行。
 for role in worker-1 worker-2 scheduler; do
     docker exec -d "$api" sh -c "python -m aqa.coordination.service ${role%-*} >/tmp/$role.log 2>&1"

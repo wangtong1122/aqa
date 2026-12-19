@@ -1,6 +1,6 @@
 # AQA v2 模型路由配置（Provider Proxy 与 Agent 运行器共用）
 #
-# 复制为 config/models.yaml 后按环境修改。密钥一律通过环境变量引用（*_env），不写进文件。
+# 仅首次初始化主库时导入。可先复制为 config/models.yaml 并按环境修改，后续在平台管理模型。密钥一律通过环境变量引用（*_env），不写进文件。
 #
 # 调用链：Claude Agent SDK / Claude Code
 #   --(Anthropic /v1/messages, model=<models 下的别名>, Bearer <任务 token>)-->

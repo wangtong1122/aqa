@@ -22,7 +22,6 @@ from aqa.config import (
     EnvironmentConfig,
     ProjectConfig,
     RuntimeSettings,
-    load_models,
 )
 from aqa.coordination.events import recent
 from aqa.db.session import init_db, reset_engine, session_scope
@@ -87,7 +86,6 @@ def _setup_test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "t" * 40)
     monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
-    load_models.cache_clear()
     reset_sandbox_driver()
     reset_engine()
     init_db()
@@ -97,7 +95,6 @@ def _setup_test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _teardown_test_env() -> None:
     reset_sandbox_driver()
     reset_engine()
-    load_models.cache_clear()
 
 
 # ---------------------------------------------------------------- 1. Schema ID Normalization

@@ -37,8 +37,6 @@ spec:
               value: "0.0.0.0"
             - name: AQA_HOME
               value: /data
-            - name: AQA_MODELS_CONFIG
-              value: /etc/aqa/models.yaml
           envFrom:
             - secretRef:
                 name: aqa-secrets
@@ -48,10 +46,6 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: data
-              mountPath: /etc/aqa
-              subPath: config
-              readOnly: true
             - name: data
               mountPath: /data/.aqa
               subPath: .aqa

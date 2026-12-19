@@ -113,9 +113,6 @@ export const modelsConfigSchema = z
     routes: z.record(z.string().min(1), z.string().min(1)).default({}),
   })
   .superRefine((config, ctx) => {
-    if (Object.keys(config.models).length === 0) {
-      ctx.addIssue({ code: "custom", path: ["models"], message: "至少需要配置一个模型别名" });
-    }
     for (const [alias, model] of Object.entries(config.models)) {
       const provider = config.providers[model.provider];
       if (!provider) {
@@ -153,9 +150,9 @@ export type ModelConfig = Omit<ParsedModelConfig, "supports_vision"> & {
   supports_vision?: boolean;
 };
 
-/** 运行期配置：校验后的 YAML + 解析后的路径与密钥。 */
+/** 运行期配置：校验后的配置 + 解析后的路径与密钥。 */
 export type LoadedConfig = {
-  /** 配置来源（文件路径或 "<inline>"）。 */
+  /** 配置来源（主库、文件路径或 "<inline>"）。 */
   source: string;
   config: ModelsConfig;
   /** 相对路径的解析基准（AQA_HOME 或仓库根目录）。 */
@@ -220,6 +217,10 @@ export function buildLoadedConfig(raw: unknown, env: Env = process.env, source =
     throw new ConfigError(`模型配置校验失败（${source}）：\n${details}`);
   }
   const config = parsed.data;
+  // 管理员可删除最后一个模型，数据库模式仍应能列出空清单并接收后续新增。
+  if (source !== "mysql:model_configs" && Object.keys(config.models).length === 0) {
+    throw new ConfigError("至少需要配置一个模型别名");
+  }
   const production = env.NODE_ENV === "production";
   const warnings: string[] = [];
 

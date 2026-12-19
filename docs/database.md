@@ -1,6 +1,6 @@
 # AQA 数据库字典
 
-MySQL 共 46 张业务表、534 个字段。另有迁移表 `alembic_version`，主键 `version_num VARCHAR(32)` 记录当前修订。
+MySQL 共 47 张业务表、537 个字段。另有迁移表 `alembic_version`，主键 `version_num VARCHAR(32)` 记录当前修订。
 
 索引按业务问题组织。字段类型和可空性以 ORM 声明为准，唯一组合只列主键之外的约束。JSON 中的业务标识可能没有数据库外键。建库以 Alembic 导出的 SQL 为准。
 
@@ -15,6 +15,7 @@ MySQL 共 46 张业务表、534 个字段。另有迁移表 `alembic_version`，
 |如何调度与恢复|[resource_quotas](#resource_quotas)|全局、项目和模型并发上限|2|
 |如何评测与协作|[audit_events](#audit_events)|管理操作与业务写入审计，不记录请求正文|7|
 |如何评测与协作|[notifications](#notifications)|站内通知及个人已读标记|6|
+|如何评测与协作|[model_configs](#model_configs)|平台模型配置|3|
 |如何评测与协作|[ai_usage_records](#ai_usage_records)|单次智能体用量、成本及输入版本|11|
 |如何评测与协作|[ai_evaluations](#ai_evaluations)|固定样本评测结果，保留会话所用技能及提示指纹|6|
 |如何评测与协作|[skill_revisions](#skill_revisions)|项目技能发布前的完整快照，支持按版本回滚|5|
@@ -142,6 +143,16 @@ MySQL 任务队列，领取时校验状态与轮次
 |`message`|`VARCHAR(500)`|否||通知内容|
 |`seen`|`BOOL`|否||是否已读|
 |`created_at`|`DATETIME(6)`|否||创建时间|
+
+## model_configs
+
+平台模型配置
+
+|字段|MySQL 类型|允许空值|键|含义|
+|---|---|---|---|---|
+|`scope`|`VARCHAR(32)`|否|PK|平台配置固定为 global|
+|`config_json`|`MEDIUMTEXT`|否||代理、供应商、模型与路由的有序 JSON，内联密钥加密保存|
+|`updated_at`|`DATETIME(6)`|否||最后更新时间|
 
 ## ai_usage_records
 

@@ -312,7 +312,7 @@ def test_multi_repos_and_structured_multi_databases(tmp_path: Path, monkeypatch:
 
 
 def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证模型级与平台级 API Key 加密写入 models.yaml、接口仅返回脱敏值、编辑留空不丢密钥与清除生效。"""
+    """验证模型级与平台级 API Key 加密写入主库、接口仅返回脱敏值、编辑留空不丢密钥与清除生效。"""
     import yaml
 
     from aqa.secrets import generate_master_key
@@ -382,13 +382,20 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
         )
         assert upd.status_code == 200, upd.text
 
-        # 校验磁盘 YAML 存的是 enc:v1: 密文，绝无明文
-        disk_text = (cfg_dir / "models.yaml").read_text(encoding="utf-8")
-        assert "sk-test-deepseek-9876" not in disk_text
-        assert "cq-app-live-8899" not in disk_text
-        disk_raw = yaml.safe_load(disk_text)
-        assert disk_raw["models"]["my-deepseek"]["api_key"].startswith("enc:v1:")
-        assert disk_raw["providers"]["cangqiong"]["app_id"].startswith("enc:v1:")
+        # 数据库保存密文，原始导入文件不变，工作流立即读到新路由。
+        from aqa.config import load_models
+        from aqa.db.tables import ModelConfigRow
+
+        with session_scope() as db:
+            stored = db.get(ModelConfigRow, "global").config_json
+        assert "sk-test-deepseek-9876" not in stored
+        assert "cq-app-live-8899" not in stored
+        assert "my-deepseek" not in (cfg_dir / "models.yaml").read_text()
+        (cfg_dir / "models.yaml").unlink()
+        cfg = load_models()
+        assert cfg.model_for("case_design") == "my-deepseek"
+        assert cfg.models["my-deepseek"]["api_key"].startswith("enc:v1:")
+        assert cfg.providers["cangqiong"]["app_id"].startswith("enc:v1:")
 
         # 校验 GET 接口脱敏返回，无明文也无原始密文
         got = client.get("/api/v1/models", headers=headers).json()
@@ -398,6 +405,13 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
         assert "api_key" not in ds
         assert got["providers"]["cangqiong"]["has_inline_key"] is True
         assert got["providers"]["cangqiong"]["key_masked"] == "cq-a****8899"
+
+        bad = client.put(
+            "/api/v1/models", headers=headers,
+            json={"routes": {}, "models": {"invalid": {"upstream_url": "invalid", "upstream_model": "m"}}},
+        )
+        assert bad.status_code == 422
+        assert load_models().model_for("case_design") == "my-deepseek"
 
         # 2. 编辑模型时不重填 api_key，验证原密文保留
         upd2 = client.put(
@@ -441,6 +455,14 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
         assert upd3.status_code == 200
         assert upd3.json()["models"]["my-deepseek"]["has_api_key"] is False
         assert upd3.json()["providers"]["cangqiong"]["has_inline_key"] is False
+        assert not (cfg_dir / "models.yaml").exists()
+
+    reset_engine()
+    with TestClient(create_app()):
+        cfg = load_models()
+        assert list(cfg.models) == ["my-deepseek"]
+        assert "api_key" not in cfg.models["my-deepseek"]
+        assert "app_id" not in cfg.providers["cangqiong"]
 
 
 def test_w0_scan_multiple_repos_no_sqlite_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

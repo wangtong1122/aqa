@@ -32,6 +32,7 @@ from aqa.api.routers import (
 )
 from aqa.api.version_scope import ensure_all_baselines
 from aqa.config import aqa_home
+from aqa.db.model_configs import ensure_models
 from aqa.db.seed import ensure_defaults
 from aqa.db.session import get_engine, session_scope
 
@@ -43,8 +44,7 @@ async def _lifespan(_app: FastAPI):
     get_engine()
     with session_scope() as db:
         # 多个 API 副本首次启动时，在同一把事务锁内初始化管理员与默认模板。
-        if db.get_bind().dialect.name == "mysql":
-            db.execute(text("SELECT scope FROM resource_quotas WHERE scope='global' FOR UPDATE")).one()
+        ensure_models(db)
         ensure_defaults(db)
         ensure_all_baselines(db)
     yield
@@ -84,6 +84,7 @@ def create_app() -> FastAPI:
         """独立检查当前镜像依赖的表，数据库暂不可用时只摘流量，避免重启风暴。"""
         try:
             with get_engine().connect() as conn:
+                conn.execute(text("SELECT scope FROM model_configs LIMIT 0"))
                 conn.execute(text("SELECT id FROM source_snapshots LIMIT 0"))
                 conn.execute(text("SELECT agent_skills FROM projects LIMIT 0"))
                 conn.execute(text("SELECT id FROM ai_evaluations LIMIT 0"))

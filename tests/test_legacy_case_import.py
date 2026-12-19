@@ -18,7 +18,6 @@ from sqlalchemy import select
 from aqa import workflows
 from aqa.agent import runner as runner_mod
 from aqa.agent.runner import AgentResult, AgentTask
-from aqa.config import load_models
 from aqa.db.session import init_db, reset_engine, session_scope, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -220,7 +219,6 @@ def _setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
     monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
-    load_models.cache_clear()
     reset_sandbox_driver()
     reset_engine()
     init_db()

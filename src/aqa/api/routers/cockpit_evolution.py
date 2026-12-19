@@ -10,10 +10,9 @@ import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
-import yaml
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
@@ -24,7 +23,6 @@ from sse_starlette.sse import EventSourceResponse
 from aqa.api.deps import (
     assert_project_access,
     get_current_user,
-    maybe_encrypt,
     require_admin,
     require_qa,
     resolve_user_from_request,
@@ -39,16 +37,16 @@ from aqa.api.version_scope import (
 )
 from aqa.common import call_proxy_messages, clip_str
 from aqa.config import (
+    ModelsConfig,
     RuntimeSettings,
     aqa_home,
-    config_dir,
-    load_models,
     normalize_workflow,
     workspace_root,
 )
 from aqa.coordination.events import recent, recent_batch, stream
 from aqa.coordination.queue import submit
 from aqa.db.auth_hash import decode_access_token
+from aqa.db.model_configs import SCOPE, encode_models, ensure_models, read_models
 from aqa.db.session import get_session, session_scope, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -56,6 +54,7 @@ from aqa.db.tables import (
     DefectPatternRow,
     DefectRow,
     ExplorationSessionRow,
+    ModelConfigRow,
     ProjectMemberRow,
     ProjectRow,
     ReleaseDecisionRow,
@@ -83,7 +82,7 @@ from aqa.reports import (
 )
 from aqa.runtime.trace_dissector import dissect_trace_zip
 from aqa.sandbox_driver import cancel_dispatched_task, get_sandbox_driver
-from aqa.secrets import decrypt_value
+from aqa.secrets import SecretError, decrypt_value
 from aqa.workflows import match_case_trace
 from aqa.workflows.defects import defect_verification_to_view, start_defect_verification
 
@@ -849,9 +848,10 @@ def _aggregate_usage(project_id: str | None = None) -> dict[str, Any]:
 
 
 @router.get("/models")
-def get_models_config(_: UserRow = Depends(get_current_user)) -> dict[str, Any]:
-    load_models.cache_clear()
-    cfg = load_models()
+def get_models_config(
+    _: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    cfg = read_models(db)
     settings = RuntimeSettings()
     proxy_ok = False
     try:
@@ -868,7 +868,7 @@ def get_models_config(_: UserRow = Depends(get_current_user)) -> dict[str, Any]:
 
 
 def _publish_text(target: Path, content: str) -> None:
-    """在目标目录原子替换，避免读到一半的模型配置或技能文件。"""
+    """在目标目录原子替换，避免读到一半的技能文件。"""
     with NamedTemporaryFile(dir=target.parent, delete=False, mode="w", encoding="utf-8") as fp:
         tmp = Path(fp.name)
         try:
@@ -883,18 +883,16 @@ def _publish_text(target: Path, content: str) -> None:
 
 
 @router.put("/models")
-def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_admin)) -> dict[str, Any]:
-    target = config_dir() / "models.yaml"
-    if not target.exists():
-        example = config_dir() / "models.example.yaml"
-        raw = yaml.safe_load(example.read_text(encoding="utf-8"))
-    else:
-        raw = yaml.safe_load(target.read_text(encoding="utf-8"))
+def update_models_config(
+    body: ModelsRoutePatch, _: UserRow = Depends(require_admin), db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    row = db.get(ModelConfigRow, SCOPE, with_for_update=True) or ensure_models(db)
+    raw = json.loads(row.config_json)
 
     providers: dict[str, dict[str, Any]] = raw.setdefault("providers", {})
     existing_models: dict[str, dict[str, Any]] = raw.get("models") or {}
 
-    # 1. 更新平台级共享密钥（加密为 enc:v1:... 落盘）
+    # 1. 更新平台级共享密钥（保存时统一加密）
     if body.clear_provider_keys:
         for pname in body.clear_provider_keys:
             p = providers.get(pname)
@@ -908,9 +906,9 @@ def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_ad
             if not p:
                 continue
             field_name = "app_id" if p.get("type") == "cangqiong" else "api_key"
-            p[field_name] = maybe_encrypt(secret_val.strip())
+            p[field_name] = secret_val.strip()
 
-    # 2. 更新模型清单（保留未重填的已有加密 api_key，永不把前端只读脱敏字段写回 YAML）
+    # 2. 更新模型清单（保留未重填的已有加密 api_key，永不把前端只读脱敏字段写回数据库）
     if body.models is not None:
         cleaned_models: dict[str, dict[str, Any]] = {}
         for alias, m in body.models.items():
@@ -934,13 +932,26 @@ def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_ad
                 "supports_vision": bool(m.get("supports_vision", prev.get("supports_vision", False))),
             }
             api_key_env = str(m.get("api_key_env") or "").strip()
+            # 代理会整份校验配置，避免单个无效模型导致所有请求不可用。
+            if not alias.strip() or not prov_name or not entry["upstream_model"]:
+                raise HTTPException(422, "请填写模型别名、供应商和上游模型名称")
+            try:
+                url = urlsplit(entry["upstream_url"])
+                if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password:
+                    raise ValueError
+                if url.port == 0 or any(ch.isspace() for ch in url.netloc):
+                    raise ValueError
+            except ValueError as exc:
+                raise HTTPException(422, "请填写不含用户名和密码的 HTTP(S) 上游地址") from exc
             if api_key_env:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env):
+                    raise HTTPException(422, "API Key 环境变量名无效")
                 entry["api_key_env"] = api_key_env
 
             new_key = str(m.get("api_key") or "").strip()
             clear_key = bool(m.get("clear_api_key"))
             if new_key:
-                entry["api_key"] = maybe_encrypt(new_key)
+                entry["api_key"] = new_key
             elif not clear_key and prev.get("api_key"):
                 entry["api_key"] = prev["api_key"]
 
@@ -955,10 +966,14 @@ def update_models_config(body: ModelsRoutePatch, _: UserRow = Depends(require_ad
         routes["default"] = next(iter(models_dict.keys()))
     raw["routes"] = routes
 
-    _publish_text(target, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
-    load_models.cache_clear()
-    providers_info = {k: _sanitize_provider(v) for k, v in providers.items()}
-    models_info = {k: _sanitize_model(v, providers_info) for k, v in (raw.get("models") or {}).items()}
+    try:
+        config = ModelsConfig.model_validate(raw)
+        row.config_json = encode_models(config)
+    except SecretError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    db.commit()
+    providers_info = {k: _sanitize_provider(v) for k, v in config.providers.items()}
+    models_info = {k: _sanitize_model(v, providers_info) for k, v in config.models.items()}
     return {"ok": True, "routes": raw["routes"], "models": models_info, "providers": providers_info}
 
 

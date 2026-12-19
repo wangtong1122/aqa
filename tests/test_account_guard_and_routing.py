@@ -22,8 +22,8 @@ from aqa.config import (
     ProjectConfig,
     RepoConfig,
     RuntimeSettings,
-    load_models,
 )
+from aqa.db.session import init_db
 from aqa.execution import run_pytest
 from aqa.exploration import BrowserExplorerSession
 from aqa.runtime.auth import (
@@ -387,7 +387,8 @@ def test_plan_login_with_llm_strips_think_block_and_uses_2048_tokens(
         encoding="utf-8",
     )
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
-    load_models.cache_clear()
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'models.db'}")
+    init_db()
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
 
     captured_payloads: list[dict[str, Any]] = []
@@ -429,7 +430,6 @@ def test_plan_login_with_llm_strips_think_block_and_uses_2048_tokens(
         assert captured_payloads[0]["max_tokens"] == 2048
     finally:
         srv.shutdown()
-        load_models.cache_clear()
 
 
 def test_verify_actor_health_ok_empty_and_exception(
@@ -609,8 +609,9 @@ async def test_models_example_yaml_and_inspect_image_vision_route(
         encoding="utf-8",
     )
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'models.db'}")
+    init_db()
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
-    load_models.cache_clear()
 
     seen_models: list[str] = []
 
@@ -648,4 +649,3 @@ async def test_models_example_yaml_and_inspect_image_vision_route(
         assert seen_models == ["qwen3.8-flash"]
     finally:
         srv.shutdown()
-        load_models.cache_clear()

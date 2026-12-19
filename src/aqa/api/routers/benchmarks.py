@@ -42,7 +42,8 @@ def start_comparison(
     user: UserRow = Depends(require_qa),
 ):
     assert_project_access(db, user, project_id)
-    if any(arm.model not in load_models().models for arm in body.arms):
+    models = load_models().models
+    if any(arm.model not in models for arm in body.arms):
         raise HTTPException(422, "请选择已配置的模型")
     task = AgentTaskRow(
         project_id=project_id,

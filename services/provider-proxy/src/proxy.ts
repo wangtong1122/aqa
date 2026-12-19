@@ -39,6 +39,7 @@ const ERROR_READ_DEADLINE_MS = 2_000;
 
 export type ProxyContext = {
   loaded: LoadedConfig;
+  loadModels?: () => Promise<LoadedConfig>;
   /** 热重载检测：记录上次加载的配置文件路径与 mtimeMs（<inline> 时不启用）。 */
   configPath?: string;
   configMtimeMs?: number;
@@ -189,6 +190,17 @@ async function handleRequest(ctx: ProxyContext, req: IncomingMessage, res: Serve
     ctx.logger.warn("任务 token 校验失败", { request_id: requestId, route, reason: auth.reason });
     sendError(res, 401, auth.message);
     return;
+  }
+  if (ctx.loadModels) {
+    try {
+      // 每个请求独享本次读取的快照，其他请求加载的新配置不会改变进行中的转发。
+      ctx = { ...ctx, loaded: await ctx.loadModels() };
+    } catch {
+      drainRequest(req);
+      ctx.logger.error("无法读取或校验平台模型配置", { request_id: requestId });
+      sendError(res, 503, "Model configuration unavailable");
+      return;
+    }
   }
   const rc: RequestContext = { requestId, req, res, url, identity: auth.identity };
 

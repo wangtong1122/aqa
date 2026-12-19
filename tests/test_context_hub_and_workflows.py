@@ -38,7 +38,6 @@ from aqa.config import (
     ProjectConfig,
     RepoConfig,
     RuntimeSettings,
-    load_models,
 )
 from aqa.context import ProjectContextHub, verify_asset_trace
 from aqa.context.code_map_collector import collect_repo_code_map
@@ -155,7 +154,6 @@ def _setup_platform_env(
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
     monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
-    load_models.cache_clear()
     reset_sandbox_driver()
     reset_engine()
     init_db()
@@ -675,7 +673,6 @@ def test_parser_docx_pdf_embedded_images_and_knowledge_vision_forwarding(
     finally:
         srv.shutdown()
         reset_engine()
-        load_models.cache_clear()
 
 
 # ---------------------------------------------------------------- 5. ProjectContextHub & verify_asset_trace
@@ -1015,7 +1012,6 @@ async def test_guard_policy_readonly_git_symlink_write_block_and_runner_task_ena
     assert str(extra_dir.resolve()) in init_ev["read_roots"]
     claude_md = (Path(res.session_dir) / "work" / "CLAUDE.md").read_text(encoding="utf-8")
     assert "Task" in claude_md and ".aqa-context" in claude_md
-    load_models.cache_clear()
     reset_engine()
 
 
@@ -1366,7 +1362,6 @@ async def test_readonly_db_actor_lock_and_unified_context_tools(
     finally:
         srv.shutdown()
         reset_engine()
-        load_models.cache_clear()
 
 
 # ---------------------------------------------------------------- 9a. script_generation three-state gate
@@ -1601,7 +1596,6 @@ async def test_script_generation_three_state_idempotency_and_repro_gates(
     finally:
         srv.shutdown()
         reset_engine()
-        load_models.cache_clear()
 
 
 # ---------------------------------------------------------------- 9b. case_design Critic stage
@@ -1779,7 +1773,6 @@ async def test_case_design_critic_stage_patches_rejects_and_materializes_missing
         assert len(task_done.result["agent_telemetry"]["sub_agents"]) == 2
         assert task_done.result["agent_telemetry"]["context_manifest"] is not None
     reset_engine()
-    load_models.cache_clear()
 
 
 # ---------------------------------------------------------------- 9c. APIs, select-by-diff, BrowserExplorerSession & DockerSandboxDriver
@@ -1962,7 +1955,6 @@ def test_apis_select_by_diff_models_vision_context_and_explorations(
     assert exp_over.status_code == 422
 
     reset_engine()
-    load_models.cache_clear()
 
 
 def test_browser_explorer_http_200_business_error_and_docker_git_safe_directory(

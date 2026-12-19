@@ -91,6 +91,19 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+class ModelConfigRow(Base):
+    """整份配置原子更新。使用文本保留模型顺序，避免 MySQL JSON 重排影响首个模型兜底。"""
+
+    __tablename__ = "model_configs"
+    __table_args__ = _table_args(comment="平台模型配置")
+
+    scope: Mapped[str] = mapped_column(String(32), primary_key=True, comment="平台配置固定为 global")
+    config_json: Mapped[str] = mapped_column(
+        MEDIUM_TEXT, comment="代理、供应商、模型与路由的有序 JSON，内联密钥加密保存"
+    )
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, onupdate=_now)
+
+
 # ---------------------------------------------------------------- 用户与项目隔离
 
 

@@ -10,7 +10,7 @@ from aqa.db.tables import Base
 OUTPUT = Path(__file__).resolve().parents[1] / "docs" / "database.md"
 GROUPS = {
     "如何调度与恢复": "task_outbox task_attempts task_events task_schedules resource_quotas",
-    "如何评测与协作": "audit_events notifications ai_usage_records ai_evaluations skill_revisions defect_followups release_approvals",
+    "如何评测与协作": "audit_events notifications model_configs ai_usage_records ai_evaluations skill_revisions defect_followups release_approvals",
     "谁能访问哪个项目": "users projects project_members",
     "测哪套系统，使用什么资料": (
         "app_surfaces surface_contracts project_accounts project_databases project_repos "

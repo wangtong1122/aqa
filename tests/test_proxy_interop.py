@@ -108,6 +108,7 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path) -> None:
         **os.environ,
         "AQA_HOME": str(tmp_path),
         "AQA_MODELS_CONFIG": str(cfg_path),
+        "AQA_PROXY_CONFIG_SOURCE": "file",
         "AQA_TASK_TOKEN_SECRET": secret,
         "LOCAL_OPENAI_API_KEY": "upstream-real-key",
         "NODE_ENV": "test",

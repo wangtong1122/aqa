@@ -142,7 +142,7 @@ API 在业务事务中写入 `agent_tasks` 和 `task_outbox`。Worker 通过 `co
 - **`services/provider-proxy` 机制**（默认 `:8790`）：
   - **任务令牌**：Python `sign_task_token`（`src/aqa/secrets.py:76-87`）与 TS `verifyTaskToken` 共用 `AQA_TASK_TOKEN_SECRET`（≥32 字符），签发 `aqa1.<b64url(payload)>.<b64url(HMAC_SHA256)>`（含 `tid/prj/wf/exp/mdl?`，默认 TTL `4h`）。`NODE_ENV=production` 禁止 `allow_unauthenticated=true` 及回退 `models.example.yaml`。
   - **协议转换与适配**：暴露 `/health`、`/v1/models`、`/v1/messages`、`/v1/messages/count_tokens`、`/v1/chat/completions`。请求 `model` 为空或以 `claude` 开头时自动回退至 token 的 `mdl`。`openai_chat` 模式执行 Anthropic ⇄ OpenAI 请求/SSE 实时翻译；`anthropic_messages` 模式原样透传。支持苍穹网关 `csid` 动态签名与 `data_return_headers` Base64 编码；`enable_thinking` 注入 `chat_template_kwargs`；`supports_vision=false` 时自动将 `tool_result` 内图片替换为引导调用 `mcp__aqa__inspect_image` 的占位文本。
-  - **在线编辑与热重载**：`GET/PUT /api/v1/models`、`POST /api/v1/models/test`（`cockpit_evolution.py:786-912`）支持 AES-256-GCM 加密写盘 `config/models.yaml` 并清理 `load_models` 缓存；Proxy 每次请求对比文件 `mtimeMs` 自动热重载，并记账至 `.aqa/usage/usage.jsonl`。
+  - **在线编辑与热重载**：`GET/PUT /api/v1/models`、`POST /api/v1/models/test`。内联密钥经 AES-256-GCM 加密后写入 MySQL 的 `model_configs` 表。Proxy 在每次请求时读取主库，并记账至 `.aqa/usage/usage.jsonl`。
 
 ### 3.4 工具体系分类统计（内置 + 自定义 MCP）
 
@@ -619,7 +619,7 @@ flowchart TD
 3. **Docker vs Kubernetes 驱动差异**：`full_auto` 提升 `7200s` 仅在 `src/aqa/sandbox_driver/docker_driver.py:132-134` 生效，`k8s_driver.py:116,188` 仍为 `1800s`；K8s **不挂载** `skills/`、`src/` 与 `repo_paths`（`k8s_driver.py:83-99`），`workspace` 为 `emptyDir(2Gi)`（`context_cache` 与 `_latest` 跨 Job 不持久化），每 `1.5s` 全量拉取 Pod 日志；默认时区 Docker `Asia/Shanghai`、K8s `UTC`。
 4. **在线编辑 Skills 的生效边界**：`PUT /api/v1/skills/{id}`（`src/aqa/api/routers/cockpit_evolution.py:936-947`）直接写 API 本地磁盘，仅宿主机 API + Docker 只读挂载时对**新容器**生效；在 `docker-compose.yml:76-78`（未挂 `skills/`/`config/`/`docker.sock`）与 K8s 下不会同步到沙箱且重建丢失，也不支持编辑 `references/` 或增删技能。
 5. **多进程事件延迟**　未配置 Redis 时，每个 SSE 连接在等待事件期间每隔 0.5 秒读取一次 MySQL，需关注高并发时的数据库负载。
-6. **模型路由与配置细节**：`resolve_model_metadata`（`runner.py:101-106`）命中 `_ROUTE_FALLBACKS` 时仍标 `route_source` 为默认路由（实际 `alias` 正确）；`PUT /api/v1/models`（`cockpit_evolution.py:807`）固定写 `config/models.yaml`（忽略 `AQA_MODELS_CONFIG`）；Python 侧无 `models.yaml` 总是回退示例且带 `lru_cache`，Proxy 生产模式拒绝回退。
+6. **模型路由与配置细节**：`resolve_model_metadata`（`runner.py:101-106`）命中 `_ROUTE_FALLBACKS` 时仍标 `route_source` 为默认路由（实际 `alias` 正确）。
 7. **`CLAUDE.md` 知识库计数恒为 0**：`src/aqa/agent/runner.py:395` 读 `counts.get('knowledge', 0)`，而 `src/aqa/context/hub.py:1750` 写入键名为 `knowledge_docs`。
 8. **`code_map/_latest` 依赖刷新触发**：`src/aqa/reports.py:314` 读取 `context_cache/<pid>/code_map/_latest/backend_apis.json`，该目录由 `refresh_project_context`（`src/aqa/context/hub.py:1994`）写入；未执行 `context-refresh` 或 Autopilot Stage 1 时覆盖率分母仅退化为用例 `trace.api_endpoints`。另 `code_map_collector.py:1169` 的 OpenAPI 探测对 `allowed_hosts` 做精确匹配（未复用 `localhost`/`127.0.0.1` 互认）。
 

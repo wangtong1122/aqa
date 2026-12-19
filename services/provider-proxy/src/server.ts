@@ -2,21 +2,31 @@
  * Provider Proxy 进程入口：加载并校验配置（失败即退出），启动 HTTP 服务，处理优雅退出。
  */
 import { ConfigError, loadConfig } from "./config.js";
+import { openModelDatabase } from "./database.js";
 import { createLogger, type LogLevel } from "./logger.js";
 import { createProxyApp, createProxyContext } from "./proxy.js";
 
 const logger = createLogger({ level: (process.env.AQA_LOG_LEVEL as LogLevel | undefined) ?? "info" });
 
-function main() {
+async function main() {
+  let database: ReturnType<typeof openModelDatabase> | undefined;
   let app: ReturnType<typeof createProxyApp>;
   let loaded: ReturnType<typeof loadConfig>;
   try {
-    loaded = loadConfig(process.env);
-    app = createProxyApp(createProxyContext(loaded, process.env, logger));
+    if (process.env.AQA_PROXY_CONFIG_SOURCE === "file") {
+      loaded = loadConfig(process.env);
+    } else {
+      database = openModelDatabase(process.env);
+      loaded = await database.load();
+    }
+    const ctx = createProxyContext(loaded, process.env, logger);
+    ctx.loadModels = database?.load;
+    app = createProxyApp(ctx);
   } catch (error) {
     logger.error(error instanceof ConfigError ? "配置校验失败，拒绝启动" : "启动失败", {
       error: error instanceof Error ? error.message : String(error),
     });
+    await database?.close();
     process.exitCode = 1;
     return;
   }
@@ -61,7 +71,8 @@ function main() {
       process.exit(0);
     }, 15_000);
     force.unref();
-    void app.idle().then(() => {
+    void app.idle().then(async () => {
+      await database?.close();
       logger.info("已退出");
       process.exit(0);
     });
@@ -70,4 +81,4 @@ function main() {
   process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
-main();
+void main();

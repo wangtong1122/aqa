@@ -34,6 +34,9 @@ services:
       context: ./services/provider-proxy
       dockerfile: Dockerfile
     restart: unless-stopped
+    depends_on:
+      platform-api:
+        condition: service_healthy
     ports:
       - "${AQA_PROXY_PORT:-8790}:8790"
     env_file:
@@ -41,10 +44,9 @@ services:
     environment:
       AQA_PROXY_HOST: 0.0.0.0
       AQA_HOME: /data
-      AQA_MODELS_CONFIG: /etc/aqa/models.yaml
+      AQA_DATABASE_URL: mysql+pymysql://aqa:aqa_local_2026@mysql:3306/${AQA_MYSQL_DB:-aqa_platform}?charset=utf8mb4
       NODE_ENV: production
     volumes:
-      - ./config:/etc/aqa:ro
       - ./.aqa:/data/.aqa:rw
     read_only: true
     cap_drop:
@@ -67,8 +69,6 @@ services:
     restart: unless-stopped
     depends_on:
       mysql:
-        condition: service_healthy
-      provider-proxy:
         condition: service_healthy
     ports:
       - "${AQA_API_PORT:-4810}:4810"

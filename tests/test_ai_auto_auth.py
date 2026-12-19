@@ -328,7 +328,7 @@ def test_ai_auto_llm_planner_never_sends_plaintext_secrets(
     mock_login_sites: tuple[str, dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """开启大模型规划登录时：只发控件结构与凭证字段名，绝不向大模型发送明文手机号或验证码。"""
-    from aqa.config import load_models
+    from aqa.db.session import init_db
 
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir(parents=True)
@@ -338,7 +338,8 @@ def test_ai_auto_llm_planner_never_sends_plaintext_secrets(
         encoding="utf-8",
     )
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
-    load_models.cache_clear()
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'models.db'}")
+    init_db()
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
     base_url, state = mock_login_sites

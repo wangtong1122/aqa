@@ -19,7 +19,6 @@ from aqa.config import (
     EnvironmentConfig,
     ProjectConfig,
     RuntimeSettings,
-    load_models,
 )
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import (
@@ -70,7 +69,6 @@ def _init_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "k" * 40)
     monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
-    load_models.cache_clear()
     reset_sandbox_driver()
     reset_engine()
     init_db()
@@ -79,7 +77,6 @@ def _init_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def _teardown_isolated_env() -> None:
     reset_sandbox_driver()
     reset_engine()
-    load_models.cache_clear()
 
 
 def _sample_project_cfg(base_url: str = "http://127.0.0.1:18100") -> ProjectConfig:

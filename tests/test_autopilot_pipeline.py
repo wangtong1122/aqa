@@ -136,7 +136,6 @@ def _setup_env(
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
     monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
-    load_models.cache_clear()
     reset_sandbox_driver()
     reset_engine()
     init_db()
@@ -149,7 +148,6 @@ def _setup_env(
 def _cleanup_env() -> None:
     reset_sandbox_driver()
     reset_engine()
-    load_models.cache_clear()
 
 
 # ---------------------------------------------------------------- 1. API Pre-flight, Version, Concurrency & Scope

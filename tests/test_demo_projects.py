@@ -12,7 +12,6 @@ from fastapi.testclient import TestClient
 
 from aqa.agent import runner
 from aqa.api.app import create_app
-from aqa.config import load_models
 from aqa.coordination.queue import claim, heartbeat
 from aqa.db.session import init_db, reset_engine
 from aqa.sandbox_driver.dispatcher import execute_task_in_process
@@ -102,7 +101,6 @@ def platform(tmp_path, monkeypatch):
     monkeypatch.setenv("AQA_REWRITE_LOCALHOST", "")
     monkeypatch.setenv("AQA_SCRIPT_IDEMPOTENCY_RUNS", "2")
     monkeypatch.setenv("AQA_REPRO_TIMES", "1")
-    load_models.cache_clear()
     reset_engine()
     try:
         init_db()
@@ -112,7 +110,6 @@ def platform(tmp_path, monkeypatch):
             yield client
     finally:
         reset_engine()
-        load_models.cache_clear()
 
 
 def execute(client, job):
