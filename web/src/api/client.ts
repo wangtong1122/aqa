@@ -48,42 +48,51 @@ function buildAuthHeaders(extra?: Record<string, string>): Record<string, string
 }
 
 async function parseErrorResponse(resp: Response): Promise<ApiError> {
-  let detail: unknown = null
-  let message = `请求失败（HTTP ${resp.status}）`
+  const fallback = resp.status >= 500
+    ? '服务暂时不可用，请稍后重试。'
+    : `请求失败（HTTP ${resp.status}）`
+  let parsed: { detail?: unknown; message?: string }
   try {
-    const text = await resp.text()
-    if (text) {
-      try {
-        const parsed = JSON.parse(text) as { detail?: unknown; message?: string }
-        // FastAPI 的 detail 可能是业务对象或字段校验列表。保留原结构给调用方处理，另提取可直接展示的消息。
-        detail = parsed.detail ?? parsed
-        if (typeof parsed.detail === 'string') {
-          message = parsed.detail
-        } else if (parsed.detail && typeof parsed.detail === 'object') {
-          const obj = parsed.detail as { message?: string; errors?: string[] }
-          if (obj.message) {
-            message = obj.message
-          } else if (Array.isArray(parsed.detail)) {
-            message = parsed.detail
-              .map((item: { msg?: string; loc?: string[] }) =>
-                item?.loc ? `${item.loc.slice(-1)[0]}: ${item.msg}` : item?.msg || JSON.stringify(item)
-              )
-              .join('；')
-          }
-        } else if (parsed.message) {
-          message = parsed.message
-        }
-      } catch {
-        message = text.slice(0, 300)
-      }
-    }
+    parsed = await resp.json()
   } catch {
-    // 忽略解析异常
+    // 网关可能返回 HTML 或空响应，不能把原始页面作为提示显示。
+    return new ApiError(resp.status, fallback)
   }
-  if (resp.status === 401 && unauthorizedHandler) {
-    unauthorizedHandler()
+  const detail = parsed?.detail ?? parsed
+  let message = fallback
+  if (typeof detail === 'string' && detail) {
+    message = detail
+  } else if (Array.isArray(detail)) {
+    const fields = detail.map(item => {
+      const field = Array.isArray(item?.loc) ? item.loc.at(-1) : null
+      if (typeof item?.msg !== 'string') return ''
+      return field ? `${field}：${item.msg}` : item.msg
+    })
+    message = fields.filter(Boolean).join('；') || fallback
+  } else if (detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string') {
+    message = detail.message || fallback
   }
   return new ApiError(resp.status, message, detail)
+}
+
+async function fetchApi(url: string, options: RequestInit): Promise<Response> {
+  const token = getStoredToken()
+  let response: Response
+  try {
+    response = await fetch(url, { ...options, credentials: 'include' })
+  } catch (err) {
+    if (options.signal?.aborted || !(err instanceof TypeError)) throw err
+    throw new ApiError(0, '网络连接失败，请检查网络后重试。')
+  }
+  if (!response.ok) {
+    const error = await parseErrorResponse(response)
+    // 读取错误正文期间可能已经重新登录，旧请求不应清空新会话。
+    if (response.status === 401 && token === getStoredToken() && !options.signal?.aborted) {
+      unauthorizedHandler?.()
+    }
+    throw error
+  }
+  return response
 }
 
 export async function request<T>(
@@ -118,17 +127,13 @@ export async function request<T>(
     body = JSON.stringify(options.body)
   }
 
-  const resp = await fetch(url, {
+  const resp = await fetchApi(url, {
     method: options.method || 'GET',
     signal: options.signal,
     headers,
     body,
-    credentials: 'include',
   })
 
-  if (!resp.ok) {
-    throw await parseErrorResponse(resp)
-  }
 
   if (resp.status === 204) {
     return undefined as T
@@ -142,15 +147,11 @@ export async function request<T>(
 
 export async function uploadForm<T>(path: string, formData: FormData): Promise<T> {
   const url = path.startsWith('/api') ? path : `/api/v1${path}`
-  const resp = await fetch(url, {
+  const resp = await fetchApi(url, {
     method: 'POST',
     headers: buildAuthHeaders(),
     body: formData,
-    credentials: 'include',
   })
-  if (!resp.ok) {
-    throw await parseErrorResponse(resp)
-  }
   return (await resp.json()) as T
 }
 
@@ -177,29 +178,21 @@ async function saveResponseBlob(resp: Response, fallbackFilename: string): Promi
 
 export async function downloadFile(path: string, fallbackFilename: string): Promise<void> {
   const url = path.startsWith('/api') ? path : `/api/v1${path}`
-  const resp = await fetch(url, {
+  const resp = await fetchApi(url, {
     method: 'GET',
     headers: buildAuthHeaders(),
-    credentials: 'include',
   })
-  if (!resp.ok) {
-    throw await parseErrorResponse(resp)
-  }
   await saveResponseBlob(resp, fallbackFilename)
 }
 
 export async function postDownload(path: string, body: unknown, fallbackFilename: string): Promise<void> {
   const url = path.startsWith('/api') ? path : `/api/v1${path}`
   const headers = buildAuthHeaders({ 'Content-Type': 'application/json' })
-  const resp = await fetch(url, {
+  const resp = await fetchApi(url, {
     method: 'POST',
     headers,
     body: JSON.stringify(body ?? {}),
-    credentials: 'include',
   })
-  if (!resp.ok) {
-    throw await parseErrorResponse(resp)
-  }
   await saveResponseBlob(resp, fallbackFilename)
 }
 
@@ -221,19 +214,16 @@ export function subscribeTaskStream(
 
   void (async () => {
     try {
-      const resp = await fetch(url, {
+      const resp = await fetchApi(url, {
         method: 'GET',
         // 首次订阅也带上详情快照的游标，服务端只补发快照之后写入的事件。
         headers: buildAuthHeaders({
           Accept: 'text/event-stream',
           ...(callbacks.cursor ? { 'Last-Event-ID': callbacks.cursor } : {}),
         }),
-        credentials: 'include',
         signal: controller.signal,
       })
-      if (!resp.ok || !resp.body) {
-        throw await parseErrorResponse(resp)
-      }
+      if (!resp.body) throw new Error('任务进度连接中断')
       const reader = resp.body.getReader()
       const decoder = new TextDecoder('utf-8')
       let buffer = ''
