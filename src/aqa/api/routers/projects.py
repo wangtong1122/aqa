@@ -7,8 +7,8 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, load_only
 
 from aqa.api.deps import (
     assert_project_access,
@@ -186,41 +186,54 @@ class AutopilotTriggerReq(BaseModel):
 def _format_project_summary(
     p: ProjectRow,
     *,
-    surfaces: list[AppSurfaceRow],
-    repos: list[ProjectRepoRow],
-    accounts: list[ProjectAccountRow],
-    dbs: list[ProjectDatabaseRow],
-    versions: list[VersionRow],
+    surface_count: int,
+    repo_count: int,
+    account_count: int,
+    database_count: int,
+    version_count: int,
+    latest: VersionRow | None,
 ) -> dict[str, Any]:
-    sub_versions = [v for v in versions if not getattr(v, "is_baseline", False)]
-    latest = sub_versions[0] if sub_versions else (versions[0] if versions else None)
     return {
         "id": p.id, "code": p.code, "name": p.name, "description": p.description,
         "data_prefix": p.data_prefix, "default_auth": p.default_auth, "default_headers": p.default_headers,
         "allowed_hosts": p.allowed_hosts, "timeout_s": p.timeout_s,
         "auto_confirm_repro_defect": p.auto_confirm_repro_defect,
         "record_video_on_failure": bool(getattr(p, "record_video_on_failure", True)),
-        "surface_count": len(surfaces), "repo_count": len(repos), "account_count": len(accounts),
-        "database_count": len(dbs), "version_count": len(versions),
+        "surface_count": surface_count, "repo_count": repo_count, "account_count": account_count,
+        "database_count": database_count, "version_count": version_count,
         "latest_version": {"id": latest.id, "name": latest.name} if latest else None,
         "updated_at": p.updated_at.isoformat() if p.updated_at else None,
     }
 
 
-def _project_summary(db: Session, p: ProjectRow) -> dict[str, Any]:
-    return _format_project_summary(
-        p,
-        surfaces=list(db.scalars(select(AppSurfaceRow).where(AppSurfaceRow.project_id == p.id)).all()),
-        repos=list(db.scalars(select(ProjectRepoRow).where(ProjectRepoRow.project_id == p.id)).all()),
-        accounts=list(db.scalars(select(ProjectAccountRow).where(ProjectAccountRow.project_id == p.id)).all()),
-        dbs=list(db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == p.id)).all()),
-        versions=list(
-            db.scalars(
-                select(VersionRow)
-                .where(VersionRow.project_id == p.id)
-                .order_by(VersionRow.is_baseline.desc(), VersionRow.created_at.desc())
-            ).all()
-        ),
+def _summary_query():
+    # 按 project_id 索引分别计数，避免多张一对多表同时连接造成行数相乘。
+    def count_rows(model):
+        return (
+            select(func.count()).where(model.project_id == ProjectRow.id)
+            .correlate(ProjectRow).scalar_subquery()
+        )
+
+    # 子版本优先；仅在没有子版本时回退到基线。
+    latest_id = (
+        select(VersionRow.id)
+        .where(VersionRow.project_id == ProjectRow.id)
+        .order_by(VersionRow.is_baseline.asc(), VersionRow.created_at.desc())
+        .limit(1)
+        .correlate(ProjectRow)
+        .scalar_subquery()
+    )
+    return (
+        select(
+            ProjectRow, VersionRow,
+            count_rows(AppSurfaceRow).label("surface_count"),
+            count_rows(ProjectRepoRow).label("repo_count"),
+            count_rows(ProjectAccountRow).label("account_count"),
+            count_rows(ProjectDatabaseRow).label("database_count"),
+            count_rows(VersionRow).label("version_count"),
+        )
+        .outerjoin(VersionRow, VersionRow.id == latest_id)
+        .options(load_only(VersionRow.id, VersionRow.name, raiseload=True))
     )
 
 
@@ -280,12 +293,20 @@ def _version_view(v: VersionRow) -> dict[str, Any]:
 
 @router.get("")
 def list_projects(user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> list[dict]:
+    stmt = _summary_query()
     if user.role == "admin":
-        rows = db.scalars(select(ProjectRow).order_by(ProjectRow.created_at)).all()
+        stmt = stmt.order_by(ProjectRow.created_at)
     else:
-        pids = db.scalars(select(ProjectMemberRow.project_id).where(ProjectMemberRow.user_id == user.id)).all()
-        rows = db.scalars(select(ProjectRow).where(ProjectRow.id.in_(pids))).all() if pids else []
-    return [_project_summary(db, p) for p in rows]
+        memberships = select(ProjectMemberRow.project_id).where(ProjectMemberRow.user_id == user.id)
+        stmt = stmt.where(ProjectRow.id.in_(memberships))
+    return [
+        _format_project_summary(
+            row.ProjectRow, latest=row.VersionRow, surface_count=row.surface_count,
+            repo_count=row.repo_count, account_count=row.account_count,
+            database_count=row.database_count, version_count=row.version_count,
+        )
+        for row in db.execute(stmt)
+    ]
 
 
 @router.post("")
@@ -299,9 +320,11 @@ def create_project(body: ProjectIn, user: UserRow = Depends(require_qa), db: Ses
     db.flush()
     db.add(ProjectMemberRow(project_id=p.id, user_id=user.id, role="owner"))
     # 每个项目创建时自动生成基线版本；子版本由用户在版本目录手动新建
-    ensure_project_baseline(db, p.id)
+    baseline = ensure_project_baseline(db, p.id)
     db.commit()
-    return _project_summary(db, p)
+    return _format_project_summary(
+        p, latest=baseline, surface_count=0, repo_count=0, account_count=0, database_count=0, version_count=1,
+    )
 
 
 @router.get("/{project_id}")
@@ -326,7 +349,11 @@ def get_project(project_id: str, user: UserRow = Depends(get_current_user), db: 
     ):
         source_names.setdefault(vid, []).append(name)
     return {
-        **_format_project_summary(p, surfaces=surfaces, repos=repos, accounts=accounts, dbs=dbs, versions=versions),
+        **_format_project_summary(
+            p, surface_count=len(surfaces), repo_count=len(repos), account_count=len(accounts),
+            database_count=len(dbs), version_count=len(versions),
+            latest=next((v for v in versions if not v.is_baseline), versions[0] if versions else None),
+        ),
         "surfaces": [_surface_view(s) for s in surfaces],
         "repos": [_repo_view(r) for r in repos],
         "accounts": [_account_view(a) for a in accounts],

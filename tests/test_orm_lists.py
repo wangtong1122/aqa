@@ -181,3 +181,32 @@ def test_large_case_lists_chunk_and_preserve_empty_scope(client):
             scripts = latest_scripts(db, ids)
         assert len(statements) == 2
         assert {key: row.version for key, row in scripts.items()} == {"c0": 2, "c1": 2}
+
+
+def test_project_summary_query_count_and_latest_version(client):
+    from aqa.db.tables import AppSurfaceRow, ProjectRow
+
+    with session_scope() as db:
+        db.add_all(ProjectRow(id=f"p{i}", code=f"P{i}", name=f"Project {i}") for i in range(18))
+        db.flush()
+        db.add(AppSurfaceRow(project_id="orders", code="web", name="Web", kind="web", base_url="http://localhost"))
+        db.add(VersionRow(project_id="orders", name="v1", id="v1"))
+    with queries() as sql:
+        summaries = client.get("/api/v1/projects").json()
+    assert len(summaries) == 20
+    by_id = {row["id"]: row for row in summaries}
+    assert by_id["orders"]["latest_version"] == {"id": "v1", "name": "v1"}
+    assert by_id["orders"]["version_count"] == 2
+    assert by_id["other"]["latest_version"] is not None
+    assert by_id["p0"]["latest_version"] is None
+    for pid in ("orders", "other", "p0"):
+        detail = client.get("/api/v1/projects/" + pid).json()
+        assert by_id[pid] == {k: detail[k] for k in by_id[pid]}
+    assert len(sql) == 2, f"project list issued {len(sql)} SELECTs"
+    assert not any("credentials_encrypted" in statement or "versions.description" in statement for statement in sql)
+
+    account = {"username": "listqa", "password": "testpass"}
+    client.post("/api/v1/auth/users", json={**account, "display_name": "QA", "project_ids": ["orders"]}).raise_for_status()
+    login = client.post("/api/v1/auth/login", json=account).json()
+    client.headers["Authorization"] = "Bearer " + login["access_token"]
+    assert client.get("/api/v1/projects").json() == [by_id["orders"]]
