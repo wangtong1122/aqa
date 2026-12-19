@@ -384,18 +384,18 @@ const importGenForm = reactive({
 const IMPORT_MODE_OPTIONS: Array<{ value: CaseImportGenerationMode; label: string; desc: string }> = [
   {
     value: 'transform_and_enhance',
-    label: '智能转化并补齐边界（推荐）',
-    desc: '100% 保留导入用例测试意图，升级为本平台标准可执行结构，并针对所涉功能补齐高危逆向与越权边界。',
+    label: '转换格式并补充场景（推荐）',
+    desc: '保留原用例的测试目标，转换成平台格式，并补充异常输入、权限不足等容易遗漏的场景。',
   },
   {
     value: 'strict_1to1',
     label: '严格逐条规范化转化',
-    desc: '仅将所选历史用例逐条重写为本平台标准格式（对齐账号/端面/数据清理/可断言预期与溯源），不发散新场景。',
+    desc: '逐条整理原用例的账号、测试入口、数据清理方式、预期结果和来源，不增加新场景。',
   },
   {
     value: 'expand_from_seeds',
-    label: '作为种子全面扩写',
-    desc: '以导入历史用例为领域种子，结合项目源码图谱、业务规则与需求全面扩展五维测试集。',
+    label: '根据已有用例扩展场景',
+    desc: 'AI 会参考原用例、项目代码、业务规则和需求，为相关功能设计更多测试场景。',
   },
 ]
 
@@ -770,12 +770,12 @@ async function handleApproveSelected() {
       case_ids: selectedCases.value.map((c) => c.id),
     })
     const regMsg = res.added_to_regression.length
-      ? `；其中 ${res.added_to_regression.length} 条 P0/P1 用例已进入回归候选，P0 可在「核心回归测试」手动加入基线回归池`
+      ? `；其中 ${res.added_to_regression.length} 条 P0/P1 用例已进入回归候选，P0 可在「核心回归测试」手动加入核心回归列表`
       : ''
     ElMessage.success(`已锁定 ${res.approved.length} 条用例预期（SHA-256 防篡改）${regMsg}`)
     await loadCases()
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '审批落库失败')
+    ElMessage.error(err instanceof Error ? err.message : '保存评审结果失败')
   } finally {
     approving.value = false
   }
@@ -1102,14 +1102,14 @@ async function saveScript() {
 async function toggleRegression(row: TestCaseItem) {
   if (!store.activeProjectId) return
   if (row.status !== 'approved' || row.priority !== 'P0') {
-    ElMessage.warning('只有已评审通过的 P0 用例才能加入基线核心回归池')
+    ElMessage.warning('只有已评审通过的 P0 用例才能加入核心回归列表')
     return
   }
   const next = !row.baseline_regression
   try {
     await testCasesApi.toggleBaselineRegression(store.activeProjectId, row.id, next)
     await loadCases()
-    ElMessage.success(next ? `已将 ${row.code} 加入基线核心回归池` : `已将 ${row.code} 移出基线核心回归池`)
+    ElMessage.success(next ? `已将 ${row.code} 加入核心回归列表` : `已将 ${row.code} 移出核心回归列表`)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '更新基线回归状态失败')
   }
@@ -1188,7 +1188,7 @@ function compactRef(refStr: string): string {
       <div>
         <h1 class="page-title">测试用例工作台</h1>
         <p class="page-desc">
-          一站式完成 AI 生成用例、AI 按清单辅助评审、评审通过生效（P0 可手动加入基线核心回归池）、生成自动化脚本与批量执行。
+          先编写或让 AI 生成用例，再按清单评审。用例通过后，可以生成脚本并批量执行。最高优先级（P0）的用例还可以加入核心回归列表。
         </p>
       </div>
       <div class="page-actions">
@@ -1276,7 +1276,7 @@ function compactRef(refStr: string): string {
     <!-- 批量选择提示条 -->
     <div v-if="selectedCases.length > 0" class="selection-banner" role="status" aria-live="polite">
       <div class="selection-banner-left">
-        <span>已选择 <strong class="num">{{ selectedCases.length }}</strong> 条测试用例，可执行上方批量评审生效、生成脚本或导出 xlsx</span>
+        <span>已选择 <strong class="num">{{ selectedCases.length }}</strong> 条用例。可以批量评审、生成脚本或导出 Excel 文件。</span>
       </div>
       <el-button text type="primary" size="small" @click="clearCaseSelection">清空选择</el-button>
     </div>
@@ -1311,7 +1311,7 @@ function compactRef(refStr: string): string {
       >
         <template #empty>
           <el-empty
-            :description="hasActiveFilters ? '当前筛选条件下没有匹配的测试用例' : '本版本暂无测试用例，可导入已有历史用例由 AI 转化生成，或直接 AI 生成 / 手动新建'"
+            :description="hasActiveFilters ? '当前筛选条件下没有匹配的测试用例' : '本版本还没有用例。可以导入已有用例、让 AI 生成或手动新建。'"
             :image-size="64"
           >
             <div class="empty-action-wrap">
@@ -1485,7 +1485,7 @@ function compactRef(refStr: string): string {
             v-model="genForm.custom_prompt"
             type="textarea"
             :rows="4"
-            placeholder="例如：重点测试工作号绑定与换绑频次限制（当月2次、此后每3个月1次）、Excel 批量导入异常格式校验与敏感操作短信验证。&#10;若同时不选需求且此处留空，AI 会直接根据项目已有的业务规则、知识库和代码库自主提炼高价值测试用例。"
+            placeholder="例如：重点测试工作号绑定与换绑频次限制（当月2次、此后每3个月1次）、Excel 批量导入异常格式校验与敏感操作短信验证。&#10;如果不选需求也不填说明，AI 会根据业务规则、知识库和代码生成用例。"
           />
         </el-form-item>
         <el-form-item label="覆盖维度">
@@ -1505,7 +1505,7 @@ function compactRef(refStr: string): string {
         <div class="two-col">
           <el-form-item label="生成条数">
             <span style="font-size: 12px; color: var(--text-muted)">
-              不设固定条数，由 AI 按需求复杂度、规则数量、接口/页面覆盖范围与风险密度自行决定。
+              AI 会根据需求复杂度、涉及的页面和接口、业务规则及风险决定生成多少条用例。
             </span>
           </el-form-item>
           <el-form-item label="使用模型（选填）">
@@ -1539,7 +1539,7 @@ function compactRef(refStr: string): string {
           </div>
           <template #tip>
             <div class="el-upload__tip">
-              支持华为云 CodeArts TestPlan 导出表、禅道 / TAPD / 通用 <code>.xlsx</code>、<code>.csv</code>、<code>.xmind</code>、<code>.docx</code>、<code>.md</code>、<code>.txt</code>、<code>.json</code>；AI 智能体将结合本项目代码库、数据库、业务规则与托管账号重构为可断言可执行用例。
+              支持华为云 CodeArts TestPlan 导出表、禅道 / TAPD / 通用 <code>.xlsx</code>、<code>.csv</code>、<code>.xmind</code>、<code>.docx</code>、<code>.md</code>、<code>.txt</code>、<code>.json</code>；AI 会参考项目代码、数据库、业务规则和测试账号，整理出测试步骤和可核对的预期结果。
             </div>
           </template>
         </el-upload>
@@ -1607,7 +1607,7 @@ function compactRef(refStr: string): string {
             class="callout-box callout-info"
             style="margin-top: 8px"
           >
-            已提取文档正文内容，AI 智能体将直接从历史用例文档中识别场景并转化为本平台标准用例。
+            已读取文档。AI 将识别其中的测试场景，并转成平台用例。
           </div>
 
           <el-table
@@ -1702,12 +1702,12 @@ function compactRef(refStr: string): string {
             />
           </div>
 
-          <el-form-item label="补充转换说明 / 账号端面映射提示（选填）" style="margin-top: 10px">
+          <el-form-item label="补充说明原用例对应的账号和测试入口（可选）" style="margin-top: 10px">
             <el-input
               v-model="importGenForm.custom_prompt"
               type="textarea"
               :rows="3"
-              placeholder="例如：原用例里的「用户A」对应企管管理员账号、「用户B」对应普通员工账号；重点强化接口响应码、敏感词拦截与数据库落库一致性的断言。"
+              placeholder="例如：原用例里的「用户A」对应企管管理员账号、「用户B」对应普通员工账号；请检查接口返回码、敏感词拦截结果和数据库中保存的数据。"
             />
           </el-form-item>
 
@@ -1938,7 +1938,7 @@ function compactRef(refStr: string): string {
       destroy-on-close
     >
       <div v-if="!isNewCase && drawerCase?.status === 'approved'" class="callout-box callout-info" style="margin-bottom: 12px">
-        当前用例已评审生效，预期标准受保护（避免 AI 修脚本时悄悄降低通过条件）。若手动修改内容并保存，用例将回到「待评审」状态需重新确认。
+        用例已通过评审。AI 修复脚本时不能降低通过标准。手动修改并保存后，用例会回到「待评审」状态。
       </div>
 
       <el-tabs v-model="caseDrawerTab">
@@ -2010,7 +2010,7 @@ function compactRef(refStr: string): string {
                 <el-input v-model="caseForm.steps_text" type="textarea" :rows="4" />
               </el-form-item>
               <el-form-item label="测试数据清理（每行一条）">
-                <el-input v-model="caseForm.teardown_steps_text" type="textarea" :rows="4" placeholder="执行完后自动调用删除接口清理脏数据" />
+                <el-input v-model="caseForm.teardown_steps_text" type="textarea" :rows="4" placeholder="执行后自动调用删除接口，清理本次测试数据" />
               </el-form-item>
             </div>
 
@@ -2077,7 +2077,7 @@ function compactRef(refStr: string): string {
         </el-tab-pane>
 
         <!-- Tab 2: 自动化脚本 -->
-        <el-tab-pane label="物料与回调" name="materials" :disabled="isNewCase" lazy>
+        <el-tab-pane label="测试文件与回调" name="materials" :disabled="isNewCase" lazy>
           <CaseMaterials v-if="drawerCase" :key="drawerCase.id" :project="store.activeProjectId" :version="drawerCase.version_id" :case-id="drawerCase.id" />
         </el-tab-pane>
         <el-tab-pane label="自动化脚本与检查点保护" name="script" :disabled="isNewCase">
@@ -2108,7 +2108,7 @@ function compactRef(refStr: string): string {
           <div v-if="guardErrors.length" class="callout-box callout-danger" style="margin-bottom: 12px">
             <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
             <div>
-              <div style="font-weight: 600">防篡改检查未通过（已阻止保存，避免遗漏或降低预期校验标准）：</div>
+              <div style="font-weight: 600">脚本缺少必要的检查，或降低了通过标准。请修改后再保存：</div>
               <ul style="margin: 6px 0 0; padding-left: 18px">
                 <li v-for="(ge, i) in guardErrors" :key="i" class="mono">{{ ge }}</li>
               </ul>

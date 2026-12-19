@@ -79,12 +79,12 @@ onMounted(load)
   <el-alert v-if="error" type="error" :title="error"/>
   <template v-if="ops">
     <header><strong>任务与资源</strong><el-tag>{{ ops.mode }}</el-tag>
-      <span>平台并发 {{ ops.global }} · 项目并发 {{ ops.capacity }}</span>
+      <span>同时运行的任务上限：全平台 {{ ops.global }} 个，本项目 {{ ops.capacity }} 个</span>
       <el-button link type="primary" @click="load">刷新</el-button>
     </header>
     <div v-if="store.user?.role==='admin'" class="controls">
-      项目并发上限 <el-input-number v-model="ops.capacity" :min="1" :max="32" size="small"/>
-      <el-button size="small" @click="change('/quotas','PUT',{scope:'project:'+project.id,capacity:ops.capacity},'更新项目并发上限？')">保存额度</el-button>
+      本项目最多同时运行的任务数 <el-input-number v-model="ops.capacity" :min="1" :max="32" size="small"/>
+      <el-button size="small" @click="change('/quotas','PUT',{scope:'project:'+project.id,capacity:ops.capacity},'确定调整本项目可同时运行的任务数？')">保存上限</el-button>
     </div>
     <el-tabs>
       <el-tab-pane label="调度队列">
@@ -102,11 +102,11 @@ onMounted(load)
         <el-empty v-if="!messages.length" description="暂无项目消息"/>
       </el-tab-pane>
       <el-tab-pane label="定时测试">
-        <p>按北京时间执行全自动测试，项目已有活动流水线时跳过。默认每周一至周五上午 9 点执行。</p>
+        <p>默认在北京时间每周一至周五上午 9 点启动全自动测试。如果本项目已有全自动测试在运行，本次计划会跳过。</p>
         <div v-if="owner" class="controls">
           <el-select v-model="version" placeholder="进行中的版本" style="width:180px"><el-option v-for="v in versions" :key="v.id" :value="v.id" :label="v.name"/></el-select>
           <el-input v-model="cron" aria-label="Cron" style="width:180px"/>
-          <el-button type="primary" :disabled="!version" @click="change(base+'/schedules','POST',{version_id:version,cron},'启用定时全自动测试？每次执行将使用模型和沙箱资源。')">添加计划</el-button>
+          <el-button type="primary" :disabled="!version" @click="change(base+'/schedules','POST',{version_id:version,cron},'启用定时全自动测试？每次执行都会调用 AI 模型并占用测试环境。')">添加计划</el-button>
         </div>
         <el-table :data="ops.schedules">
           <el-table-column label="版本"><template #default="{row}">{{ project.versions.find(v=>v.id===row.version_id)?.name }}</template></el-table-column>
@@ -117,7 +117,7 @@ onMounted(load)
         </el-table>
       </el-tab-pane>
       <el-tab-pane label="模型用量">
-        <p>项目累计用量。成本按 SDK 返回的美元金额汇总，未报价的会话单独计数。</p>
+        <p>这里显示项目累计用量。费用按模型服务返回的美元金额计算，未返回费用的会话单独统计。</p>
         <el-table :data="usage?.totals">
           <el-table-column label="模型" prop="model"/><el-table-column label="会话" prop="runs"/><el-table-column label="Token" prop="tokens"/>
           <el-table-column label="已知成本"><template #default="{row}">{{ row.cost==null?'—':'$'+row.cost.toFixed(4) }}</template></el-table-column>
@@ -133,7 +133,7 @@ onMounted(load)
       <el-tab-pane label="效果评测" lazy>
         <BlindComparison :key="project.id" :project-id="project.id" :writable="ops.role !== 'viewer'" />
         <el-divider content-position="left">手工提交评测结果</el-divider>
-        <p>使用同一套固定样本。选择对应的会话，再粘贴实际执行的 evaluated 清单与 findings 发现记录。评分关联该次模型、提示和技能版本。</p>
+        <p>请用同一套样本评测。选择会话后，按下方格式粘贴实际测试的样本（evaluated）和发现的问题（findings）。评分会关联当时使用的模型、提示词和技能版本。</p>
         <details><summary>查看必测样本与输入格式</summary>
           <p v-for="(vs,flow) in evaluations?.sample" :key="flow">{{ flow }} · {{ vs.join('、') }}</p>
           <code>{"evaluated":[["流程","样本"]],"findings":[{"flow":"流程","variant":"样本","assertion_id":"断言","symptom_class":"现象","repro_hits":2}]}</code>

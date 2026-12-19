@@ -363,7 +363,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
       <div>
         <h1 class="page-title">业务规则与项目知识库</h1>
         <p class="page-desc">
-          维护项目业务规则（修改后会自动提醒相关用例重新核对），并可导入历史需求、原型图、旧用例与扫描代码库，帮 AI 快速了解业务。
+          在这里整理业务规则，也可以导入历史需求、原型图和旧用例，或让 AI 读取代码。修改规则后，系统会标出需要重新核对的用例。
         </p>
       </div>
       <div class="page-actions">
@@ -522,7 +522,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
     </div>
 
     <!-- 新增/编辑业务规则弹窗 -->
-    <el-dialog v-model="ruleDialog" :title="editingRuleId ? '编辑业务规则（保存后将联动标记受影响用例）' : '新增业务规则'" width="620px" destroy-on-close>
+    <el-dialog v-model="ruleDialog" :title="editingRuleId ? '编辑业务规则（保存后会标出受影响的用例）' : '新增业务规则'" width="620px" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="规则名称" required>
           <el-input v-model="ruleForm.title" placeholder="例如 原始日单价权限物理剥离" />
@@ -551,7 +551,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
           </el-form-item>
         </div>
         <el-form-item label="规则详细说明（AI 生成和评审测试用例时会自动参考）" required>
-          <el-input v-model="ruleForm.content" type="textarea" :rows="5" placeholder="请明确条件、边界、状态码、计算口径或跨端约束" />
+          <el-input v-model="ruleForm.content" type="textarea" :rows="5" placeholder="写清楚什么条件下应该得到什么结果，例如满 100 元减 10 元，不足 100 元不减。" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -594,10 +594,10 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
     <el-dialog v-model="coldStartDialog" title="AI 扫描代码库与历史资料提炼规则" width="520px" destroy-on-close>
       <el-form label-position="top">
         <div class="callout-box callout-info" style="margin-bottom: 14px">
-          AI 将以只读方式扫描项目绑定的代码仓库接口与页面结构，结合已导入的历史文档，自动整理出业务规则与知识文档。
+          AI 会查看项目代码中的接口和页面结构，结合导入的历史文档整理业务规则和知识库文档，不会修改代码。
         </div>
         <el-form-item label="代码库扫描选项">
-          <el-checkbox v-model="coldStartForm.scan_repos">更新本地仓库扫描摘要（当前子版本源码包会直接进入 AI 上下文）</el-checkbox>
+          <el-checkbox v-model="coldStartForm.scan_repos">重新整理本地代码库摘要（AI 也可以读取当前子版本上传的源码包）</el-checkbox>
         </el-form-item>
         <el-form-item label="参考资料范围">
           <el-radio-group v-model="coldStartForm.use_selected_only">

@@ -311,7 +311,7 @@ function fileRoleLabel(role: string): string {
       <div>
         <h1 class="page-title">需求文档（按版本）</h1>
         <p class="page-desc">
-          按迭代版本管理需求、原型图与技术设计文档；支持多格式文件批量解析并自动提炼需求名称与验收要点。
+          按版本管理需求、原型图和技术设计文档。可以一次上传多个文件，系统会自动整理需求名称和验收要点。
         </p>
       </div>
       <div class="page-actions">
@@ -419,7 +419,7 @@ function fileRoleLabel(role: string): string {
             <div class="el-upload__text">拖拽需求文档 / 原型图 / 设计文档到此处，或<em>点击选择</em></div>
             <template #tip>
               <div class="el-upload__tip">
-                支持 doc / docx / xlsx / md / csv / pdf / png / jpg / html；原型图将自动调用视觉模型（如已配置）或解析引擎提取交互要素。
+                支持 doc / docx / xlsx / md / csv / pdf / png / jpg / html；系统会自动识别原型图中的按钮等可操作内容。如果已配置图片识别模型，会优先使用该模型。
               </div>
             </template>
           </el-upload>

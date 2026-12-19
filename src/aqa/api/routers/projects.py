@@ -796,7 +796,7 @@ def update_contract(project_id: str, contract_id: str, body: ContractIn, user: U
     assert_project_access(db, user, project_id)
     row = db.get(SurfaceContractRow, contract_id)
     if not row or row.project_id != project_id:
-        raise HTTPException(status_code=404, detail="端间契约不存在")
+        raise HTTPException(status_code=404, detail="找不到这条跨端联动记录。")
     for k, v in body.model_dump().items():
         setattr(row, k, v)
     db.commit()
@@ -869,6 +869,6 @@ def delete_version(project_id: str, version_id: str, user: UserRow = Depends(req
     if not v or v.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
     if getattr(v, "is_baseline", False):
-        raise HTTPException(status_code=400, detail="基线版本是项目聚合视图，不可删除")
+        raise HTTPException(status_code=400, detail="基线版本用于汇总整个项目的测试记录，不能删除。")
     delete_with_snapshots(db, v)
     return {"deleted": version_id}

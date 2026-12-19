@@ -779,7 +779,7 @@ function protocolText(proto: string): string {
           <div class="callout-box callout-info" style="margin-bottom: 14px">
             <el-icon style="margin-top: 2px; flex-shrink: 0"><InfoFilled /></el-icon>
             <div>
-              这里是 AI 生成用例、评审用例、写脚本、分析失败原因和自主逛页面时遵守的工作规范。您可以直接把团队自己的用例设计标准粘贴保存，无需重启即刻生效。
+              AI 在设计和评审用例、编写脚本、分析失败原因及探索页面时会参考这些规范。粘贴团队的测试标准并保存即可生效，无需重启。
             </div>
           </div>
 
@@ -934,12 +934,12 @@ function protocolText(proto: string): string {
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
             <el-switch v-model="modelForm.supports_vision" />
             <span style="font-size: 12px; color: var(--text-muted)">
-              开启后，代理层会向该模型直接透传 Read 工具读取的截图与原型图；纯文本模型请关闭（自动引导调用 inspect_image）。
+              开启后，系统会把截图和原型图直接发送给此模型。如果模型只能处理文字，请关闭此项，系统会引导 AI 使用图片识别工具。
             </span>
           </div>
         </el-form-item>
         <div class="form-tip">
-          密钥将使用 AES-256-GCM 加密保存，保存后模型连接服务自动热加载，无需重启即可直接点击「测连通」验证。
+          系统会加密保存密钥。保存后可直接点击「测连通」检查连接，无需重启。
         </div>
       </el-form>
       <template #footer>

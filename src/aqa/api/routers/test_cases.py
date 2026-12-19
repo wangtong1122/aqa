@@ -1133,7 +1133,7 @@ def toggle_baseline_regression(
         if tc.status != "approved":
             raise HTTPException(status_code=400, detail="只有已评审通过的用例才能加入基线核心回归")
         if tc.priority != "P0":
-            raise HTTPException(status_code=400, detail="只有 P0 用例可以加入基线核心回归池")
+            raise HTTPException(status_code=400, detail="只有最高优先级（P0）的用例才能加入核心回归列表。")
     tc.baseline_regression = body.enabled
     db.commit()
     return _case_view(db, tc)
@@ -1160,7 +1160,7 @@ def generate_baseline_regression_cases(
         if not target or target.project_id != project_id:
             raise HTTPException(status_code=404, detail="目标子版本不存在")
         if getattr(target, "is_baseline", False):
-            raise HTTPException(status_code=400, detail="AI 生成需要落到具体子版本，不能直接写入基线聚合版本")
+            raise HTTPException(status_code=400, detail="请先选择子版本，用来保存 AI 生成的用例。")
     else:
         target = db.scalar(
             select(VersionRow)
@@ -1232,7 +1232,7 @@ def run_baseline_regression(
         stmt = stmt.where(TestCaseRow.id.in_(list(dict.fromkeys(body.case_ids))))
     cases = list(db.scalars(stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all())
     if not cases:
-        raise HTTPException(status_code=400, detail="基线核心回归池为空，请先从子版本 P0 用例中手动加入")
+        raise HTTPException(status_code=400, detail="核心回归列表为空。请先从子版本中加入已通过评审的 P0 用例。")
     sel = select_executable_scripts(db, cases, preferred_kind="regression_api")
     missing_dicts = [i.to_dict() for i in sel.missing]
     stale_dicts = [i.to_dict() for i in sel.stale]
@@ -1240,7 +1240,7 @@ def run_baseline_regression(
         raise HTTPException(
             status_code=400,
             detail={
-                "message": "基线核心回归池中暂无匹配当前版本与预期哈希的可执行脚本",
+                "message": "核心回归列表中没有适用于当前版本和预期结果的脚本，请先生成脚本。",
                 "missing_scripts": missing_dicts,
                 "stale_scripts": stale_dicts,
             },
@@ -1337,7 +1337,7 @@ def trigger_script_gen(
         raise HTTPException(status_code=404, detail="部分测试用例不存在")
     if getattr(ver, "is_baseline", False):
         if any(not getattr(c, "baseline_regression", False) for c in cases):
-            raise HTTPException(status_code=400, detail="基线脚本生成只接受已加入基线核心回归池的用例")
+            raise HTTPException(status_code=400, detail="请先将用例加入核心回归列表，再生成回归脚本。")
     elif any(c.version_id != ver.id for c in cases):
         raise HTTPException(status_code=400, detail="测试用例不属于当前子版本")
     task = AgentTaskRow(
@@ -1361,7 +1361,7 @@ def save_manual_script(
         raise HTTPException(status_code=404, detail="测试用例不存在")
     analysis = analyze_script(body.source_code, _case_to_test_point(tc))
     if not analysis.ok:
-        raise HTTPException(status_code=422, detail={"message": "断言守卫未通过", "errors": analysis.errors})
+        raise HTTPException(status_code=422, detail={"message": "脚本未通过预期结果检查", "errors": analysis.errors})
     prev = db.scalars(select(TestScriptRow.version).where(TestScriptRow.test_case_id == tc.id).order_by(TestScriptRow.version.desc())).first()
     row = TestScriptRow(
         test_case_id=tc.id, test_case_version=tc.version,

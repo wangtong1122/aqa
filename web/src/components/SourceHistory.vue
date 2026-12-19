@@ -30,12 +30,12 @@ onMounted(load)
 onUnmounted(()=>{closed=true;window.clearTimeout(timer)})
 </script>
 <template>
-  <p v-if="state==='pending'">正在索引 Git 历史，源码快照已可用</p>
+  <p v-if="state==='pending'">已可查看本版本的代码，正在整理历史提交</p>
   <p v-if="state==='failed'">历史解析失败，已保留源码差异。</p>
   <details v-for="repo in repos" :key="repo.root">
     <summary>{{ repo.root || '仓库根目录' }} · {{ repo.error || repo.branch }} · {{ repo.head?.slice(0,10) }}</summary>
     <template v-if="!repo.error">
-      <p>已索引 {{ repo.commits.length }} 次提交{{ repo.partial ? '（部分历史）' : '' }} · {{ repo.base_found ? '已找到上版 HEAD' : '按源码快照比较' }}</p>
+      <p>已整理 {{ repo.commits.length }} 次提交{{ repo.partial ? '（部分历史）' : '' }} · {{ repo.base_found ? '已找到上一版本的提交记录' : '直接比较两个版本的代码' }}</p>
       <p v-for="(sha,label) in repo.refs" :key="label">{{ label }} · <code>{{ sha.slice(0,10) }}</code></p>
       <details><summary>工作区与 HEAD 的源码差异</summary>
         <div v-for="(files,key) in repo.workspace" :key="key">{{ key }} ({{ files.length }}) {{ files.join('、') }}</div>

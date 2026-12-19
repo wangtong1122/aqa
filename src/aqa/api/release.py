@@ -29,22 +29,22 @@ def latest_manifest(db: Session, version: VersionRow) -> RunManifestRow | None:
 
 def _approval_issue(db, version, manifest, latest, stats) -> str:
     if version.is_baseline:
-        return "基线仅供汇总，请在实际子版本签核"
+        return "请切换到要发布的子版本，再审批发布。"
     if not manifest:
-        return "缺少执行清单，请先执行版本全量测试"
+        return "没有找到测试记录，请先对这个版本运行一次完整测试。"
     if manifest != latest:
-        return "已有更新的清单，请重新检查"
+        return "已有新的测试计划，请根据最新计划重新检查。"
     if manifest.scope_level != "full" or manifest.scope_type != "version":
-        return "本次仅检查部分范围或回归池，请执行版本全量测试"
+        return "本次只检查了部分用例或回归用例。请对整个版本运行一次完整测试。"
     if manifest.status != "completed" or not stats["runs"]:
-        return "清单尚未完整执行，请核对未执行、跳过和阻塞项"
+        return "测试还没全部完成，请检查哪些用例未执行、已跳过或无法继续。"
     if any(
         run.status != "completed"
         or run.build_id != manifest.build_id
         or run.environment != manifest.environment
         for run in stats["runs"]
     ):
-        return "执行尚未完成或执行批次与清单的构建、环境不一致"
+        return "请确认测试已完成，并检查测试的软件版本和环境是否与计划一致。"
     if db.scalar(
         select(AgentTaskRow.id)
         .where(
@@ -70,12 +70,12 @@ def _approval_issue(db, version, manifest, latest, stats) -> str:
         )
         .limit(1)
     ):
-        return "清单冻结后源码或需求有更新，请重新执行"
+        return "确定测试范围后，代码或需求发生了变化。请重新运行测试。"
     if stats["gate"]["decision"] not in ("ALLOW", "WARN"):
-        return "门禁未通过，请核对检查项"
+        return "上线检查未通过，请查看未通过的项目。"
     counts = stats["gate"]["counts"]
     if not counts["planned"] or counts["valid_asserted"] != counts["planned"]:
-        return "部分条目缺少当前有效证据，请补测"
+        return "部分用例缺少有效的测试结果，请重新测试这些用例。"
     return ""
 
 

@@ -164,13 +164,13 @@ const PROGRESS_EVENT_TYPES = new Set([
 ])
 
 const DEFAULT_AUTOPILOT_STAGES: AutopilotStageItem[] = [
-  { key: 'context_warmup', label: '原生上下文与代码/库表图谱预热', status: 'pending' },
-  { key: 'rule_extraction', label: '业务规则与多端契约提炼', status: 'pending' },
-  { key: 'case_design', label: '五维用例生成与红蓝对抗补漏', status: 'pending' },
-  { key: 'case_review_and_lock', label: '全版本综合评审修订与自动锁定', status: 'pending' },
-  { key: 'script_generation', label: '自动化脚本生成与语法校验', status: 'pending' },
-  { key: 'test_execution', label: '沙箱执行、失败诊断与自愈', status: 'pending' },
-  { key: 'exploration_and_report', label: '多人设灰盒自主探索与版本测试报告', status: 'pending' },
+  { key: 'context_warmup', label: '准备项目代码和数据库资料', status: 'pending' },
+  { key: 'rule_extraction', label: '整理业务规则和各端之间的交互要求', status: 'pending' },
+  { key: 'case_design', label: '生成测试用例并补充遗漏的场景', status: 'pending' },
+  { key: 'case_review_and_lock', label: '评审和修改用例，锁定预期结果', status: 'pending' },
+  { key: 'script_generation', label: '生成脚本并检查语法', status: 'pending' },
+  { key: 'test_execution', label: '运行测试，分析失败原因并尝试修复脚本', status: 'pending' },
+  { key: 'exploration_and_report', label: '以不同角色探索页面并生成测试报告', status: 'pending' },
 ]
 
 function clientMatchesScope(task: AgentTaskItem, scope: TaskScope, versionId?: string): boolean {
@@ -998,11 +998,11 @@ const payloadSummaryEntries = computed(() => {
     requirement_ids: '指定需求列表',
     target_cases: '目标用例条数',
     script_kind: '脚本类型',
-    run_rule_extraction: '执行规则与契约提炼',
+    run_rule_extraction: '整理业务规则和各端之间的交互要求',
     run_case_review: '执行综合评审与锁定',
-    run_script_and_execute: '执行脚本生成与沙箱运行',
-    run_exploration: '执行多人设浏览器探索',
-    exploration_personas: '探索人设列表',
+    run_script_and_execute: '生成脚本并在独立环境中运行',
+    run_exploration: '以不同角色探索页面',
+    exploration_personas: '探索角色',
     exploration_max_steps: '探索最大步数',
     generate_report: '自动生成版本报告',
     force: '强制并行启动',
@@ -1061,8 +1061,8 @@ function summarizePayloadShort(task: AgentTaskItem): string {
     const cnt = p.imported_count ?? '-'
     const modeMap: Record<string, string> = {
       strict_1to1: '严格逐条转化',
-      transform_and_enhance: '智能转化+补漏',
-      expand_from_seeds: '种子全面扩写',
+      transform_and_enhance: '转换并补充遗漏的场景',
+      expand_from_seeds: '根据已有用例扩展场景',
     }
     return `导入 ${cnt} 条 · ${modeMap[String(p.generation_mode || '')] || '智能转化'}`
   }
@@ -1100,37 +1100,37 @@ function eventMeta(type: string): { label: string; pill: string } {
     guard_or_err: { label: '操作拦截/异常', pill: 'pill-warning' },
     sub_agent_start: { label: '启动子智能体', pill: 'pill-primary' },
     triage_started: { label: '启动根因诊断', pill: 'pill-primary' },
-    triage_submitted: { label: '根因判定落库', pill: 'pill-success' },
+    triage_submitted: { label: '已保存失败原因', pill: 'pill-success' },
     agent_summary: { label: '智能体推理汇总', pill: 'pill-success' },
-    sandbox_started: { label: '沙箱容器就绪', pill: 'pill-success' },
+    sandbox_started: { label: '测试环境已就绪', pill: 'pill-success' },
     started: { label: '任务启动', pill: 'pill-primary' },
-    agent_running: { label: '模型调度', pill: 'pill-primary' },
+    agent_running: { label: '正在调用模型', pill: 'pill-primary' },
     progress: { label: '阶段进度', pill: 'pill-primary' },
-    rule_created: { label: '沉淀业务规则', pill: 'pill-success' },
+    rule_created: { label: '已保存业务规则', pill: 'pill-success' },
     cases_saved: { label: '保存测试用例', pill: 'pill-success' },
     review_submitted: { label: '提交评审报告', pill: 'pill-success' },
-    script_saved: { label: '脚本落库', pill: 'pill-success' },
-    executing: { label: '沙箱执行脚本', pill: 'pill-primary' },
+    script_saved: { label: '脚本已保存', pill: 'pill-success' },
+    executing: { label: '正在独立环境中运行脚本', pill: 'pill-primary' },
     case_result: { label: '用例执行结果', pill: 'pill-muted' },
     defect_created: { label: '自动记录缺陷', pill: 'pill-danger' },
     spec_conflict_reported: { label: '上报需求/源码冲突', pill: 'pill-warning' },
     browser_start: { label: '启动无头浏览器', pill: 'pill-primary' },
     step: { label: '浏览器操作步', pill: 'pill-primary' },
     defect_found: { label: '发现探索缺陷', pill: 'pill-danger' },
-    case_proposed: { label: '沉淀用例草稿', pill: 'pill-success' },
+    case_proposed: { label: '已保存用例草稿', pill: 'pill-success' },
     autopilot_stage: { label: '全自动流水线阶段', pill: 'pill-primary' },
     report_generated: { label: '版本测试报告已生成', pill: 'pill-success' },
-    kb_sharding_started: { label: '知识库分片启动', pill: 'pill-primary' },
-    kb_shard_started: { label: '知识库分片开始', pill: 'pill-primary' },
-    kb_shard_completed: { label: '知识库分片完成', pill: 'pill-success' },
-    kb_sharding_completed: { label: '知识库分片汇总', pill: 'pill-primary' },
-    kb_shard_critic_started: { label: '分片红蓝评审', pill: 'pill-primary' },
-    kb_shard_critic_completed: { label: '分片评审完成', pill: 'pill-success' },
+    kb_sharding_started: { label: '开始分批处理知识库', pill: 'pill-primary' },
+    kb_shard_started: { label: '开始处理本批文档', pill: 'pill-primary' },
+    kb_shard_completed: { label: '本批文档处理完成', pill: 'pill-success' },
+    kb_sharding_completed: { label: '汇总各批文档的结果', pill: 'pill-primary' },
+    kb_shard_critic_started: { label: '复查本批结果', pill: 'pill-primary' },
+    kb_shard_critic_completed: { label: '本批复查完成', pill: 'pill-success' },
     kb_coverage_updated: { label: '覆盖率更新', pill: 'pill-primary' },
-    kb_gap_fill_started: { label: '自动补漏开始', pill: 'pill-warning' },
-    kb_gap_fill_completed: { label: '补漏子任务完成', pill: 'pill-success' },
-    kb_gap_fill_round_completed: { label: '补漏轮次完成', pill: 'pill-success' },
-    kb_coverage_completed: { label: '覆盖率台账完成', pill: 'pill-success' },
+    kb_gap_fill_started: { label: '开始补充遗漏内容', pill: 'pill-warning' },
+    kb_gap_fill_completed: { label: '已完成一项补充任务', pill: 'pill-success' },
+    kb_gap_fill_round_completed: { label: '本轮补充完成', pill: 'pill-success' },
+    kb_coverage_completed: { label: '覆盖情况已统计', pill: 'pill-success' },
     done: { label: '任务结束', pill: 'pill-success' },
     failed: { label: '执行失败', pill: 'pill-danger' },
     error: { label: '错误', pill: 'pill-danger' },
@@ -1165,7 +1165,7 @@ function toggleEventExpand(idx: number) {
 async function handleCancelActive() {
   const t = activeTask.value
   if (!t || !pending(t.status)) return
-  const hint = `将立即销毁对应的独立沙箱容器（${t.container_ref || '运行中'}）并清理临时凭据。`
+  const hint = `将立即删除此任务的临时运行环境（${t.container_ref || '运行中'}）并清理临时凭据。`
   try {
     await ElMessageBox.confirm(hint, '强制终止任务', {
       type: 'warning',
@@ -1489,7 +1489,7 @@ async function handleCleanupFinished() {
                   结论：未评估
                 </span>
                 <span v-if="autopilotScopeMeta?.ttfr !== null && autopilotScopeMeta?.ttfr !== undefined" class="status-pill pill-muted num">
-                  TTFR {{ (autopilotScopeMeta.ttfr / 1000).toFixed(1) }}s
+                  首个结果用时 {{ (autopilotScopeMeta.ttfr / 1000).toFixed(1) }}s
                 </span>
                 <span v-if="autopilotScopeMeta?.exhausted" class="status-pill pill-warning">
                   已达时间预算
@@ -1503,16 +1503,16 @@ async function handleCleanupFinished() {
                   </template>
                 </template>
                 <template v-else-if="activeTask.status === 'completed'">
-                  全自动测试流水线已执行完毕，可通过右侧快捷按钮查看各环节产出。
+                  测试已完成。点击右侧按钮查看各步骤的结果。
                 </template>
                 <template v-else-if="activeTask.status === 'failed'">
-                  流水线运行出现异常，可展开下方轨迹或阶段卡片定位具体环节。
+                  测试遇到问题。展开下方步骤查看出错原因。
                 </template>
                 <template v-else-if="activeTask.status === 'cancelled'">
-                  流水线已被手动终止，已完成阶段的测试资产已自动保留。
+                  测试已手动停止，已完成步骤的结果已保留。
                 </template>
                 <template v-else>
-                  正在初始化全自动智能体流水线编排…
+                  正在准备全自动测试…
                 </template>
               </div>
             </div>
@@ -1586,14 +1586,14 @@ async function handleCleanupFinished() {
               <template v-if="liveMetrics.upstreamModel">
                 {{ liveMetrics.provider ? `${liveMetrics.provider} / ` : '' }}{{ liveMetrics.upstreamModel }}
               </template>
-              <template v-else>{{ liveMetrics.routeSource || '平台模型路由' }}</template>
+              <template v-else>{{ liveMetrics.routeSource || '平台默认模型设置' }}</template>
             </div>
           </div>
 
           <!-- 2. 沙箱与技能挂载 -->
           <div class="tel-card">
             <div class="tel-label">
-              <span>执行沙箱与技能</span>
+              <span>运行环境和技能</span>
               <el-icon><Box /></el-icon>
             </div>
             <div class="tel-val">{{ modeLabel(activeTask.execution_mode) }}</div>
@@ -1829,12 +1829,12 @@ async function handleCleanupFinished() {
                 </div>
               </div>
               <div v-else class="empty-trace">
-                {{ activeTask.status === 'running' ? '正在等待智能体推送运行事件…' : '当前筛选下暂无轨迹事件' }}
+                {{ activeTask.status === 'running' ? '正在等待 AI 返回进度…' : '没有符合筛选条件的操作记录' }}
               </div>
             </el-tab-pane>
 
             <!-- Tab 2: 上下文与 Prompt -->
-            <el-tab-pane label="上下文与提示词 (Prompt)" name="context">
+            <el-tab-pane label="任务资料和提示词" name="context">
               <!-- 原生挂载项目上下文 (.aqa-context/) 全景卡片 -->
               <div v-if="contextManifestView" class="manifest-card">
                 <div class="manifest-head">
@@ -1903,7 +1903,7 @@ async function handleCleanupFinished() {
               <div class="context-grid">
                 <div class="context-card">
                   <div class="ctx-title">
-                    <el-icon><Document /></el-icon> 任务输入参数
+                    <el-icon><Document /></el-icon> 本次任务的设置
                   </div>
                   <div v-if="payloadSummaryEntries.length" class="kv-list">
                     <div v-for="entry in payloadSummaryEntries" :key="entry.label" class="kv-row">
@@ -1911,12 +1911,12 @@ async function handleCleanupFinished() {
                       <span class="kv-v">{{ entry.value }}</span>
                     </div>
                   </div>
-                  <div v-else class="muted-meta">无额外输入参数</div>
+                  <div v-else class="muted-meta">没有额外设置</div>
                 </div>
 
                 <div class="context-card">
                   <div class="ctx-title">
-                    <el-icon><Cpu /></el-icon> 智能体工具与权限边界
+                    <el-icon><Cpu /></el-icon> AI 可用的工具和权限
                   </div>
                   <div class="kv-list">
                     <div class="kv-row">
@@ -1951,7 +1951,7 @@ async function handleCleanupFinished() {
 
               <div v-if="liveMetrics.systemAppend" class="prompt-section">
                 <div class="section-caption-row">
-                  <span class="section-caption">智能体角色指令 (System Prompt Append)</span>
+                  <span class="section-caption">给 AI 的补充工作要求</span>
                   <el-button
                     link
                     type="primary"
@@ -1977,36 +1977,36 @@ async function handleCleanupFinished() {
                     :icon="copiedKey === 'prompt' ? Check : CopyDocument"
                     @click="copyCodeBlock('prompt', liveMetrics.promptPreview)"
                   >
-                    {{ copiedKey === 'prompt' ? '已复制' : '复制 Prompt' }}
+                    {{ copiedKey === 'prompt' ? '已复制' : '复制提示词' }}
                   </el-button>
                 </div>
                 <pre class="code-block prompt-pre">{{ liveMetrics.promptPreview }}</pre>
               </div>
-              <div v-else class="empty-trace">该任务未记录 Prompt 初始化快照（仅新调度智能体任务包含完整 Prompt 预览）</div>
+              <div v-else class="empty-trace">本次任务没有保存启动时发给 AI 的提示词。</div>
             </el-tab-pane>
 
             <!-- Tab 3: 产出结果与统计摘要 -->
-            <el-tab-pane label="产出结果与统计摘要" name="summary">
+            <el-tab-pane label="任务结果和统计" name="summary">
               <div v-if="taskCoverage" class="summary-section coverage-card">
                 <div class="coverage-head">
-                  <div class="section-caption" style="margin-bottom: 0">知识库覆盖率台账</div>
+                  <div class="section-caption" style="margin-bottom: 0">知识库使用情况</div>
                   <span class="status-pill" :class="taskSharding?.enabled ? 'pill-primary' : 'pill-muted'">
                     <template v-if="taskSharding?.enabled">
-                      分片全量 ·
+                      分批处理 ·
                       <template v-if="taskSharding.shards_completed !== undefined">
-                        {{ taskSharding.shards_completed }}/{{ taskSharding.shards_total ?? 0 }} 片
+                        {{ taskSharding.shards_completed }}/{{ taskSharding.shards_total ?? 0 }} 批
                       </template>
-                      <template v-else>{{ taskSharding.shards_total ?? 0 }} 片</template>
+                      <template v-else>{{ taskSharding.shards_total ?? 0 }} 批</template>
                     </template>
                     <template v-else>单任务生成</template>
                   </span>
                   <span v-if="taskCoverage.gap_fill_rounds" class="status-pill pill-success">
-                    自动补漏 {{ taskCoverage.gap_fill_rounds }} 轮 ·
+                    补充遗漏内容 {{ taskCoverage.gap_fill_rounds }} 轮 ·
                     <template v-if="isRuleCoverage">+{{ taskCoverage.gap_fill_added_rules ?? 0 }} 条规则</template>
                     <template v-else>+{{ taskCoverage.gap_fill_added_cases ?? 0 }} 条</template>
                   </span>
                   <span v-if="taskSharding?.dedupe" class="muted-meta">
-                    去重合并 {{ taskSharding.dedupe.merged_duplicates ?? 0 }} 条 · 跳过重复
+                    合并重复记录 {{ taskSharding.dedupe.merged_duplicates ?? 0 }} 条 · 跳过重复
                     {{ taskSharding.dedupe.skipped_duplicates ?? 0 }} 条
                   </span>
                 </div>
@@ -2014,7 +2014,7 @@ async function handleCleanupFinished() {
                   <div class="coverage-metric">
                     <div class="coverage-metric-head">
                       <span class="coverage-label">
-                        {{ isRuleCoverage ? '文档覆盖（规则 doc_refs）' : '文档覆盖（doc_refs）' }}
+                        {{ isRuleCoverage ? '业务规则引用的文档' : '用例引用的文档' }}
                       </span>
                       <span class="coverage-value num">
                         {{ taskCoverage.docs_covered ?? 0 }} / {{ taskCoverage.docs_total ?? 0 }}
@@ -2041,7 +2041,7 @@ async function handleCleanupFinished() {
                     </template>
                     <template v-else>
                       <div class="coverage-metric-head">
-                        <span class="coverage-label">业务规则覆盖（rule_ids）</span>
+                        <span class="coverage-label">用例关联的业务规则</span>
                         <span class="coverage-value num">
                           {{ taskCoverage.rules_covered ?? 0 }} / {{ taskCoverage.rules_total ?? 0 }}
                           <span class="coverage-pct">{{ taskCoverage.rules_coverage_percent ?? 0 }}%</span>
@@ -2060,7 +2060,7 @@ async function handleCleanupFinished() {
                   <el-collapse>
                     <el-collapse-item
                       v-if="coverageUncoveredDocs.length"
-                      :title="`${isRuleCoverage ? '未覆盖文档（无规则 doc_refs）' : '未覆盖文档'}（${coverageUncoveredDocs.length}）`"
+                      :title="`${isRuleCoverage ? '没有被规则引用的文档' : '未覆盖文档'}（${coverageUncoveredDocs.length}）`"
                       name="docs"
                     >
                       <div class="coverage-list">

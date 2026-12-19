@@ -801,7 +801,7 @@ function openContractModal(row?: SurfaceContract) {
 
 async function submitContract() {
   if (!detail.value || !contractForm.name.trim() || !contractForm.source_surface || !contractForm.target_surface) {
-    ElMessage.warning('请填写契约名称、发起端和接收端')
+    ElMessage.warning('请填写联动场景名称，并选择发起端和接收端。')
     return
   }
   savingContract.value = true
@@ -1208,7 +1208,7 @@ async function archiveVersion(row: ProjectVersion) {
 async function removeVersion(row: ProjectVersion) {
   if (!detail.value) return
   if (row.is_baseline) {
-    ElMessage.warning('基线版本是项目聚合视图，不可删除')
+    ElMessage.warning('基线版本用于汇总整个项目的测试记录，不能删除。')
     return
   }
   try {
@@ -1638,7 +1638,7 @@ watch(
                     <el-form-item label="项目名称" required>
                       <el-input v-model="basicForm.name" />
                     </el-form-item>
-                    <el-form-item label="测试数据统一前缀（防脏数据）">
+                    <el-form-item label="测试数据前缀（方便识别和清理）">
                       <el-input v-model="basicForm.data_prefix" placeholder="[AQA-TEST]" />
                     </el-form-item>
                   </div>
@@ -1654,7 +1654,7 @@ watch(
                         <el-tooltip placement="top" :trigger="['hover', 'focus']">
                           <template #content>
                             <div class="host-help-text">
-                              AI 探索和测试脚本只能访问白名单内的主机及其子域名。留空时，系统仍会自动允许访问各端 Base URL 的主机及其子域名。<br />
+                              AI 探索和测试脚本只能访问白名单内的主机及其子域名。留空时，系统仍会自动允许访问各端访问地址中的域名及其子域名。<br />
                               如需访问其他登录或接口服务，请补充域名或 IP，例如 sso.example.com, 127.0.0.1。无需填写协议、端口或路径。
                             </div>
                           </template>
@@ -1755,7 +1755,7 @@ watch(
               <!-- Tab 3: 多代码库 -->
               <el-tab-pane :label="`代码库 (${detail.repos?.length || 0})`" name="repos">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">未打通 Git 时，请到 <el-button link type="primary" @click="activeTab = 'versions'">版本目录上传 ZIP</el-button>。此处维护项目共用的代码库。</span>
+                  <span class="tab-hint">如果不能直接连接 Git 仓库，请到<el-button link type="primary" @click="activeTab = 'versions'">版本目录上传源码压缩包（ZIP）</el-button>。此处维护项目共用的代码库。</span>
                   <el-button type="primary" size="small" :icon="Plus" @click="openRepoModal()">新增代码库</el-button>
                 </div>
                 <el-table :data="detail.repos || []" border stripe>
@@ -1793,7 +1793,7 @@ watch(
               <!-- Tab 3: 跨端联动关系 -->
               <el-tab-pane :label="`跨端联动关系 (${detail.contracts.length})`" name="contracts">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">配置不同端之间的业务联动（如：企管端下发任务 → 员工端接收处理），让 AI 更好测试跨端流程。</span>
+                  <span class="tab-hint">说明一个操作会影响哪些端。例如，企管端下发任务后，员工端应能收到并处理任务。</span>
                   <el-button type="primary" size="small" :icon="Plus" @click="openContractModal()">新增跨端联动</el-button>
                 </div>
                 <el-table :data="detail.contracts" border stripe>
@@ -1828,7 +1828,7 @@ watch(
               <!-- Tab 4: 测试账号管理 -->
               <el-tab-pane :label="`测试账号 (${detail.accounts.length})`" name="accounts">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">配置多个不同角色的测试账号（如管理员、员工、普通用户），密码全部加密保存，AI 永远看不到明文。</span>
+                  <span class="tab-hint">可为管理员、员工等不同角色添加测试账号。平台加密保存密码，登录时不会把密码原文发给 AI。</span>
                   <el-button type="primary" size="small" :icon="Plus" @click="openAccountModal()">新增测试账号</el-button>
                 </div>
                 <el-table :data="detail.accounts" border stripe>
@@ -1847,7 +1847,7 @@ watch(
                       <span v-else class="status-pill pill-muted">沿用项目默认</span>
                     </template>
                   </el-table-column>
-                  <el-table-column label="已存登录信息（已脱敏）" min-width="150">
+                  <el-table-column label="登录信息（已隐藏敏感内容）" min-width="150">
                     <template #default="{ row }">
                       <div class="tag-cloud">
                         <el-tag v-for="(val, k) in row.credentials_masked" :key="k" size="small" type="info" effect="plain" class="mono">
@@ -1869,7 +1869,7 @@ watch(
               <!-- Tab 5: 测试数据库（仅查不改） -->
               <el-tab-pane :label="`测试数据库（只读） (${detail.databases.length})`" name="databases">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">支持配置多个业务数据库，直接填地址、端口、库名与用户名密码即可（密码加密存库，平台强制只允许 SELECT 查询）。</span>
+                  <span class="tab-hint">可以添加多个测试数据库。填写地址、端口、库名、用户名和密码后，平台会加密保存密码，只允许查询数据。</span>
                   <el-button type="primary" size="small" :icon="Plus" @click="openDbModal()">新增测试数据库</el-button>
                 </div>
                 <el-table :data="detail.databases" border stripe>
@@ -1931,7 +1931,7 @@ watch(
               <!-- Tab 6: 版本目录 -->
               <el-tab-pane :label="`版本目录 (${detail.versions.length})`" name="versions">
                 <div class="tab-toolbar">
-                  <span class="tab-hint">基线版本（develop_基线版本）聚合所有子版本的需求、用例、缺陷与报告，只读；子版本（如 S.2.40.1、20261216迭代）需手动新建，用于实际写入和执行。</span>
+                  <span class="tab-hint">基线版本用来查看整个项目的测试记录。每次迭代可以新建一个子版本，例如「12 月迭代」，在该版本下添加需求、编写用例和执行测试。</span>
                   <el-button type="primary" size="small" :icon="Plus" @click="openVersionModal()">新建版本</el-button>
                 </div>
                 <el-table :data="detail.versions" border stripe>
@@ -1954,7 +1954,7 @@ watch(
                       <el-button v-if="!row.is_baseline" type="primary" link @click="sourceVersion = row; sourceDialog = true">
                         {{ row.source_names?.length ? row.source_names.length + ' 个源码包' : '源码包 / ZIP' }}
                       </el-button>
-                      <span v-else>聚合视图</span>
+                      <span v-else>项目总览</span>
                     </template>
                   </el-table-column>
                   <el-table-column prop="description" label="版本说明" min-width="220" />
@@ -2216,7 +2216,7 @@ watch(
           <div class="quick-list-head">
             <div>
               <div class="quick-auth-head">代码库（可添加多个，如前端仓 + 多个后端微服务仓）</div>
-              <div class="quick-auth-sub">供 AI 读取代码提炼业务规则与按改动圈选回归，创建后随时可继续增删。</div>
+              <div class="quick-auth-sub">AI 会参考代码整理业务规则，并根据改动推荐需要重测的用例。创建项目后仍可添加或移除代码库。</div>
             </div>
             <el-button size="small" plain type="primary" :icon="Plus" @click="addQuickRepo">添加代码库</el-button>
           </div>
@@ -2355,13 +2355,13 @@ watch(
         <div v-if="!autopilotReadiness.hasBasicInfoSource" class="callout-box callout-warning" style="margin-bottom: 12px">
           <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
           <div>
-            当前项目暂未配置代码库、系统入口、只读库或项目简介。如也未录入知识库或需求文档，后台预检将拦截并提示补充信息。
+            还没有添加代码库、系统入口、数据库或项目简介。如果知识库和需求文档也为空，请先补充至少一项资料，再启动测试。
           </div>
         </div>
 
         <el-form label-position="top">
           <div class="two-col">
-            <el-form-item label="目标测试版本（留空自动选用最新活跃子版本）">
+            <el-form-item label="测试版本（留空时使用最近的活跃子版本）">
               <el-select v-model="autopilotForm.version_id" clearable placeholder="请选择子版本（无子版本请先新建）" style="width: 100%">
                 <el-option
                   v-for="v in detail.versions.filter((x) => !x.is_baseline)"
@@ -2371,7 +2371,7 @@ watch(
                 />
               </el-select>
             </el-form-item>
-            <el-form-item label="预算控制（可选：时间上限 / 全局用例数）">
+            <el-form-item label="测试时长和用例数量（可选）">
               <div style="display: flex; gap: 8px; width: 100%">
                 <el-input-number
                   v-model="autopilotForm.budget_minutes"
@@ -2390,7 +2390,7 @@ watch(
                 />
               </div>
               <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px">
-                左：总时长上限（留空不限）；右：全局目标用例数（0=自动）
+                左侧填最长测试时间，留空不限时。右侧填希望生成的用例总数，填 0 由 AI 决定。
               </div>
             </el-form-item>
           </div>
@@ -2400,7 +2400,7 @@ watch(
               v-model="autopilotForm.custom_prompt"
               type="textarea"
               :rows="2"
-              placeholder="例如：重点覆盖订单支付回调幂等性、跨租户越权访问以及核心导出接口边界条件"
+              placeholder="例如：检查重复收到支付通知是否会重复扣款、能否看到其他公司的数据，以及导出数量达到上限时的处理"
             />
           </el-form-item>
 
@@ -2459,7 +2459,7 @@ watch(
 
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px">
             <el-checkbox v-model="autopilotForm.include_regression" :disabled="autopilotForm.requirement_ids.length === 0">
-              仅跑指定需求时，额外纳入本版本已生效核心回归用例
+              只测试指定需求时，同时运行本版本已生效的核心回归用例
             </el-checkbox>
             <el-button size="small" plain type="primary" :loading="previewingAutopilot" @click="handlePreviewAutopilot">
               预览范围与必测清单
@@ -2492,11 +2492,11 @@ watch(
                 </template>
               </el-table-column>
             </el-table>
-            <div v-else style="font-size: 12px; color: var(--text-muted)">当前范围内尚无存量用例（启动后将在 Stage 3 自动设计）。</div>
+            <div v-else style="font-size: 12px; color: var(--text-muted)">所选范围内还没有用例。启用第 3 步后，AI 会自动设计用例。</div>
           </div>
 
           <el-collapse v-model="autopilotAdvancedOpen">
-            <el-collapse-item title="高级配置（阶段开关、测试维度、探索人设、模型、并发与构建元数据）" name="advanced">
+            <el-collapse-item title="高级设置（测试步骤、范围、探索角色、模型、同时处理的任务数和构建信息）" name="advanced">
               <div class="two-col" style="margin-top: 6px">
                 <el-form-item label="构建标识 / Commit（build_id）">
                   <el-input v-model="autopilotForm.build_id" placeholder="例如 v2.4.1-abc1234" clearable />
@@ -2506,31 +2506,31 @@ watch(
                 </el-form-item>
               </div>
               <div class="two-col">
-                <el-form-item label="指定大模型（留空按系统路由）">
-                  <el-select v-model="autopilotForm.model" clearable placeholder="按系统路由自动分配各阶段模型" style="width: 100%">
+                <el-form-item label="指定 AI 模型（可选）">
+                  <el-select v-model="autopilotForm.model" clearable placeholder="留空时按系统设置为每个步骤选择模型" style="width: 100%">
                     <el-option v-for="m in availableModels" :key="m" :label="m" :value="m" />
                   </el-select>
                 </el-form-item>
-                <el-form-item label="多需求设计并发数（1~4）">
+                <el-form-item label="同时为几条需求设计用例（1～4）">
                   <el-input-number v-model="autopilotForm.req_concurrency" :min="1" :max="4" style="width: 100%" />
                 </el-form-item>
               </div>
               <div style="display: flex; flex-wrap: wrap; gap: 18px; margin-bottom: 12px">
-                <el-checkbox v-model="autopilotForm.run_smoke_first">前置冒烟（优先执行已有合格脚本以缩短 TTFR）</el-checkbox>
-                <el-checkbox v-model="autopilotForm.force_refresh_context">强制刷新上下文缓存（忽略 commit 缓存）</el-checkbox>
+                <el-checkbox v-model="autopilotForm.run_smoke_first">先运行已验证的脚本，尽早发现问题</el-checkbox>
+                <el-checkbox v-model="autopilotForm.force_refresh_context">重新分析代码和数据库，不使用上次的结果</el-checkbox>
               </div>
 
               <div class="autopilot-stage-config">
                 <div class="autopilot-toggle-row">
                   <div class="autopilot-toggle-info">
-                    <div class="autopilot-toggle-name"><span class="stage-idx-chip num">2</span>业务规则与多端契约提炼</div>
+                    <div class="autopilot-toggle-name"><span class="stage-idx-chip num">2</span>整理业务规则和各端之间的交互要求</div>
                   </div>
                   <el-switch v-model="autopilotForm.run_rule_extraction" />
                 </div>
                 <div class="autopilot-toggle-row autopilot-toggle-row--col">
                   <div class="autopilot-toggle-top">
                     <div class="autopilot-toggle-info">
-                      <div class="autopilot-toggle-name"><span class="stage-idx-chip num">3</span>五维用例设计 + 红蓝对抗补漏</div>
+                      <div class="autopilot-toggle-name"><span class="stage-idx-chip num">3</span>生成测试用例并补充遗漏的场景</div>
                     </div>
                   </div>
                   <el-checkbox-group v-model="autopilotForm.dimensions" class="autopilot-dim-group">
@@ -2539,7 +2539,7 @@ watch(
                 </div>
                 <div class="autopilot-toggle-row">
                   <div class="autopilot-toggle-info">
-                    <div class="autopilot-toggle-name"><span class="stage-idx-chip num">4</span>综合评审与自动锁定</div>
+                    <div class="autopilot-toggle-name"><span class="stage-idx-chip num">4</span>统一评审用例并锁定预期结果</div>
                   </div>
                   <el-switch v-model="autopilotForm.run_case_review" />
                 </div>
@@ -2553,14 +2553,14 @@ watch(
                 <div class="autopilot-toggle-row autopilot-toggle-row--col">
                   <div class="autopilot-toggle-top">
                     <div class="autopilot-toggle-info">
-                      <div class="autopilot-toggle-name"><span class="stage-idx-chip num">5-6</span>自动化脚本生成与沙箱执行自愈</div>
+                      <div class="autopilot-toggle-name"><span class="stage-idx-chip num">5-6</span>生成并运行脚本，失败时尝试修复脚本</div>
                     </div>
                     <el-switch v-model="autopilotForm.run_script_and_execute" />
                   </div>
                   <div v-if="autopilotForm.run_script_and_execute" class="autopilot-sub-row">
                     <span class="autopilot-inline-label">脚本类型：</span>
                     <el-radio-group v-model="autopilotForm.script_kind" size="small">
-                      <el-radio-button value="executable">全栈可执行脚本 (API + UI)</el-radio-button>
+                      <el-radio-button value="executable">接口和页面测试脚本</el-radio-button>
                       <el-radio-button value="regression_api">纯接口回归脚本</el-radio-button>
                     </el-radio-group>
                   </div>
@@ -2569,7 +2569,7 @@ watch(
                   <div class="autopilot-toggle-top">
                     <div class="autopilot-toggle-info">
                       <div class="autopilot-toggle-name">
-                        <span class="stage-idx-chip num">7a</span>多人设灰盒浏览器自主探索
+                        <span class="stage-idx-chip num">7a</span>让 AI 以不同角色探索页面
                         <span v-if="!autopilotReadiness.hasWebSurface" class="status-pill pill-warning">无 Web/H5 入口，将自动跳过</span>
                       </div>
                     </div>
@@ -2580,7 +2580,7 @@ watch(
                       <el-checkbox v-for="p in AUTOPILOT_PERSONA_OPTIONS" :key="p.id" :value="p.id">{{ p.label }}</el-checkbox>
                     </el-checkbox-group>
                     <div class="autopilot-inline-ctrl">
-                      <span class="autopilot-inline-label">单人设最大步数</span>
+                      <span class="autopilot-inline-label">每个角色最多操作几步</span>
                       <el-input-number v-model="autopilotForm.exploration_max_steps" :min="5" :max="500" size="small" style="width: 100px" />
                     </div>
                   </div>
@@ -2624,7 +2624,7 @@ watch(
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item label="本地代码路径（供 AI 扫描提炼规则与改动回归圈选）">
+        <el-form-item label="本地代码路径（供 AI 整理规则和选择回归用例）">
           <el-input v-model="repoForm.local_path" placeholder="例如 /Users/xxx/work/order-service" />
         </el-form-item>
         <div class="two-col">
@@ -2684,7 +2684,7 @@ watch(
             <el-input v-model="surfaceForm.docs_dir" placeholder="docs" />
           </el-form-item>
         </div>
-        <el-form-item label="服务器本地代码路径（供 AI 扫描提炼规则与改动圈选）">
+        <el-form-item label="服务器本地代码路径（供 AI 整理规则和选择回归用例）">
           <el-input v-model="surfaceForm.repo_path" placeholder="/path/to/local/repo" />
         </el-form-item>
         <div class="two-col">
@@ -2867,7 +2867,7 @@ watch(
 
         <el-collapse v-model="dbAdvanced">
           <el-collapse-item title="高级选项：使用环境变量或手写完整连接串（一般无需展开）" name="adv">
-            <el-form-item label="环境变量名（可选，适合 K8s Secret 注入）">
+            <el-form-item label="保存数据库连接信息的环境变量名（可选）">
               <el-input v-model="dbForm.dsn_env" placeholder="例如 APP_RO_DSN" />
             </el-form-item>
             <el-form-item label="手写完整连接串 DSN（可选，填地址时无需填写）">

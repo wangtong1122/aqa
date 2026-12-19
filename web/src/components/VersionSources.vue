@@ -81,7 +81,7 @@ async function upload() {
 
 <template>
   <section v-loading="loading" class="sources">
-    <p>每个仓库在本版本只能上传一次。沿用上版仓库名和目录结构，AI 会优先读取同名版本包，并比较文件变化。</p>
+    <p>本版本的每个代码库只能上传一次。请保持与上一版本相同的库名和文件夹结构，方便 AI 优先读取本版本的代码并比较变化。</p>
     <form v-if="writable && version.status === 'active'" @submit.prevent="upload">
       <label>仓库名
         <el-input v-model.trim="name" placeholder="例如 order-service" :disabled="uploading" maxlength="64" />
@@ -94,7 +94,7 @@ async function upload() {
           {{ uploading ? '正在上传和比对' : '上传源码' }}
         </el-button>
       </div>
-      <small>请从仓库根目录打包，先移除密钥和敏感配置。如包含 .git 或改名后的 .gjt，将索引最近 200 次提交。源码与近期提交摘要会进入模型上下文。</small>
+      <small>请先移除密钥和敏感配置，再从代码库最外层目录打包。如果包含 .git 或改名后的 .gjt，系统会整理最近 200 次提交。AI 可以读取代码和近期提交摘要。</small>
       <el-progress v-if="uploading" :percentage="100" indeterminate :show-text="false" />
     </form>
     <el-alert v-if="duplicate || error" type="error" :closable="false" :title="duplicate ? '同名包已存在，请在新版本上传修订版' : error" />

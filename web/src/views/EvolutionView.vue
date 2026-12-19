@@ -104,7 +104,7 @@ async function submitPattern() {
     })
     patternDialog.value = false
     await loadEvolution()
-    ElMessage.success('缺陷模式已沉淀至错题本')
+    ElMessage.success('已将这类缺陷加入历史避坑库')
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '新增缺陷模式失败')
   } finally {
@@ -272,7 +272,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
       <div>
         <h1 class="page-title">历史避坑与质量复盘</h1>
         <p class="page-desc">
-          把高频、典型 Bug 沉淀为避坑经验，一键转为业务规则或评审检查项；同时留存每次上线评估记录，追踪各版本质量趋势。
+          记录经常出现或有代表性的缺陷，把它们转成业务规则或评审检查项。也可以查看历次上线评估，比较不同版本的质量。
         </p>
       </div>
       <div class="page-actions">

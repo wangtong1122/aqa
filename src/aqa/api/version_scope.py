@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from aqa.db.tables import ProjectRow, RunManifestRow, VersionRow
 
 BASELINE_NAME = "develop_基线版本"
-BASELINE_DESCRIPTION = "项目基线版本：聚合所有子版本的需求、用例、缺陷与测试结果"
+BASELINE_DESCRIPTION = "在这里查看所有子版本的需求、用例、缺陷和测试结果。"
 
 
 def get_version(db: Session, project_id: str, version_id: str) -> VersionRow:
@@ -101,7 +101,7 @@ def assert_writable_version(db: Session, project_id: str, version_id: str) -> Ve
     if getattr(v, "is_baseline", False):
         raise HTTPException(
             status_code=400,
-            detail="当前是基线版本（聚合视图），不能直接新建/执行；请先新建或切换到子版本（如 S.2.40.1、20261216迭代）。",
+            detail="当前是基线版本。请在顶部「版本」中选择子版本后重试。如果还没有子版本，请点击「新建版本」。",
         )
     return v
 

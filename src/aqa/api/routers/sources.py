@@ -99,7 +99,7 @@ def upload_source(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except OSError as exc:
-        raise HTTPException(503, "无法写入或读取源码快照，请检查共享存储") from exc
+        raise HTTPException(503, "无法保存或读取这个版本的代码，请联系管理员检查共享存储。") from exc
     finally:
         if not committed:
             shutil.rmtree(folder, ignore_errors=True)

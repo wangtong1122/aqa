@@ -473,10 +473,10 @@ onBeforeUnmount(() => {
               </el-select>
               <el-tooltip
                 v-if="store.isBaselineActive"
-                content="基线版本聚合本项目所有子版本的需求、用例、缺陷与执行记录，只读；新建/需求执行请切换到子版本；核心回归测试在基线版本独立维护"
+                content="基线版本汇总所有子版本的记录。要测试某次更新，请选择对应的子版本。"
                 placement="bottom"
               >
-                <el-tag size="small" type="info" effect="plain">基线聚合</el-tag>
+                <el-tag size="small" type="info" effect="plain">项目总览</el-tag>
               </el-tooltip>
               <el-tooltip content="在当前项目下快速新建子版本" placement="bottom">
                 <el-button size="small" :icon="Plus" @click="openCreateVersion">新建版本</el-button>
@@ -526,7 +526,8 @@ onBeforeUnmount(() => {
           type="info"
           :closable="false"
           show-icon
-          title="当前为基线版本（聚合视图）：展示本项目所有子版本的需求、用例、缺陷与执行记录；新建需求/用例/缺陷、需求执行和自主探索请先切换到子版本；核心回归测试在基线版本独立维护，不受影响。"
+          title="基线版本可查看所有子版本的需求、用例、缺陷和执行记录，也可管理和运行核心回归测试。"
+          description="要新增需求、用例、缺陷，或运行需求测试、AI 自主探索，请先在顶部选择子版本或点击「新建版本」。"
         />
         <router-view v-slot="{ Component }">
           <transition name="page-fade" mode="out-in">
@@ -562,7 +563,7 @@ onBeforeUnmount(() => {
           </el-select>
         </el-form-item>
         <el-form-item label="版本说明">
-          <el-input v-model="versionForm.description" type="textarea" :rows="3" placeholder="简述本版本迭代目标与核心范围" />
+          <el-input v-model="versionForm.description" type="textarea" :rows="3" placeholder="这个版本改了什么？哪些功能需要重点测试？" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -857,6 +858,14 @@ onBeforeUnmount(() => {
 
 .baseline-alert {
   margin-bottom: 12px;
+}
+
+.baseline-alert :deep(.el-alert__title) {
+  color: var(--text-strong);
+}
+
+.baseline-alert :deep(.el-alert__description) {
+  color: var(--el-text-color-regular);
 }
 
 .shell-topbar {

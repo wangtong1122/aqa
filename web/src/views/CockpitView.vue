@@ -218,7 +218,7 @@ const radarOption = computed<EChartsOption | null>(() => {
     },
     series: [
       {
-        name: '五维质量覆盖',
+        name: '各类测试的覆盖情况',
         type: 'radar',
         symbol: 'circle',
         symbolSize: 6,
@@ -311,7 +311,7 @@ function handleRunRowClick(row: { id: string }) {
       <div>
         <h1 class="page-title">质量驾驶舱</h1>
         <p class="page-desc">
-          按版本实时汇总上线质量评估、五维测试覆盖、核心回归通过率、高风险模块与近期测试记录。
+          查看所选版本是否适合上线、哪些功能还需要测试，以及核心回归通过率和最近的测试记录。
         </p>
       </div>
       <div class="page-actions">
@@ -537,11 +537,11 @@ function handleRunRowClick(row: { id: string }) {
       <!-- AQA-06: 四层接口覆盖率对比 -->
       <section v-if="data.layered_coverage" class="panel" style="margin-bottom: 16px">
         <div class="panel-header">
-          <h2 class="panel-title">接口 4 层覆盖率（设计提及 / 真实访问 / 断言命中 / 断言通过）</h2>
+          <h2 class="panel-title">接口测试覆盖情况</h2>
           <span class="panel-note num">
             共 {{ data.layered_coverage.api.total }} 个接口
             <template v-if="data.layered_coverage.frontend.total > 0">
-              · 前端路由 {{ data.layered_coverage.frontend.visited }}/{{ data.layered_coverage.frontend.total }}（{{
+              · 已访问的页面入口 {{ data.layered_coverage.frontend.visited }}/{{ data.layered_coverage.frontend.total }}（{{
                 data.layered_coverage.frontend.pct
               }}%）
             </template>
@@ -555,28 +555,28 @@ function handleRunRowClick(row: { id: string }) {
           <div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px">
             <div>
               <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px">
-                <span>设计提及</span>
+                <span>用例中提到</span>
                 <strong class="num">{{ data.layered_coverage.api.design_mentioned }}/{{ data.layered_coverage.api.total }} ({{ data.layered_coverage.api.design_pct }}%)</strong>
               </div>
               <el-progress :percentage="Math.min(100, data.layered_coverage.api.design_pct)" :show-text="false" :stroke-width="8" color="#64748b" />
             </div>
             <div>
               <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px">
-                <span>真实访问</span>
+                <span>实际调用</span>
                 <strong class="num">{{ data.layered_coverage.api.runtime_visited }}/{{ data.layered_coverage.api.total }} ({{ data.layered_coverage.api.runtime_pct }}%)</strong>
               </div>
               <el-progress :percentage="Math.min(100, data.layered_coverage.api.runtime_pct)" :show-text="false" :stroke-width="8" color="#165dff" />
             </div>
             <div>
               <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px">
-                <span>断言命中</span>
+                <span>已检查结果</span>
                 <strong class="num">{{ data.layered_coverage.api.assertion_hit }}/{{ data.layered_coverage.api.total }} ({{ data.layered_coverage.api.assertion_hit_pct }}%)</strong>
               </div>
               <el-progress :percentage="Math.min(100, data.layered_coverage.api.assertion_hit_pct)" :show-text="false" :stroke-width="8" color="#d97706" />
             </div>
             <div>
               <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px">
-                <span>断言通过</span>
+                <span>检查通过</span>
                 <strong class="num">{{ data.layered_coverage.api.assertion_passed }}/{{ data.layered_coverage.api.total }} ({{ data.layered_coverage.api.assertion_passed_pct }}%)</strong>
               </div>
               <el-progress :percentage="Math.min(100, data.layered_coverage.api.assertion_passed_pct)" :show-text="false" :stroke-width="8" color="#0b7a5c" />
@@ -599,11 +599,11 @@ function handleRunRowClick(row: { id: string }) {
 
         <div class="panel">
           <div class="panel-header">
-            <h2 class="panel-title">五维测试覆盖雷达图</h2>
+            <h2 class="panel-title">各类测试的覆盖情况</h2>
             <span class="panel-note">按已生效用例最新执行通过率计算</span>
           </div>
           <div class="panel-body">
-            <EChartBox :option="radarOption" height="300px" title="五维测试覆盖雷达图表" empty-text="本版本尚未录入多维度测试用例" />
+            <EChartBox :option="radarOption" height="300px" title="各类测试的覆盖情况" empty-text="本版本暂无各类用例的统计数据" />
           </div>
         </div>
       </section>

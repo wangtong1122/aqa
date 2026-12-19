@@ -81,7 +81,7 @@ async function handleGenerateReport() {
       title: genTitle.value.trim(),
     }})
     if(!rep.id){
-      ElMessage.success('报告已排队，可在项目调度队列跟踪，完成后刷新报告列表')
+      ElMessage.success('报告已排队。可在项目的「调度队列」查看进度，完成后请刷新报告列表。')
       return
     }
     genTitle.value = ''
@@ -211,7 +211,7 @@ async function saveTemplate() {
       <div>
         <h1 class="page-title">版本测试报告</h1>
         <p class="page-desc">
-          按版本一键汇总上线质量评估、需求覆盖、核心回归通过率与缺陷明细，支持自定义模板并导出 Word、网页、PDF 或 Markdown。
+          按版本汇总上线建议、需求测试情况、核心回归通过率和缺陷明细。可自定义报告模板，并导出为 Word、网页、PDF 或 Markdown。
         </p>
       </div>
       <div class="page-actions">

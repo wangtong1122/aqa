@@ -574,7 +574,7 @@ def record_release_decision(project_id: str, body: ReleaseDecisionIn, user: User
         raise HTTPException(status_code=404, detail="版本不存在")
     gate = release_gate(db, v, body.manifest_id, body.build_id, body.environment)
     if body.evidence_hash is not None and body.evidence_hash != gate["evidence_hash"]:
-        raise HTTPException(409, "执行证据已变化，请刷新后重新确认")
+        raise HTTPException(409, "测试记录已变化，请刷新后重新确认。")
     row = ReleaseDecisionRow(
         project_id=project_id,
         version_id=v.id,

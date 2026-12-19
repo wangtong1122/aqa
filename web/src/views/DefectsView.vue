@@ -248,7 +248,7 @@ async function transitionDefect(
   if (status === 'closed' && row.verification_status !== 'verified' && !effectiveCloseReason) {
     try {
       const promptRes = await ElMessageBox.prompt(
-        '该缺陷尚未通过修复复测，手动例外关闭必须填写关闭原因：',
+        '还没有通过复测。要直接关闭这条缺陷，请填写原因：',
         '例外关闭确认',
         {
           confirmButtonText: '确认关闭',
@@ -275,7 +275,7 @@ async function transitionDefect(
     }
     await loadDefects()
     if (recordPattern) {
-      ElMessage.success(`缺陷 ${row.code} 已沉淀至质量进化模式库`)
+      ElMessage.success(`缺陷 ${row.code} 已加入历史避坑库`)
     } else {
       ElMessage.success(`缺陷 ${row.code} 已更新为「${DEFECT_STATUS_MAP[status]?.label || status}」`)
     }
@@ -411,9 +411,9 @@ async function handleReproduceDefect() {
     const res = await defectsApi.reproduce(store.activeProjectId, store.activeVersionId, activeDefect.value.id, {
       build_id: activeDefect.value.build_id || '',
     })
-    ElMessage.success(`已发起隔离复现运行（run=${res.run_id.slice(0, 8)}）`)
+    ElMessage.success(`已启动独立复现任务（运行编号 ${res.run_id.slice(0, 8)}）`)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '发起隔离复现失败')
+    ElMessage.error(err instanceof Error ? err.message : '无法在独立环境中启动复现任务')
   } finally {
     reproducing.value = false
   }
@@ -566,7 +566,7 @@ async function submitCreate() {
       <div>
         <h1 class="page-title">缺陷中心</h1>
         <p class="page-desc">
-          自动汇总需求测试、回归测试与 AI 自主探索发现的产品 Bug，支持按级别和类型筛选、确认或驳回误报，并一键收入历史避坑库。
+          这里汇总需求测试、回归测试和 AI 自主探索发现的问题。按级别或类型筛选后，可以确认缺陷、驳回误报，或把典型问题加入历史避坑库。
         </p>
       </div>
       <div class="page-actions">
@@ -826,11 +826,11 @@ async function submitCreate() {
             <template v-if="activeDefect.fix_build_id"> · 修复构建 {{ activeDefect.fix_build_id }}</template>
             <template v-if="activeDefect.verified_build_id"> · 验证通过 {{ activeDefect.verified_build_id }}</template>
             <template v-if="(activeDefect.reopen_count || 0) > 0"> · 重开 {{ activeDefect.reopen_count }} 次</template>
-            <template v-if="activeDefect.fingerprint"> · 指纹 {{ activeDefect.fingerprint.slice(0, 12) }}</template>
+            <template v-if="activeDefect.fingerprint"> · 问题标识 {{ activeDefect.fingerprint.slice(0, 12) }}</template>
           </div>
           <div style="display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap">
             <el-button size="small" type="primary" :icon="VideoPlay" @click="openVerifyDialog">发起修复复测</el-button>
-            <el-button size="small" plain :icon="Refresh" :loading="reproducing" @click="handleReproduceDefect">隔离环境复现</el-button>
+            <el-button size="small" plain :icon="Refresh" :loading="reproducing" @click="handleReproduceDefect">在独立环境中复现</el-button>
           </div>
           <div v-if="linkedCases.length > 1" style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; font-size: 12px">
             <span style="color: var(--text-muted)">关联用例：</span>
@@ -870,7 +870,7 @@ async function submitCreate() {
             <el-tag size="small" type="warning" effect="plain">AI 根因为推测，请以证据为准</el-tag>
           </div>
           <div v-if="evidenceSummary.first_failed_assertion" style="margin-top: 6px; font-size: 12px">
-            <strong>首个失败断言：</strong>
+            <strong>第一个未通过的检查项：</strong>
             <span class="mono">{{ evidenceSummary.first_failed_assertion.id }}</span>
             <span v-if="evidenceSummary.last_passed_assertion" style="color: var(--text-muted); margin-left: 10px">
               最近通过：<span class="mono">{{ evidenceSummary.last_passed_assertion.id }}</span>
@@ -1072,7 +1072,7 @@ async function submitCreate() {
                 </span>
               </template>
             </el-table-column>
-            <el-table-column label="断言 / 标记" min-width="150">
+            <el-table-column label="检查项 / 标记" min-width="150">
               <template #default="{ row }">
                 <div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center">
                   <span v-if="row.assertion_id" class="mono" style="font-weight: 600">{{ row.assertion_id }}</span>
@@ -1098,12 +1098,12 @@ async function submitCreate() {
         </div>
 
         <div class="sub-box">
-          <div class="section-cap">确认与状态流转</div>
+          <div class="section-cap">确认缺陷和更新状态</div>
           <el-input v-model="drawerReviewNote" type="textarea" :rows="2" placeholder="可选：填写确认说明、修复验证备注或误报原因" style="margin-top: 8px" />
           <el-input
             v-if="activeDefect.verification_status !== 'verified' && activeDefect.status !== 'closed'"
             v-model="drawerCloseReason"
-            placeholder="未通过修复复测时，手动例外关闭必填原因（留空点击关闭将弹窗提示）"
+            placeholder="如果缺陷尚未通过复测，直接关闭时必须说明原因。"
             style="margin-top: 8px"
           />
           <div style="margin-top: 10px">
@@ -1197,7 +1197,7 @@ async function submitCreate() {
     <!-- 自定义批量导出 xlsx 弹窗 -->
     <el-dialog v-model="exportDialog" title="自定义批量导出缺陷（xlsx）" width="760px" destroy-on-close>
       <div class="callout-box callout-info" style="margin-bottom: 14px">
-        默认使用标准模板列（BUG归属、BUG模块、环境、严重程度、概率、发现时间、问题描述、bug发现者、BUG修复责任人、处理结果），内置表头样式、列宽和自动换行；可自定义勾选附加字段。
+        默认按标准模板导出缺陷归属、模块、环境、严重程度、出现概率、发现时间、问题描述、发现者、修复负责人和处理结果。需要其他信息时，可勾选附加字段。
       </div>
       <el-form label-position="top">
         <el-form-item label="导出范围">

@@ -53,8 +53,8 @@ watch(version,load,{immediate:true})
       <el-button link type="primary" @click="load">刷新</el-button></header>
     <el-alert v-if="error" type="error" :title="error"/>
     <el-tabs v-if="data" v-model="activeTab">
-      <el-tab-pane name="coverage" label="覆盖矩阵">
-        <p>共 {{ data.requirements.length }} 条有效需求，{{ missing }} 条未关联用例。历史执行记录供追溯，当前放行条件以门禁为准。</p>
+      <el-tab-pane name="coverage" label="需求和用例对照">
+        <p>共 {{ data.requirements.length }} 条有效需求，{{ missing }} 条未关联用例。历史记录仅供参考。判断当前版本能否发布，请查看本次上线检查结果。</p>
         <el-table :data="data.requirements" max-height="490">
           <el-table-column label="需求" prop="title" min-width="170"/>
           <el-table-column label="用例 · 规则 · 脚本 · 证据 · 关联缺陷" min-width="320"><template #default="{row}">
@@ -71,17 +71,17 @@ watch(version,load,{immediate:true})
         </article>
         <el-empty v-if="!data.defects.length" description="暂无待跟进缺陷"/>
       </el-tab-pane>
-      <el-tab-pane name="release" label="发布签核">
-        <p>在质量进化页记录发布检查，负责人可在此签核。仅允许证据有效的全量检查通过。</p>
+      <el-tab-pane name="release" label="发布审批">
+        <p>先在「历史避坑与复盘」中记录发布检查。只有检查范围完整、结果符合要求且证明材料仍然有效时，负责人才能在这里批准发布。</p>
         <el-empty v-if="!data.decisions.length" description="当前版本还没有发布检查记录" />
         <article v-for="d in data.decisions" :key="d.id">
           <strong>{{ d.decision }} · {{ formatTime(d.time) }}</strong>
           <span v-if="d.manifest_id">执行清单 {{ d.manifest_id.slice(0,8) }}</span>
           <p>{{ d.summary }}</p>
           <el-tag v-if="!d.approval && d.approval_issue" type="warning">{{ d.approval_issue }}</el-tag>
-          <p v-if="d.approval">{{ d.approval.approved?'已签核':'已退回' }} · {{ d.approval.reviewer }} · {{ d.approval.comment }}</p>
+          <p v-if="d.approval">{{ d.approval.approved?'已批准':'已退回' }} · {{ d.approval.reviewer }} · {{ d.approval.comment }}</p>
           <template v-else-if="role==='owner'">
-            <el-button :disabled="!!d.approval_issue" type="primary" @click="record('/decisions/'+d.id+'/sign','确认放行',{approved:true})">签核通过</el-button>
+            <el-button :disabled="!!d.approval_issue" type="primary" @click="record('/decisions/'+d.id+'/sign','确认放行',{approved:true})">批准发布</el-button>
             <el-button @click="record('/decisions/'+d.id+'/sign','退回检查',{approved:false})">退回</el-button>
           </template>
         </article>

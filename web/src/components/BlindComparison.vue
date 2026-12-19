@@ -85,7 +85,7 @@ onBeforeUnmount(() => {
       <strong>自动盲测</strong>
       <el-button link type="primary" @click="load">刷新</el-button>
     </header>
-    <p>同一批工单、结算和副号绑定观测，包含 10 条缺陷和 10 条正常样本。评估模型判断能力。每组发起一次模型会话，计入项目用量。</p>
+    <p>两组 AI 会判断同一批工单、结算和副号绑定记录，其中 10 条有缺陷、10 条正常。每组调用一次模型，计入项目用量。</p>
     <el-alert v-if="message" type="warning" :title="message" :closable="false" />
     <template v-if="writable">
       <el-radio-group v-model="workflow" size="small" aria-label="项目技能来源">
@@ -95,7 +95,7 @@ onBeforeUnmount(() => {
       </el-radio-group>
       <div class="groups">
         <div v-for="(arm, index) in arms" :key="index" class="group">
-          <header><b>{{ index ? 'B · 对照组' : 'A · 基准组' }}</b><el-checkbox v-model="arm.project_skills">挂载项目技能</el-checkbox></header>
+          <header><b>{{ index ? 'B · 对照组' : 'A · 基准组' }}</b><el-checkbox v-model="arm.project_skills">使用项目技能</el-checkbox></header>
           <el-select v-model="arm.model" placeholder="选择模型">
             <el-option v-for="name in models" :key="name" :label="name" :value="name" />
           </el-select>
@@ -108,7 +108,7 @@ onBeforeUnmount(() => {
       <summary>{{ formatTime(run.started_at) }} · {{ statuses[run.status] }} · {{ run.result.suite?.slice(0, 8) }}</summary>
       <p v-if="run.error">{{ run.error }}</p>
       <el-table v-if="run.result.arms" :data="run.result.arms" size="small">
-        <el-table-column label="模型与提示指纹" min-width="150">
+        <el-table-column label="模型和提示词标识" min-width="150">
           <template #default="{ row }">{{ row.tag }} · {{ row.model }}<br><small>{{ row.prompt_hash }}</small></template>
         </el-table-column>
         <el-table-column label="检出率" min-width="110">
@@ -122,7 +122,7 @@ onBeforeUnmount(() => {
         <el-table-column label="费用 ($)"><template #default="{ row }">{{ row.cost_usd ?? '—' }}</template></el-table-column>
       </el-table>
       <div v-for="row in run.result.arms" :key="row.tag">
-        <p>{{ row.tag }} · {{ Object.keys(row.skills).join('、') || '未挂载项目技能' }} {{ row.error }}</p>
+        <p>{{ row.tag }} · {{ Object.keys(row.skills).join('、') || '未使用项目技能' }} {{ row.error }}</p>
         <details v-if="row.errors?.length">
           <summary>查看 {{ row.errors.length }} 条判断偏差</summary>
           <p v-for="err in row.errors" :key="err.id">{{ err.defect ? '漏检' : '误报' }} · {{ err.rule }} · {{ err.observation }}</p>

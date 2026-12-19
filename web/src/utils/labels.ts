@@ -5,7 +5,7 @@ export const AUTH_STRATEGY_OPTIONS = [
     value: 'ai_auto',
     label: 'AI 自动看页面登录（推荐，免填接口和密钥）',
     shortLabel: 'AI 自动登录',
-    desc: '只需在测试账号里填手机号/用户名、密码或验证码（或直接填 Token），AI 自己看登录页完成登录并自动获取登录态。',
+    desc: '只需在测试账号里填手机号/用户名、密码或验证码（或直接填 Token），AI 会识别登录页面并自动登录。',
   },
   {
     value: 'phone_test_mode',
@@ -96,8 +96,8 @@ export const CASE_STATUS_MAP: Record<string, { label: string; pill: string }> = 
 }
 
 export const SCRIPT_VERIFICATION_MAP: Record<string, { label: string; pill: string }> = {
-  passed: { label: '双跑幂等通过', pill: 'pill-success' },
-  product_defect: { label: '实跑命中缺陷', pill: 'pill-warning' },
+  passed: { label: '两次运行均通过', pill: 'pill-success' },
+  product_defect: { label: '运行时发现缺陷', pill: 'pill-warning' },
   unverified: { label: '未经实跑验证', pill: 'pill-danger' },
 }
 
@@ -143,7 +143,7 @@ export const WORKFLOW_LABELS: Record<string, string> = {
   case_review: 'AI 辅助评审用例',
   script_generation: 'AI 生成自动化脚本',
   test_execution: '执行测试并分析失败原因',
-  failure_triage: '失败原因分析与自愈',
+  failure_triage: '分析失败原因并尝试修复脚本',
   exploration: 'AI 自主逛页面找问题',
   full_auto: '一键全自动 AI 测试（全智能体串联）',
 }
@@ -163,12 +163,12 @@ export const GATE_DECISION_MAP: Record<string, { label: string; pill: string; bo
 }
 
 export const OBSERVATION_OUTCOME_MAP: Record<string, { label: string; pill: string }> = {
-  failed: { label: '命中失败', pill: 'pill-danger' },
+  failed: { label: '检查未通过', pill: 'pill-danger' },
   passed: { label: '已通过', pill: 'pill-success' },
   error: { label: '执行异常', pill: 'pill-warning' },
   timeout: { label: '超时', pill: 'pill-warning' },
   skipped: { label: '已跳过', pill: 'pill-muted' },
-  different_assertion: { label: '命中不同断言', pill: 'pill-primary' },
+  different_assertion: { label: '其他检查项失败', pill: 'pill-primary' },
 }
 
 export const SCRIPT_STATUS_MAP: Record<string, { label: string; pill: string }> = {
@@ -182,13 +182,13 @@ export const SCRIPT_STATUS_MAP: Record<string, { label: string; pill: string }> 
 export const ROUTE_KEY_LABELS: Record<string, { label: string; desc: string }> = {
   default: { label: '全局默认模型', desc: '下面未单独指定的环节，统一默认使用这个模型' },
   rule_extraction: { label: '提炼业务规则（代码/历史资料）', desc: '扫描本地代码库、整理历史资料并提炼项目业务规则' },
-  case_design: { label: 'AI 生成测试用例', desc: '根据需求文档、文字描述、业务规则与代码库设计五维测试用例' },
-  case_review: { label: 'AI 辅助评审用例', desc: '按自定义检查清单与业务规则对用例挑刺、查漏补缺并自动修订' },
-  script_generation: { label: '自动化脚本编写', desc: '将已生效测试用例编写成可执行 / 接口回归 pytest 脚本' },
-  failure_triage: { label: '失败原因分析与自愈', desc: '测试失败后自动区分产品 Bug、脚本问题、环境波动或预期过期' },
-  exploration: { label: 'AI 自主探索（逛页面）', desc: '操作真实浏览器自主点击巡检、发现 500/JS 报错与越权漏洞' },
+  case_design: { label: 'AI 生成测试用例', desc: '参考需求、业务规则和代码，从不同角度设计测试用例' },
+  case_review: { label: 'AI 辅助评审用例', desc: '按照检查清单和业务规则找出用例中的错误和遗漏，并自动修改' },
+  script_generation: { label: '自动化脚本编写', desc: '根据已生效的用例生成自动化测试脚本或接口回归脚本' },
+  failure_triage: { label: '分析失败原因并尝试修复脚本', desc: '判断失败是因为产品缺陷、脚本错误、环境不稳定，还是预期结果需要更新' },
+  exploration: { label: 'AI 自主探索页面', desc: '操作浏览器，检查页面报错、服务器错误和访问权限问题' },
   ai_login: { label: 'AI 自动看页面登录', desc: '识别登录页控件结构并规划自动登录步骤（仅看结构，不碰密码）' },
-  vision: { label: '原型图与截图识别（多模态）', desc: '上传 png/jpg 原型图或设计稿时，用来自动看懂页面布局与按钮' },
+  vision: { label: '识别原型图和截图', desc: '上传 png/jpg 原型图或设计稿时，用来自动看懂页面布局与按钮' },
 }
 
 export function formatTime(iso: string | null | undefined): string {

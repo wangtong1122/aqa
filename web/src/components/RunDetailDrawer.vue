@@ -145,7 +145,7 @@ function outcomeLabel(outcome: string): string {
                       </span>
                     </div>
                   </div>
-                  <div v-else class="muted-note">未产生测试脏数据（只读查询或无需清理）</div>
+                  <div v-else class="muted-note">没有需要清理的测试数据</div>
                 </div>
 
                 <!-- AI 失败原因分析 -->

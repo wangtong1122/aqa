@@ -118,7 +118,7 @@ function setPlugin(value: string): void {
       <div class="ai-auto-tip">
         <el-icon style="margin-top: 2px; flex-shrink: 0; color: var(--primary)"><InfoFilled /></el-icon>
         <div>
-          不需要填登录接口、加密方式或密钥！只要在「测试账号」里填好手机号/用户名、密码或固定验证码（纯接口项目可直接填 Token），AI 会自己看懂登录页并自动获取 Cookie 与 Token。
+          在「测试账号」中填写手机号或用户名，以及密码或固定验证码，AI 会自动在页面上登录。只测接口时可直接填写 Token。无需配置登录接口、加密方式或密钥。
         </div>
       </div>
       <div class="field-grid">

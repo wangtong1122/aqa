@@ -91,13 +91,13 @@ from aqa.workflows.runtime_bridge import (
 )
 
 _AUTOPILOT_STAGE_DEFS: list[tuple[str, str]] = [
-    ("context_warmup", "原生上下文与代码/库表图谱预热"),
-    ("rule_extraction", "业务规则与多端契约提炼"),
-    ("case_design", "五维用例生成与红蓝对抗补漏"),
-    ("case_review_and_lock", "全版本综合评审修订与自动锁定"),
-    ("script_generation", "自动化脚本生成与双跑幂等验证"),
-    ("test_execution", "沙箱测试执行与失败根因自愈诊断"),
-    ("exploration_and_report", "多人设灰盒自主探索与版本测试报告"),
+    ("context_warmup", "准备项目代码和数据库资料"),
+    ("rule_extraction", "整理业务规则和各端之间的交互要求"),
+    ("case_design", "生成测试用例并补充遗漏的场景"),
+    ("case_review_and_lock", "评审和修改用例，锁定预期结果"),
+    ("script_generation", "生成脚本并运行两次，检查能否重复执行"),
+    ("test_execution", "运行测试，分析失败原因并尝试修复脚本"),
+    ("exploration_and_report", "以不同角色探索页面并生成测试报告"),
 ]
 
 _AUTOPILOT_STAGE_STATUS_CN: dict[str, str] = {
@@ -2173,7 +2173,7 @@ async def run_full_auto_pipeline(
         _update_stage(
             0,
             "running",
-            "正在强制刷新全仓 code_map 语义图谱与只读数据库深层画像…" if force_refresh_ctx else "正在预热全仓 code_map 与只读数据库缓存（优先复用）…",
+            "正在重新分析代码和数据库…" if force_refresh_ctx else "正在准备代码和数据库资料，优先使用已有结果…",
         )
         try:
             def _call_ctx_refresh() -> dict[str, Any]:
@@ -2192,12 +2192,12 @@ async def run_full_auto_pipeline(
             db_list = ctx_status.get("databases") or []
             db_errors = [str(d.get("name") or "unknown") for d in db_list if d.get("error")]
             repo_cnt = len(ctx_status.get("repos") or [])
-            cache_tag = " · 命中缓存" if cache_hit else ""
+            cache_tag = " · 使用了已有分析结果" if cache_hit else ""
             if db_errors:
                 _update_stage(
                     0,
                     "warning",
-                    f"图谱预热完成{cache_tag}（代码仓 {repo_cnt} 个、接口 {cm_apis} 个、路由 {cm_routes} 个；部分只读库离线：{', '.join(db_errors)}）",
+                    f"资料准备完成{cache_tag}（{repo_cnt} 个代码库、接口 {cm_apis} 个、页面入口 {cm_routes} 个；以下数据库的资料获取失败：{', '.join(db_errors)}）",
                     metrics={
                         "repos": repo_cnt,
                         "backend_apis": cm_apis,
@@ -2212,7 +2212,7 @@ async def run_full_auto_pipeline(
                 _update_stage(
                     0,
                     "completed",
-                    f"图谱预热完成{cache_tag}（代码仓 {repo_cnt} 个、后端接口 {cm_apis} 个、前端路由 {cm_routes} 个、只读库 {len(db_list)} 个）",
+                    f"资料准备完成{cache_tag}（{repo_cnt} 个代码库、后端接口 {cm_apis} 个、页面入口 {cm_routes} 个、只读库 {len(db_list)} 个）",
                     metrics={
                         "repos": repo_cnt,
                         "backend_apis": cm_apis,
@@ -2226,7 +2226,7 @@ async def run_full_auto_pipeline(
             _update_stage(
                 0,
                 "warning",
-                f"上下文预热遇到非阻断告警，已继续后续阶段：{type(exc).__name__}: {str(exc)[:180]}",
+                f"准备项目资料时遇到问题，测试将继续：{type(exc).__name__}: {str(exc)[:180]}",
                 metrics={"error": f"{type(exc).__name__}: {exc}"},
             )
         stage_timings_ms["context_refresh"] = int((time.monotonic() - s1_t0) * 1000)
@@ -2278,7 +2278,7 @@ async def run_full_auto_pipeline(
                 emit_task_event(
                     task_id,
                     "smoke_result",
-                    f"前置冒烟完成（{len(smoke_case_ids)} 条合格脚本，状态 {sm_status}，TTFR {ttfr_ms}ms）",
+                    f"已有脚本的快速测试已完成（{len(smoke_case_ids)} 条合格脚本，状态 {sm_status}，首个结果用时 {ttfr_ms} 毫秒）",
                     {
                         "smoke_run_id": smoke_run_id,
                         "status": sm_status,
@@ -2296,7 +2296,7 @@ async def run_full_auto_pipeline(
                 {"knowledge_doc_ids": [], "scan_repos": True},
                 created_by,
             )
-            _update_stage(1, "running", "正在扫描代码库与知识库并提炼业务规则与多端契约…", child_task_id=rule_child_id)
+            _update_stage(1, "running", "正在从代码和知识库整理业务规则和各端之间的交互要求…", child_task_id=rule_child_id)
             r_status, r_res, r_err = await _run_child_stage(
                 task_id,
                 "rule_extraction",
@@ -2314,7 +2314,7 @@ async def run_full_auto_pipeline(
                 _update_stage(
                     1,
                     "completed",
-                    f"规则提炼完成：新增 {r_created} 条、更新 {r_updated} 条、多端契约 {c_saved} 条",
+                    f"规则提炼完成：新增 {r_created} 条、更新 {r_updated} 条、各端之间的交互规则 {c_saved} 条",
                     child_task_id=rule_child_id,
                     metrics={"rules_created": r_created, "rules_updated": r_updated, "contracts_saved": c_saved},
                 )
@@ -2327,7 +2327,7 @@ async def run_full_auto_pipeline(
                     metrics={"rules_created": r_created, "rules_updated": r_updated, "contracts_saved": c_saved, "error": r_err},
                 )
         else:
-            _update_stage(1, "skipped", "已按配置跳过业务规则与多端契约提炼")
+            _update_stage(1, "skipped", "已按设置跳过业务规则和交互要求的整理")
 
         # ---- Stage 3: 五维用例生成与红蓝对抗补漏
         dimensions = list(options.get("dimensions") or ["functional", "ux", "unit", "security", "integration"])
@@ -2351,7 +2351,7 @@ async def run_full_auto_pipeline(
         review_enabled = bool(options.get("run_case_review", True))
         defer_review = review_enabled and bool(options.get("defer_review", False))
         if start <= 3 and defer_review:
-            stages[2]["label"] = "五维用例生成（第 4 阶段统一评审）"
+            stages[2]["label"] = "生成测试用例（第 4 阶段统一评审）"
         review_plan = "第 4 阶段统一评审" if defer_review else "生成后评审补漏"
         stage3_created_ids: list[str] = []
         stage3_child_ids: list[str] = []
@@ -2387,7 +2387,7 @@ async def run_full_auto_pipeline(
                     _update_stage(
                         2,
                         "running",
-                        f"正在为需求 [{req_idx}/{len(req_targets)}]「{req_title}」设计五维用例，{review_plan}（并发 {req_conc}）…",
+                        f"正在为需求 [{req_idx}/{len(req_targets)}]「{req_title}」设计测试用例，{review_plan}（并发 {req_conc}）…",
                         child_task_id=design_child_id,
                     )
                     d_status, d_res, d_err = await _run_child_stage(
@@ -2597,7 +2597,7 @@ async def run_full_auto_pipeline(
 
         stage3_status = "completed" if not stage3_errors else ("warning" if stage3_created_ids else "failed")
         stage3_summary = (
-            f"共生成 {len(stage3_created_ids)} 条五维用例（{review_plan}，模式={'按需求' if req_targets else '自主全量'}）"
+            f"共生成 {len(stage3_created_ids)} 条测试用例（{review_plan}，模式={'按需求' if req_targets else '自主全量'}）"
             if not stage3_errors
             else f"生成 {len(stage3_created_ids)} 条用例，部分存在告警：{'; '.join(stage3_errors)[:180]}"
         )
@@ -2653,7 +2653,7 @@ async def run_full_auto_pipeline(
             scope_case_ids.update(stage3_created_ids)
 
         # ---- Stage 4: 范围内综合评审修订与受控自动锁定
-        _update_stage(3, "running", "正在汇总当前范围待评审用例并执行综合评审修订与受控锁定…")
+        _update_stage(3, "running", "正在评审和修改所选范围内的用例，通过后将锁定预期结果…")
         with session_scope() as db:
             if scope_case_ids:
                 candidate_cases = db.scalars(
@@ -2753,7 +2753,7 @@ async def run_full_auto_pipeline(
             ) - supplemented_set
             reviewed_hashes = {str(k): str(v) for k, v in (rv_res.get("reviewed_hashes") or {}).items() if v}
         elif not review_enabled and candidate_ids:
-            review_warning = "已关闭 AI 用例评审，待审用例保持 in_review，不自动锁定"
+            review_warning = "已关闭 AI 评审。用例将保持待评审状态，不会自动锁定"
 
         now = datetime.now(UTC)
         newly_approved_ids: list[str] = []
@@ -2796,7 +2796,7 @@ async def run_full_auto_pipeline(
                 except Exception as exc:  # noqa: BLE001
                     lock_skip_warns.append(
                         (
-                            f"锁定阶段隔离跳过损坏用例 {getattr(tc, 'code', '') or getattr(tc, 'id', '')}：{type(exc).__name__}: {exc}",
+                            f"无法锁定，已跳过用例 {getattr(tc, 'code', '') or getattr(tc, 'id', '')}：{type(exc).__name__}: {exc}",
                             {"case_id": getattr(tc, "id", None), "case_code": getattr(tc, "code", ""), "error": f"{type(exc).__name__}: {exc}"},
                         )
                     )
@@ -2899,7 +2899,7 @@ async def run_full_auto_pipeline(
 
         stage4_status = "warning" if (review_warning or unapproved_case_ids) else "completed"
         stage4_summary = (
-            f"已自动审核锁定 {len(newly_approved_ids)} 条用例（范围内生效 {total_approved} 条，P0/P1 回归池 {total_regression} 条"
+            f"已自动审核锁定 {len(newly_approved_ids)} 条用例（范围内生效 {total_approved} 条，P0/P1 回归用例 {total_regression} 条"
             + (f"，未通过/待人工复核 {len(unapproved_case_ids)} 条" if unapproved_case_ids else "")
             + "）"
             + (f"；评审告警：{review_warning[:120]}" if review_warning else "")
@@ -2941,7 +2941,7 @@ async def run_full_auto_pipeline(
                 _update_stage(
                     4,
                     "skipped",
-                    f"全部 {len(approved_ids)} 条范围内已锁定用例均已有匹配版本与预期哈希的自动化脚本，已跳过重复生成",
+                    f"全部 {len(approved_ids)} 条已锁定用例都有与当前版本和预期结果一致的脚本，无需重新生成",
                     metrics={"target_cases": 0, "ready_scripts": len(sel5.runnable)},
                 )
             else:
@@ -2953,7 +2953,7 @@ async def run_full_auto_pipeline(
                 _update_stage(
                     4,
                     "running",
-                    f"正在为 {len(case_ids_for_script)} 条已锁定用例生成自动化脚本（{script_kind}）并执行双跑幂等验证…",
+                    f"正在为 {len(case_ids_for_script)} 条已锁定用例生成自动化脚本（{script_kind}）并运行两次，检查能否重复执行…",
                     child_task_id=sg_child_id,
                 )
                 sg_status, sg_res, sg_err = await _run_child_stage(
@@ -2975,7 +2975,7 @@ async def run_full_auto_pipeline(
                     _update_stage(
                         4,
                         "completed",
-                        f"已生成并落库 {saved_cnt}/{len(case_ids_for_script)} 份脚本（双跑通过 {passed_cnt}、命中产品缺陷 {defect_cnt}、待验证 {unverified_cnt}）",
+                        f"已生成并保存 {saved_cnt}/{len(case_ids_for_script)} 份脚本（两次都通过 {passed_cnt}、发现产品缺陷 {defect_cnt}、待验证 {unverified_cnt}）",
                         child_task_id=sg_child_id,
                         metrics={
                             "target_cases": len(case_ids_for_script),
@@ -2989,7 +2989,7 @@ async def run_full_auto_pipeline(
                     _update_stage(
                         4,
                         "warning",
-                        f"脚本生成存在告警（已落库 {saved_cnt} 份）：{sg_err[:160]}",
+                        f"生成脚本时遇到问题（已保存 {saved_cnt} 份）：{sg_err[:160]}",
                         child_task_id=sg_child_id,
                         metrics={"target_cases": len(case_ids_for_script), "saved": saved_cnt, "error": sg_err},
                     )
@@ -3049,7 +3049,7 @@ async def run_full_auto_pipeline(
                 _update_stage(
                     5,
                     "running",
-                    f"正在沙箱执行 {len(exec_case_ids)} 条自动化脚本并对失败项执行隔离复现与根因自愈诊断…",
+                    f"正在独立环境中运行 {len(exec_case_ids)} 条自动化脚本，失败后将尝试复现并分析原因…",
                     child_task_id=exec_child_id,
                     metrics={
                         "run_id": run_id,
@@ -3119,7 +3119,7 @@ async def run_full_auto_pipeline(
             _update_stage(5, "skipped", "已按配置跳过沙箱测试执行与根因诊断")
 
         # ---- Stage 7: 多人设灰盒自主探索与版本测试报告
-        _update_stage(6, "running", "正在执行多人设灰盒自主探索并生成版本测试报告…")
+        _update_stage(6, "running", "正在以不同角色探索页面并生成版本测试报告…")
         exploration_note = ""
         exploration_warnings: list[str] = []
         exploration_child_ids: list[str] = []
@@ -3204,7 +3204,7 @@ async def run_full_auto_pipeline(
 
                 if not personas:
                     exploration_sub_status = "skipped"
-                    exploration_note = "未指定有效探索人设，已跳过浏览器探索"
+                    exploration_note = "未选择可用的探索角色，已跳过浏览器探索"
                 else:
                     code_map_exp: dict[str, Any] = {"frontend_routes": [], "backend_apis": []}
                     if repos_exp:
@@ -3319,7 +3319,7 @@ async def run_full_auto_pipeline(
                     mode_desc = (
                         f"{len(missions)} 个功能域分片会话（并发={exp_concurrency}）"
                         if area_missions_cnt > 0
-                        else f"{len(missions)} 个角色人设（{', '.join(m['persona'] for m in missions)}）"
+                        else f"{len(missions)} 个角色（{', '.join(m['persona'] for m in missions)}）"
                     )
                     _update_stage(
                         6,
@@ -3381,7 +3381,7 @@ async def run_full_auto_pipeline(
                             _update_stage(
                                 6,
                                 "running",
-                                f"正在执行灰盒自主探索 [{m_idx}/{len(missions)}]（{area_label}，路由 {m_start_path}，人设 {persona}，账号 {actor_alias or '匿名'}）…",
+                                f"正在探索页面 [{m_idx}/{len(missions)}]（{area_label}，路由 {m_start_path}，人设 {persona}，账号 {actor_alias or '匿名'}）…",
                                 child_task_id=exp_child_id,
                             )
                             try:
@@ -3423,9 +3423,9 @@ async def run_full_auto_pipeline(
                     else:
                         exploration_sub_status = "completed"
                         exploration_note = (
-                            f"已完成 {len(exploration_session_ids)} 个功能域分片会话的灰盒浏览器探索"
+                            f"已完成 {len(exploration_session_ids)} 个功能域分片会话的页面探索"
                             if area_missions_cnt > 0
-                            else f"已完成 {len(exploration_session_ids)} 个角色人设的灰盒浏览器探索"
+                            else f"已完成 {len(exploration_session_ids)} 个角色的页面探索"
                         )
         else:
             exploration_sub_status = "skipped"
@@ -3473,7 +3473,7 @@ async def run_full_auto_pipeline(
                 emit_task_event(
                     task_id,
                     "report_generated",
-                    f"已自动生成版本测试报告（评分 {score_display} / 门禁 {report_gate_decision}）",
+                    f"已自动生成版本测试报告（评分 {score_display} / 上线检查 {report_gate_decision}）",
                     {
                         "report_id": report_id,
                         "quality_score": report_quality_score,
@@ -3481,7 +3481,7 @@ async def run_full_auto_pipeline(
                         "scope_level": scope_level,
                     },
                 )
-                report_note = f"已生成版本测试报告（质量评分 {score_display}，门禁 {report_gate_decision}）"
+                report_note = f"已生成版本测试报告（质量评分 {score_display}，上线检查 {report_gate_decision}）"
         else:
             report_note = "已按配置跳过版本测试报告生成"
 

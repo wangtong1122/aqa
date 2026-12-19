@@ -234,7 +234,7 @@ async function submitLaunch() {
       model: form.model.trim() || null,
     })
     launchOpen.value = false
-    ElMessage.success('已发起 AI 自主探索，正在实时追踪大模型决策与浏览器操作')
+    ElMessage.success('AI 已开始探索，可实时查看操作记录')
     await loadAll()
     await selectSession(resp.session_id)
     await nextTick()
@@ -333,7 +333,7 @@ watch(
       <div>
         <h1 class="page-title">AI 自主探索</h1>
         <p class="page-desc">
-          让 AI 像真实测试人员一样打开浏览器自己逛页面，自动抓出页面报错、500 接口和越权问题，全程留截图并自动记录缺陷和用例草稿。
+          AI 会在浏览器中操作页面，检查页面报错、服务器错误和访问权限问题，并保存截图、记录发现的缺陷和用例草稿。
         </p>
       </div>
       <div class="page-actions">
@@ -405,7 +405,7 @@ watch(
 
       <!-- 右侧：探索详情与步进截图回放 -->
       <section v-loading="detailLoading" class="panel detail-panel">
-        <el-empty v-if="!activeSession" description="选择左侧一次探索会话查看步进回放与发现" :image-size="72" />
+        <el-empty v-if="!activeSession" description="在左侧选择一次探索，查看每一步操作和发现的问题" :image-size="72" />
 
         <template v-else>
           <div class="detail-header">
@@ -503,12 +503,12 @@ watch(
 
           <!-- 探索步进时间线 -->
           <div class="timeline-head">
-            <h3>步进操作与截图回放（{{ activeSession.step_logs?.length || 0 }} 步）</h3>
+            <h3>操作步骤和截图（{{ activeSession.step_logs?.length || 0 }} 步）</h3>
             <el-checkbox v-model="anomaliesOnly">只看异常</el-checkbox>
           </div>
 
           <div class="steps-wrap">
-            <p v-if="anomaliesOnly && !visibleSteps.length" role="status">未记录异常信号，业务结果仍以断言为准。</p>
+            <p v-if="anomaliesOnly && !visibleSteps.length" role="status">没有检测到异常。业务结果是否正确，还要看各项检查是否通过。</p>
             <div v-for="st in visibleSteps" :key="st.step" class="step-card">
               <div class="step-main">
                 <div class="step-top">
@@ -577,7 +577,7 @@ watch(
     <el-dialog v-model="launchOpen" title="发起 AI 自主探索逛页面" width="760px" destroy-on-close>
       <div class="suggest-box" v-loading="suggesting">
         <div class="suggest-head">
-          <span><el-icon><MagicStick /></el-icon> 根据本版本需求、业务规则与跨端联动推荐的探索重点（点击一键填入）：</span>
+          <span><el-icon><MagicStick /></el-icon> 根据本版本需求、业务规则和各端的交互推荐以下测试重点，点击即可填入：</span>
           <el-button link type="primary" @click="loadCharterSuggestions">换一批</el-button>
         </div>
         <div class="suggest-list">

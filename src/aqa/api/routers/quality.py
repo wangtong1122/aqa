@@ -48,11 +48,11 @@ class Assignment(Comment):
 def approval_issue(decision: ReleaseDecisionRow, current: dict | None) -> str:
     """签核按钮与实际写入共用相同的失效规则。"""
     if decision.decision not in ("ALLOW", "WARN"):
-        return "门禁未通过"
+        return "上线检查未通过"
     if not decision.manifest_id or decision.scope_level != "full":
-        return "仅供归档，请先执行版本全量测试"
+        return "这份记录只能查看。请先对整个版本运行一次完整测试。"
     if not current or decision.manifest_id != current["manifest_id"]:
-        return "已有更新的清单，请重新检查"
+        return "已有新的测试计划，请根据最新计划重新检查。"
     if current["approval_issue"]:
         return current["approval_issue"]
     if (
@@ -60,7 +60,7 @@ def approval_issue(decision: ReleaseDecisionRow, current: dict | None) -> str:
         or decision.decision != current["decision"]
         or decision.quality_score != current["quality_score"]
     ):
-        return "当前证据已变化，请重新记录发布检查"
+        return "测试结果已变化，请重新记录发布检查。"
     return ""
 
 
@@ -79,7 +79,7 @@ def sign(
     if not row:
         raise HTTPException(404, "未找到发布检查")
     if db.get(ApprovalRow, row.id):
-        raise HTTPException(409, "本次检查已签核")
+        raise HTTPException(409, "本次检查已审批")
     if body.approved:
         gate = release_gate(db, get_version(db, project_id, row.version_id))
         issue = approval_issue(row, gate)
@@ -92,7 +92,7 @@ def sign(
         NotificationRow(
             project_id=project_id,
             recipient=row.created_by,
-            message=f"发布检查 {row.id[:8]} 已由 {user.username} {'签核' if body.approved else '退回'}",
+            message=f"发布检查 {row.id[:8]} 已由 {user.username} {'批准' if body.approved else '退回'}",
         )
     )
     db.add(record)

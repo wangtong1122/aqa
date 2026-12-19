@@ -107,10 +107,10 @@ async function runDiffMatchedCases() {
       auto_diagnose: true,
     })
     diffDialog.value = false
-    ElMessage.success(`已按代码改动圈选并开始执行 ${res.case_count} 条基线回归用例`)
+    ElMessage.success(`已根据代码改动选出并开始执行 ${res.case_count} 条基线回归用例`)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '启动增量回归失败')
+    ElMessage.error(err instanceof Error ? err.message : '按代码改动启动回归测试失败')
   } finally {
     runningRegression.value = false
   }
@@ -120,13 +120,13 @@ async function removeFromRegression(row: TestCaseItem) {
   if (!store.activeProjectId) return
   try {
     await ElMessageBox.confirm(
-      `确认将「${row.code} ${row.title}」移出基线核心回归池？用例本身不会被删除。`,
-      '移出基线回归池',
+      `确认将「${row.code} ${row.title}」移出核心回归列表？用例本身不会被删除。`,
+      '移出核心回归列表',
       { type: 'warning' }
     )
     await testCasesApi.toggleBaselineRegression(store.activeProjectId, row.id, false)
     await loadData()
-    ElMessage.success(`已将 ${row.code} 移出基线核心回归池`)
+    ElMessage.success(`已将 ${row.code} 移出核心回归列表`)
   } catch (err) {
     if (err !== 'cancel') ElMessage.error(err instanceof Error ? err.message : '操作失败')
   }
@@ -139,7 +139,7 @@ function openCandidateDialog() {
 
 async function addSelectedCandidates() {
   if (!store.activeProjectId || !selectedCandidateIds.value.length) {
-    ElMessage.warning('请先勾选要加入基线回归池的 P0 用例')
+    ElMessage.warning('请先勾选要加入核心回归列表的 P0 用例')
     return
   }
   addingCandidates.value = true
@@ -147,11 +147,11 @@ async function addSelectedCandidates() {
     for (const caseId of selectedCandidateIds.value) {
       await testCasesApi.toggleBaselineRegression(store.activeProjectId, caseId, true)
     }
-    ElMessage.success(`已加入 ${selectedCandidateIds.value.length} 条 P0 用例到基线核心回归池`)
+    ElMessage.success(`已加入 ${selectedCandidateIds.value.length} 条 P0 用例到核心回归列表`)
     candidateDialog.value = false
     await loadData()
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加入基线回归池失败')
+    ElMessage.error(err instanceof Error ? err.message : '加入核心回归列表失败')
   } finally {
     addingCandidates.value = false
   }
@@ -284,7 +284,7 @@ async function handleGenerateApiScripts() {
 async function handleRunRegression() {
   if (!store.activeProjectId || !baselineVersionId.value) return
   if (!cases.value.length) {
-    ElMessage.warning('基线核心回归池为空，请先从子版本 P0 用例中手动加入')
+    ElMessage.warning('核心回归列表为空，请先从子版本 P0 用例中手动加入')
     return
   }
   runningRegression.value = true
@@ -355,7 +355,7 @@ function compactRef(refStr: string): string {
       <div>
         <h1 class="page-title">核心回归测试（基线版 P0）</h1>
         <p class="page-desc">
-          核心回归属于项目基线版本，跨子版本汇总手动加入的 P0 用例；支持从子版本候选 P0 加入、AI 生成候选、按代码改动圈选并一键执行。
+          用核心回归测试检查本次更新有没有影响关键功能。你可以从各子版本中挑选已通过评审的最高优先级（P0）用例，也可以先让 AI 生成用例。
         </p>
       </div>
       <div class="page-actions">
@@ -367,7 +367,7 @@ function compactRef(refStr: string): string {
           AI 生成核心回归用例
         </el-button>
         <el-button :icon="Filter" :disabled="!cases.length" @click="openDiffDialog">
-          按代码改动圈选
+          按代码改动选择用例
         </el-button>
         <el-button
           type="primary"
@@ -392,7 +392,7 @@ function compactRef(refStr: string): string {
     </div>
 
     <div class="callout-box callout-info" style="margin-bottom: 12px">
-      当前核心回归池绑定基线版本「{{ baselineVersion?.name || 'develop_基线版本' }}」；子版本中已评审通过的 P0 用例可手动加入。执行记录统一记在基线版本，子版本切换不影响本模块。
+      所有子版本共用这份核心回归列表。执行记录保存在基线版本「{{ baselineVersion?.name || 'develop_基线版本' }}」中，切换版本不会改变这里的内容。
     </div>
 
     <PageTaskWorkbench
@@ -434,7 +434,7 @@ function compactRef(refStr: string): string {
       <div class="panel-header">
         <h2 class="panel-title">基线核心回归用例列表（{{ cases.length }}）</h2>
         <span style="font-size: 12px; color: var(--text-muted)">
-          勾选部分用例可定向生成脚本或执行，不勾选则默认针对全部回归池
+          勾选用例后，只为选中的用例生成脚本或执行测试。不勾选时默认处理列表中的全部用例。
         </span>
       </div>
       <div class="panel-body" style="padding: 0">
@@ -614,7 +614,7 @@ function compactRef(refStr: string): string {
                   </el-table-column>
                 </el-table>
                 <div v-else style="color: var(--text-muted); font-size: 12px; padding: 8px 0">
-                  {{ loadingRunDetailId === row.id ? '正在加载逐用例执行明细…' : '该批次暂无逐用例明细数据' }}
+                  {{ loadingRunDetailId === row.id ? '正在加载每条用例的执行结果…' : '本次测试暂无各用例的执行结果' }}
                 </div>
               </div>
             </template>
@@ -651,9 +651,9 @@ function compactRef(refStr: string): string {
     </div>
 
     <!-- 从子版本 P0 用例加入基线回归池 -->
-    <el-dialog v-model="candidateDialog" title="从子版本 P0 用例加入基线核心回归池" width="860px" destroy-on-close>
+    <el-dialog v-model="candidateDialog" title="从子版本 P0 用例加入核心回归列表" width="860px" destroy-on-close>
       <div class="callout-box callout-info" style="margin-bottom: 14px">
-        这里列出所有子版本中已评审通过、但尚未加入基线核心回归池的 P0 用例。勾选后点击「加入基线回归池」。
+        这里列出所有子版本中已评审通过、但尚未加入核心回归列表的 P0 用例。勾选后点击「加入核心回归列表」。
       </div>
       <el-table
         :data="candidates"
@@ -679,7 +679,7 @@ function compactRef(refStr: string): string {
       <template #footer>
         <el-button @click="candidateDialog = false">取消</el-button>
         <el-button type="primary" :loading="addingCandidates" :disabled="!selectedCandidateIds.length" @click="addSelectedCandidates">
-          加入基线回归池（{{ selectedCandidateIds.length }}）
+          加入核心回归列表（{{ selectedCandidateIds.length }}）
         </el-button>
       </template>
     </el-dialog>
@@ -688,7 +688,7 @@ function compactRef(refStr: string): string {
     <el-dialog v-model="aiGenDialog" title="AI 生成核心回归用例" width="620px" destroy-on-close>
       <el-form label-position="top">
         <div class="callout-box callout-info" style="margin-bottom: 14px">
-          调用 AQA 的 test-design 技能生成 P0 核心回归候选。生成结果先落在所选子版本，评审通过后可在「从子版本 P0 加入」里手动加入基线回归池。
+          AI 会把生成的 P0 用例保存到所选子版本。评审通过后，点击「从子版本 P0 加入」，把需要反复测试的用例加入核心回归列表。
         </div>
         <el-form-item label="生成目标子版本" required>
           <el-select v-model="aiGenForm.version_id" placeholder="选择子版本" style="width: 100%">
@@ -705,7 +705,7 @@ function compactRef(refStr: string): string {
             v-model="aiGenForm.custom_prompt"
             type="textarea"
             :rows="4"
-            placeholder="例如：重点补支付回调、审批状态流转、跨部门越权和金额守恒场景；不设固定条数。"
+            placeholder="例如：检查支付通知、审批状态变化、跨部门访问权限和收支金额是否一致。用例数量不限。"
           />
         </el-form-item>
       </el-form>
@@ -716,10 +716,10 @@ function compactRef(refStr: string): string {
     </el-dialog>
 
     <!-- 按代码改动智能圈选回归范围弹窗 -->
-    <el-dialog v-model="diffDialog" title="按本次代码改动智能圈选回归范围" width="680px" destroy-on-close>
+    <el-dialog v-model="diffDialog" title="根据代码改动选择回归用例" width="680px" destroy-on-close>
       <el-form label-position="top">
         <div class="callout-box callout-info" style="margin-bottom: 12px">
-          提测时不必每次全量回归：系统会自动检查关联代码仓库的近期改动（或手动粘贴改动的文件路径），精准圈出受影响的回归用例 + P0 核心必跑用例。
+          系统会根据最近改动的文件推荐需要重测的用例。你也可以手动填写文件路径，并选择是否同时运行所有 P0 核心用例。
         </div>
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px">
           <el-form-item label="参考源码版本（优先使用该版 ZIP 差异）">
@@ -783,7 +783,7 @@ function compactRef(refStr: string): string {
             <template #default="{ row }">{{ row.reasons.join('；') }}</template>
           </el-table-column>
         </el-table>
-        <el-empty v-else description="未匹配到受影响用例，可勾选「包含所有 P0 核心必跑」或直接全量回归" :image-size="48" />
+        <el-empty v-else description="没有找到相关用例。可开启「同时包含所有 P0 核心必跑用例」，或运行全部回归用例。" :image-size="48" />
       </template>
 
       <template #footer>
