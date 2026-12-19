@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from aqa.coordination.events import recent
+from aqa.db.seed import ensure_defaults
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.sandbox_driver import reset_sandbox_driver
 from tests.helpers import seed_demo_projects
@@ -161,8 +162,6 @@ def test_seed_only_creates_accounts_without_demo_projects(tmp_path: Path, monkey
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'clean.db'}")
     reset_engine()
 
-    from aqa.db.seed import ensure_defaults
-
     init_db()
     with session_scope() as db:
         ensure_defaults(db)
@@ -191,6 +190,8 @@ def test_multi_repos_and_structured_multi_databases(tmp_path: Path, monkeypatch:
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     reset_engine()
     init_db()
+    with session_scope() as db:
+        ensure_defaults(db)
 
     repo_a = tmp_path / "repo-order"
     repo_b = tmp_path / "repo-web"
@@ -325,6 +326,8 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     reset_engine()
     init_db()
+    with session_scope() as db:
+        ensure_defaults(db)
 
     from aqa.api.app import create_app
 
@@ -507,6 +510,8 @@ def test_generate_and_review_without_requirement(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     reset_engine()
     init_db()
+    with session_scope() as db:
+        ensure_defaults(db)
 
     from aqa.api.app import create_app
 

@@ -2,6 +2,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from aqa.api.app import create_app
+from aqa.db.seed import ensure_defaults
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import ProjectRow, VersionRow
 from tests.test_source_zip import make_zip
@@ -16,6 +17,7 @@ def version_client(tmp_path, monkeypatch):
     reset_engine()
     init_db()
     with session_scope() as db:
+        ensure_defaults(db)
         db.add(ProjectRow(id="demo", name="Demo", code="DEMO"))
         db.flush()
         for name in ("v1", "v2", "base"):

@@ -103,6 +103,10 @@ def prepare(args: argparse.Namespace) -> None:
         deployments.append(doc)
     write_yaml(output / "04-deployments.yaml", deployments)
 
+    # 正式发布只携带基础数据与存量修复脚本，不分发本地演示账号。
+    for filename in ("init_data.sql", "backfill_baselines.sql"):
+        shutil.copyfile(ROOT / "docs/sql" / filename, output / filename)
+
     # 生成按起始版本互斥的 SQL。使用固定 MySQL 方言，避免引用开发机上的数据库。
     for filename, revision in (
         ("init.sql", "head"),

@@ -1,6 +1,6 @@
 # AQA v2 — AI 原生智能测试平台
 
-[手动接入三个示例项目](demos/README.md) · [半天上手指南](docs/half-day-guide.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
+[手动接入三个示例项目](demos/README.md) · [半天上手指南](docs/half-day-guide.md) · [数据库初始化](docs/database-init.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
 
 任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，Scheduler 负责定时计划和异常恢复。Redis 可选，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0013`。在「任务管理」查看队列与定时测试，在「项目管理 → 权限与审计」维护成员权限和查看审计记录，在「项目管理 → 质量协作」完成发布签核。顶栏「我的消息」汇总各项目的个人通知。
 
@@ -75,6 +75,10 @@ docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
 ```bash
 docker compose up -d --wait
 uv run alembic upgrade head   # 首次建库或升级时执行，先确认 .env 指向本地 AQA 库
+
+# 仅隔离的本地开发新库执行，生产环境请按数据库初始化手册设置独立密码
+cat docs/sql/dev_users.sql docs/sql/init_data.sql | docker compose exec -T mysql \
+  sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --default-character-set=utf8mb4 -u"$MYSQL_USER" "$MYSQL_DATABASE"'
 ```
 
 模型和路由只保存在 MySQL 的 `model_configs` 表。空表可以启动服务，首次在「AI 模型」页面保存时创建全局记录。API 和模型代理启动不查询模型配置，保存后新请求立即生效。
@@ -115,11 +119,11 @@ uv run python -m aqa.coordination.service scheduler
 npm --prefix web run dev -- --host 127.0.0.1 --port 4811
 ```
 
-打开浏览器访问 `http://127.0.0.1:4811`（或 `http://127.0.0.1:4810`），开发环境新库默认本地账号：
+打开浏览器访问 `http://127.0.0.1:4811`（或 `http://127.0.0.1:4810`），执行开发账号脚本后，可使用以下本地账号登录。
 - 管理员：`admin` / `Admin@123456`
 - 测试工程师：`qa_wang` / `Qa@123456`
 
-生产环境设置 `AQA_PROFILE=production`，首次启动前设置独立的 `AQA_ADMIN_PASSWORD`。生产模式不会创建演示账号，也不会重置已有账号。
+生产环境请按[数据库初始化手册](docs/database-init.md)设置独立管理员密码并执行基础数据 SQL。API 启动不写入默认数据，也不补齐存量项目基线。
 
 登录后在左侧 **「项目管理」** 新建你的测试项目即可开始使用。
 

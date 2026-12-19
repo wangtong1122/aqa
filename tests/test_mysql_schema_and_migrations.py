@@ -28,6 +28,7 @@ from aqa.common import (
 )
 from aqa.config import DatabaseConfig
 from aqa.db.auth_hash import hash_password, verify_and_update_password, verify_password
+from aqa.db.seed import ensure_defaults
 from aqa.db.session import get_engine, init_db, normalize_database_url, reset_engine, session_scope
 from aqa.db.tables import AgentTaskRow, ProjectRow, ReportTemplateRow, VersionRow
 from aqa.guard.sql import check_readonly_sql
@@ -252,6 +253,7 @@ def test_sse_stream_task_events_returns_event_stream(tmp_path: Path, monkeypatch
     try:
         init_db()
         with session_scope() as db:
+            ensure_defaults(db)
             db.add(ProjectRow(id="ssep", code="SSE", name="SSE项目"))
             db.flush()
             task = AgentTaskRow(project_id="ssep", workflow="case_design", status="completed", created_by="admin")
@@ -276,7 +278,6 @@ def test_startup_worker_and_session_do_not_auto_run_init_db(
 ) -> None:
     """验证 API 启动、worker-exec 与懒加载 session 均不会自动调用 init_db 执行建表迁移。"""
     from fastapi.testclient import TestClient
-    from sqlalchemy.exc import OperationalError
 
     from aqa import cli as cli_mod
     from aqa.api.app import create_app
@@ -300,10 +301,11 @@ def test_startup_worker_and_session_do_not_auto_run_init_db(
             tables = db.execute(text("SELECT name FROM sqlite_master WHERE type='table'")).scalars().all()
             assert tables == []
 
-        # 2. API 启动不自动建表（空库直接因缺少 users 表报错，而非静默迁移）
+        # 2. 空库不阻断进程启动，由就绪探针报告缺表。
         reset_engine()
-        with pytest.raises(OperationalError), TestClient(create_app()):
-            pass
+        with TestClient(create_app()) as client:
+            assert client.get("/api/v1/health").status_code == 200
+            assert client.get("/api/v1/ready").status_code == 503
 
         # 3. worker-exec 启动不自动建表
         reset_engine()

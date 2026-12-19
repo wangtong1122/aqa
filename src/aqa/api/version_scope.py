@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aqa.db.tables import ProjectRow, RunManifestRow, VersionRow
+from aqa.db.tables import RunManifestRow, VersionRow
 
 BASELINE_NAME = "develop_基线版本"
 BASELINE_DESCRIPTION = "在这里查看所有子版本的需求、用例、缺陷和测试结果。"
@@ -65,22 +65,6 @@ def ensure_project_baseline(db: Session, project_id: str) -> VersionRow:
     db.add(baseline)
     db.flush()
     return baseline
-
-
-def ensure_all_baselines(db: Session) -> int:
-    """为所有存量项目补齐基线版本，返回新增/补标记数量。"""
-    created = 0
-    for (project_id,) in db.execute(select(ProjectRow.id)).all():
-        before = db.scalar(
-            select(VersionRow.id).where(
-                VersionRow.project_id == project_id,
-                VersionRow.is_baseline.is_(True),
-            )
-        )
-        ensure_project_baseline(db, project_id)
-        if not before:
-            created += 1
-    return created
 
 
 def version_scope(db: Session, project_id: str, version_id: str) -> tuple[VersionRow, list[str] | None]:

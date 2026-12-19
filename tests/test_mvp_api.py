@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from aqa.config import Account, AuthConfig, EnvironmentConfig, ProjectConfig, RepoConfig
+from aqa.db.seed import ensure_defaults
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.ingest.parser import parse_file
 from aqa.runtime.auth import AuthManager
@@ -319,6 +320,8 @@ def test_baseline_version_and_regression_lifecycle(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
     reset_engine()
     init_db()
+    with session_scope() as db:
+        ensure_defaults(db)
 
     from aqa.api.app import create_app
 
@@ -393,6 +396,8 @@ def test_requirement_numbering_and_version_scope(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'requirements.db'}")
     reset_engine()
     init_db()
+    with session_scope() as db:
+        ensure_defaults(db)
     try:
         with TestClient(create_app()) as client:
             login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"})

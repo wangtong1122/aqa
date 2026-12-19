@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from aqa.config import Account, AuthConfig, EnvironmentConfig, ProjectConfig
+from aqa.db.seed import ensure_defaults
 from aqa.runtime.auth import AuthManager
 from aqa.secrets import encrypt_value, generate_master_key
 from tests.helpers import seed_models
@@ -422,6 +423,8 @@ def test_create_project_defaults_to_ai_auto(tmp_path: Path, monkeypatch: pytest.
 
     db_session.reset_engine()
     db_session.init_db()
+    with db_session.session_scope() as db:
+        ensure_defaults(db)
     with TestClient(create_app()) as client:
         login_r = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"})
         assert login_r.status_code == 200

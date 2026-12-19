@@ -31,6 +31,13 @@ done
 docker exec -i "$db" sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -uaqa aqa' < "$sql"
 common=(--network "$network" --read-only --tmpfs "/data:uid=10000,gid=10000" --tmpfs /tmp
     -e AQA_TASK_TOKEN_SECRET -e AQA_SECRET_KEY)
+docker run --rm "${common[@]}" -e AQA_PROFILE=production -e AQA_DATABASE_URL -e AQA_ADMIN_PASSWORD \
+    "${API_IMAGE:-aqa-v2-api:enterprise}" python -c '
+from aqa.db.seed import ensure_defaults
+from aqa.db.session import session_scope
+with session_scope() as db:
+    ensure_defaults(db)
+'
 api=$(docker run -d "${common[@]}" -e AQA_PROFILE=production -e AQA_DATABASE_URL -e AQA_ADMIN_PASSWORD \
     -e AQA_PROXY_URL=http://proxy:8790 \
     "${API_IMAGE:-aqa-v2-api:enterprise}")

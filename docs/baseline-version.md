@@ -18,7 +18,7 @@
 ### 行为约定
 
 - **新建项目**：自动创建基线版本 `develop_基线版本`，状态 `active`；
-- **存量项目**：服务启动时自动补齐基线版本；如果已经存在同名版本，会直接标记为基线，不重复创建；
+- **存量项目**：按[初始化手册](database-init.md)手动执行基线补齐 SQL。缺少基线时，优先标记同名版本。
 - **子版本**：在「项目管理 → 版本目录」或顶部版本切换器点「新建版本」手动创建；
 - **基线编辑**：名称、说明、状态都可以编辑；
 - **基线删除**：禁止删除；
@@ -115,7 +115,7 @@
 | 版本表字段 `is_baseline` | `src/aqa/db/tables.py` |
 | 基线补齐与作用域工具 | `src/aqa/api/version_scope.py` |
 | 项目创建自动建基线 | `src/aqa/api/routers/projects.py` |
-| 启动时补齐存量项目基线 | `src/aqa/api/app.py` |
+| 手动补齐存量项目基线 | [backfill_baselines.sql](sql/backfill_baselines.sql) |
 | 驾驶舱/报告聚合 | `src/aqa/reports.py`、`src/aqa/api/routers/cockpit_evolution.py` |
 | 需求/用例/执行/缺陷/探索聚合 | `src/aqa/api/routers/requirements.py`、`test_cases.py`、`runs_defects.py`、`explorations.py` |
 | 前端版本标记与提示 | `web/src/components/AppShell.vue`、`web/src/views/ProjectsView.vue` |

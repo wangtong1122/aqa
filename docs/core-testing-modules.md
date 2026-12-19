@@ -21,7 +21,7 @@
 | 维度 | 当前实现 | 源码依据 |
 | --- | --- | --- |
 | **沙箱执行模式** | 仅支持 `docker`（默认）与 `kubernetes`；`LocalSandboxDriver` 及 `local` 模式已删除，传入非法值直接抛 `ValueError`（仅保留对历史 `local` 任务的安全取消） | `src/aqa/sandbox_driver/base.py:21,40,59-65`、`dispatcher.py:113-130` |
-| **数据库迁移（`init_db`）** | 已移除 FastAPI 启动、容器 `worker-exec` 与懒加载 session 的自动 `init_db()` 调用；启动仅执行 `get_engine()`、幂等写入默认账号与基线版本。DDL 迁移须离线导出 SQL 后由运维手动执行 | `src/aqa/api/app.py:30-38`、`src/aqa/cli.py:65-73`、`src/aqa/db/session.py:191` |
+| **数据库迁移（`init_db`）** | 已移除 FastAPI 启动、容器 `worker-exec` 与懒加载 session 的自动 `init_db()` 调用；启动仅加载配置和初始化连接池。建表、默认账号、模板和历史基线按[数据库初始化手册](database-init.md)执行 | `src/aqa/api/app.py:30-38`、`src/aqa/cli.py:65-73`、`src/aqa/db/session.py:191` |
 | **精简 CLI（4 命令）** | `aqa worker-exec --task-id <id>`（容器内入口）、`aqa serve`（默认 `127.0.0.1:4810`）、`aqa db sql [revision]`（离线导出 Alembic MySQL DDL）、`aqa secret encrypt <plain>`（AES-GCM `enc:v1:...`）；主回调执行 `load_dotenv(..., override=False)` | `src/aqa/cli.py:29-73`、`pyproject.toml:43` |
 | **主库与版本模型** | MySQL 8.0 唯一主库（单测可显式传 SQLite URL）；以「项目 → 版本 → 需求」为主轴，区分可写子版本与只读聚合基线版本 | `README.md:31`、`src/aqa/api/version_scope.py:86-95` |
 

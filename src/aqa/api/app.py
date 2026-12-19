@@ -1,4 +1,4 @@
-"""FastAPI 应用装配：/api/v1 路由、健康检查、数据库连接池与种子初始化、前端静态产物托管。"""
+"""FastAPI 应用装配：/api/v1 路由、健康检查、数据库连接池初始化、前端静态产物托管。"""
 
 from __future__ import annotations
 
@@ -30,23 +30,15 @@ from aqa.api.routers import (
     sources,
     test_cases,
 )
-from aqa.api.version_scope import ensure_all_baselines
 from aqa.config import aqa_home
-from aqa.db.seed import ensure_defaults
-from aqa.db.session import get_engine, session_scope
+from aqa.db.session import get_engine
 
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    """应用启停生命周期：加载 `.env`、初始化连接池并幂等写入默认账号与基线（不自动执行 DDL 迁移）。"""
+    """只加载配置和初始化连接池，建表与基础数据由部署阶段管理。"""
     load_dotenv(aqa_home() / ".env", override=False)
     get_engine()
-    with session_scope() as db:
-        # 多个 API 副本首次启动时，在同一把事务锁内初始化管理员与默认模板。
-        if db.get_bind().dialect.name == "mysql":
-            db.execute(text("SELECT scope FROM resource_quotas WHERE scope='global' FOR UPDATE")).one()
-        ensure_defaults(db)
-        ensure_all_baselines(db)
     yield
 
 

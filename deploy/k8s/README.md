@@ -42,8 +42,9 @@ kubeconform -strict -summary .
 ### 准备数据库和发布
 
 - 空库使用 init.sql。旧库按当前修订号选择 upgrade-from-0004.sql、upgrade-from-0005.sql、upgrade-from-0006.sql、upgrade-from-0011.sql 或 upgrade-from-0012.sql。只执行其中一份，DBA 审核后执行。核查 `SELECT version_num FROM alembic_version`。服务启动不执行 DDL。
+- 新库建表后按 `init_data.sql` 文件头的说明生成管理员密码哈希，在同一连接设置 `@aqa_admin_hash` 并执行该脚本。存量项目先查缺失基线，再按需执行 `backfill_baselines.sql`。详细核验步骤见仓库中的 `docs/database-init.md`。
 - 确认 kubectl 上下文，按顺序应用以下文件。首次申请双 PV 需要集群存储管理员权限。已有存储时可由运维提供同名的两份 RWX PVC，必须映射同一目录。禁止为两者分别动态分配空盘。
-- 将 03-secret.example.yaml 交给密钥管理系统填写并以 aqa-secrets 下发至 aqa-control，严禁直接应用示例。密钥轮换前备份加密配置。生产首次启动只创建 admin，后续修改 Secret 不会重设数据库密码。
+- 将 03-secret.example.yaml 交给密钥管理系统填写并以 aqa-secrets 下发至 aqa-control，严禁直接应用示例。密钥轮换前备份加密配置。API 启动不创建账号或模板。
 - 模型表可以为空。管理员登录后在「AI 模型」页面配置模型及路由，代理通过 `AQA_PROXY_DATABASE_URL` 可使用主库的只读账号。
 
 ```bash

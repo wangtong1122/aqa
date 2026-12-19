@@ -1,6 +1,6 @@
 """数据库初始种子：幂等写入默认平台账号（admin / qa_wang）、默认评审清单与默认报告模板。
 
-不写入任何示范业务项目，确保新部署环境开箱即用且保持洁净（测试用示例数据位于 `tests/helpers.py`）。
+仅供显式开发和测试初始化。正式部署使用 docs/sql/init_data.sql，API 启动不调用本模块。
 """
 
 from __future__ import annotations

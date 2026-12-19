@@ -2,6 +2,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from aqa.api.app import create_app
+from aqa.db.seed import ensure_defaults
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.utils import build_project_config
 
@@ -16,6 +17,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'skills.db'}")
     reset_engine()
     init_db()
+    with session_scope() as db:
+        ensure_defaults(db)
     try:
         with TestClient(create_app()) as api:
             auth = api.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"})

@@ -13,7 +13,8 @@ from fastapi.testclient import TestClient
 from aqa.agent import runner
 from aqa.api.app import create_app
 from aqa.coordination.queue import claim, heartbeat
-from aqa.db.session import init_db, reset_engine
+from aqa.db.seed import ensure_defaults
+from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.sandbox_driver.dispatcher import execute_task_in_process
 from aqa.secrets import generate_master_key
 from aqa.store import Store
@@ -103,6 +104,8 @@ def platform(tmp_path, monkeypatch):
     reset_engine()
     try:
         init_db()
+        with session_scope() as db:
+            ensure_defaults(db)
         with TestClient(create_app(), base_url="http://testserver/api/v1/") as client:
             auth = client.post("auth/login", json={"username": "admin", "password": "LocalDemo@123"})
             client.headers["Authorization"] = "Bearer " + auth.raise_for_status().json()["access_token"]
