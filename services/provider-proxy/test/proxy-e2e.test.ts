@@ -554,3 +554,24 @@ test("trace: redacted JSONL per day with sanitized URL, no secrets and no base64
     { trace: true }
   );
 });
+
+test("a broken upstream error body preserves status and releases the read deadline", async (t) => {
+  const proxy = await startProxy(baseRawConfig("http://127.0.0.1:1"), {}, {
+    fetchImpl: async () => new Response(new ReadableStream({
+      pull(controller) { controller.error(new Error("stream interrupted")); },
+    }), { status: 429 }),
+  });
+  try {
+    const scheduled = t.mock.method(globalThis, "setTimeout");
+    const cleared = t.mock.method(globalThis, "clearTimeout");
+    const res = await post(proxy, "/v1/messages", toolRequest);
+    assert.equal(res.status, 429);
+    await res.text();
+    await proxy.app.idle();
+    const deadline = scheduled.mock.calls.find(({ arguments: [, ms] }) => ms && ms > 1_900 && ms <= 2_000);
+    assert.ok(deadline);
+    assert.ok(cleared.mock.calls.some(call => call.arguments[0] === deadline.result));
+  } finally {
+    await proxy.close();
+  }
+});

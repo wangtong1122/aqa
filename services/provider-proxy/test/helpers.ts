@@ -136,7 +136,7 @@ export type RunningProxy = {
 export async function startProxy(
   raw: unknown,
   envExtra: Env = {},
-  overrides: { upstreamTimeoutMs?: number; maxBodyBytes?: number } = {}
+  overrides: { upstreamTimeoutMs?: number; maxBodyBytes?: number; fetchImpl?: typeof fetch } = {}
 ): Promise<RunningProxy> {
   // 每个代理实例独占临时目录，避免并行测试读取对方的用量记录和追踪文件。
   const home = mkdtempSync(join(tmpdir(), "aqa-proxy-test-"));

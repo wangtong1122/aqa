@@ -701,8 +701,10 @@ async function readBoundedBody(upstream: Response, signal: AbortSignal): Promise
         new Promise<{ timedOut: true }>((resolve) => {
           timeoutHandle = setTimeout(() => resolve({ timedOut: true }), remaining);
         }),
-      ]);
-      if (timeoutHandle) clearTimeout(timeoutHandle);
+      ]).finally(() => {
+        // 上游在读取错误正文时断开，read() 会拒绝，也要立即清理截止计时器。
+        clearTimeout(timeoutHandle);
+      });
       if ("timedOut" in result) break;
       if (result.done) {
         reachedEof = true;
