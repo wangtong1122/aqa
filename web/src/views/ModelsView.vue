@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Box,
@@ -18,14 +18,18 @@ import {
 } from '@element-plus/icons-vue'
 import type { EChartsOption } from 'echarts'
 import { authApi, modelsApi, runtimeApi, skillsApi } from '@/api'
+import { useRouteTab } from '@/router/useRouteTab'
 import { useAppStore } from '@/stores/app'
 import type { ModelDef, ModelsConfigResp, RuntimeStatusResp, SkillItem, UserInfo } from '@/types/api'
 import { ROUTE_KEY_LABELS, formatNumber } from '@/utils/labels'
+import ProjectModelUsage from '@/components/ProjectModelUsage.vue'
+import ProjectEvaluations from '@/components/ProjectEvaluations.vue'
 import EChartBox from '@/components/EChartBox.vue'
 
 const store = useAppStore()
 
-const activeTab = ref<'models' | 'skills' | 'users'>('models')
+const activeTab = useRouteTab('models', ['usage', 'evaluations', 'skills', 'users'])
+const usagePanel = ref<InstanceType<typeof ProjectModelUsage>>()
 const loading = ref(false)
 const saving = ref(false)
 const config = ref<ModelsConfigResp | null>(null)
@@ -153,11 +157,18 @@ async function loadUsers() {
   }
 }
 
-onMounted(() => {
-  void loadModels()
-  void loadSkills()
-  void loadUsers()
-})
+function refreshTab() {
+  if (activeTab.value === 'skills') return loadSkills()
+  if (activeTab.value === 'users') return loadUsers()
+  if (activeTab.value === 'usage') void usagePanel.value?.load()
+  return loadModels()
+}
+
+watch(activeTab, tab => {
+  if ((tab === 'models' || tab === 'usage') && !config.value && !loading.value) void loadModels()
+  if (tab === 'skills' && !skills.value.length && !loadingSkills.value) void loadSkills()
+  if (tab === 'users' && !users.value.length && !loadingUsers.value) void loadUsers()
+}, { immediate: true })
 
 const runtimeModeText = computed(() => {
   const mode = runtimeStatus.value?.mode
@@ -515,16 +526,16 @@ function protocolText(proto: string): string {
 </script>
 
 <template>
-  <div v-loading="loading" class="page-wrap">
+  <div v-loading="loading && activeTab === 'models'" class="page-wrap">
     <div class="page-head">
       <div>
         <h1 class="page-title">AI 模型与系统设置</h1>
         <p class="page-desc">
-          管理接入的大模型、独立容器运行环境、AI 编写用例与评审所遵循的测试规范，以及团队账号权限。
+          管理模型、运行环境、测试规范和团队账号，查看项目用量与评测结果。
         </p>
       </div>
-      <div class="page-actions">
-        <el-button :icon="Refresh" @click="loadModels(); loadSkills(); loadUsers()">刷新状态</el-button>
+      <div v-if="activeTab !== 'evaluations'" class="page-actions">
+        <el-button :icon="Refresh" @click="refreshTab">{{ activeTab === 'usage' ? '刷新用量' : '刷新状态' }}</el-button>
       </div>
     </div>
 
@@ -560,13 +571,13 @@ function protocolText(proto: string): string {
               </div>
 
               <div class="kpi-card">
-                <div class="kpi-label">累计 AI 调用次数</div>
+                <div class="kpi-label">全平台累计 AI 调用次数</div>
                 <div class="kpi-value num">{{ formatNumber(config.usage.requests) }}</div>
                 <div class="kpi-sub">只做统计，不强制中断测试</div>
               </div>
 
               <div class="kpi-card">
-                <div class="kpi-label">累计 AI 用量（Token）</div>
+                <div class="kpi-label">全平台累计 AI 用量（Token）</div>
                 <div class="kpi-value num">{{ formatNumber(config.usage.input_tokens + config.usage.output_tokens) }}</div>
                 <div class="kpi-sub num">
                   输入 {{ formatNumber(config.usage.input_tokens) }} / 输出 {{ formatNumber(config.usage.output_tokens) }}
@@ -739,18 +750,25 @@ function protocolText(proto: string): string {
               </el-table>
             </section>
 
-            <!-- 用量统计 -->
+          </template>
+        </el-tab-pane>
+
+        <el-tab-pane label="模型用量" name="usage" lazy>
+          <ProjectModelUsage v-if="store.activeProject && activeTab === 'usage'" :key="store.activeProject.id"
+            ref="usagePanel" :project="store.activeProject" />
+          <el-empty v-else-if="!store.activeProject" description="选择项目后可查看项目用量" :image-size="64" />
+          <template v-if="config && activeTab === 'usage'">
             <section class="usage-grid">
               <div class="sub-panel">
                 <div class="sub-panel-header">
-                  <h2 class="panel-title">各模型消耗分布</h2>
+                  <h2 class="panel-title">全平台 · 模型消耗分布</h2>
                 </div>
                 <EChartBox :option="usageChartOption" height="250px" empty-text="尚无 AI 调用记录，运行一次 AI 测试后自动统计" />
               </div>
 
               <div class="sub-panel">
                 <div class="sub-panel-header">
-                  <h2 class="panel-title">各模型调用明细</h2>
+                  <h2 class="panel-title">全平台 · 模型调用明细</h2>
                 </div>
                 <el-table :data="usageRows" stripe size="small">
                   <el-table-column prop="alias" label="模型名称" min-width="130">
@@ -774,7 +792,12 @@ function protocolText(proto: string): string {
           </template>
         </el-tab-pane>
 
-        <!-- Tab 2: AI 测试规范（提示词模板在线编辑） -->
+        <el-tab-pane label="效果评测" name="evaluations" lazy>
+          <ProjectEvaluations v-if="store.activeProject" :key="store.activeProject.id" :project="store.activeProject" />
+          <el-empty v-else description="请先创建或选择项目" />
+        </el-tab-pane>
+
+        <!-- AI 测试规范（提示词模板在线编辑） -->
         <el-tab-pane label="AI 测试规范（提示词）" name="skills">
           <div class="callout-box callout-info" style="margin-bottom: 14px">
             <el-icon style="margin-top: 2px; flex-shrink: 0"><InfoFilled /></el-icon>
@@ -819,7 +842,7 @@ function protocolText(proto: string): string {
           </div>
         </el-tab-pane>
 
-        <!-- Tab 3: 团队账号与权限 -->
+        <!-- 团队账号与权限 -->
         <el-tab-pane label="团队账号与权限" name="users">
           <template v-if="isAdmin">
             <div class="sub-panel-header" style="margin-bottom: 12px">

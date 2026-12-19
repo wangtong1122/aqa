@@ -1374,3 +1374,17 @@ export interface ExplorationCharterSuggestion {
   charter: string
   source: string
 }
+
+export interface ProjectModelUsage {
+  totals: { model: string; runs: number; tokens: number; cost: number | null; priced: number }[]
+  runs: {
+    id: string
+    task_id: string
+    workflow: string
+    model: string
+    versions: Record<string, string>
+    tokens: number
+    duration_ms: number
+    status: string
+  }[]
+}

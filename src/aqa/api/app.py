@@ -111,6 +111,9 @@ def create_app() -> FastAPI:
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def spa_fallback(full_path: str):
+            # 未匹配的 API 请求不能回退到前端首页。
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="接口不存在")
             if full_path:
                 try:
                     candidate = (web_dist_resolved / full_path).resolve()

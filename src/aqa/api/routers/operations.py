@@ -4,7 +4,7 @@ import re
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_admin, require_qa
@@ -15,6 +15,7 @@ from aqa.db.session import get_session, session_scope
 from aqa.db.tables import (
     AgentTaskRow,
     AuditRow,
+    NotificationRow,
     OutboxRow,
     ProjectMemberRow,
     QuotaRow,
@@ -43,13 +44,65 @@ def audit_request(request: Request, status: int):
         )
 
 
-def owner(db, user, project_id):
+def project_role(db, user, project_id):
     assert_project_access(db, user, project_id)
     if user.role == "admin":
-        return
-    role = db.scalar(select(ProjectMemberRow.role).filter_by(project_id=project_id, user_id=user.id))
-    if user.role != "qa" or role != "owner":
+        return "owner"
+    if user.role != "qa":
+        return "viewer"
+    return db.scalar(select(ProjectMemberRow.role).filter_by(project_id=project_id, user_id=user.id))
+
+
+def owner(db, user, project_id):
+    if project_role(db, user, project_id) != "owner":
         raise HTTPException(403, "需要项目负责人权限")
+
+
+def _personal_notices(user: UserRow):
+    scope = NotificationRow.recipient == user.username
+    if user.role != "admin":
+        projects = select(ProjectMemberRow.project_id).filter_by(user_id=user.id)
+        scope &= NotificationRow.project_id.in_(projects)
+    return scope
+
+
+@router.get("/inbox")
+def personal_inbox(
+    project_id: str = "",
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=0, le=100),
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+):
+    scope = _personal_notices(user)
+    unread = db.scalar(select(func.count()).where(scope, NotificationRow.seen.is_(False)))
+    if not limit:
+        return {"unread": unread}
+    if project_id:
+        scope &= NotificationRow.project_id == project_id
+    total = db.scalar(select(func.count()).where(scope))
+    items = db.scalars(
+        select(NotificationRow)
+        .where(scope)
+        .order_by(NotificationRow.created_at.desc(), NotificationRow.id.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    return {"unread": unread, "total": total, "items": items}
+
+
+@router.post("/inbox/read")
+def mark_personal_notices_read(
+    ids: list[str], user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)
+):
+    # 个人已读标记不修改项目内容，只读成员也可以操作自己的消息。
+    db.execute(
+        update(NotificationRow)
+        .where(_personal_notices(user), NotificationRow.id.in_(ids[:100]))
+        .values(seen=True)
+    )
+    db.commit()
+    return {"ok": True}
 
 
 @router.get("/audit")
@@ -97,12 +150,7 @@ def change_member(
 
 @router.get("/projects/{project_id}/operations")
 def overview(project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)):
-    assert_project_access(db, user, project_id)
-    role = (
-        "owner"
-        if user.role == "admin"
-        else db.scalar(select(ProjectMemberRow.role).filter_by(user_id=user.id, project_id=project_id))
-    )
+    role = project_role(db, user, project_id)
     tasks = db.execute(
         select(AgentTaskRow, OutboxRow)
         .join(OutboxRow)
@@ -114,7 +162,7 @@ def overview(project_id: str, user: UserRow = Depends(get_current_user), db: Ses
         select(ScheduleRow).join(VersionRow).where(VersionRow.project_id == project_id)
     ).all()
     return {
-        "role": role if user.role != "viewer" else "viewer",
+        "role": role,
         "mode": "mysql",
         "global": limit(db, "global", 4),
         "capacity": limit(db, "project:" + project_id, 2),

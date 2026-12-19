@@ -106,7 +106,9 @@ export const useAppStore = defineStore('app', () => {
       activeVersionId.value = ''
       return
     }
-    const list = await projectsApi.listVersions(activeProjectId.value)
+    const projectId = activeProjectId.value
+    const list = await projectsApi.listVersions(projectId)
+    if (activeProjectId.value !== projectId) return
     versions.value = list
     if (!list.length) {
       activeVersionId.value = ''

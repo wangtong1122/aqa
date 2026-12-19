@@ -59,6 +59,12 @@ const router = createRouter({
           meta: { title: 'AI 自主探索' },
         },
         {
+          path: 'tasks',
+          name: 'tasks',
+          component: () => import('@/views/TasksView.vue'),
+          meta: { title: '任务管理' },
+        },
+        {
           path: 'defects',
           name: 'defects',
           component: () => import('@/views/DefectsView.vue'),

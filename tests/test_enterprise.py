@@ -22,6 +22,8 @@ def test_project_role_and_audit(client):
         "Bearer " + client.post("/api/v1/auth/login", json=credentials).json()["access_token"]
     )
     assert client.put(url + "/skills", json=client.get(url + "/skills").json()).status_code == 403
+    assert not client.get(url + "/evaluations").json()["writable"]
+    assert client.get("/api/v1/audit", params={"project_id": "orders"}).status_code == 403
     assert [task["project_id"] for task in client.get("/api/v1/tasks").json()] == ["orders"]
 
 
@@ -203,6 +205,53 @@ def test_async_report_once(client):
     assert len(client.get(path).json()) == 1
 
 
+def test_spa_fallback_does_not_mask_missing_api(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from aqa.api.app import create_app
+
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    dist = tmp_path / "web" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("<html>app</html>", encoding="utf-8")
+    client = TestClient(create_app())
+    assert client.get("/projects").text == "<html>app</html>"
+    missing = client.get("/api/v1/unknown-inbox")
+    assert missing.status_code == 404
+    assert missing.json()["detail"] == "接口不存在"
+
+
+def test_personal_inbox_scope_and_pagination(client):
+    from aqa.db.tables import NotificationRow
+
+    credentials = {"username": "reader", "password": "testpass"}
+    client.post(
+        "/api/v1/auth/users",
+        json={**credentials, "display_name": "Reader", "role": "viewer", "project_ids": ["orders"]},
+    ).raise_for_status()
+    path = "/api/v1/inbox"
+    with session_scope() as db:
+        for recipient in ("admin", "reader"):
+            for pid in ("orders", "other"):
+                db.add(NotificationRow(id=recipient + pid, recipient=recipient, project_id=pid, message=pid))
+    assert client.get(path, params={"limit": 0}).json() == {"unread": 2}
+    page = client.get(path, params={"limit": 1, "offset": 1}).json()
+    assert page["total"] == 2 and len(page["items"]) == 1
+    filtered = client.get(path, params={"project_id": "other"}).json()
+    assert filtered["total"] == 1 and filtered["items"][0]["id"] == "adminother"
+    client.headers["Authorization"] = (
+        "Bearer " + client.post("/api/v1/auth/login", json=credentials).json()["access_token"]
+    )
+    assert not client.get("/api/v1/projects/orders/evaluations").json()["writable"]
+    assert client.get(path, params={"project_id": "other"}).json()["items"] == []
+    assert [n["id"] for n in client.get(path).json()["items"]] == ["readerorders"]
+    client.post(path + "/read", json=["readerorders", "readerother", "adminorders"]).raise_for_status()
+    assert client.get(path).json()["unread"] == 0
+    with session_scope() as db:
+        assert not db.get(NotificationRow, "readerother").seen
+        assert not db.get(NotificationRow, "adminorders").seen
+
+
 def test_message_isolation_and_fixed_sample(client):
     from aqa.db.tables import NotificationRow, UsageRow
 
@@ -227,6 +276,7 @@ def test_message_isolation_and_fixed_sample(client):
     assert len(inbox) == 1
     client.post(url + "/inbox/read", json=[inbox[0]["id"]]).raise_for_status()
     assert client.get(url + "/inbox").json()[0]["seen"]
+    assert client.get(url + "/evaluations").json()["writable"]
     sample = client.get(url + "/evaluations").json()["sample"]
     items = [[f, v] for f, vs in sample.items() for v in vs]
     for scope, code in [(items[:1], 422), (items, 200)]:

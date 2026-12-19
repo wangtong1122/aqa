@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.release import release_gate
-from aqa.api.routers.operations import owner
+from aqa.api.routers.operations import owner, project_role
 from aqa.api.version_scope import get_version
 from aqa.benchmark.scorer import FLOW_VARIANTS, SubmittedFinding, score_benchmark_run
 from aqa.db.session import get_session
@@ -308,7 +308,7 @@ def evaluate(
 def evaluations(
     project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)
 ):
-    assert_project_access(db, user, project_id)
+    role = project_role(db, user, project_id)
     rows = db.execute(
         select(EvaluationRow, UsageRow)
         .join(UsageRow)
@@ -317,6 +317,7 @@ def evaluations(
         .limit(50)
     )
     return {
+        "writable": role in ("owner", "qa"),
         "sample": FLOW_VARIANTS,
         "rows": [
             {"run": run, "metrics": evaluation.result, "time": evaluation.created_at}

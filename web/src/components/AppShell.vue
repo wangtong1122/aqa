@@ -4,7 +4,9 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import type { InputInstance } from 'element-plus'
 import {
+  Bell,
   Box,
+  Calendar,
   Compass,
   Cpu,
   DataAnalysis,
@@ -23,12 +25,15 @@ import {
   SwitchButton,
   TrendCharts,
   User,
+  UserFilled,
   WarningFilled,
 } from '@element-plus/icons-vue'
+import PersonalInbox from '@/components/PersonalInbox.vue'
 import { projectsApi } from '@/api'
 import { useAppStore } from '@/stores/app'
 import { VERSION_STATUS_MAP } from '@/utils/labels'
 
+const inbox = ref<InstanceType<typeof PersonalInbox>>()
 const route = useRoute()
 const router = useRouter()
 const store = useAppStore()
@@ -74,6 +79,7 @@ const navGroups: NavGroup[] = [
       { path: '/requirements', label: '需求文档', icon: Document, keywords: '需求 原型 导入 解析' },
       { path: '/test-cases', label: '测试用例', icon: List, keywords: '用例 生成 评审 脚本 执行' },
       { path: '/regression', label: '核心回归测试', icon: RefreshRight, keywords: '回归 P0 P1 沿用 改动 接口自动化' },
+      { path: '/tasks', label: '任务管理', icon: Calendar, keywords: '任务 调度队列 并发上限' },
       { path: '/exploration', label: 'AI 自主探索', icon: Compass, keywords: '探索 自主 逛页面 截图 巡检' },
     ],
   },
@@ -87,7 +93,7 @@ const navGroups: NavGroup[] = [
   },
   {
     title: '系统设置',
-    items: [{ path: '/models', label: 'AI 模型与系统设置', icon: Cpu, keywords: '模型 测试规范 提示词 容器 账号 权限 用量' }],
+    items: [{ path: '/models', label: 'AI 模型与系统设置', icon: Cpu, keywords: '模型 测试规范 提示词 容器 账号 权限' }],
   },
 ]
 
@@ -195,6 +201,31 @@ const allCommands = computed<CommandEntry[]>(() => {
     path: item.path,
   }))
   const actionCmds: CommandEntry[] = [
+    {
+      id: 'tab:schedules', label: '定时测试', group: '任务管理', icon: Calendar,
+      keywords: '计划 cron 调度', type: 'route', path: '/tasks?tab=schedules',
+    },
+    {
+      id: 'tab:permissions', label: '权限与审计', group: '项目管理', icon: UserFilled,
+      keywords: '成员权限 审计记录 项目角色', type: 'route', path: '/projects?tab=permissions',
+    },
+    {
+      id: 'tab:usage', label: '模型用量', group: 'AI 模型与系统设置', icon: TrendCharts,
+      keywords: '用量 费用 成本 token', type: 'route', path: '/models?tab=usage',
+    },
+    {
+      id: 'tab:evaluations', label: '效果评测', group: 'AI 模型与系统设置', icon: DataAnalysis,
+      keywords: '模型评测 盲测 手工评分', type: 'route', path: '/models?tab=evaluations',
+    },
+    {
+      id: 'act:inbox',
+      label: '我的消息',
+      group: '快捷操作',
+      icon: Bell,
+      keywords: '消息 通知 收件箱 未读',
+      type: 'action',
+      action: () => inbox.value?.open(),
+    },
     {
       id: 'act:autopilot',
       label: '一键启动项目全自动 AI 测试',
@@ -499,6 +530,7 @@ onBeforeUnmount(() => {
             </button>
           </el-tooltip>
 
+          <PersonalInbox ref="inbox" />
           <el-dropdown trigger="click">
             <button type="button" class="user-menu-btn" aria-label="用户账号菜单">
               <span class="user-avatar">
@@ -521,7 +553,7 @@ onBeforeUnmount(() => {
 
       <main id="main-content" tabindex="-1" class="shell-content">
         <el-alert
-          v-if="store.isBaselineActive"
+          v-if="store.isBaselineActive && route.name !== 'tasks' && route.name !== 'models'"
           class="baseline-alert"
           type="info"
           :closable="false"
@@ -1143,6 +1175,20 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 640px) {
+  .topbar-left {
+    display: contents;
+  }
+
+  .topbar-context {
+    order: 1;
+    width: 100%;
+    gap: 8px;
+  }
+
+  .topbar-context .selector-wrap {
+    flex-wrap: wrap;
+  }
+
   .project-select {
     width: 170px;
   }

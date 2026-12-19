@@ -19,6 +19,7 @@ import {
 } from '@element-plus/icons-vue'
 import { modelsApi, projectsApi, requirementsApi } from '@/api'
 import { ApiError } from '@/api/client'
+import { useRouteTab } from '@/router/useRouteTab'
 import { useAppStore } from '@/stores/app'
 import type {
   AppSurface,
@@ -46,7 +47,7 @@ import {
   formatNumber,
   formatTime,
 } from '@/utils/labels'
-import ProjectOperations from '@/components/ProjectOperations.vue'
+import ProjectPermissions from '@/components/ProjectPermissions.vue'
 import ProjectQuality from '@/components/ProjectQuality.vue'
 import ProjectSkills from '@/components/ProjectSkills.vue'
 import VersionSources from '@/components/VersionSources.vue'
@@ -62,7 +63,9 @@ const autopilotWorkbenchWrapRef = ref<HTMLElement | null>(null)
 const loadingDetail = ref(false)
 const selectedProjectId = ref('')
 const detail = ref<ProjectDetail | null>(null)
-const activeTab = ref('basic')
+const activeTab = useRouteTab('basic', [
+  'skills', 'permissions', 'quality', 'surfaces', 'repos', 'contracts', 'accounts', 'databases', 'versions',
+])
 
 // ---- 智能体原生挂载上下文状态 (.aqa-context/)
 const loadingContext = ref(false)
@@ -365,11 +368,13 @@ function syncBasicForm(d: ProjectDetail) {
 
 async function loadProjectDetail(pid: string) {
   if (!pid) {
+    loadingDetail.value = false
     detail.value = null
     contextStatus.value = null
     contextError.value = ''
     return
   }
+  if (detail.value?.id !== pid) detail.value = null
   loadingDetail.value = true
   try {
     const res = await projectsApi.get(pid)
@@ -380,14 +385,14 @@ async function loadProjectDetail(pid: string) {
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '加载项目详情失败')
   } finally {
-    loadingDetail.value = false
+    if (pid === selectedProjectId.value) loadingDetail.value = false
   }
 }
 
 watch(
   () => store.activeProjectId,
   (pid) => {
-    if (pid && !selectedProjectId.value) {
+    if (pid !== selectedProjectId.value) {
       selectedProjectId.value = pid
     }
   },
@@ -1712,8 +1717,8 @@ watch(
               <el-tab-pane label="项目技能" name="skills" lazy>
                 <ProjectSkills :key="detail.id" :project="detail.id" :writable="store.user?.role !== 'viewer'" />
               </el-tab-pane>
-              <el-tab-pane label="任务与权限" name="operations" lazy>
-                <ProjectOperations :key="detail.id" :project="detail"/>
+              <el-tab-pane label="权限与审计" name="permissions" lazy>
+                <ProjectPermissions :key="detail.id" :project-id="detail.id" />
               </el-tab-pane>
               <el-tab-pane label="质量协作" name="quality" lazy>
                 <ProjectQuality :key="detail.id" :project="detail"/>

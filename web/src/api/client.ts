@@ -92,6 +92,7 @@ export async function request<T>(
     body?: unknown
     query?: Record<string, string | number | boolean | null | undefined>
     headers?: Record<string, string>
+    signal?: AbortSignal
   } = {}
 ): Promise<T> {
   let url = path.startsWith('/api') ? path : `/api/v1${path}`
@@ -117,6 +118,7 @@ export async function request<T>(
 
   const resp = await fetch(url, {
     method: options.method || 'GET',
+    signal: options.signal,
     headers,
     body,
     credentials: 'include',
