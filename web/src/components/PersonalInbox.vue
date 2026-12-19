@@ -128,9 +128,9 @@ defineExpose({ open })
 
 <template>
   <el-badge :value="unread" :hidden="!unread" :max="99" class="inbox-badge">
-    <el-button :icon="Bell" :aria-label="'我的消息，' + unread + ' 条未读'" title="我的消息" @click="open">我的消息</el-button>
+    <el-button text circle class="inbox-trigger" :icon="Bell" :aria-label="'我的消息，' + unread + ' 条未读'" title="我的消息" @click="open" />
   </el-badge>
-  <el-drawer v-model="opened" title="我的消息" size="min(500px, 100vw)" append-to-body
+  <el-drawer v-model="opened" title="我的消息" size="var(--dialog-short)" append-to-body
     header-class="personal-inbox-header" body-class="personal-inbox-body">
     <template #header>
       <div class="inbox-heading">
@@ -216,7 +216,8 @@ defineExpose({ open })
 </template>
 
 <style scoped>
-.inbox-badge { margin-right: 6px; }
+.inbox-badge { display: inline-flex; }
+.inbox-trigger { width: 34px; height: 34px; font-size: 19px; }
 :global(.el-drawer__header.personal-inbox-header) {
   margin: 0;
   padding: 18px 20px 12px 24px;

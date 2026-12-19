@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import WorkspacePanel from '@/components/WorkspacePanel.vue'
+import { BookOpen, Sparkles } from '@lucide/vue'
+import { useMedia } from '@/utils/useMedia'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -29,6 +32,7 @@ import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
 const router = useRouter()
 const store = useAppStore()
+const compactTable = useMedia('(max-width: 959px)')
 const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
 const activeTab = ref('rules')
@@ -359,170 +363,178 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
 
 <template>
   <div class="page-wrap">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">业务规则与项目知识库</h1>
-        <p class="page-desc">
-          在这里整理业务规则，也可以导入历史需求、原型图和旧用例，或让 AI 读取代码。修改规则后，系统会标出需要重新核对的用例。
-        </p>
-      </div>
-      <div class="page-actions">
-        <el-button :icon="Cpu" type="primary" plain :disabled="!store.activeProjectId" @click="openColdStartDialog">
-          AI 扫描代码与资料提炼规则
+    <WorkspacePanel title="业务规则与知识库" :icon="BookOpen"
+      hint="从代码和历史资料中提炼规则。修改规则后，系统会标出需重新核对的用例。">
+      <template #actions>
+        <el-button :icon="Sparkles" type="primary" :disabled="!store.activeProjectId" @click="openColdStartDialog">
+          AI 提炼规则
         </el-button>
-      </div>
-    </div>
+      </template>
 
-    <!-- 规则变更影响横幅 -->
-    <div v-if="impactedCases.length" class="callout-box callout-warning impact-banner">
-      <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
-      <div style="flex: 1">
-        <div style="font-weight: 600">
-          业务规则 {{ impactedRuleCode }} 已修改，以下 {{ impactedCases.length }} 条关联用例已自动标为「需重新核对」：
-        </div>
-        <div class="tag-cloud" style="margin-top: 6px">
-          <el-tag v-for="code in impactedCases" :key="code" size="small" type="warning" class="mono">{{ code }}</el-tag>
-        </div>
-      </div>
-      <div style="display: flex; gap: 8px; align-items: center">
-        <el-button size="small" type="warning" @click="router.push('/test-cases?status=rule_changed')">
-          前往复审受影响用例
-        </el-button>
-        <el-button size="small" text @click="impactedCases = []">关闭提示</el-button>
-      </div>
-    </div>
-
-    <PageTaskWorkbench
-      ref="taskWorkbenchRef"
-      :project-id="store.activeProjectId"
-      scope="rules"
-      title="规则提炼 AI 任务与智能体运行工作台"
-      @task-completed="onTaskDone"
-      @task-progress="onTaskProgress"
-    />
-
-    <div class="panel" style="padding: 8px 18px 18px">
-      <el-tabs v-model="activeTab">
-        <!-- Tab 1: 业务规则中心 -->
-        <el-tab-pane :label="`业务规则中心 (${rules.length})`" name="rules">
-          <div class="tab-bar">
-            <div class="filter-group">
-              <el-select v-model="filterCategory" clearable placeholder="规则分类" style="width: 160px">
-                <el-option v-for="c in RULE_CATEGORY_OPTIONS" :key="c.value" :label="c.label" :value="c.value" />
-              </el-select>
-              <el-select v-model="filterStatus" clearable placeholder="规则状态" style="width: 120px">
-                <el-option label="已启用" value="active" />
-                <el-option label="已停用" value="disabled" />
-              </el-select>
-              <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号、模块或规则内容" style="width: 240px" />
-            </div>
-            <div class="filter-group">
-              <el-button :icon="Refresh" @click="loadRules">刷新</el-button>
-              <el-button type="primary" :icon="Plus" :disabled="!store.activeProjectId" @click="openRuleModal()">
-                手动新增规则
-              </el-button>
-            </div>
+      <!-- 规则变更影响横幅 -->
+      <div v-if="impactedCases.length" class="callout-box callout-warning impact-banner">
+        <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
+        <div style="flex: 1">
+          <div style="font-weight: 600">
+            业务规则 {{ impactedRuleCode }} 已修改，以下 {{ impactedCases.length }} 条关联用例已自动标为「需重新核对」：
           </div>
+          <div class="tag-cloud" style="margin-top: 6px">
+            <el-tag v-for="code in impactedCases" :key="code" size="small" type="warning" class="mono">{{ code }}</el-tag>
+          </div>
+        </div>
+        <div style="display: flex; gap: 8px; align-items: center">
+          <el-button size="small" type="warning" @click="router.push('/test-cases?status=rule_changed')">
+            前往复审受影响用例
+          </el-button>
+          <el-button size="small" text @click="impactedCases = []">关闭提示</el-button>
+        </div>
+      </div>
 
-          <el-table v-loading="loadingRules" :data="filteredRules" border stripe>
-            <el-table-column prop="code" label="规则编号" width="108">
-              <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
-            </el-table-column>
-            <el-table-column prop="title" label="规则名称" min-width="180" />
-            <el-table-column prop="module" label="所属模块" width="120" />
-            <el-table-column label="分类" width="124">
-              <template #default="{ row }">
-                <span class="status-pill pill-primary">{{ ruleCategoryLabel(row.category) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column prop="content" label="规则口径描述" min-width="260" show-overflow-tooltip />
-            <el-table-column label="版本" width="70" align="center">
-              <template #default="{ row }"><span class="mono num">v{{ row.version }}</span></template>
-            </el-table-column>
-            <el-table-column label="状态" width="90" align="center">
-              <template #default="{ row }">
-                <span class="status-pill" :class="row.status === 'active' ? 'pill-success' : 'pill-muted'">
-                  {{ row.status === 'active' ? '启用' : '停用' }}
-                </span>
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" width="190" align="right">
-              <template #default="{ row }">
-                <el-button text type="primary" size="small" :icon="Edit" @click="openRuleModal(row)">编辑</el-button>
-                <el-button text type="warning" size="small" @click="toggleRuleStatus(row)">
-                  {{ row.status === 'active' ? '停用' : '启用' }}
-                </el-button>
-                <el-button text type="danger" size="small" :icon="Delete" @click="deleteRule(row)">删除</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-        </el-tab-pane>
+      <PageTaskWorkbench
+        ref="taskWorkbenchRef"
+        :project-id="store.activeProjectId"
+        scope="rules"
+        title="规则提炼任务"
+        @task-completed="onTaskDone"
+        @task-progress="onTaskProgress"
+      />
 
-        <!-- Tab 2: 项目知识库与历史资料导入 -->
-        <el-tab-pane :label="`项目知识库与历史资料 (${docs.length})`" name="knowledge">
-          <div class="upload-panel">
-            <div class="upload-left">
-              <div class="upload-head">批量导入历史资料（自动整理成文档供 AI 参考）</div>
-              <div class="upload-controls">
-                <el-select v-model="uploadCategory" style="width: 180px">
-                  <el-option v-for="c in KNOWLEDGE_CATEGORY_OPTIONS" :key="c.value" :label="c.label" :value="c.value" />
+      <div class="workspace-tabs">
+        <el-tabs v-model="activeTab">
+          <!-- Tab 1: 业务规则中心 -->
+          <el-tab-pane :label="`业务规则中心 (${rules.length})`" name="rules">
+            <div class="tab-bar">
+              <div class="filter-group">
+                <el-select v-model="filterCategory" clearable placeholder="规则分类" style="width: 160px">
+                  <el-option v-for="c in RULE_CATEGORY_OPTIONS" :key="c.value" :label="c.label" :value="c.value" />
                 </el-select>
-                <el-button type="primary" :loading="uploadingFiles" :disabled="!uploadFileList.length" @click="submitImportFiles">
-                  开始解析导入（{{ uploadFileList.length }} 个文件）
-                </el-button>
-                <el-button :icon="Plus" @click="openCreateDoc">手动编写知识文档</el-button>
+                <el-select v-model="filterStatus" clearable placeholder="规则状态" style="width: 120px">
+                  <el-option label="已启用" value="active" />
+                  <el-option label="已停用" value="disabled" />
+                </el-select>
+                <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号、模块或规则内容" style="width: 240px" />
               </div>
-              <el-upload
-                v-model:file-list="uploadFileList"
-                drag
-                multiple
-                :auto-upload="false"
-                accept=".doc,.docx,.xlsx,.md,.txt,.csv,.pdf,.png,.jpg,.jpeg,.html,.htm"
-              >
-                <el-icon class="el-icon--upload"><UploadFilled /></el-icon>
-                <div class="el-upload__text">
-                  将历史需求文档、原型图、设计稿、历史用例或缺陷清单拖到此处，或<em>点击选择文件</em>
-                </div>
-                <template #tip>
-                  <div class="el-upload__tip">
-                    支持 doc / docx / xlsx / md / csv / pdf / png / jpg / html 多格式批量上传解析
+              <div class="filter-group">
+                <el-button :icon="Refresh" @click="loadRules">刷新</el-button>
+                <el-button type="primary" :icon="Plus" :disabled="!store.activeProjectId" @click="openRuleModal()">
+                  手动新增规则
+                </el-button>
+              </div>
+            </div>
+
+            <el-table v-loading="loadingRules" :data="filteredRules">
+              <el-table-column v-if="compactTable" type="expand" width="36">
+                <template #default="{ row }">
+                  <div class="row-detail">
+                    {{ row.code }} · {{ row.module }} · {{ ruleCategoryLabel(row.category) }} · v{{ row.version }}
+                    <p>{{ row.content }}</p>
+                    <div class="filter-group">
+                      <el-button link @click="openRuleModal(row)">编辑</el-button>
+                      <el-button link @click="toggleRuleStatus(row)">{{ row.status === 'active' ? '停用' : '启用' }}</el-button>
+                      <el-button link type="danger" @click="deleteRule(row)">删除</el-button>
+                    </div>
                   </div>
                 </template>
-              </el-upload>
+              </el-table-column>
+              <el-table-column v-if="!compactTable" prop="code" label="规则编号" width="108">
+                <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
+              </el-table-column>
+              <el-table-column prop="title" label="规则名称" :min-width="compactTable ? 124 : 180" />
+              <el-table-column v-if="!compactTable" prop="module" label="所属模块" width="120" />
+              <el-table-column v-if="!compactTable" label="分类" width="124">
+                <template #default="{ row }">
+                  <span class="status-pill pill-primary">{{ ruleCategoryLabel(row.category) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column v-if="!compactTable" prop="content" label="规则口径描述" min-width="260" show-overflow-tooltip />
+              <el-table-column v-if="!compactTable" label="版本" width="70" align="center">
+                <template #default="{ row }"><span class="mono num">v{{ row.version }}</span></template>
+              </el-table-column>
+              <el-table-column label="状态" width="90" align="center">
+                <template #default="{ row }">
+                  <span class="status-pill" :class="row.status === 'active' ? 'pill-success' : 'pill-muted'">
+                    {{ row.status === 'active' ? '启用' : '停用' }}
+                  </span>
+                </template>
+              </el-table-column>
+              <el-table-column v-if="!compactTable" label="操作" width="216" align="right">
+                <template #default="{ row }">
+                  <el-button text type="primary" size="small" :icon="Edit" @click="openRuleModal(row)">编辑</el-button>
+                  <el-button text type="warning" size="small" @click="toggleRuleStatus(row)">
+                    {{ row.status === 'active' ? '停用' : '启用' }}
+                  </el-button>
+                  <el-button text type="danger" size="small" :icon="Delete" @click="deleteRule(row)">删除</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+          </el-tab-pane>
+
+          <!-- Tab 2: 项目知识库与历史资料导入 -->
+          <el-tab-pane :label="`项目知识库与历史资料 (${docs.length})`" name="knowledge">
+            <div class="upload-panel">
+              <div class="upload-left">
+                <div class="upload-head">批量导入历史资料（自动整理成文档供 AI 参考）</div>
+                <div class="upload-controls">
+                  <el-select v-model="uploadCategory" style="width: 180px">
+                    <el-option v-for="c in KNOWLEDGE_CATEGORY_OPTIONS" :key="c.value" :label="c.label" :value="c.value" />
+                  </el-select>
+                  <el-button type="primary" :loading="uploadingFiles" :disabled="!uploadFileList.length" @click="submitImportFiles">
+                    开始解析导入（{{ uploadFileList.length }} 个文件）
+                  </el-button>
+                  <el-button :icon="Plus" @click="openCreateDoc">手动编写知识文档</el-button>
+                </div>
+                <el-upload
+                  v-model:file-list="uploadFileList"
+                  drag
+                  multiple
+                  :auto-upload="false"
+                  accept=".doc,.docx,.xlsx,.md,.txt,.csv,.pdf,.png,.jpg,.jpeg,.html,.htm"
+                >
+                  <el-icon class="el-icon--upload"><UploadFilled /></el-icon>
+                  <div class="el-upload__text">
+                    将历史需求文档、原型图、设计稿、历史用例或缺陷清单拖到此处，或<em>点击选择文件</em>
+                  </div>
+                  <template #tip>
+                    <div class="el-upload__tip">
+                      支持 doc / docx / xlsx / md / csv / pdf / png / jpg / html 多格式批量上传解析
+                    </div>
+                  </template>
+                </el-upload>
+              </div>
             </div>
-          </div>
 
-          <div class="tab-bar" style="margin-top: 14px">
-            <span class="tab-hint">已勾选 {{ selectedDocIds.length }} 份资料（AI 提炼规则时可按勾选或全部资料分析）</span>
-            <el-button :icon="Refresh" size="small" @click="loadKnowledge">刷新知识库</el-button>
-          </div>
+            <div class="tab-bar" style="margin-top: 14px">
+              <span class="tab-hint">已勾选 {{ selectedDocIds.length }} 份资料（AI 提炼规则时可按勾选或全部资料分析）</span>
+              <el-button :icon="Refresh" size="small" @click="loadKnowledge">刷新知识库</el-button>
+            </div>
 
-          <el-table v-loading="loadingKnowledge" :data="docs" border stripe @selection-change="onDocSelectionChange">
-            <el-table-column type="selection" width="44" />
-            <el-table-column prop="title" label="文档标题" min-width="220" />
-            <el-table-column label="资产分类" width="130">
-              <template #default="{ row }">
-                <span class="status-pill pill-primary">{{ knowledgeCategoryLabel(row.category) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column prop="updated_by" label="维护人" width="110" />
-            <el-table-column label="更新时间" width="150">
-              <template #default="{ row }"><span class="num">{{ formatTime(row.updated_at) }}</span></template>
-            </el-table-column>
-            <el-table-column label="操作" width="210" align="right">
-              <template #default="{ row }">
-                <el-button text type="primary" size="small" :icon="View" @click="openDocViewer(row, false)">预览</el-button>
-                <el-button text type="primary" size="small" :icon="Edit" @click="openDocViewer(row, true)">编辑</el-button>
-                <el-button text type="danger" size="small" :icon="Delete" @click="removeDoc(row)">删除</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-        </el-tab-pane>
-      </el-tabs>
-    </div>
+            <el-table v-loading="loadingKnowledge" :data="docs" border stripe @selection-change="onDocSelectionChange">
+              <el-table-column type="selection" width="44" />
+              <el-table-column prop="title" label="文档标题" min-width="220" />
+              <el-table-column label="资产分类" width="130">
+                <template #default="{ row }">
+                  <span class="status-pill pill-primary">{{ knowledgeCategoryLabel(row.category) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="updated_by" label="维护人" width="110" />
+              <el-table-column label="更新时间" width="150">
+                <template #default="{ row }"><span class="num">{{ formatTime(row.updated_at) }}</span></template>
+              </el-table-column>
+              <el-table-column label="操作" width="210" align="right">
+                <template #default="{ row }">
+                  <el-button text type="primary" size="small" :icon="View" @click="openDocViewer(row, false)">预览</el-button>
+                  <el-button text type="primary" size="small" :icon="Edit" @click="openDocViewer(row, true)">编辑</el-button>
+                  <el-button text type="danger" size="small" :icon="Delete" @click="removeDoc(row)">删除</el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+          </el-tab-pane>
+        </el-tabs>
+      </div>
+    </WorkspacePanel>
 
     <!-- 新增/编辑业务规则弹窗 -->
-    <el-dialog v-model="ruleDialog" :title="editingRuleId ? '编辑业务规则（保存后会标出受影响的用例）' : '新增业务规则'" width="620px" destroy-on-close>
+    <el-dialog v-model="ruleDialog" :title="editingRuleId ? '编辑业务规则（保存后会标出受影响的用例）' : '新增业务规则'" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="规则名称" required>
           <el-input v-model="ruleForm.title" placeholder="例如 原始日单价权限物理剥离" />
@@ -561,7 +573,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
     </el-dialog>
 
     <!-- 知识库文档预览/编辑抽屉 -->
-    <el-drawer v-model="docDrawerOpen" :title="docEditMode ? (editingDocId ? '编辑知识库文档' : '新建知识库文档') : docForm.title" size="680px" destroy-on-close>
+    <el-drawer v-model="docDrawerOpen" :title="docEditMode ? (editingDocId ? '编辑知识库文档' : '新建知识库文档') : docForm.title" size="var(--drawer-detail)" destroy-on-close>
       <template v-if="docEditMode">
         <el-form label-position="top">
           <el-form-item label="文档标题" required>
@@ -591,7 +603,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
     </el-drawer>
 
     <!-- 扫描代码与资料提炼规则弹窗 -->
-    <el-dialog v-model="coldStartDialog" title="AI 扫描代码库与历史资料提炼规则" width="520px" destroy-on-close>
+    <el-dialog v-model="coldStartDialog" title="AI 扫描代码库与历史资料提炼规则" width="var(--dialog-short)" destroy-on-close>
       <el-form label-position="top">
         <div class="callout-box callout-info" style="margin-bottom: 14px">
           AI 会查看项目代码中的接口和页面结构，结合导入的历史文档整理业务规则和知识库文档，不会修改代码。
@@ -648,7 +660,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
   padding: 14px 16px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: #fafbfd;
+  background: var(--bg-subtle);
 }
 
 .upload-head {
@@ -666,9 +678,4 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
   margin-bottom: 12px;
 }
 
-.two-col {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 14px;
-}
 </style>

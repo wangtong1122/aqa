@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import WorkspacePanel from '@/components/WorkspacePanel.vue'
+import { RotateCcw, Sparkles } from '@lucide/vue'
+import { useMedia } from '@/utils/useMedia'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -7,7 +10,6 @@ import {
   CircleClose,
   Cpu,
   Filter,
-  Refresh,
   Remove,
   VideoPlay,
   View,
@@ -21,6 +23,7 @@ import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
 const router = useRouter()
 const store = useAppStore()
+const compactTable = useMedia('(max-width: 959px)')
 const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
 // 核心回归始终属于项目基线版本，不跟顶部子版本切换器联动
@@ -351,34 +354,15 @@ function compactRef(refStr: string): string {
 
 <template>
   <div v-loading="loading" class="page-wrap">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">核心回归测试（基线版 P0）</h1>
-        <p class="page-desc">
-          用核心回归测试检查本次更新有没有影响关键功能。你可以从各子版本中挑选已通过评审的最高优先级（P0）用例，也可以先让 AI 生成用例。
-        </p>
-      </div>
-      <div class="page-actions">
-        <el-button :icon="Refresh" @click="loadData">刷新</el-button>
-        <el-button :icon="Cpu" @click="openCandidateDialog">
-          从子版本 P0 加入（{{ candidates.length }}）
-        </el-button>
-        <el-button type="primary" plain :icon="Cpu" @click="openAiGenDialog">
-          AI 生成核心回归用例
-        </el-button>
-        <el-button :icon="Filter" :disabled="!cases.length" @click="openDiffDialog">
-          按代码改动选择用例
-        </el-button>
-        <el-button
-          type="primary"
-          plain
-          :icon="Cpu"
-          :loading="generatingScripts"
-          :disabled="!cases.length"
-          @click="handleGenerateApiScripts"
-        >
-          批量生成接口脚本
-        </el-button>
+    <WorkspacePanel
+      title="核心回归测试"
+      :icon="RotateCcw"
+      refresh-label="刷新回归用例"
+      @refresh="loadData"
+    >
+      <template #actions>
+        <el-button :icon="Cpu" @click="openCandidateDialog">从子版本加入 P0（{{ candidates.length }}）</el-button>
+        <el-button :icon="Sparkles" @click="openAiGenDialog">AI 生成回归用例</el-button>
         <el-button
           type="primary"
           :icon="VideoPlay"
@@ -386,84 +370,93 @@ function compactRef(refStr: string): string {
           :disabled="!cases.length"
           @click="handleRunRegression"
         >
-          一键执行基线回归
+          执行基线回归
         </el-button>
-      </div>
-    </div>
+      </template>
 
-    <div class="callout-box callout-info" style="margin-bottom: 12px">
-      所有子版本共用这份核心回归列表。执行记录保存在基线版本「{{ baselineVersion?.name || 'develop_基线版本' }}」中，切换版本不会改变这里的内容。
-    </div>
+      <div class="baseline-note">
+        所有子版本共用这份回归列表，执行记录保存在基线版本「{{ baselineVersion?.name || 'develop_基线版本' }}」。
+      </div>
 
-    <PageTaskWorkbench
-      ref="taskWorkbenchRef"
-      :project-id="store.activeProjectId"
-      :version-id="baselineVersionId"
-      scope="regression"
-      title="核心回归 AI 任务与智能体运行工作台"
-      @task-completed="loadData"
-      @task-progress="loadData"
-    />
+      <PageTaskWorkbench
+        ref="taskWorkbenchRef"
+        :project-id="store.activeProjectId"
+        :version-id="baselineVersionId"
+        scope="regression"
+        title="回归 AI 任务"
+        @task-completed="loadData"
+        @task-progress="loadData"
+      />
 
-    <!-- 汇总指标条 -->
-    <section class="summary-strip">
-      <div class="kpi-card">
-        <div class="kpi-label">基线回归用例数</div>
-        <div class="kpi-value num">{{ cases.length }}</div>
-        <div class="kpi-sub">从子版本 P0 用例手动加入</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">接口自动化 / 页面回归</div>
-        <div class="kpi-value num">{{ apiCasesCount }} <span class="denom">/ {{ uiCasesCount }}</span></div>
-        <div class="kpi-sub">接口回归优先执行，速度更快</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">自动化脚本覆盖</div>
-        <div class="kpi-value num">{{ scriptedCount }} <span class="denom">/ {{ cases.length }}</span></div>
-        <div class="kpi-sub">所有脚本均受检查点防篡改保护</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">最近一次回归通过率</div>
-        <div class="kpi-value num" style="font-size: 20px">{{ latestPassRateText }}</div>
-        <div class="kpi-sub">历史回归批次 {{ runs.length }} 次</div>
-      </div>
-    </section>
+      <!-- 汇总指标条 -->
+      <section class="summary-strip metric-strip workspace-body">
+        <div class="kpi-card">
+          <div class="kpi-label">基线回归用例数</div>
+          <div class="kpi-value num">{{ cases.length }}</div>
+          <div class="kpi-sub">从子版本 P0 用例手动加入</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">接口自动化 / 页面回归</div>
+          <div class="kpi-value num">{{ apiCasesCount }} <span class="denom">/ {{ uiCasesCount }}</span></div>
+          <div class="kpi-sub">接口回归优先执行，速度更快</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">自动化脚本覆盖</div>
+          <div class="kpi-value num">{{ scriptedCount }} <span class="denom">/ {{ cases.length }}</span></div>
+          <div class="kpi-sub">所有脚本均受检查点防篡改保护</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">最近一次回归通过率</div>
+          <div class="kpi-value num" style="font-size: 20px">{{ latestPassRateText }}</div>
+          <div class="kpi-sub">历史回归批次 {{ runs.length }} 次</div>
+        </div>
+      </section>
+    </WorkspacePanel>
 
     <!-- 回归用例清单 -->
     <div class="panel">
       <div class="panel-header">
         <h2 class="panel-title">基线核心回归用例列表（{{ cases.length }}）</h2>
-        <span style="font-size: 12px; color: var(--text-muted)">
-          勾选用例后，只为选中的用例生成脚本或执行测试。不勾选时默认处理列表中的全部用例。
-        </span>
+        <div class="filter-group">
+          <el-button :icon="Filter" :disabled="!cases.length" @click="openDiffDialog">按代码改动选择用例</el-button>
+          <el-button :icon="Cpu" :loading="generatingScripts" :disabled="!cases.length" @click="handleGenerateApiScripts">批量生成接口脚本</el-button>
+        </div>
+        <div class="page-desc">生成脚本与执行范围 · {{ selectedCases.length ? '已选 ' + selectedCases.length : '全部 ' + cases.length }} 条用例</div>
       </div>
       <div class="panel-body" style="padding: 0">
         <el-table :data="cases" stripe row-key="id" @selection-change="(rows: TestCaseItem[]) => (selectedCases = rows)">
           <el-table-column type="selection" width="44" />
-          <el-table-column prop="code" label="用例编号" width="144">
+          <el-table-column v-if="!compactTable" prop="code" label="用例编号" width="130">
             <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
           </el-table-column>
-          <el-table-column label="优先级" width="76" align="center">
+          <el-table-column v-if="!compactTable" label="优先级" width="76" align="center">
             <template #default="{ row }">
               <el-tag :type="row.priority === 'P0' ? 'danger' : 'warning'" size="small" effect="plain">{{ row.priority }}</el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="回归方式" width="136" align="center">
+          <el-table-column v-if="!compactTable" label="回归方式" width="116" align="center">
             <template #default="{ row }">
               <span class="status-pill" :class="row.regression_kind === 'api' ? 'pill-primary' : 'pill-warning'">
                 {{ row.regression_kind === 'api' ? '接口自动化' : '页面回归' }}
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="维度 / 模块" width="160">
+          <el-table-column v-if="!compactTable" label="维度 / 模块" width="128">
             <template #default="{ row }">
               <div>{{ DIMENSION_LABELS[row.dimension] || row.dimension }}</div>
               <div style="font-size: 12px; color: var(--text-muted)">{{ row.module || '-' }}</div>
             </template>
           </el-table-column>
-          <el-table-column prop="title" label="用例标题" min-width="260">
+          <el-table-column prop="title" label="用例标题" :min-width="compactTable ? 140 : 230">
             <template #default="{ row }">
               <div>{{ row.title }}</div>
+              <template v-if="compactTable">
+                <small>{{ row.code }} · {{ row.priority }} · {{ row.regression_kind === 'api' ? '接口' : '页面' }}</small>
+                <div class="filter-group">
+                  <el-button link type="primary" @click="goCaseDetail(row.id)">查看脚本</el-button>
+                  <el-button link type="danger" @click="removeFromRegression(row)">移出</el-button>
+                </div>
+              </template>
               <div v-if="hasTrace(row.trace)" class="trace-tags">
                 <span
                   v-for="refItem in extractTraceTags(row.trace).codeRefs.slice(0, 2)"
@@ -513,7 +506,7 @@ function compactRef(refStr: string): string {
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="脚本状态" width="210" align="center">
+          <el-table-column v-if="!compactTable" label="脚本状态" width="155" align="center">
             <template #default="{ row }">
               <div v-if="row.latest_script" style="display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: center; align-items: center">
                 <span class="status-pill pill-muted mono">v{{ row.latest_script.version }}</span>
@@ -534,14 +527,14 @@ function compactRef(refStr: string): string {
               <span v-else class="status-pill pill-muted">待生成</span>
             </template>
           </el-table-column>
-          <el-table-column label="用例状态" width="120" align="center">
+          <el-table-column label="用例状态" width="108" align="center">
             <template #default="{ row }">
               <span class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
                 {{ CASE_STATUS_MAP[row.status]?.label || row.status }}
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="160" align="right">
+          <el-table-column v-if="!compactTable" label="操作" width="160" align="right">
             <template #default="{ row }">
               <el-button text type="primary" size="small" :icon="View" @click="goCaseDetail(row.id)">查看脚本</el-button>
               <el-button text type="danger" size="small" :icon="Remove" @click="removeFromRegression(row)">移出</el-button>
@@ -557,7 +550,7 @@ function compactRef(refStr: string): string {
         <h2 class="panel-title">近期回归记录与失败原因分析（{{ runs.length }}）</h2>
       </div>
       <div class="panel-body" style="padding: 0">
-        <el-table :data="runs" stripe row-key="id" @expand-change="onRunExpandChange">
+        <el-table :data="runs" row-key="id" @expand-change="onRunExpandChange">
           <el-table-column type="expand">
             <template #default="{ row }">
               <div v-loading="loadingRunDetailId === row.id" class="expand-inner">
@@ -567,7 +560,7 @@ function compactRef(refStr: string): string {
                   size="small"
                   border
                 >
-                  <el-table-column prop="test_case_code" label="用例编号" width="144">
+                  <el-table-column prop="test_case_code" label="用例编号" width="130">
                     <template #default="{ row: res }"><span class="mono" style="font-weight: 600">{{ res.test_case_code }}</span></template>
                   </el-table-column>
                   <el-table-column label="执行结果" width="90" align="center">
@@ -620,28 +613,28 @@ function compactRef(refStr: string): string {
             </template>
           </el-table-column>
 
-          <el-table-column label="批次编号" width="150">
+          <el-table-column label="批次编号" :width="compactTable ? 115 : 150">
             <template #default="{ row }"><span class="mono">{{ row.id.slice(0, 12) }}</span></template>
           </el-table-column>
-          <el-table-column label="状态" width="100" align="center">
+          <el-table-column :width="compactTable ? 86 : 100" label="状态" align="center">
             <template #default="{ row }">
               <span class="status-pill" :class="row.status === 'completed' ? 'pill-success' : 'pill-primary'">
                 {{ row.status === 'completed' ? '已完成' : row.status }}
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="总计 / 通过 / 失败" width="180">
+          <el-table-column v-if="!compactTable" label="总计 / 通过 / 失败" width="180">
             <template #default="{ row }">
               <span class="num">总 {{ row.summary?.total ?? 0 }}</span>
               <span class="num" style="margin-left: 10px; color: var(--success); font-weight: 600">过 {{ row.summary?.passed ?? 0 }}</span>
               <span class="num" style="margin-left: 10px; color: var(--danger); font-weight: 600">败 {{ row.summary?.failed ?? 0 }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="triggered_by" label="触发人" width="110" />
-          <el-table-column label="开始时间" min-width="150">
+          <el-table-column v-if="!compactTable" prop="triggered_by" label="触发人" width="110" />
+          <el-table-column v-if="!compactTable" label="开始时间" min-width="150">
             <template #default="{ row }"><span class="num">{{ formatTime(row.started_at) }}</span></template>
           </el-table-column>
-          <el-table-column label="操作" width="110" align="right">
+          <el-table-column label="操作" :width="compactTable ? 92 : 110" align="right">
             <template #default="{ row }">
               <el-button text type="primary" size="small" @click="activeRunId = row.id; runDrawerOpen = true">完整详情</el-button>
             </template>
@@ -651,7 +644,7 @@ function compactRef(refStr: string): string {
     </div>
 
     <!-- 从子版本 P0 用例加入基线回归池 -->
-    <el-dialog v-model="candidateDialog" title="从子版本 P0 用例加入核心回归列表" width="860px" destroy-on-close>
+    <el-dialog v-model="candidateDialog" title="从子版本 P0 用例加入核心回归列表" width="var(--dialog-table)" destroy-on-close>
       <div class="callout-box callout-info" style="margin-bottom: 14px">
         这里列出所有子版本中已评审通过、但尚未加入核心回归列表的 P0 用例。勾选后点击「加入核心回归列表」。
       </div>
@@ -663,7 +656,7 @@ function compactRef(refStr: string): string {
         @selection-change="(rows: TestCaseItem[]) => (selectedCandidateIds = rows.map((r) => r.id))"
       >
         <el-table-column type="selection" width="44" />
-        <el-table-column prop="code" label="用例编号" width="144">
+        <el-table-column prop="code" label="用例编号" width="130">
           <template #default="{ row }"><span class="mono">{{ row.code }}</span></template>
         </el-table-column>
         <el-table-column prop="priority" label="优先级" width="72" align="center" />
@@ -685,7 +678,7 @@ function compactRef(refStr: string): string {
     </el-dialog>
 
     <!-- AI 生成核心回归用例 -->
-    <el-dialog v-model="aiGenDialog" title="AI 生成核心回归用例" width="620px" destroy-on-close>
+    <el-dialog v-model="aiGenDialog" title="AI 生成核心回归用例" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <div class="callout-box callout-info" style="margin-bottom: 14px">
           AI 会把生成的 P0 用例保存到所选子版本。评审通过后，点击「从子版本 P0 加入」，把需要反复测试的用例加入核心回归列表。
@@ -716,13 +709,13 @@ function compactRef(refStr: string): string {
     </el-dialog>
 
     <!-- 按代码改动智能圈选回归范围弹窗 -->
-    <el-dialog v-model="diffDialog" title="根据代码改动选择回归用例" width="680px" destroy-on-close>
+    <el-dialog v-model="diffDialog" title="根据代码改动选择回归用例" width="var(--dialog-wide)" destroy-on-close>
       <el-form label-position="top">
-        <div class="callout-box callout-info" style="margin-bottom: 12px">
+        <div class="callout-box callout-info">
           系统会根据最近改动的文件推荐需要重测的用例。你也可以手动填写文件路径，并选择是否同时运行所有 P0 核心用例。
         </div>
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px">
-          <el-form-item label="参考源码版本（优先使用该版 ZIP 差异）">
+        <div class="two-col" style="margin-top: 14px">
+          <el-form-item label="参考源码版本（优先比较 ZIP）">
             <el-select v-model="diffForm.source_version_id" clearable placeholder="项目默认仓库">
               <el-option v-for="v in store.versions.filter(v=>!v.is_baseline)" :key="v.id" :value="v.id" :label="v.name"/>
             </el-select>
@@ -737,7 +730,7 @@ function compactRef(refStr: string): string {
           <el-form-item label="ZIP 基准提交（选填，比较至当前工作区）">
             <el-input v-model="diffForm.base_commit" clearable placeholder="粘贴 7 至 40 位提交号，留空比较版本包" />
           </el-form-item>
-          <el-form-item label="对比基准（Git 分支或提交，自动读取本地仓库时生效）">
+          <el-form-item label="本地仓库对比基准（Git 分支或提交）">
             <el-input v-model="diffForm.base_ref" placeholder="例如 HEAD~1 或 origin/main" />
           </el-form-item>
           <el-form-item label="同时包含所有 P0 核心必跑用例">
@@ -811,6 +804,8 @@ function compactRef(refStr: string): string {
 </template>
 
 <style scoped>
+.baseline-note { padding: 12px var(--gutter) 0; color: var(--text-muted); font-size: 13px; overflow-wrap: anywhere; }
+.baseline-note:has(+ .workbench-panel) { padding-bottom: 12px; }
 .summary-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -831,7 +826,7 @@ function compactRef(refStr: string): string {
 
 .expand-inner {
   padding: 10px 16px;
-  background: #fafbfd;
+  background: var(--bg-subtle);
 }
 
 .trace-tags {

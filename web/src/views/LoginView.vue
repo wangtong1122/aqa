@@ -3,7 +3,7 @@ import { reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import type { ButtonInstance, InputInstance } from 'element-plus'
-import { Box, Check, Key, Lock, User } from '@element-plus/icons-vue'
+import { Right, Check, Key, Lock, User } from '@element-plus/icons-vue'
 import { useAppStore } from '@/stores/app'
 
 const router = useRouter()
@@ -11,7 +11,7 @@ const route = useRoute()
 const store = useAppStore()
 
 const form = reactive({
-  username: 'admin',
+  username: '',
   password: '',
 })
 const submitting = ref(false)
@@ -69,17 +69,11 @@ async function handleLogin() {
 
 <template>
   <div class="login-page">
-    <div class="login-card panel">
-      <div class="login-brand">
-        <div class="login-mark">
-          <el-icon :size="22"><Box /></el-icon>
-        </div>
-        <div>
-          <h1 class="login-title">AQA 智测平台</h1>
-          <p class="login-sub">需求解析 · AI 生成与评审用例 · 自动化回归 · 缺陷追踪</p>
-        </div>
-      </div>
-
+    <div class="login-brand"><img src="@/assets/mint/mark.webp" alt="" />AQA 智测平台</div>
+    <img class="welcome" src="@/assets/mint/welcome.webp" alt="" />
+    <div class="login-card">
+      <h1>欢迎回来</h1>
+      <p>登录 AQA 智测平台</p>
       <el-form label-position="top" @submit.prevent="handleLogin">
         <el-form-item label="用户名">
           <el-input
@@ -87,7 +81,7 @@ async function handleLogin() {
             v-model="form.username"
             size="large"
             :prefix-icon="User"
-            placeholder="请输入账号名"
+            placeholder="请输入用户名"
             autocomplete="username"
           />
         </el-form-item>
@@ -116,18 +110,18 @@ async function handleLogin() {
           :loading="submitting"
           style="width: 100%"
         >
-          登录控制台
+          登录控制台 <el-icon class="el-icon--right"><Right /></el-icon>
         </el-button>
       </el-form>
 
-      <div v-if="demoAccounts.length" class="hint-card">
-        <div class="hint-head">
+      <details v-if="demoAccounts.length" class="hint-card">
+        <summary class="hint-head">
           <el-icon><Key /></el-icon>
           <span>本地演示账号（点击快速填充）</span>
           <span v-if="filledAccount" class="hint-filled">
             <el-icon><Check /></el-icon> 已填入，可直接登录
           </span>
-        </div>
+        </summary>
         <div class="hint-list">
           <button
             v-for="acc in demoAccounts"
@@ -141,78 +135,61 @@ async function handleLogin() {
             <div class="hint-role">{{ acc.role }}</div>
           </button>
         </div>
-      </div>
+      </details>
     </div>
   </div>
 </template>
 
 <style scoped>
 .login-page {
-  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-columns: minmax(0, 1.23fr) minmax(380px, 1fr);
+  padding: 116px 4vw 64px;
+  gap: 4vw;
+  align-items: center;
+  background: var(--primary-soft) url('@/assets/mint/hills.webp') center bottom / cover no-repeat;
+}
+.login-brand {
+  position: absolute;
+  left: 4vw;
+  top: 4vh;
   display: flex;
   align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background-color: var(--bg-canvas);
-  background-image: radial-gradient(#d0d5dd 1px, transparent 1px);
-  background-size: 22px 22px;
+  gap: 14px;
+  font-weight: 750;
+  font-size: clamp(21px,2.45vw,40px);
+  color: var(--text-strong);
 }
-
+.login-brand img { width: 1.8em; }
+.welcome { width: 100%; max-height: 80vh; object-fit: contain; }
 .login-card {
   width: 100%;
-  max-width: 440px;
-  padding: 28px 30px;
+  max-width: 640px;
+  padding: clamp(36px,4vw,68px) clamp(32px,3.6vw,60px);
+  background: var(--bg-surface);
+  border-radius: 30px;
   box-shadow: var(--shadow-md);
 }
-
-.login-brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 22px;
-}
-
-.login-mark {
-  width: 42px;
-  height: 42px;
-  border-radius: var(--radius-lg);
-  background: var(--primary);
-  color: #ffffff;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.login-title {
-  margin: 0;
-  font-size: 19px;
-  font-weight: 600;
-  color: var(--text-strong);
-}
-
-.login-sub {
-  margin: 3px 0 0;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.hint-card {
-  margin-top: 20px;
-  padding: 12px 14px;
-  background: var(--bg-hover);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-}
-
-.hint-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-strong);
-  margin-bottom: 8px;
+h1 { font-size: clamp(38px,3.25vw,54px); margin: 0; color: var(--text-strong); }
+p { font-size: 18px; margin: 6px 0 36px; color: var(--text-muted); }
+.login-card :deep(.el-form-item) { margin-bottom: 24px; }
+.login-card :deep(.el-form-item__label) { font-size: 16px; font-weight: 600; }
+.login-card :deep(.el-input__wrapper) { min-height: clamp(52px,4.2vw,68px); font-size: 17px; border-radius: 13px; }
+.login-card :deep(.el-input__icon) { font-size: 20px; }
+.login-card .el-button { height: clamp(54px,4.3vw,70px); margin-top: 14px; font-size: 21px; border-radius: 13px; }
+.hint-head { cursor: pointer; color: var(--text-muted); font-size: 13px; margin-top: 20px; text-align: center; }
+.hint-list { margin-top: 10px; }
+@media (max-width: 820px) {
+  .login-page { grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 0; align-content: center; padding: 72px 16px 20px; }
+  .login-brand { top: 16px; }
+  .welcome { width: min(46vw,23vh); }
+  .login-card { padding: 24px; max-width: 500px; border-radius: var(--radius-lg); }
+  h1 { font-size: 26px; }
+  p { margin-bottom: 20px; font-size: 15px; }
+  .login-card :deep(.el-form-item) { margin-bottom: 14px; }
+  .login-card :deep(.el-input__wrapper), .login-card .el-button { min-height: 46px; height: 46px; }
+  .hint-row { flex-wrap: wrap; }
 }
 
 .hint-filled {

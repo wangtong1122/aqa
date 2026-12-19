@@ -151,6 +151,13 @@ def change_member(
 @router.get("/projects/{project_id}/operations")
 def overview(project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)):
     role = project_role(db, user, project_id)
+    # 汇总覆盖项目所有版本，不能受下方最近 100 条记录的限制。
+    counts = db.execute(
+        select(AgentTaskRow.status, func.count())
+        .join(OutboxRow)
+        .where(AgentTaskRow.project_id == project_id)
+        .group_by(AgentTaskRow.status)
+    ).all()
     tasks = db.execute(
         select(AgentTaskRow, OutboxRow)
         .join(OutboxRow)
@@ -167,6 +174,7 @@ def overview(project_id: str, user: UserRow = Depends(get_current_user), db: Ses
         "global": limit(db, "global", 4),
         "capacity": limit(db, "project:" + project_id, 2),
         "schedules": schedules,
+        "task_counts": dict(counts),
         "tasks": [
             {
                 "id": t.id,

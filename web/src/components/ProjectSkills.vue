@@ -156,7 +156,7 @@ onMounted(load)
         </template>
       </div>
     </header>
-    <el-dialog v-model="historyOpen" title="最近 20 次替换前的技能配置" width="min(620px,95vw)" append-to-body>
+    <el-dialog v-model="historyOpen" title="最近 20 次替换前的技能配置" width="var(--dialog-form)" append-to-body>
       <el-empty v-if="!revisions.length" description="暂无旧版本"/>
       <details v-for="rev in revisions" :key="rev.id">
         <summary>{{ new Date(rev.created_at).toLocaleString() }} · {{ rev.replaced_by }} 更新前 · {{ rev.skills.length }} 项</summary>
@@ -183,7 +183,7 @@ onMounted(load)
       </div>
     </article>
 
-    <el-dialog v-model="dialog" append-to-body width="min(680px, 94vw)" :close-on-click-modal="false"
+    <el-dialog v-model="dialog" append-to-body width="var(--dialog-wide)" :close-on-click-modal="false"
       :title="editing < 0 ? '新增项目技能' : writable ? '编辑项目技能' : '查看项目技能'">
       <el-form label-position="top" :disabled="!writable || saving">
         <el-form-item label="技能名称" required>

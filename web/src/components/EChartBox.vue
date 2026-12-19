@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { chartColor } from '@/utils/theme'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
@@ -33,11 +34,11 @@ function renderChart() {
   const baseTooltip =
     props.option.tooltip && !Array.isArray(props.option.tooltip)
       ? {
-          backgroundColor: 'rgba(16, 24, 40, 0.94)',
-          borderColor: '#344054',
+          backgroundColor: chartColor('text-strong'),
+          borderColor: chartColor('text'),
           borderWidth: 1,
           textStyle: {
-            color: '#ffffff',
+            color: chartColor('bg-surface'),
             fontSize: 12,
           },
           ...props.option.tooltip,
@@ -52,7 +53,7 @@ function renderChart() {
     textStyle: {
       fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
       fontSize: 12,
-      color: '#344054',
+      color: chartColor('text'),
     },
     ...props.option,
     ...(baseTooltip ? { tooltip: baseTooltip } : {}),

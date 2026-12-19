@@ -95,6 +95,12 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function selectProject(projectId: string): Promise<void> {
+    // 版本属于项目。切换时先清空旧值，避免各页面用新项目和旧版本发起请求。
+    if (projectId !== activeProjectId.value) {
+      versions.value = []
+      activeVersionId.value = ''
+      localStorage.removeItem(VERSION_KEY)
+    }
     activeProjectId.value = projectId
     localStorage.setItem(PROJECT_KEY, projectId)
     await refreshVersions()

@@ -60,7 +60,7 @@ function outcomeLabel(outcome: string): string {
   <el-drawer
     :model-value="modelValue"
     title="测试执行批次详情"
-    size="780px"
+    size="var(--drawer-detail)"
     destroy-on-close
     @update:model-value="emit('update:modelValue', $event)"
   >
@@ -214,7 +214,7 @@ function outcomeLabel(outcome: string): string {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 14px;
-  background: #fafbfd;
+  background: var(--bg-subtle);
 }
 
 .run-meta-head {
@@ -226,8 +226,13 @@ function outcomeLabel(outcome: string): string {
 
 .run-summary-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(165px, 1.6fr);
   gap: 10px;
+}
+
+@media (max-width: 670px) {
+  .run-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mini-stat:last-child { grid-column: 1 / -1; }
 }
 
 .mini-stat {
@@ -254,7 +259,7 @@ function outcomeLabel(outcome: string): string {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  background: #fcfcfd;
+  background: var(--bg-hover);
 }
 
 .sub-block {

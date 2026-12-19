@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useMedia } from '@/utils/useMedia'
+import WorkspacePanel from '@/components/WorkspacePanel.vue'
+import { Ellipsis, Folder, Package, BriefcaseBusiness, Users, ChevronDown, CircleCheck } from '@lucide/vue'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -64,8 +67,22 @@ const loadingDetail = ref(false)
 const selectedProjectId = ref('')
 const detail = ref<ProjectDetail | null>(null)
 const activeTab = useRouteTab('basic', [
-  'skills', 'permissions', 'quality', 'surfaces', 'repos', 'contracts', 'accounts', 'databases', 'versions',
+  'skills', 'permissions', 'quality', 'surfaces', 'repos', 'contracts', 'accounts', 'databases', 'versions', 'materials',
 ])
+
+const projectIcons = [Folder, BriefcaseBusiness, Package, Users]
+const projectColors = ['mint', 'lavender', 'lemon', 'sky']
+const compactTabs = useMedia('(max-width: 620px)')
+const configurationTabs = { surfaces: '系统入口', repos: '代码库', accounts: '测试账号', versions: '版本' }
+const mainTabs = computed<Record<string, string>>(() => ({
+  basic: '基本信息',
+  ...(compactTabs.value ? {} : configurationTabs),
+  materials: 'AI 测试资料',
+}))
+const extraTabs = computed<Record<string, string>>(() => ({
+  ...(compactTabs.value ? configurationTabs : {}),
+  skills: '项目技能', permissions: '权限与审计', quality: '质量协作', contracts: '跨端联动关系', databases: '测试数据库（只读）',
+}))
 
 // ---- 智能体原生挂载上下文状态 (.aqa-context/)
 const loadingContext = ref(false)
@@ -1571,630 +1588,651 @@ watch(
 
 <template>
   <div class="page-wrap">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">项目管理与系统配置</h1>
-        <p class="page-desc">
-          配置项目技能、系统入口、测试账号和数据源，按版本管理测试范围与源码包。
-        </p>
-      </div>
-      <div class="page-actions">
-        <el-button :icon="Refresh" @click="store.loadProjects()">刷新列表</el-button>
+    <WorkspacePanel
+      title="项目管理"
+      :icon="Folder"
+      refresh-label="刷新列表"
+      @refresh="store.loadProjects()"
+    >
+      <template #actions>
         <el-button type="primary" :icon="Plus" @click="openCreateProject">新建项目</el-button>
-      </div>
-    </div>
+      </template>
 
-    <div class="projects-layout">
-      <!-- 左侧项目列表 -->
-      <aside class="panel project-list-pane">
-        <div class="panel-header">
-          <h2 class="panel-title">项目清单 ({{ store.projects.length }})</h2>
-        </div>
-        <div class="project-items">
-          <button
-            v-for="p in store.projects"
-            :key="p.id"
-            type="button"
-            class="project-item"
-            :class="{ active: p.id === selectedProjectId }"
-            @click="pickProject(p.id)"
-          >
-            <div class="project-item-top">
-              <span class="project-item-name">{{ p.name }}</span>
-              <span class="code-badge mono">{{ p.code }}</span>
-            </div>
-            <div class="project-item-meta">
-              <span>{{ authStrategyLabel(p.default_auth?.strategy) }}</span>
-              <span class="num">{{ p.repo_count ?? 0 }} 仓 · {{ p.database_count ?? 0 }} 库 · {{ p.account_count }} 账号</span>
-            </div>
-          </button>
-          <el-empty v-if="!store.projects.length" description="暂无项目，点击右上角新建" :image-size="60" />
-        </div>
-      </aside>
-
-      <!-- 右侧项目配置详情与原生上下文状态 -->
-      <div class="project-right-col">
-      <section v-loading="loadingDetail" class="panel project-editor-pane">
-        <template v-if="detail">
+      <div class="projects-layout">
+        <!-- 左侧项目列表 -->
+        <aside class="project-list-pane" aria-label="项目清单">
           <div class="panel-header">
-            <div>
-              <h2 class="panel-title">
-                {{ detail.name }}
-                <span class="code-badge mono">{{ detail.code }}</span>
-                <span class="mono" style="font-size: 12px; color: var(--text-muted)">ID: {{ detail.id }}</span>
-              </h2>
-            </div>
-            <div class="detail-head-actions">
-              <el-button type="primary" size="small" :icon="MagicStick" @click="openAutopilotDialog">
-                一键全自动 AI 测试
-              </el-button>
-              <el-button type="danger" plain size="small" :icon="Delete" @click="handleDeleteProject(detail.id, detail.name)">
-                删除项目
-              </el-button>
-            </div>
+            <h2 class="panel-title">项目清单 ({{ store.projects.length }})</h2>
           </div>
-
-          <div class="editor-tabs-wrap">
-            <el-tabs v-model="activeTab">
-              <!-- Tab 1: 基本信息与登录方式 -->
-              <el-tab-pane label="基本信息与登录方式" name="basic">
-                <el-form label-position="top" class="tab-form">
-                  <div class="two-col">
-                    <el-form-item label="项目名称" required>
-                      <el-input v-model="basicForm.name" />
-                    </el-form-item>
-                    <el-form-item label="测试数据前缀（方便识别和清理）">
-                      <el-input v-model="basicForm.data_prefix" placeholder="[AQA-TEST]" />
-                    </el-form-item>
-                  </div>
-
-                  <el-form-item label="项目描述">
-                    <el-input v-model="basicForm.description" type="textarea" :rows="2" />
-                  </el-form-item>
-
-                  <div class="request-settings">
-                    <el-form-item label="允许访问域名白名单（逗号或换行分隔）">
-                      <template #label="{ label }">
-                        {{ label }}
-                        <el-tooltip placement="top" :trigger="['hover', 'focus']">
-                          <template #content>
-                            <div class="host-help-text">
-                              AI 探索和测试脚本只能访问白名单内的主机及其子域名。留空时，系统仍会自动允许访问各端访问地址中的域名及其子域名。<br />
-                              如需访问其他登录或接口服务，请补充域名或 IP，例如 sso.example.com, 127.0.0.1。无需填写协议、端口或路径。
-                            </div>
-                          </template>
-                          <button type="button" class="host-help" aria-label="查看域名白名单说明">
-                            <el-icon><QuestionFilled /></el-icon>
-                          </button>
-                        </el-tooltip>
-                      </template>
-                      <el-input v-model="basicForm.allowed_hosts_text" placeholder="127.0.0.1, localhost, test.internal" />
-                    </el-form-item>
-                    <el-form-item label="请求超时（秒）">
-                      <el-input-number v-model="basicForm.timeout_s" :min="5" :max="120" style="width: 150px" />
-                    </el-form-item>
-                  </div>
-
-                  <div class="test-options">
-                    <div class="test-option">
-                      <el-switch v-model="basicForm.auto_confirm_repro_defect" aria-label="自动确认缺陷" />
-                      <div>
-                        自动确认缺陷
-                        <p>开启后，首次发现的问题再独立复现 2 次，系统就会自动确认缺陷并标为“未修复”。关闭后，需人工确认。</p>
-                      </div>
-                    </div>
-                    <div class="test-option">
-                      <el-switch v-model="basicForm.record_video_on_failure" aria-label="测试录屏" />
-                      <div>
-                        测试录屏
-                        <p>开启后，AI 探索和浏览器脚本都会录屏。探索录像始终保留，脚本录像默认只在用例失败或报错时保留。</p>
-                      </div>
-                    </div>
-                  </div>
-
-                  <el-form-item label="登录方式（默认由 AI 自动看页面登录，无需填接口和密钥）">
-                    <AuthStrategyFields v-model="basicForm.default_auth" />
-                  </el-form-item>
-
-                  <el-form-item label="默认公共请求头（JSON 格式，可选）">
-                    <el-input
-                      v-model="basicForm.default_headers_text"
-                      type="textarea"
-                      :rows="3"
-                      class="code-editor-textarea"
-                      placeholder='{"x-web-platform": "pc-emp"}'
-                    />
-                  </el-form-item>
-
-                  <div style="display: flex; justify-content: flex-end">
-                    <el-button type="primary" :icon="Check" :loading="savingBasic" @click="saveBasicInfo">
-                      保存基本信息与登录方式
-                    </el-button>
-                  </div>
-                </el-form>
-              </el-tab-pane>
-
-              <el-tab-pane label="项目技能" name="skills" lazy>
-                <ProjectSkills :key="detail.id" :project="detail.id" :writable="store.user?.role !== 'viewer'" />
-              </el-tab-pane>
-              <el-tab-pane label="权限与审计" name="permissions" lazy>
-                <ProjectPermissions :key="detail.id" :project-id="detail.id" />
-              </el-tab-pane>
-              <el-tab-pane label="质量协作" name="quality" lazy>
-                <ProjectQuality :key="detail.id" :project="detail"/>
-              </el-tab-pane>
-
-              <!-- Tab 2: 系统入口 -->
-              <el-tab-pane :label="`系统入口 (${detail.surfaces.length})`" name="surfaces">
-                <div class="tab-toolbar">
-                  <span class="tab-hint">配置 PC 后台、H5 手机端、接口服务、小程序等测试环境访问地址。</span>
-                  <el-button type="primary" size="small" :icon="Plus" @click="openSurfaceModal()">新增系统入口</el-button>
-                </div>
-                <el-table :data="detail.surfaces" border stripe>
-                  <el-table-column prop="code" label="入口标识" width="110">
-                    <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
-                  </el-table-column>
-                  <el-table-column prop="name" label="入口名称" min-width="130" />
-                  <el-table-column prop="kind" label="类型" width="90" align="center">
-                    <template #default="{ row }">
-                      <span class="status-pill pill-primary">{{ row.kind.toUpperCase() }}</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column prop="base_url" label="访问地址" min-width="200" show-overflow-tooltip>
-                    <template #default="{ row }"><span class="mono">{{ row.base_url || '-' }}</span></template>
-                  </el-table-column>
-                  <el-table-column label="绑定代码库（可选）" min-width="180" show-overflow-tooltip>
-                    <template #default="{ row }">
-                      <div class="mono" style="color: var(--text-muted)">{{ row.repo_path || row.repo_git_url || '可在「代码库」页签统一管理' }}</div>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="操作" width="130" align="right">
-                    <template #default="{ row }">
-                      <el-button text type="primary" size="small" :icon="Edit" @click="openSurfaceModal(row)">编辑</el-button>
-                      <el-button text type="danger" size="small" :icon="Delete" @click="removeSurface(row)">删除</el-button>
-                    </template>
-                  </el-table-column>
-                </el-table>
-              </el-tab-pane>
-
-              <!-- Tab 3: 多代码库 -->
-              <el-tab-pane :label="`代码库 (${detail.repos?.length || 0})`" name="repos">
-                <div class="tab-toolbar">
-                  <span class="tab-hint">如果不能直接连接 Git 仓库，请到<el-button link type="primary" @click="activeTab = 'versions'">版本目录上传源码压缩包（ZIP）</el-button>。此处维护项目共用的代码库。</span>
-                  <el-button type="primary" size="small" :icon="Plus" @click="openRepoModal()">新增代码库</el-button>
-                </div>
-                <el-table :data="detail.repos || []" border stripe>
-                  <el-table-column prop="name" label="代码库名称" min-width="150">
-                    <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.name }}</span></template>
-                  </el-table-column>
-                  <el-table-column label="类型" width="100" align="center">
-                    <template #default="{ row }">
-                      <span class="status-pill pill-primary">{{ repoTypeLabel(row.repo_type) }}</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="本地路径 / Git 地址" min-width="260" show-overflow-tooltip>
-                    <template #default="{ row }">
-                      <div v-if="row.local_path" class="mono">{{ row.local_path }}</div>
-                      <div v-if="row.git_url" class="mono" style="color: var(--text-muted); font-size: 12px">{{ row.git_url }}</div>
-                      <span v-if="!row.local_path && !row.git_url" style="color: var(--text-muted)">-</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="分支 / 文档目录" width="140">
-                    <template #default="{ row }">
-                      <span class="mono">{{ row.branch || 'main' }}</span>
-                      <span style="color: var(--text-muted); margin-left: 6px; font-size: 12px">{{ row.docs_dir || 'docs' }}</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column prop="description" label="用途说明" min-width="150" show-overflow-tooltip />
-                  <el-table-column label="操作" width="130" align="right">
-                    <template #default="{ row }">
-                      <el-button text type="primary" size="small" :icon="Edit" @click="openRepoModal(row)">编辑</el-button>
-                      <el-button text type="danger" size="small" :icon="Delete" @click="removeRepo(row)">删除</el-button>
-                    </template>
-                  </el-table-column>
-                </el-table>
-              </el-tab-pane>
-
-              <!-- Tab 3: 跨端联动关系 -->
-              <el-tab-pane :label="`跨端联动关系 (${detail.contracts.length})`" name="contracts">
-                <div class="tab-toolbar">
-                  <span class="tab-hint">说明一个操作会影响哪些端。例如，企管端下发任务后，员工端应能收到并处理任务。</span>
-                  <el-button type="primary" size="small" :icon="Plus" @click="openContractModal()">新增跨端联动</el-button>
-                </div>
-                <el-table :data="detail.contracts" border stripe>
-                  <el-table-column prop="name" label="联动场景名称" min-width="180" />
-                  <el-table-column label="业务流向" min-width="210">
-                    <template #default="{ row }">
-                      <div class="flow-chain">
-                        <span class="status-pill pill-primary">{{ surfaceNameMap[row.source_surface] || row.source_surface }}</span>
-                        <el-icon style="color: var(--text-muted)"><Right /></el-icon>
-                        <span class="status-pill pill-success">{{ surfaceNameMap[row.target_surface] || row.target_surface }}</span>
-                      </div>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="共用接口 / 数据表" min-width="220">
-                    <template #default="{ row }">
-                      <div class="tag-cloud">
-                        <el-tag v-for="api in row.shared_apis" :key="api" size="small" effect="plain" class="mono">{{ api }}</el-tag>
-                        <el-tag v-for="tbl in row.shared_tables" :key="tbl" size="small" type="info" effect="plain" class="mono">{{ tbl }}</el-tag>
-                      </div>
-                    </template>
-                  </el-table-column>
-                  <el-table-column prop="description" label="联动说明" min-width="180" show-overflow-tooltip />
-                  <el-table-column label="操作" width="130" align="right">
-                    <template #default="{ row }">
-                      <el-button text type="primary" size="small" :icon="Edit" @click="openContractModal(row)">编辑</el-button>
-                      <el-button text type="danger" size="small" :icon="Delete" @click="removeContract(row)">删除</el-button>
-                    </template>
-                  </el-table-column>
-                </el-table>
-              </el-tab-pane>
-
-              <!-- Tab 4: 测试账号管理 -->
-              <el-tab-pane :label="`测试账号 (${detail.accounts.length})`" name="accounts">
-                <div class="tab-toolbar">
-                  <span class="tab-hint">可为管理员、员工等不同角色添加测试账号。平台加密保存密码，登录时不会把密码原文发给 AI。</span>
-                  <el-button type="primary" size="small" :icon="Plus" @click="openAccountModal()">新增测试账号</el-button>
-                </div>
-                <el-table :data="detail.accounts" border stripe>
-                  <el-table-column prop="alias" label="账号标识" width="140">
-                    <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.alias }}</span></template>
-                  </el-table-column>
-                  <el-table-column prop="role" label="角色" width="120" />
-                  <el-table-column prop="surface_code" label="适用入口" width="100">
-                    <template #default="{ row }"><span class="mono">{{ row.surface_code || '全部' }}</span></template>
-                  </el-table-column>
-                  <el-table-column label="登录方式" width="140">
-                    <template #default="{ row }">
-                      <span v-if="row.auth_override" class="status-pill pill-warning">
-                        单独配置：{{ authStrategyLabel(row.auth_override.strategy) }}
-                      </span>
-                      <span v-else class="status-pill pill-muted">沿用项目默认</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="登录信息（已隐藏敏感内容）" min-width="150">
-                    <template #default="{ row }">
-                      <div class="tag-cloud">
-                        <el-tag v-for="(val, k) in row.credentials_masked" :key="k" size="small" type="info" effect="plain" class="mono">
-                          {{ k }}: {{ val }}
-                        </el-tag>
-                      </div>
-                    </template>
-                  </el-table-column>
-                  <el-table-column prop="description" label="账号说明" min-width="180" show-overflow-tooltip />
-                  <el-table-column label="操作" width="130" align="right">
-                    <template #default="{ row }">
-                      <el-button text type="primary" size="small" :icon="Edit" @click="openAccountModal(row)">编辑</el-button>
-                      <el-button text type="danger" size="small" :icon="Delete" @click="removeAccount(row)">删除</el-button>
-                    </template>
-                  </el-table-column>
-                </el-table>
-              </el-tab-pane>
-
-              <!-- Tab 5: 测试数据库（仅查不改） -->
-              <el-tab-pane :label="`测试数据库（只读） (${detail.databases.length})`" name="databases">
-                <div class="tab-toolbar">
-                  <span class="tab-hint">可以添加多个测试数据库。填写地址、端口、库名、用户名和密码后，平台会加密保存密码，只允许查询数据。</span>
-                  <el-button type="primary" size="small" :icon="Plus" @click="openDbModal()">新增测试数据库</el-button>
-                </div>
-                <el-table :data="detail.databases" border stripe>
-                  <el-table-column prop="name" label="数据库名称" width="140">
-                    <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.name }}</span></template>
-                  </el-table-column>
-                  <el-table-column label="类型" width="105" align="center">
-                    <template #default>
-                      <span class="status-pill pill-primary">MySQL</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="数据库地址" min-width="210" show-overflow-tooltip>
-                    <template #default="{ row }">
-                      <span v-if="row.host" class="mono">{{ row.host }}:{{ row.port }}{{ row.database ? `/${row.database}` : '' }}</span>
-                      <span v-else-if="row.has_dsn" class="status-pill pill-success">已加密保存连接串</span>
-                      <span v-else-if="row.dsn_env" class="mono">环境变量: {{ row.dsn_env }}</span>
-                      <span v-else style="color: var(--text-muted)">未配置地址</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="账号" min-width="140">
-                    <template #default="{ row }">
-                      <span v-if="row.username" class="mono">{{ row.username }}</span>
-                      <span v-if="row.has_password" class="status-pill pill-success" style="margin-left: 6px">已存密码</span>
-                      <span v-if="!row.username && !row.has_password" style="color: var(--text-muted)">-</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column prop="description" label="用途说明" min-width="140" show-overflow-tooltip />
-                  <el-table-column label="连接测试结果" min-width="160">
-                    <template #default="{ row }">
-                      <span
-                        v-if="dbTestResult[row.id]"
-                        class="status-pill"
-                        :class="dbTestResult[row.id].ok ? 'pill-success' : 'pill-danger'"
-                      >
-                        {{ dbTestResult[row.id].msg }}
-                      </span>
-                      <span v-else style="color: var(--text-muted); font-size: 12px">未测试</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="操作" width="210" align="right">
-                    <template #default="{ row }">
-                      <el-button
-                        text
-                        type="primary"
-                        size="small"
-                        :icon="Connection"
-                        :loading="testingDbId === row.id"
-                        @click="handleTestDb(row)"
-                      >
-                        测连通
-                      </el-button>
-                      <el-button text type="primary" size="small" :icon="Edit" @click="openDbModal(row)">编辑</el-button>
-                      <el-button text type="danger" size="small" :icon="Delete" @click="removeDatabase(row)">删除</el-button>
-                    </template>
-                  </el-table-column>
-                </el-table>
-              </el-tab-pane>
-
-              <!-- Tab 6: 版本目录 -->
-              <el-tab-pane :label="`版本目录 (${detail.versions.length})`" name="versions">
-                <div class="tab-toolbar">
-                  <span class="tab-hint">基线版本用来查看整个项目的测试记录。每次迭代可以新建一个子版本，例如「12 月迭代」，在该版本下添加需求、编写用例和执行测试。</span>
-                  <el-button type="primary" size="small" :icon="Plus" @click="openVersionModal()">新建版本</el-button>
-                </div>
-                <el-table :data="detail.versions" border stripe>
-                  <el-table-column prop="name" label="版本名称" width="150">
-                    <template #default="{ row }">
-                      <span class="mono" style="font-weight: 600">{{ row.name }}</span>
-                      <el-tag v-if="row.is_baseline" size="small" type="info" effect="plain" style="margin-left: 6px">基线</el-tag>
-                      <el-tag v-if="row.id === store.activeVersionId" size="small" type="primary" style="margin-left: 6px">当前</el-tag>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="状态" width="100" align="center">
-                    <template #default="{ row }">
-                      <span class="status-pill" :class="VERSION_STATUS_MAP[row.status]?.pill || 'pill-muted'">
-                        {{ VERSION_STATUS_MAP[row.status]?.label || row.status }}
-                      </span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="版本源码" width="132">
-                    <template #default="{ row }">
-                      <el-button v-if="!row.is_baseline" type="primary" link @click="sourceVersion = row; sourceDialog = true">
-                        {{ row.source_names?.length ? row.source_names.length + ' 个源码包' : '源码包 / ZIP' }}
-                      </el-button>
-                      <span v-else>项目总览</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column prop="description" label="版本说明" min-width="220" />
-                  <el-table-column label="创建时间" width="150">
-                    <template #default="{ row }"><span class="num">{{ formatTime(row.created_at) }}</span></template>
-                  </el-table-column>
-                  <el-table-column label="操作" width="210" align="right">
-                    <template #default="{ row }">
-                      <el-button text type="primary" size="small" @click="openVersionModal(row)">编辑</el-button>
-                      <el-button text type="warning" size="small" @click="archiveVersion(row)">
-                        {{ row.status === 'archived' ? '恢复' : '归档' }}
-                      </el-button>
-                      <el-button text type="danger" size="small" :disabled="row.is_baseline" @click="removeVersion(row)">删除</el-button>
-                    </template>
-                  </el-table-column>
-                </el-table>
-              </el-tab-pane>
-
-            </el-tabs>
-          </div>
-        </template>
-        <el-empty v-else description="请在左侧选择一个项目进行配置" />
-      </section>
-
-      <!-- 项目全自动 AI 测试流水线工作台（全智能体串联） -->
-      <div ref="autopilotWorkbenchWrapRef">
-        <PageTaskWorkbench
-          v-if="detail"
-          ref="autopilotWorkbenchRef"
-          :project-id="detail.id"
-          scope="autopilot"
-          title="项目全自动 AI 测试流水线（全智能体串联）"
-          @task-completed="onAutopilotCompleted"
-        />
-      </div>
-
-      <!-- 智能体原生挂载上下文状态面板 (.aqa-context/) -->
-      <section v-if="detail" v-loading="loadingContext" class="panel context-status-panel">
-        <div class="panel-header">
-          <div>
-            <h2 class="panel-title">
-              <el-icon><Cpu /></el-icon>
-              <span title="资料目录：.aqa-context/">AI 测试资料</span>
-            </h2>
-            <div class="ctx-sub-time">AI 可查阅这些资料，了解业务规则、设计测试用例和排查缺陷。</div>
-            <div v-if="contextStatus?.checked_at || contextStatus?.generated_at" class="ctx-sub-time num">
-              最近检查：{{ formatTime(contextStatus.checked_at || contextStatus.generated_at) }}
-              <template v-if="contextStatus.total_files">
-                · 共 {{ formatNumber(contextStatus.total_files) }} 个文件
-              </template>
-              <template v-if="contextStatus.total_bytes">
-                · {{ formatBytes(contextStatus.total_bytes) }}
-              </template>
-            </div>
-          </div>
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-            <span v-if="totalDirtyRows > 0" class="status-pill pill-danger">
-              <el-icon><WarningFilled /></el-icon>
-              发现 {{ formatNumber(totalDirtyRows) }} 条未清理的测试数据
-            </span>
-            <el-button size="small" :icon="Refresh" :loading="loadingContext" @click="loadContextStatus(detail.id)">
-              查看最新状态
-            </el-button>
-            <el-button
-              type="primary"
-              size="small"
-              :icon="Refresh"
-              :loading="refreshingContext"
-              @click="handleRefreshContext"
+          <div class="project-items">
+            <button
+              v-for="(p, i) in store.projects"
+              :key="p.id"
+              type="button"
+              class="project-item" :aria-pressed="p.id === selectedProjectId" :title="p.name + ' · ' + p.code + ' · ' + authStrategyLabel(p.default_auth?.strategy)"
+              :class="{ active: p.id === selectedProjectId }"
+              @click="pickProject(p.id)"
             >
-              重新分析代码和数据库
-            </el-button>
+              <span class="icon-tile" :class="'tone-' + projectColors[i % projectColors.length]">
+                <component :is="projectIcons[i % projectIcons.length]" />
+              </span>
+              <span class="project-info">
+                <span class="project-item-name">{{ p.name }}</span>
+                <span class="project-item-meta num">{{ p.repo_count ?? 0 }} 仓 · {{ p.database_count ?? 0 }} 库 · {{ p.account_count }} 账号</span>
+              </span>
+              <CircleCheck v-if="p.id === selectedProjectId" class="selected" :size="18" />
+            </button>
+            <el-empty v-if="!store.projects.length" description="暂无项目，点击右上角新建" :image-size="60" />
           </div>
-        </div>
+          <img v-if="store.projects.length < 6" class="folder-bot" src="@/assets/mint/folder.webp" alt="" />
+        </aside>
 
-        <div class="panel-body">
-          <div v-if="contextError" class="callout-box callout-warning" style="margin-bottom: 12px">
-            <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
-            <div>{{ contextError }}</div>
-          </div>
-
-          <template v-if="contextStatus">
-            <!-- 1. 代码语义图谱 (code_map) 与平台资产总览 -->
-            <div class="ctx-kpi-grid">
-              <div class="ctx-kpi-box">
-                <div class="ctx-kpi-label">从代码中找到的接口</div>
-                <div class="ctx-kpi-val num">{{ codeMapSummary.cached ? formatNumber(codeMapSummary.backendApis) : '—' }}</div>
-                <div class="ctx-kpi-meta">
-                  <span v-if="codeMapSummary.filesScanned" class="num">已分析 {{ formatNumber(codeMapSummary.filesScanned) }} 个文件</span>
-                  <span v-else>{{ repoStatusRows.length ? '暂无文件统计' : '尚未添加代码库' }}</span>
+        <!-- 右侧项目配置详情与原生上下文状态 -->
+        <div class="project-right-col">
+        <section v-loading="loadingDetail" class="project-editor-pane">
+          <template v-if="detail">
+            <div class="panel-header project-head">
+              <div class="project-heading">
+                <span class="icon-tile tone-mint"><Folder /></span>
+                <div class="project-info">
+                  <h2 class="panel-title">{{ detail.name }}</h2>
+                  <div class="project-item-meta" :title="detail.id">{{ detail.code }} · {{ detail.description || detail.id }}</div>
                 </div>
               </div>
-
-              <div class="ctx-kpi-box">
-                <div class="ctx-kpi-label">从代码中找到的页面入口</div>
-                <div class="ctx-kpi-val num">{{ codeMapSummary.cached ? formatNumber(codeMapSummary.frontendRoutes) : '—' }}</div>
-                <div class="ctx-kpi-meta">
-                  <span class="status-pill" :class="codeMapSummary.cached ? 'pill-success' : 'pill-muted'">
-                    {{ codeMapSummary.cached ? '已有分析结果' : '暂无分析结果' }}
-                  </span>
-                </div>
-              </div>
-
-              <div class="ctx-kpi-box">
-                <div class="ctx-kpi-label">在线接口文档</div>
-                <div class="ctx-kpi-val">
-                  <span class="status-pill" :class="codeMapSummary.openApiCount > 0 ? 'pill-success' : 'pill-muted'">
-                    {{ codeMapSummary.openApiCount > 0 ? `已获取 ${codeMapSummary.openApiCount} 份` : '暂未获取' }}
-                  </span>
-                </div>
-                <div class="ctx-kpi-meta mono">
-                  {{ codeMapSummary.openApiNames.length ? codeMapSummary.openApiNames.join(', ') : '只从白名单内的地址获取' }}
-                </div>
-              </div>
-
-              <div class="ctx-kpi-box">
-                <div class="ctx-kpi-label">项目资料来源</div>
-                <div class="ctx-kpi-val ctx-sources num">
-                  <span>{{ repoStatusRows.length }} 个代码库</span>
-                  <span>{{ dbStatusRows.length }} 个数据库</span>
-                </div>
-                <div class="ctx-kpi-meta">
-                  <span v-if="codeMapSummary.updatedAt" class="num">代码分析时间 {{ formatTime(codeMapSummary.updatedAt) }}</span>
-                  <span v-else>测试开始前自动准备资料</span>
-                </div>
+              <div class="detail-head-actions">
+                <el-button :icon="VideoPlay" @click="openAutopilotDialog">启动 AI 测试</el-button>
+                <el-dropdown trigger="click">
+                  <el-button aria-label="更多项目操作" :icon="Ellipsis" />
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item disabled>ID {{ detail.id }}</el-dropdown-item>
+                      <el-dropdown-item :icon="Delete" @click="handleDeleteProject(detail.id, detail.name)">删除项目</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
               </div>
             </div>
 
-            <!-- 2. 平台资产统计 -->
-            <div v-if="platformAssetStats.length" class="ctx-section">
-              <div class="ctx-section-title">项目文档和测试记录</div>
-              <div class="ctx-asset-chips">
-                <span v-for="stat in platformAssetStats" :key="stat.label" class="ctx-asset-chip">
-                  <span class="ctx-asset-k">{{ stat.label }}</span>
-                  <strong class="ctx-asset-v num">{{ formatNumber(stat.value) }}</strong>
-                </span>
-              </div>
-            </div>
+            <div class="editor-tabs-wrap">
+              <nav class="project-nav" aria-label="项目配置">
+                <button v-for="(label, key) in mainTabs" :key="key" :aria-pressed="activeTab === key"
+                  @click="activeTab = key">{{ label }}<span v-if="key === 'materials' && totalDirtyRows" class="dirty-count" :aria-label="totalDirtyRows + ' 条未清理的测试数据'">{{ totalDirtyRows }}</span></button>
+                <el-dropdown trigger="click" @command="(tab: string) => activeTab = tab">
+                  <button :aria-pressed="!!extraTabs[activeTab]" :title="extraTabs[activeTab] || '更多配置'">
+                    <span>{{ extraTabs[activeTab] || '更多' }}</span><ChevronDown :size="15" />
+                  </button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item v-for="(label, tab) in extraTabs" :key="tab" :command="tab">{{ label }}</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
+              </nav>
+              <el-tabs v-model="activeTab" class="project-tabs">
+                <!-- Tab 1: 基本信息与登录方式 -->
+                <el-tab-pane label="基本信息与登录方式" name="basic">
+                  <el-form label-position="top" class="tab-form">
+                    <div class="two-col">
+                      <el-form-item label="项目名称" required>
+                        <el-input v-model="basicForm.name" />
+                      </el-form-item>
+                      <el-form-item label="测试数据前缀">
+                        <el-input v-model="basicForm.data_prefix" placeholder="[AQA-TEST]" />
+                      </el-form-item>
+                    </div>
 
-            <!-- 3. 各本地代码仓 Git 状态 -->
-            <div class="ctx-section">
-              <div class="ctx-section-title">{{ contextVersion ? store.activeVersion?.name : '项目默认' }} · 代码库（{{ repoStatusRows.length }}）</div>
-              <el-table v-if="repoStatusRows.length" :data="repoStatusRows" size="small" border stripe>
-                <el-table-column label="代码库" min-width="150">
-                  <template #default="{ row }">
-                    <span class="mono" style="font-weight: 600">{{ row.name }}</span>
-                    <span v-if="row.repoType" class="ctx-inline-meta">{{ repoTypeLabel(row.repoType) }}</span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="代码分支 / 提交编号" width="180">
-                  <template #default="{ row }">
-                    <span class="mono">{{ row.branch }}</span>
-                    <span class="mono ctx-inline-meta">@{{ row.headShort }}</span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="代码状态" width="160" align="center">
-                  <template #default="{ row }">
-                    <span v-if="!row.exists" class="status-pill pill-danger">找不到代码目录</span>
-                    <span v-else-if="row.snapshot" class="status-pill pill-success">已上传的源码包</span>
-                    <span v-else-if="!row.isGit" class="status-pill pill-muted">未使用版本管理</span>
-                    <span v-else-if="row.isDirty" class="status-pill pill-warning">
-                      {{ row.dirtyCount ? `${row.dirtyCount} 个文件未提交` : '有未提交的修改' }}
-                    </span>
-                    <span v-else class="status-pill pill-success">无未提交的修改</span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="代码位置 / 说明" min-width="220" show-overflow-tooltip>
-                  <template #default="{ row }">
-                    <div v-if="row.path" class="mono">{{ row.path }}</div>
-                    <div v-if="row.note" style="font-size: 12px; color: var(--text-muted)">{{ row.note }}</div>
-                  </template>
-                </el-table-column>
-              </el-table>
-              <div v-else class="ctx-empty-hint">还没有代码库，请在上方「代码库」中添加</div>
-            </div>
+                    <el-form-item label="项目描述">
+                      <el-input v-model="basicForm.description" type="textarea" :rows="2" />
+                    </el-form-item>
 
-            <!-- 4. 只读数据库深层画像缓存 -->
-            <div class="ctx-section">
-              <div class="ctx-section-title">测试数据库（只读，共 {{ dbStatusRows.length }} 个）</div>
-              <p v-if="dbStatusRows.length" class="ctx-sub-time">下表显示上次检查的结果。系统通过前缀 <code>{{ detail.data_prefix || '[AQA-TEST]' }}</code> 识别测试数据。</p>
-              <el-table v-if="dbStatusRows.length" :data="dbStatusRows" size="small" border stripe>
-                <el-table-column label="数据库" min-width="140">
-                  <template #default="{ row }">
-                    <span class="mono" style="font-weight: 600">{{ row.name }}</span>
-                    <span v-if="row.dialect" class="ctx-inline-meta">{{ row.dialect }}</span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="资料状态" width="120" align="center">
-                  <template #default="{ row }">
-                    <span v-if="row.error" class="status-pill pill-danger" :title="row.error">获取异常</span>
-                    <span v-else-if="!row.cached" class="status-pill pill-muted">尚未获取</span>
-                    <span v-else-if="row.stale" class="status-pill pill-warning">需要更新</span>
-                    <span v-else class="status-pill pill-success">可用</span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="数据表和账号信息" min-width="190">
-                  <template #default="{ row }">
-                    <span v-if="!row.cached">—</span>
-                    <span v-else class="num">{{ formatNumber(row.tableCount) }} 张表</span>
-                    <span v-if="row.cached" class="num ctx-inline-meta">· {{ formatNumber(row.dictCount) }} 张表记录状态、类型等选项</span>
-                    <span v-if="row.hasAccountMap" class="status-pill pill-primary" style="margin-left: 6px">
-                      关联账号数据{{ row.accountMatchesCount > 0 ? ` (${row.accountMatchesCount})` : '' }}
-                    </span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="未清理的测试数据" width="175" align="center">
-                  <template #default="{ row }">
-                    <span v-if="row.dirtyRows > 0" class="status-pill pill-danger">
-                      <el-icon><WarningFilled /></el-icon>
-                      {{ formatNumber(row.dirtyRows) }} 条
-                    </span>
-                    <span v-else-if="row.cached" class="status-pill pill-success">未发现</span>
-                    <span v-else style="font-size: 12px; color: var(--text-muted)">尚未检查</span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="获取时间 / 说明" min-width="170" show-overflow-tooltip>
-                  <template #default="{ row }">
-                    <div class="num">{{ row.cachedAt ? formatTime(row.cachedAt) : '-' }}</div>
-                    <div v-if="row.error" style="font-size: 12px; color: var(--danger)">{{ row.error }}</div>
-                  </template>
-                </el-table-column>
-              </el-table>
-              <div v-else class="ctx-empty-hint">暂未配置只读测试数据库，可在上方「测试数据库（只读）」页签添加</div>
+                    <div class="two-col">
+                      <el-form-item label="允许访问的域名">
+                        <template #label="{ label }">
+                          {{ label }}
+                          <el-tooltip placement="top" :trigger="['hover', 'focus']">
+                            <template #content>
+                              <div class="host-help-text">
+                                多个域名用逗号或换行分隔。AI 探索和测试脚本只能访问白名单内的主机及其子域名。留空时，系统仍会自动允许访问各端访问地址中的域名及其子域名。<br />
+                                如需访问其他登录或接口服务，请补充域名或 IP，例如 sso.example.com, 127.0.0.1。无需填写协议、端口或路径。
+                              </div>
+                            </template>
+                            <button type="button" class="host-help" aria-label="查看域名白名单说明">
+                              <el-icon><QuestionFilled /></el-icon>
+                            </button>
+                          </el-tooltip>
+                        </template>
+                        <el-input v-model="basicForm.allowed_hosts_text" placeholder="127.0.0.1, localhost, test.internal" />
+                      </el-form-item>
+                      <el-form-item label="请求超时（秒）">
+                        <el-input-number v-model="basicForm.timeout_s" :min="5" :max="120" style="width: 100%" />
+                      </el-form-item>
+                    </div>
+
+                    <section class="login-settings">
+                      <h3>登录方式</h3>
+                      <AuthStrategyFields v-model="basicForm.default_auth" />
+                    </section>
+
+                    <details class="advanced">
+                      <summary>测试选项与公共请求头</summary>
+                    <div class="test-options">
+                      <div class="test-option">
+                        <el-switch v-model="basicForm.auto_confirm_repro_defect" aria-label="自动确认缺陷" />
+                        <div>
+                          自动确认缺陷
+                          <p>开启后，首次发现的问题再独立复现 2 次，系统就会自动确认缺陷并标为“未修复”。关闭后，需人工确认。</p>
+                        </div>
+                      </div>
+                      <div class="test-option">
+                        <el-switch v-model="basicForm.record_video_on_failure" aria-label="测试录屏" />
+                        <div>
+                          测试录屏
+                          <p>开启后，AI 探索和浏览器脚本都会录屏。探索录像始终保留，脚本录像默认只在用例失败或报错时保留。</p>
+                        </div>
+                      </div>
+                    </div>
+
+                    <el-form-item label="默认公共请求头（JSON 格式，可选）">
+                      <el-input
+                        v-model="basicForm.default_headers_text"
+                        type="textarea"
+                        :rows="3"
+                        class="code-editor-textarea"
+                        placeholder='{"x-web-platform": "pc-emp"}'
+                      />
+                    </el-form-item>
+
+                    </details>
+                    <div class="basic-actions">
+                      <el-button @click="syncBasicForm(detail)">取消</el-button>
+                      <el-button type="primary" :icon="Check" :loading="savingBasic" @click="saveBasicInfo">
+                        保存修改
+                      </el-button>
+                    </div>
+                  </el-form>
+                </el-tab-pane>
+
+                <el-tab-pane label="项目技能" name="skills" lazy>
+                  <ProjectSkills :key="detail.id" :project="detail.id" :writable="store.user?.role !== 'viewer'" />
+                </el-tab-pane>
+                <el-tab-pane label="权限与审计" name="permissions" lazy>
+                  <ProjectPermissions :key="detail.id" :project-id="detail.id" />
+                </el-tab-pane>
+                <el-tab-pane label="质量协作" name="quality" lazy>
+                  <ProjectQuality :key="detail.id" :project="detail"/>
+                </el-tab-pane>
+
+                <!-- Tab 2: 系统入口 -->
+                <el-tab-pane :label="`系统入口 (${detail.surfaces.length})`" name="surfaces">
+                  <div class="tab-toolbar">
+                    <span class="tab-hint">配置 PC 后台、H5 手机端、接口服务、小程序等测试环境访问地址。</span>
+                    <el-button type="primary" size="small" :icon="Plus" @click="openSurfaceModal()">新增系统入口</el-button>
+                  </div>
+                  <el-table :data="detail.surfaces" border stripe>
+                    <el-table-column prop="code" label="入口标识" width="110">
+                      <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
+                    </el-table-column>
+                    <el-table-column prop="name" label="入口名称" min-width="130" />
+                    <el-table-column prop="kind" label="类型" width="90" align="center">
+                      <template #default="{ row }">
+                        <span class="status-pill pill-primary">{{ row.kind.toUpperCase() }}</span>
+                      </template>
+                    </el-table-column>
+                    <el-table-column prop="base_url" label="访问地址" min-width="200" show-overflow-tooltip>
+                      <template #default="{ row }"><span class="mono">{{ row.base_url || '-' }}</span></template>
+                    </el-table-column>
+                    <el-table-column label="绑定代码库（可选）" min-width="180" show-overflow-tooltip>
+                      <template #default="{ row }">
+                        <div class="mono" style="color: var(--text-muted)">{{ row.repo_path || row.repo_git_url || '可在「代码库」页签统一管理' }}</div>
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="操作" width="130" align="right">
+                      <template #default="{ row }">
+                        <el-button text type="primary" size="small" :icon="Edit" @click="openSurfaceModal(row)">编辑</el-button>
+                        <el-button text type="danger" size="small" :icon="Delete" @click="removeSurface(row)">删除</el-button>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+                </el-tab-pane>
+
+                <!-- Tab 3: 多代码库 -->
+                <el-tab-pane :label="`代码库 (${detail.repos?.length || 0})`" name="repos">
+                  <div class="tab-toolbar">
+                    <span class="tab-hint">如果不能直接连接 Git 仓库，请到<el-button link type="primary" @click="activeTab = 'versions'">版本目录上传源码压缩包（ZIP）</el-button>。此处维护项目共用的代码库。</span>
+                    <el-button type="primary" size="small" :icon="Plus" @click="openRepoModal()">新增代码库</el-button>
+                  </div>
+                  <el-table :data="detail.repos || []" border stripe>
+                    <el-table-column prop="name" label="代码库名称" min-width="150">
+                      <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.name }}</span></template>
+                    </el-table-column>
+                    <el-table-column label="类型" width="100" align="center">
+                      <template #default="{ row }">
+                        <span class="status-pill pill-primary">{{ repoTypeLabel(row.repo_type) }}</span>
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="本地路径 / Git 地址" min-width="260" show-overflow-tooltip>
+                      <template #default="{ row }">
+                        <div v-if="row.local_path" class="mono">{{ row.local_path }}</div>
+                        <div v-if="row.git_url" class="mono" style="color: var(--text-muted); font-size: 12px">{{ row.git_url }}</div>
+                        <span v-if="!row.local_path && !row.git_url" style="color: var(--text-muted)">-</span>
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="分支 / 文档目录" width="140">
+                      <template #default="{ row }">
+                        <span class="mono">{{ row.branch || 'main' }}</span>
+                        <span style="color: var(--text-muted); margin-left: 6px; font-size: 12px">{{ row.docs_dir || 'docs' }}</span>
+                      </template>
+                    </el-table-column>
+                    <el-table-column prop="description" label="用途说明" min-width="150" show-overflow-tooltip />
+                    <el-table-column label="操作" width="130" align="right">
+                      <template #default="{ row }">
+                        <el-button text type="primary" size="small" :icon="Edit" @click="openRepoModal(row)">编辑</el-button>
+                        <el-button text type="danger" size="small" :icon="Delete" @click="removeRepo(row)">删除</el-button>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+                </el-tab-pane>
+
+                <!-- Tab 3: 跨端联动关系 -->
+                <el-tab-pane :label="`跨端联动关系 (${detail.contracts.length})`" name="contracts">
+                  <div class="tab-toolbar">
+                    <span class="tab-hint">说明一个操作会影响哪些端。例如，企管端下发任务后，员工端应能收到并处理任务。</span>
+                    <el-button type="primary" size="small" :icon="Plus" @click="openContractModal()">新增跨端联动</el-button>
+                  </div>
+                  <el-table :data="detail.contracts" border stripe>
+                    <el-table-column prop="name" label="联动场景名称" min-width="180" />
+                    <el-table-column label="业务流向" min-width="210">
+                      <template #default="{ row }">
+                        <div class="flow-chain">
+                          <span class="status-pill pill-primary">{{ surfaceNameMap[row.source_surface] || row.source_surface }}</span>
+                          <el-icon style="color: var(--text-muted)"><Right /></el-icon>
+                          <span class="status-pill pill-success">{{ surfaceNameMap[row.target_surface] || row.target_surface }}</span>
+                        </div>
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="共用接口 / 数据表" min-width="220">
+                      <template #default="{ row }">
+                        <div class="tag-cloud">
+                          <el-tag v-for="api in row.shared_apis" :key="api" size="small" effect="plain" class="mono">{{ api }}</el-tag>
+                          <el-tag v-for="tbl in row.shared_tables" :key="tbl" size="small" type="info" effect="plain" class="mono">{{ tbl }}</el-tag>
+                        </div>
+                      </template>
+                    </el-table-column>
+                    <el-table-column prop="description" label="联动说明" min-width="180" show-overflow-tooltip />
+                    <el-table-column label="操作" width="130" align="right">
+                      <template #default="{ row }">
+                        <el-button text type="primary" size="small" :icon="Edit" @click="openContractModal(row)">编辑</el-button>
+                        <el-button text type="danger" size="small" :icon="Delete" @click="removeContract(row)">删除</el-button>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+                </el-tab-pane>
+
+                <!-- Tab 4: 测试账号管理 -->
+                <el-tab-pane :label="`测试账号 (${detail.accounts.length})`" name="accounts">
+                  <div class="tab-toolbar">
+                    <span class="tab-hint">可为管理员、员工等不同角色添加测试账号。平台加密保存密码，登录时不会把密码原文发给 AI。</span>
+                    <el-button type="primary" size="small" :icon="Plus" @click="openAccountModal()">新增测试账号</el-button>
+                  </div>
+                  <el-table :data="detail.accounts" border stripe>
+                    <el-table-column prop="alias" label="账号标识" width="140">
+                      <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.alias }}</span></template>
+                    </el-table-column>
+                    <el-table-column prop="role" label="角色" width="120" />
+                    <el-table-column prop="surface_code" label="适用入口" width="100">
+                      <template #default="{ row }"><span class="mono">{{ row.surface_code || '全部' }}</span></template>
+                    </el-table-column>
+                    <el-table-column label="登录方式" width="140">
+                      <template #default="{ row }">
+                        <span v-if="row.auth_override" class="status-pill pill-warning">
+                          单独配置：{{ authStrategyLabel(row.auth_override.strategy) }}
+                        </span>
+                        <span v-else class="status-pill pill-muted">沿用项目默认</span>
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="登录信息（已隐藏敏感内容）" min-width="150">
+                      <template #default="{ row }">
+                        <div class="tag-cloud">
+                          <el-tag v-for="(val, k) in row.credentials_masked" :key="k" size="small" type="info" effect="plain" class="mono">
+                            {{ k }}: {{ val }}
+                          </el-tag>
+                        </div>
+                      </template>
+                    </el-table-column>
+                    <el-table-column prop="description" label="账号说明" min-width="180" show-overflow-tooltip />
+                    <el-table-column label="操作" width="130" align="right">
+                      <template #default="{ row }">
+                        <el-button text type="primary" size="small" :icon="Edit" @click="openAccountModal(row)">编辑</el-button>
+                        <el-button text type="danger" size="small" :icon="Delete" @click="removeAccount(row)">删除</el-button>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+                </el-tab-pane>
+
+                <!-- Tab 5: 测试数据库（仅查不改） -->
+                <el-tab-pane :label="`测试数据库（只读） (${detail.databases.length})`" name="databases">
+                  <div class="tab-toolbar">
+                    <span class="tab-hint">可以添加多个测试数据库。填写地址、端口、库名、用户名和密码后，平台会加密保存密码，只允许查询数据。</span>
+                    <el-button type="primary" size="small" :icon="Plus" @click="openDbModal()">新增测试数据库</el-button>
+                  </div>
+                  <el-table :data="detail.databases" border stripe>
+                    <el-table-column prop="name" label="数据库名称" width="140">
+                      <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.name }}</span></template>
+                    </el-table-column>
+                    <el-table-column label="类型" width="105" align="center">
+                      <template #default>
+                        <span class="status-pill pill-primary">MySQL</span>
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="数据库地址" min-width="210" show-overflow-tooltip>
+                      <template #default="{ row }">
+                        <span v-if="row.host" class="mono">{{ row.host }}:{{ row.port }}{{ row.database ? `/${row.database}` : '' }}</span>
+                        <span v-else-if="row.has_dsn" class="status-pill pill-success">已加密保存连接串</span>
+                        <span v-else-if="row.dsn_env" class="mono">环境变量: {{ row.dsn_env }}</span>
+                        <span v-else style="color: var(--text-muted)">未配置地址</span>
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="账号" min-width="140">
+                      <template #default="{ row }">
+                        <span v-if="row.username" class="mono">{{ row.username }}</span>
+                        <span v-if="row.has_password" class="status-pill pill-success" style="margin-left: 6px">已存密码</span>
+                        <span v-if="!row.username && !row.has_password" style="color: var(--text-muted)">-</span>
+                      </template>
+                    </el-table-column>
+                    <el-table-column prop="description" label="用途说明" min-width="140" show-overflow-tooltip />
+                    <el-table-column label="连接测试结果" min-width="160">
+                      <template #default="{ row }">
+                        <span
+                          v-if="dbTestResult[row.id]"
+                          class="status-pill"
+                          :class="dbTestResult[row.id].ok ? 'pill-success' : 'pill-danger'"
+                        >
+                          {{ dbTestResult[row.id].msg }}
+                        </span>
+                        <span v-else style="color: var(--text-muted); font-size: 12px">未测试</span>
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="操作" width="210" align="right">
+                      <template #default="{ row }">
+                        <el-button
+                          text
+                          type="primary"
+                          size="small"
+                          :icon="Connection"
+                          :loading="testingDbId === row.id"
+                          @click="handleTestDb(row)"
+                        >
+                          测连通
+                        </el-button>
+                        <el-button text type="primary" size="small" :icon="Edit" @click="openDbModal(row)">编辑</el-button>
+                        <el-button text type="danger" size="small" :icon="Delete" @click="removeDatabase(row)">删除</el-button>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+                </el-tab-pane>
+
+                <!-- Tab 6: 版本目录 -->
+                <el-tab-pane :label="`版本目录 (${detail.versions.length})`" name="versions">
+                  <div class="tab-toolbar">
+                    <span class="tab-hint">基线版本用来查看整个项目的测试记录。每次迭代可以新建一个子版本，例如「12 月迭代」，在该版本下添加需求、编写用例和执行测试。</span>
+                    <el-button type="primary" size="small" :icon="Plus" @click="openVersionModal()">新建版本</el-button>
+                  </div>
+                  <el-table :data="detail.versions" border stripe>
+                    <el-table-column prop="name" label="版本名称" width="150">
+                      <template #default="{ row }">
+                        <span class="mono" style="font-weight: 600">{{ row.name }}</span>
+                        <el-tag v-if="row.is_baseline" size="small" type="info" effect="plain" style="margin-left: 6px">基线</el-tag>
+                        <el-tag v-if="row.id === store.activeVersionId" size="small" type="primary" style="margin-left: 6px">当前</el-tag>
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="状态" width="100" align="center">
+                      <template #default="{ row }">
+                        <span class="status-pill" :class="VERSION_STATUS_MAP[row.status]?.pill || 'pill-muted'">
+                          {{ VERSION_STATUS_MAP[row.status]?.label || row.status }}
+                        </span>
+                      </template>
+                    </el-table-column>
+                    <el-table-column label="版本源码" width="132">
+                      <template #default="{ row }">
+                        <el-button v-if="!row.is_baseline" type="primary" link @click="sourceVersion = row; sourceDialog = true">
+                          {{ row.source_names?.length ? row.source_names.length + ' 个源码包' : '源码包 / ZIP' }}
+                        </el-button>
+                        <span v-else>项目总览</span>
+                      </template>
+                    </el-table-column>
+                    <el-table-column prop="description" label="版本说明" min-width="220" />
+                    <el-table-column label="创建时间" width="150">
+                      <template #default="{ row }"><span class="num">{{ formatTime(row.created_at) }}</span></template>
+                    </el-table-column>
+                    <el-table-column label="操作" width="210" align="right">
+                      <template #default="{ row }">
+                        <el-button text type="primary" size="small" @click="openVersionModal(row)">编辑</el-button>
+                        <el-button text type="warning" size="small" @click="archiveVersion(row)">
+                          {{ row.status === 'archived' ? '恢复' : '归档' }}
+                        </el-button>
+                        <el-button text type="danger" size="small" :disabled="row.is_baseline" @click="removeVersion(row)">删除</el-button>
+                      </template>
+                    </el-table-column>
+                  </el-table>
+                </el-tab-pane>
+
+                <el-tab-pane name="materials" label="AI 测试资料" lazy>
+                  <section v-loading="loadingContext" class="context-status-panel">
+                    <div class="panel-header materials-header">
+                      <div>
+                        <h2 class="panel-title">
+                          <el-icon><Cpu /></el-icon>
+                          <span title="资料目录：.aqa-context/">AI 测试资料</span>
+                        </h2>
+                        <div class="ctx-sub-time">用于提炼业务规则、设计用例和排查缺陷。</div>
+                        <div v-if="contextStatus?.checked_at || contextStatus?.generated_at" class="ctx-sub-time num">
+                          最近检查：{{ formatTime(contextStatus.checked_at || contextStatus.generated_at) }}
+                          <template v-if="contextStatus.total_files">
+                            · 共 {{ formatNumber(contextStatus.total_files) }} 个文件
+                          </template>
+                          <template v-if="contextStatus.total_bytes">
+                            · {{ formatBytes(contextStatus.total_bytes) }}
+                          </template>
+                        </div>
+                      </div>
+                      <div class="filter-group">
+                        <span v-if="totalDirtyRows > 0" class="status-pill pill-danger">
+                          <el-icon><WarningFilled /></el-icon>
+                          发现 {{ formatNumber(totalDirtyRows) }} 条未清理的测试数据
+                        </span>
+                        <el-button :icon="Refresh" :loading="loadingContext" @click="loadContextStatus(detail.id)">
+                          刷新状态
+                        </el-button>
+                        <el-button
+                          type="primary"
+                          :icon="Refresh"
+                          :loading="refreshingContext"
+                          @click="handleRefreshContext"
+                        >
+                          重新分析代码和数据库
+                        </el-button>
+                      </div>
+                    </div>
+
+                    <div class="materials-body">
+                      <div v-if="contextError" class="callout-box callout-warning" style="margin-bottom: 12px">
+                        <el-icon style="margin-top: 2px; flex-shrink: 0"><WarningFilled /></el-icon>
+                        <div>{{ contextError }}</div>
+                      </div>
+
+                      <template v-if="contextStatus">
+                        <!-- 1. 代码语义图谱 (code_map) 与平台资产总览 -->
+                        <div class="ctx-kpi-grid">
+                          <div class="ctx-kpi-box">
+                            <div class="ctx-kpi-label">从代码中找到的接口</div>
+                            <div class="ctx-kpi-val num">{{ codeMapSummary.cached ? formatNumber(codeMapSummary.backendApis) : '—' }}</div>
+                            <div class="ctx-kpi-meta">
+                              <span v-if="codeMapSummary.filesScanned" class="num">已分析 {{ formatNumber(codeMapSummary.filesScanned) }} 个文件</span>
+                              <span v-else>{{ repoStatusRows.length ? '暂无文件统计' : '尚未添加代码库' }}</span>
+                            </div>
+                          </div>
+
+                          <div class="ctx-kpi-box">
+                            <div class="ctx-kpi-label">从代码中找到的页面入口</div>
+                            <div class="ctx-kpi-val num">{{ codeMapSummary.cached ? formatNumber(codeMapSummary.frontendRoutes) : '—' }}</div>
+                            <div class="ctx-kpi-meta">
+                              <span class="status-pill" :class="codeMapSummary.cached ? 'pill-success' : 'pill-muted'">
+                                {{ codeMapSummary.cached ? '已有分析结果' : '暂无分析结果' }}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div class="ctx-kpi-box">
+                            <div class="ctx-kpi-label">在线接口文档</div>
+                            <div class="ctx-kpi-val">
+                              <span class="status-pill" :class="codeMapSummary.openApiCount > 0 ? 'pill-success' : 'pill-muted'">
+                                {{ codeMapSummary.openApiCount > 0 ? `已获取 ${codeMapSummary.openApiCount} 份` : '暂未获取' }}
+                              </span>
+                            </div>
+                            <div class="ctx-kpi-meta mono">
+                              {{ codeMapSummary.openApiNames.length ? codeMapSummary.openApiNames.join(', ') : '只从白名单内的地址获取' }}
+                            </div>
+                          </div>
+
+                          <div class="ctx-kpi-box">
+                            <div class="ctx-kpi-label">项目资料来源</div>
+                            <div class="ctx-kpi-val ctx-sources num">
+                              <span>{{ repoStatusRows.length }} 个代码库</span>
+                              <span>{{ dbStatusRows.length }} 个数据库</span>
+                            </div>
+                            <div class="ctx-kpi-meta">
+                              <span v-if="codeMapSummary.updatedAt" class="num">代码分析时间 {{ formatTime(codeMapSummary.updatedAt) }}</span>
+                              <span v-else>测试开始前自动准备资料</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <!-- 2. 平台资产统计 -->
+                        <div v-if="platformAssetStats.length" class="ctx-section">
+                          <div class="ctx-section-title">项目文档和测试记录</div>
+                          <div class="ctx-asset-chips">
+                            <span v-for="stat in platformAssetStats" :key="stat.label" class="ctx-asset-chip">
+                              <span class="ctx-asset-k">{{ stat.label }}</span>
+                              <strong class="ctx-asset-v num">{{ formatNumber(stat.value) }}</strong>
+                            </span>
+                          </div>
+                        </div>
+
+                        <!-- 3. 各本地代码仓 Git 状态 -->
+                        <div class="ctx-section">
+                          <div class="ctx-section-title">{{ contextVersion ? store.activeVersion?.name : '项目默认' }} · 代码库（{{ repoStatusRows.length }}）</div>
+                          <el-table v-if="repoStatusRows.length" :data="repoStatusRows" size="small" border stripe>
+                            <el-table-column label="代码库" min-width="150">
+                              <template #default="{ row }">
+                                <span class="mono" style="font-weight: 600">{{ row.name }}</span>
+                                <span v-if="row.repoType" class="ctx-inline-meta">{{ repoTypeLabel(row.repoType) }}</span>
+                              </template>
+                            </el-table-column>
+                            <el-table-column label="代码分支 / 提交编号" width="180">
+                              <template #default="{ row }">
+                                <span class="mono">{{ row.branch }}</span>
+                                <span class="mono ctx-inline-meta">@{{ row.headShort }}</span>
+                              </template>
+                            </el-table-column>
+                            <el-table-column label="代码状态" width="160" align="center">
+                              <template #default="{ row }">
+                                <span v-if="!row.exists" class="status-pill pill-danger">找不到代码目录</span>
+                                <span v-else-if="row.snapshot" class="status-pill pill-success">已上传的源码包</span>
+                                <span v-else-if="!row.isGit" class="status-pill pill-muted">未使用版本管理</span>
+                                <span v-else-if="row.isDirty" class="status-pill pill-warning">
+                                  {{ row.dirtyCount ? `${row.dirtyCount} 个文件未提交` : '有未提交的修改' }}
+                                </span>
+                                <span v-else class="status-pill pill-success">无未提交的修改</span>
+                              </template>
+                            </el-table-column>
+                            <el-table-column label="代码位置 / 说明" min-width="220" show-overflow-tooltip>
+                              <template #default="{ row }">
+                                <div v-if="row.path" class="mono">{{ row.path }}</div>
+                                <div v-if="row.note" style="font-size: 12px; color: var(--text-muted)">{{ row.note }}</div>
+                              </template>
+                            </el-table-column>
+                          </el-table>
+                          <div v-else class="ctx-empty-hint">还没有代码库，请在上方「代码库」中添加</div>
+                        </div>
+
+                        <!-- 4. 只读数据库深层画像缓存 -->
+                        <div class="ctx-section">
+                          <div class="ctx-section-title">测试数据库（只读，共 {{ dbStatusRows.length }} 个）</div>
+                          <p v-if="dbStatusRows.length" class="ctx-sub-time">下表显示上次检查的结果。系统通过前缀 <code>{{ detail.data_prefix || '[AQA-TEST]' }}</code> 识别测试数据。</p>
+                          <el-table v-if="dbStatusRows.length" :data="dbStatusRows" size="small" border stripe>
+                            <el-table-column label="数据库" min-width="140">
+                              <template #default="{ row }">
+                                <span class="mono" style="font-weight: 600">{{ row.name }}</span>
+                                <span v-if="row.dialect" class="ctx-inline-meta">{{ row.dialect }}</span>
+                              </template>
+                            </el-table-column>
+                            <el-table-column label="资料状态" width="120" align="center">
+                              <template #default="{ row }">
+                                <span v-if="row.error" class="status-pill pill-danger" :title="row.error">获取异常</span>
+                                <span v-else-if="!row.cached" class="status-pill pill-muted">尚未获取</span>
+                                <span v-else-if="row.stale" class="status-pill pill-warning">需要更新</span>
+                                <span v-else class="status-pill pill-success">可用</span>
+                              </template>
+                            </el-table-column>
+                            <el-table-column label="数据表和账号信息" min-width="190">
+                              <template #default="{ row }">
+                                <span v-if="!row.cached">—</span>
+                                <span v-else class="num">{{ formatNumber(row.tableCount) }} 张表</span>
+                                <span v-if="row.cached" class="num ctx-inline-meta">· {{ formatNumber(row.dictCount) }} 张表记录状态、类型等选项</span>
+                                <span v-if="row.hasAccountMap" class="status-pill pill-primary" style="margin-left: 6px">
+                                  关联账号数据{{ row.accountMatchesCount > 0 ? ` (${row.accountMatchesCount})` : '' }}
+                                </span>
+                              </template>
+                            </el-table-column>
+                            <el-table-column label="未清理的测试数据" width="175" align="center">
+                              <template #default="{ row }">
+                                <span v-if="row.dirtyRows > 0" class="status-pill pill-danger">
+                                  <el-icon><WarningFilled /></el-icon>
+                                  {{ formatNumber(row.dirtyRows) }} 条
+                                </span>
+                                <span v-else-if="row.cached" class="status-pill pill-success">未发现</span>
+                                <span v-else style="font-size: 12px; color: var(--text-muted)">尚未检查</span>
+                              </template>
+                            </el-table-column>
+                            <el-table-column label="获取时间 / 说明" min-width="170" show-overflow-tooltip>
+                              <template #default="{ row }">
+                                <div class="num">{{ row.cachedAt ? formatTime(row.cachedAt) : '-' }}</div>
+                                <div v-if="row.error" style="font-size: 12px; color: var(--danger)">{{ row.error }}</div>
+                              </template>
+                            </el-table-column>
+                          </el-table>
+                          <div v-else class="ctx-empty-hint">暂未配置只读测试数据库，可在上方「测试数据库（只读）」页签添加</div>
+                        </div>
+                      </template>
+                      <div v-else-if="!loadingContext && !contextError" class="ctx-empty-hint">
+                        暂无资料，请点击「重新分析代码和数据库」。
+                      </div>
+                    </div>
+                  </section>
+                </el-tab-pane>
+              </el-tabs>
             </div>
           </template>
-          <div v-else-if="!loadingContext && !contextError" class="ctx-empty-hint">
-            暂无资料，请点击「重新分析代码和数据库」。
-          </div>
+          <el-empty v-else description="请在左侧选择一个项目进行配置" />
+        </section>
+
+        <!-- 项目全自动 AI 测试流水线工作台（全智能体串联） -->
+        <div ref="autopilotWorkbenchWrapRef">
+          <PageTaskWorkbench
+            v-if="detail"
+            ref="autopilotWorkbenchRef"
+            :project-id="detail.id"
+            scope="autopilot"
+            title="项目全自动 AI 测试流水线（全智能体串联）"
+            @task-completed="onAutopilotCompleted"
+          />
         </div>
-      </section>
+        </div>
       </div>
-    </div>
+    </WorkspacePanel>
 
     <!-- 新建项目弹窗（极简：支持一次添加多个代码库、多个数据库和默认测试账号） -->
-    <el-dialog v-model="createProjDialog" title="新建测试项目" width="720px" destroy-on-close>
+    <el-dialog v-model="createProjDialog" class="create-project-dialog" title="新建测试项目" width="var(--dialog-wide)" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
           <el-form-item label="项目名称" required>
@@ -2220,22 +2258,31 @@ watch(
         <div class="quick-auth-card" style="margin-bottom: 12px">
           <div class="quick-list-head">
             <div>
-              <div class="quick-auth-head">代码库（可添加多个，如前端仓 + 多个后端微服务仓）</div>
-              <div class="quick-auth-sub">AI 会参考代码整理业务规则，并根据改动推荐需要重测的用例。创建项目后仍可添加或移除代码库。</div>
+              <div class="quick-auth-head">代码库</div>
+              <div class="quick-auth-sub">可添加多个代码库，供 AI 整理业务规则和推荐回归用例。</div>
             </div>
             <el-button size="small" plain type="primary" :icon="Plus" @click="addQuickRepo">添加代码库</el-button>
           </div>
           <div v-for="(repo, idx) in createProjForm.repos" :key="idx" class="quick-row-box">
-            <div class="quick-row-top">
-              <el-input v-model="repo.name" size="small" placeholder="代码库名称（如 order-service）" />
-              <el-select v-model="repo.repo_type" size="small" style="width: 130px">
-                <el-option v-for="t in REPO_TYPE_OPTIONS" :key="t.value" :label="t.label" :value="t.value" />
-              </el-select>
-              <el-button text type="danger" size="small" :icon="Delete" @click="removeQuickRepo(idx)" />
+            <div class="quick-row-title">
+              <strong>代码库 {{ idx + 1 }}</strong>
+              <el-button text type="danger" :aria-label="'移除代码库 ' + (idx + 1)" :icon="Delete" @click="removeQuickRepo(idx)" />
             </div>
-            <div class="two-col" style="margin-top: 6px; gap: 8px">
-              <el-input v-model="repo.local_path" size="small" placeholder="本地代码路径，如 /Users/xxx/work/order-service" />
-              <el-input v-model="repo.git_url" size="small" placeholder="Git 仓库地址（可选）" />
+            <div class="two-col">
+              <el-form-item label="代码库名称">
+                <el-input v-model="repo.name" placeholder="例如 order-service" />
+              </el-form-item>
+              <el-form-item label="代码库类型">
+                <el-select v-model="repo.repo_type">
+                  <el-option v-for="t in REPO_TYPE_OPTIONS" :key="t.value" :label="t.label" :value="t.value" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="本地代码路径">
+                <el-input v-model="repo.local_path" placeholder="例如 /work/order-service" />
+              </el-form-item>
+              <el-form-item label="Git 仓库地址（可选）">
+                <el-input v-model="repo.git_url" placeholder="https://git.example.com/project.git" />
+              </el-form-item>
             </div>
           </div>
         </div>
@@ -2244,31 +2291,34 @@ watch(
         <div class="quick-auth-card" style="margin-bottom: 12px">
           <div class="quick-list-head">
             <div>
-              <div class="quick-auth-head">测试数据库（可选，支持多个只读库，直接填地址和用户名密码）</div>
-              <div class="quick-auth-sub">密码全程加密保存，平台强制只允许 SELECT 查询。</div>
+              <div class="quick-auth-head">测试数据库（可选）</div>
+              <div class="quick-auth-sub">支持多个只读库，密码加密保存。</div>
             </div>
             <el-button size="small" plain type="primary" :icon="Plus" @click="addQuickDb">添加测试数据库</el-button>
           </div>
           <div v-for="(dbItem, idx) in createProjForm.databases" :key="idx" class="quick-row-box">
-            <div class="quick-db-row1">
-              <el-input v-model="dbItem.name" size="small" placeholder="别名（如 核心库）" />
-              <el-select v-model="dbItem.db_type" size="small" disabled>
-                <el-option label="MySQL" value="mysql" />
-              </el-select>
-              <el-input v-model="dbItem.host" size="small" placeholder="数据库地址（IP 或域名）" />
-              <el-input-number v-model="dbItem.port" size="small" :min="1" :max="65535" :controls="false" placeholder="端口" />
-              <el-button text type="danger" size="small" :icon="Delete" @click="removeQuickDb(idx)" />
+            <div class="quick-row-title">
+              <strong>测试数据库 {{ idx + 1 }}</strong>
+              <el-button text type="danger" :aria-label="'移除数据库 ' + (idx + 1)" :icon="Delete" @click="removeQuickDb(idx)" />
             </div>
-            <div class="quick-db-row2">
-              <el-input v-model="dbItem.database" size="small" placeholder="库名（如 biz_core）" />
-              <el-input v-model="dbItem.username" size="small" placeholder="用户名（建议只读账号）" />
-              <el-input v-model="dbItem.password" size="small" type="password" show-password placeholder="密码（加密保存）" />
+            <div class="two-col">
+              <el-form-item label="数据库别名"><el-input v-model="dbItem.name" placeholder="例如 核心库" /></el-form-item>
+              <el-form-item label="数据库类型">
+                <el-select v-model="dbItem.db_type" disabled>
+                  <el-option label="MySQL" value="mysql" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="数据库地址"><el-input v-model="dbItem.host" placeholder="IP 或域名" /></el-form-item>
+              <el-form-item label="端口"><el-input-number v-model="dbItem.port" :min="1" :max="65535" :controls="false" /></el-form-item>
+              <el-form-item label="库名"><el-input v-model="dbItem.database" placeholder="例如 biz_core" /></el-form-item>
+              <el-form-item label="用户名"><el-input v-model="dbItem.username" placeholder="建议使用只读账号" /></el-form-item>
+              <el-form-item label="密码"><el-input v-model="dbItem.password" type="password" show-password /></el-form-item>
             </div>
           </div>
         </div>
 
-        <div class="quick-auth-card">
-          <div class="quick-auth-head">测试账号与登录说明（可选，创建后随时可加多个账号）</div>
+        <details class="quick-auth-card optional-account">
+          <summary class="quick-auth-head">测试账号与登录说明（可选）</summary>
           <div class="quick-auth-sub">
             默认由 <strong>AI 自动看登录页面</strong> 完成登录，不用填登录接口路径和加密密钥；密码/手机号全程加密保存，绝不发给大模型。
           </div>
@@ -2294,10 +2344,10 @@ watch(
               <el-input v-model="createProjForm.login_hint" placeholder="例如：先点测试模式，输入手机号点登录" />
             </el-form-item>
           </div>
-        </div>
+        </details>
 
         <el-collapse v-model="createProjAdvanced" style="margin-top: 12px">
-          <el-collapse-item title="高级选项：测试数据前缀 / 手动配置固定登录接口（一般无需展开）" name="adv">
+          <el-collapse-item title="高级选项 · 测试数据前缀与登录方式" name="adv">
             <el-form-item label="测试数据统一前缀">
               <el-input v-model="createProjForm.data_prefix" placeholder="[AQA-TEST]" />
             </el-form-item>
@@ -2323,19 +2373,19 @@ watch(
           :disabled="creatingProj"
           @click="submitCreateProject(true)"
         >
-          创建并启动全自动 AI 测试
+          创建并启动 AI 测试
         </el-button>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="sourceDialog" :title="'版本源码 · ' + sourceVersion?.name" width="min(540px, 94vw)" destroy-on-close>
+    <el-dialog v-model="sourceDialog" :title="'版本源码 · ' + sourceVersion?.name" width="var(--dialog-short)" destroy-on-close>
       <VersionSources v-if="sourceVersion" :key="sourceVersion.id" :version="sourceVersion" :project="sourceVersion.project_id"
         :writable="store.user?.role !== 'viewer'" @uploaded="loadProjectDetail(sourceVersion.project_id)" @start="testSources" />
     </el-dialog>
 
     <!-- 启动项目全自动 AI 测试弹窗（AQA-09 精简首屏 + 可折叠高级配置） -->
-    <el-dialog v-model="autopilotDialog" title="启动项目全自动 AI 测试" width="720px" destroy-on-close>
-      <div v-if="detail" style="max-height: 68vh; overflow-y: auto; padding-right: 4px">
+    <el-dialog v-model="autopilotDialog" title="启动项目全自动 AI 测试" width="var(--dialog-wide)" destroy-on-close>
+      <div v-if="detail">
         <!-- 项目就绪度总览 -->
         <div class="autopilot-readiness-grid">
           <div class="autopilot-ready-box">
@@ -2472,7 +2522,7 @@ watch(
           </div>
           <div
             v-if="autopilotPreview"
-            style="padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-subtle, #f8fafc); margin-bottom: 12px"
+            style="padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-subtle); margin-bottom: 12px"
           >
             <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; margin-bottom: 8px">
               <span class="status-pill" :class="autopilotPreview.scope_level === 'partial' ? 'pill-warning' : 'pill-primary'">
@@ -2501,7 +2551,7 @@ watch(
           </div>
 
           <el-collapse v-model="autopilotAdvancedOpen">
-            <el-collapse-item title="高级设置（测试步骤、范围、探索角色、模型、同时处理的任务数和构建信息）" name="advanced">
+            <el-collapse-item title="高级设置 · 测试范围、模型、并发与构建信息" name="advanced">
               <div class="two-col" style="margin-top: 6px">
                 <el-form-item label="构建标识 / Commit（build_id）">
                   <el-input v-model="autopilotForm.build_id" placeholder="例如 v2.4.1-abc1234" clearable />
@@ -2562,9 +2612,9 @@ watch(
                     </div>
                     <el-switch v-model="autopilotForm.run_script_and_execute" />
                   </div>
-                  <div v-if="autopilotForm.run_script_and_execute" class="autopilot-sub-row">
+                  <div v-if="autopilotForm.run_script_and_execute" class="autopilot-sub-row autopilot-sub-row--wrap">
                     <span class="autopilot-inline-label">脚本类型：</span>
-                    <el-radio-group v-model="autopilotForm.script_kind" size="small">
+                    <el-radio-group v-model="autopilotForm.script_kind" class="scope-options" size="small">
                       <el-radio-button value="executable">接口和页面测试脚本</el-radio-button>
                       <el-radio-button value="regression_api">纯接口回归脚本</el-radio-button>
                     </el-radio-group>
@@ -2617,7 +2667,7 @@ watch(
     </el-dialog>
 
     <!-- 多代码库弹窗 -->
-    <el-dialog v-model="repoDialog" :title="editingRepoId ? '编辑代码库' : '新增代码库'" width="580px" destroy-on-close>
+    <el-dialog v-model="repoDialog" :title="editingRepoId ? '编辑代码库' : '新增代码库'" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
           <el-form-item label="代码库名称" required>
@@ -2661,7 +2711,7 @@ watch(
     </el-dialog>
 
     <!-- 系统入口与仓库弹窗 -->
-    <el-dialog v-model="surfaceDialog" :title="editingSurfaceId ? '编辑系统入口与代码库' : '新增系统入口与代码库'" width="600px" destroy-on-close>
+    <el-dialog v-model="surfaceDialog" :title="editingSurfaceId ? '编辑系统入口与代码库' : '新增系统入口与代码库'" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
           <el-form-item label="入口标识（英文短码）" required>
@@ -2708,7 +2758,7 @@ watch(
     </el-dialog>
 
     <!-- 跨端联动关系弹窗 -->
-    <el-dialog v-model="contractDialog" :title="editingContractId ? '编辑跨端联动关系' : '新增跨端联动关系'" width="580px" destroy-on-close>
+    <el-dialog v-model="contractDialog" :title="editingContractId ? '编辑跨端联动关系' : '新增跨端联动关系'" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="联动场景名称" required>
           <el-input v-model="contractForm.name" placeholder="例如 企管端分配工作号 -> 员工端激活使用" />
@@ -2744,7 +2794,7 @@ watch(
     </el-dialog>
 
     <!-- 测试账号弹窗 -->
-    <el-dialog v-model="accountDialog" :title="editingAccountId ? '编辑测试账号' : '新增测试账号'" width="620px" destroy-on-close>
+    <el-dialog v-model="accountDialog" :title="editingAccountId ? '编辑测试账号' : '新增测试账号'" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
           <el-form-item label="账号标识（留空自动生成，如 admin_a）">
@@ -2801,7 +2851,7 @@ watch(
         </div>
 
         <el-collapse v-model="accountAdvanced" style="margin-top: 12px">
-          <el-collapse-item title="高级选项：限定入口 / 单独覆盖登录方式 / 扩展业务属性（一般无需填写）" name="adv">
+          <el-collapse-item title="高级选项 · 入口、登录方式与扩展属性" name="adv">
             <div class="two-col">
               <el-form-item label="仅用于某个入口">
                 <el-select v-model="accountForm.surface_code" clearable placeholder="全部入口通用" style="width: 100%">
@@ -2830,7 +2880,7 @@ watch(
     </el-dialog>
 
     <!-- 测试数据库弹窗（直接填地址、端口、库名、用户名、密码） -->
-    <el-dialog v-model="dbDialog" :title="editingDbId ? '编辑测试数据库（只读）' : '新增测试数据库（只读）'" width="580px" destroy-on-close>
+    <el-dialog v-model="dbDialog" :title="editingDbId ? '编辑测试数据库（只读）' : '新增测试数据库（只读）'" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
           <el-form-item label="数据库别名" required>
@@ -2871,7 +2921,7 @@ watch(
         </div>
 
         <el-collapse v-model="dbAdvanced">
-          <el-collapse-item title="高级选项：使用环境变量或手写完整连接串（一般无需展开）" name="adv">
+          <el-collapse-item title="高级选项 · 环境变量与完整连接串" name="adv">
             <el-form-item label="保存数据库连接信息的环境变量名（可选）">
               <el-input v-model="dbForm.dsn_env" placeholder="例如 APP_RO_DSN" />
             </el-form-item>
@@ -2888,7 +2938,7 @@ watch(
     </el-dialog>
 
     <!-- 版本目录弹窗 -->
-    <el-dialog v-model="verDialog" :title="editingVerId ? '编辑版本' : '新建版本'" width="460px" destroy-on-close>
+    <el-dialog v-model="verDialog" :title="editingVerId ? '编辑版本' : '新建版本'" width="var(--dialog-compact)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="版本名称" required>
           <el-input v-model="verForm.name" placeholder="例如 S.2.40.1 或 20261216迭代" />
@@ -2915,12 +2965,17 @@ watch(
 <style scoped>
 .projects-layout {
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
-  gap: 16px;
+  grid-template-columns: clamp(274px,26%,356px) minmax(0, 1fr);
   align-items: start;
 }
 
+.materials-header { padding: 0 0 14px; }
+.materials-body { padding-top: 16px; }
+.dirty-count { font-size: 12px; background: var(--danger-soft); color: var(--danger); border-radius: 6px; padding: 1px 5px; }
+.project-editor-pane { min-width: 0; }
+.context-status-panel { overflow-wrap: anywhere; }
 .project-right-col {
+  border-left: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -2935,16 +2990,18 @@ watch(
 
 .ctx-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  grid-template-columns: repeat(4,minmax(0,1fr));
   gap: 10px;
   margin-bottom: 14px;
 }
 
+@media (max-width: 1240px) {
+  .ctx-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .ctx-kpi-box {
-  padding: 10px 12px;
-  border: 1px solid var(--border);
+  padding: 12px;
   border-radius: var(--radius-md);
-  background: var(--bg-hover);
+  background: var(--bg-subtle);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -3024,60 +3081,52 @@ watch(
   padding: 8px 0;
 }
 
-@media (max-width: 1040px) {
+@media (max-width: 959px) {
   .projects-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
-.project-list-pane {
-  overflow: hidden;
-}
-
-.project-items {
-  padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: calc(100vh - 210px);
-  overflow-y: auto;
-}
-
+.project-list-pane { overflow: hidden; display: flex; flex-direction: column; }
+.project-list-pane .panel-header { border-bottom: none; padding-bottom: 4px; }
+.project-items { padding: 12px; display: grid; gap: 6px; max-height: calc(100dvh - 245px); overflow-y: auto; }
+.project-item, .project-heading { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .project-item {
-  width: 100%;
   text-align: left;
-  padding: 11px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
+  padding: 15px 12px;
+  border-radius: 14px;
+  border: none;
   background: var(--bg-surface);
   cursor: pointer;
-  transition: border-color 0.14s, background-color 0.14s;
 }
-
-.project-item:hover {
-  border-color: var(--primary-border);
-  background: var(--bg-hover);
+.project-item:hover { background: var(--bg-hover); }
+.project-item.active { background: var(--primary-soft); }
+.project-item.active .icon-tile, .project-head .icon-tile { background: var(--bg-active); }
+.project-info { min-width: 0; }
+.project-item-name, .project-item-meta { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.project-item-name { font-weight: 650; font-size: 16px; color: var(--text-strong); }
+.selected { margin-left: auto; flex-shrink: 0; color: var(--success); }
+.folder-bot { align-self: center; width: 72%; margin: auto 0 14px; }
+.project-head { margin: 14px 14px 0; border: 0; background: var(--primary-soft); border-radius: 15px; }
+.project-heading { flex: 1 1 218px; }
+.project-nav { display: flex; align-items: center; gap: clamp(6px, 1vw, 16px); flex-wrap: wrap; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+.project-nav button { display: inline-flex; align-items: center; gap: 4px; background: none; color: var(--text); border: 0; border-bottom: 3px solid transparent; padding: 11px 6px; font-size: 14px; line-height: 20px; white-space: nowrap; cursor: pointer; }
+.project-nav button:hover { color: var(--primary-hover); }
+.project-nav button[aria-pressed="true"] { border-color: var(--primary); font-weight: 650; color: var(--primary); }
+.project-tabs > :deep(.el-tabs__header) { display: none; }
+.advanced { margin-block: 0 16px; }
+.advanced summary { color: var(--primary); cursor: pointer; margin-bottom: 12px; }
+@media (min-width: 960px) {
+  .project-list-pane { min-height: calc(100dvh - 193px); position: sticky; top: 16px; }
 }
-
-.project-item.active {
-  border-color: var(--primary);
-  background: var(--primary-soft);
+@media (max-width: 959px), (max-height: 860px) {
+  .folder-bot { display: none; }
 }
-
-.project-item-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.project-item-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-strong);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+@media (max-width: 959px) {
+  .project-right-col { border-left: 0; border-top: 1px solid var(--border-subtle); }
+  .project-items { grid-auto-flow: column; grid-auto-columns: min(80%,280px); overflow-x: auto; }
+  .project-nav { gap: 4px 12px; }
+  .project-nav button { padding: 9px 2px; }
 }
 
 .code-badge {
@@ -3089,33 +3138,25 @@ watch(
   flex-shrink: 0;
 }
 
-.project-item-meta {
-  margin-top: 6px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--text-muted);
-}
+.project-item-meta { margin-top: 5px; font-size: 13px; color: var(--text-muted); }
 
 .editor-tabs-wrap {
-  padding: 8px 18px 18px;
+  padding: 8px var(--gutter) var(--gutter);
 }
 
-.tab-form {
-  max-width: 920px;
-}
-
-.request-settings {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0 14px;
-}
-
-.request-settings > :first-child {
-  flex: 1 1 300px;
-  min-width: 0;
+.login-settings { margin: 4px 0 16px; }
+.login-settings h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
+.basic-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 16px; border-top: 1px solid var(--border-subtle); }
+.basic-actions .el-button { margin: 0; }
+@media (max-width: 620px) {
+  .project-nav { flex-wrap: nowrap; gap: 12px; margin-bottom: 14px; }
+  .project-nav button { font-size: 13px; padding-inline: 0; }
+  .project-nav .el-dropdown { min-width: 0; margin-left: auto; }
+  .project-nav .el-dropdown button { min-width: 0; }
+  .project-nav .el-dropdown button span { text-overflow: ellipsis; overflow: hidden; }
+  .project-nav .el-dropdown svg { flex: none; }
+  .materials-header .filter-group { gap: 6px; }
+  .materials-header .el-button { padding-inline: 8px; font-size: 13px; }
 }
 
 .test-options {
@@ -3143,7 +3184,7 @@ watch(
 .host-help {
   display: inline-flex;
   vertical-align: middle;
-  padding: 3px;
+  padding: 0 3px;
   border: 0;
   background: transparent;
   color: var(--text-muted);
@@ -3161,17 +3202,6 @@ watch(
   line-height: 1.6;
 }
 
-.two-col {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 14px;
-}
-
-@media (max-width: 760px) {
-  .two-col {
-    grid-template-columns: 1fr;
-  }
-}
 
 .tab-toolbar {
   display: flex;
@@ -3204,7 +3234,7 @@ watch(
   padding: 12px 14px 2px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: #fafbfd;
+  background: var(--bg-subtle);
 }
 
 .quick-auth-head {
@@ -3236,42 +3266,27 @@ watch(
   background: var(--bg-surface);
 }
 
-.quick-row-top {
-  display: grid;
-  grid-template-columns: 1fr 130px auto;
-  gap: 8px;
+.quick-row-title {
+  display: flex;
   align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
 }
-
-.quick-db-row1 {
-  display: grid;
-  grid-template-columns: 1.1fr 115px 1.5fr 80px auto;
-  gap: 8px;
-  align-items: center;
-}
-
-.quick-db-row2 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 6px;
-}
-
+.quick-row-title strong { color: var(--text-strong); font-size: 13px; }
+.quick-row-title .el-button { width: 32px; padding: 0; }
+.quick-row-box .el-form-item { margin-bottom: 12px; }
+.optional-account summary { cursor: pointer; padding-bottom: 10px; }
 .db-addr-grid {
   display: grid;
-  grid-template-columns: 1.8fr 100px 1.2fr;
+  grid-template-columns: minmax(0,1.6fr) 96px minmax(0,1fr);
   gap: 0 12px;
 }
-
-@media (max-width: 760px) {
-  .quick-row-top,
-  .quick-db-row1,
-  .quick-db-row2,
-  .db-addr-grid {
-    grid-template-columns: 1fr;
-  }
+.db-addr-grid .el-input-number { width: 100%; }
+@media (max-width: 600px) {
+  .db-addr-grid { grid-template-columns: minmax(0,1fr); }
+  .quick-list-head { flex-wrap: wrap; gap: 8px; }
+  .quick-auth-card { padding: 10px 10px 2px; }
 }
-
 .detail-head-actions {
   display: flex;
   align-items: center;
@@ -3293,10 +3308,9 @@ watch(
 }
 
 .autopilot-ready-box {
-  padding: 10px 12px;
-  border: 1px solid var(--border);
+  padding: 12px;
   border-radius: var(--radius-md);
-  background: var(--bg-hover);
+  background: var(--bg-subtle);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -3408,6 +3422,16 @@ watch(
 .autopilot-sub-row--wrap {
   justify-content: space-between;
   flex-wrap: wrap;
+}
+
+@media (max-width: 385px) {
+  :global(.create-project-dialog .el-dialog__footer) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  :global(.create-project-dialog .el-dialog__footer > .el-button:last-child) {
+    grid-column: 1 / -1;
+  }
 }
 
 .autopilot-inline-ctrl {

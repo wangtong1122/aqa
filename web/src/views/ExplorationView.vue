@@ -1,13 +1,13 @@
 <script setup lang="ts">
+import WorkspacePanel from '@/components/WorkspacePanel.vue'
+import { Compass } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  Compass,
   Delete,
   MagicStick,
   Picture,
-  Refresh,
   VideoPlay,
   WarningFilled,
 } from '@element-plus/icons-vue'
@@ -329,252 +329,246 @@ watch(
 
 <template>
   <div class="page-wrap">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">AI 自主探索</h1>
-        <p class="page-desc">
-          AI 会在浏览器中操作页面，检查页面报错、服务器错误和访问权限问题，并保存截图、记录发现的缺陷和用例草稿。
-        </p>
-      </div>
-      <div class="page-actions">
-        <el-button :icon="Refresh" @click="loadAll">刷新</el-button>
+    <WorkspacePanel
+      title="AI 自主探索"
+      :icon="Compass"
+      hint="回放 AI 浏览器操作，查看截图、发现的缺陷和生成的用例草稿。"
+      refresh-label="刷新探索记录"
+      @refresh="loadAll"
+    >
+      <template #actions>
         <el-button type="primary" :icon="VideoPlay" @click="openLaunchDialog">开始自主探索</el-button>
-      </div>
-    </div>
+      </template>
 
-    <div v-loading="loading" class="explore-grid">
-      <!-- 左侧：历史探索记录列表 -->
-      <section class="panel list-panel">
-        <div class="panel-header">
-          <h2 class="panel-title">
-            <el-icon><Compass /></el-icon>
-            探索记录（{{ sessions.length }}）
-          </h2>
-        </div>
-
-        <el-empty v-if="!sessions.length" description="当前版本还没有探索记录，点击按钮让 AI 逛一圈页面" :image-size="64">
-          <div class="empty-action-wrap">
-            <el-button type="primary" size="small" :icon="VideoPlay" @click="openLaunchDialog">开始自主探索</el-button>
+      <div v-loading="loading" class="explore-grid">
+        <!-- 左侧：历史探索记录列表 -->
+        <section class="list-panel">
+          <div class="panel-header">
+            <h2 class="panel-title">
+              探索记录（{{ sessions.length }}）
+            </h2>
           </div>
-        </el-empty>
 
-        <div v-else class="session-list">
-          <div
-            v-for="s in sessions"
-            :key="s.id"
-            role="button"
-            tabindex="0"
-            class="session-item"
-            :class="{ active: activeSession?.id === s.id }"
-            :aria-current="activeSession?.id === s.id ? 'true' : undefined"
-            @click="selectSession(s.id)"
-            @keydown.enter.self="selectSession(s.id)"
-            @keydown.space.prevent.self="selectSession(s.id)"
-          >
-            <div class="session-top">
-              <span class="session-title">{{ s.title }}</span>
-              <span class="status-pill" :class="statusPill(s.status).cls">
-                <span class="status-dot" />
-                {{ statusPill(s.status).text }}
-              </span>
-            </div>
-            <div class="session-meta">
-              <span>{{ personaLabel(s.persona) }}</span>
-              <span>·</span>
-              <span>{{ s.surface_code }} / {{ s.actor || '匿名' }}</span>
-            </div>
-            <div class="session-stats tabular-nums">
-              <span>步数 {{ s.steps_executed }}/{{ s.max_steps }}</span>
-              <span>页面 {{ s.pages_visited_count }}</span>
-              <span :class="{ 'text-danger': s.findings_count > 0 }">缺陷 {{ s.findings_count }}</span>
-              <span>用例 {{ s.cases_proposed_count }}</span>
-              <el-tooltip content="删除此探索记录" placement="top">
-                <el-button
-                  class="del-btn"
-                  link
-                  type="danger"
-                  :icon="Delete"
-                  aria-label="删除探索记录"
-                  @click.stop="removeSession(s)"
-                />
-              </el-tooltip>
-            </div>
-          </div>
-        </div>
-      </section>
+          <el-empty v-if="!sessions.length" description="暂无探索记录" :image-size="64" />
 
-      <!-- 右侧：探索详情与步进截图回放 -->
-      <section v-loading="detailLoading" class="panel detail-panel">
-        <el-empty v-if="!activeSession" description="在左侧选择一次探索，查看每一步操作和发现的问题" :image-size="72" />
-
-        <template v-else>
-          <div class="detail-header">
-            <div>
-              <div class="detail-title-row">
-                <h2 class="detail-title">{{ activeSession.title }}</h2>
-                <span class="status-pill" :class="statusPill(activeSession.status).cls">
+          <div v-else class="session-list">
+            <div
+              v-for="s in sessions"
+              :key="s.id"
+              role="button"
+              tabindex="0"
+              class="session-item"
+              :class="{ active: activeSession?.id === s.id }"
+              :aria-current="activeSession?.id === s.id ? 'true' : undefined"
+              @click="selectSession(s.id)"
+              @keydown.enter.self="selectSession(s.id)"
+              @keydown.space.prevent.self="selectSession(s.id)"
+            >
+              <div class="session-top">
+                <span class="session-title">{{ s.title }}</span>
+                <span class="status-pill" :class="statusPill(s.status).cls">
                   <span class="status-dot" />
-                  {{ statusPill(activeSession.status).text }}
+                  {{ statusPill(s.status).text }}
                 </span>
-                <span class="status-pill pill-muted">{{ personaLabel(activeSession.persona) }}</span>
               </div>
-              <p class="charter-text">{{ activeSession.charter }}</p>
-            </div>
-          </div>
-
-          <div class="kpi-strip tabular-nums">
-            <div class="kpi-mini">
-              <span class="kpi-label">操作步数</span>
-              <strong class="kpi-val">{{ activeSession.steps_executed }} / {{ activeSession.max_steps }}</strong>
-            </div>
-            <div class="kpi-mini">
-              <span class="kpi-label">逛过页面</span>
-              <strong class="kpi-val">{{ activeSession.pages_visited_count }}</strong>
-            </div>
-            <div class="kpi-mini">
-              <span class="kpi-label">发现 Bug</span>
-              <strong class="kpi-val" :class="{ 'text-danger': activeSession.findings_count > 0 }">
-                {{ activeSession.findings_count }}
-              </strong>
-            </div>
-            <div class="kpi-mini">
-              <span class="kpi-label">生成用例</span>
-              <strong class="kpi-val">{{ activeSession.cases_proposed_count }}</strong>
-            </div>
-            <div class="kpi-mini">
-              <span class="kpi-label">防误删保护</span>
-              <strong class="kpi-val">{{ activeSession.allow_destructive ? '已放开删除' : '已保护（禁止删除）' }}</strong>
-            </div>
-          </div>
-
-          <div v-if="activeSession.error" class="callout-box callout-danger" style="margin-bottom: 14px">
-            <div><strong>执行异常：</strong>{{ activeSession.error }}</div>
-          </div>
-          <div v-if="activeSession.summary" class="callout-box callout-info" style="margin-bottom: 16px">
-            <div><strong>AI 探索总结：</strong>{{ activeSession.summary }}</div>
-          </div>
-
-          <PageTaskWorkbench
-            v-if="activeSession.task_id"
-            ref="taskWorkbenchRef"
-            :project-id="store.activeProjectId"
-            :version-id="store.activeVersionId"
-            scope="exploration"
-            :fixed-task-id="activeSession.task_id"
-            title="大模型探索决策与浏览器智能体运行细节"
-            style="margin-bottom: 16px"
-            @task-completed="onExploreTaskDone"
-            @task-progress="onExploreTaskProgress"
-          />
-
-          <!-- 发现缺陷与沉淀用例 -->
-          <div v-if="(activeSession.defects?.length || 0) + (activeSession.proposed_cases?.length || 0) > 0" class="outcome-grid">
-            <div v-if="activeSession.defects?.length" class="sub-box">
-              <div class="sub-head">
-                <span>发现的缺陷（{{ activeSession.defects.length }}）</span>
-                <el-button link type="primary" @click="router.push('/defects')">前往缺陷中心</el-button>
+              <div class="session-meta">
+                <span>{{ personaLabel(s.persona) }}</span>
+                <span>·</span>
+                <span>{{ s.surface_code }} / {{ s.actor || '匿名' }}</span>
               </div>
-              <div v-for="d in activeSession.defects" :key="d.id" class="sub-row">
-                <span class="status-pill" :class="SEVERITY_MAP[d.severity]?.pill || 'pill-muted'">
-                  {{ SEVERITY_MAP[d.severity]?.label || d.severity }}
-                </span>
-                <span class="mono">{{ d.code }}</span>
-                <span class="sub-text">{{ d.title }}</span>
-                <span class="status-pill pill-muted">{{ d.defect_type }}</span>
-              </div>
-            </div>
-
-            <div v-if="activeSession.proposed_cases?.length" class="sub-box">
-              <div class="sub-head">
-                <span>自动整理的用例草稿（{{ activeSession.proposed_cases.length }}）</span>
-                <el-button link type="primary" @click="router.push('/test-cases')">去评审生效</el-button>
-              </div>
-              <div v-for="c in activeSession.proposed_cases" :key="c.id" class="sub-row">
-                <span class="status-pill pill-primary">{{ c.priority }}</span>
-                <span class="mono">{{ c.code }}</span>
-                <span class="sub-text">{{ c.title }}</span>
-                <span class="status-pill pill-muted">{{ DIMENSION_LABELS[c.dimension] || c.dimension }}</span>
-              </div>
-            </div>
-          </div>
-
-          <RecordingPlayer ref="recording" v-if="activeSession.status !== 'running'" :key="activeSession.id"
-            :meta="activeSession.artifacts_meta" :project="activeSession.project_id" kind="exploration" :source="activeSession.id" />
-
-          <!-- 探索步进时间线 -->
-          <div class="timeline-head">
-            <h3>操作步骤和截图（{{ activeSession.step_logs?.length || 0 }} 步）</h3>
-            <el-checkbox v-model="anomaliesOnly">只看异常</el-checkbox>
-          </div>
-
-          <div class="steps-wrap">
-            <p v-if="anomaliesOnly && !visibleSteps.length" role="status">没有检测到异常。业务结果是否正确，还要看各项检查是否通过。</p>
-            <div v-for="st in visibleSteps" :key="st.step" class="step-card">
-              <div class="step-main">
-                <div class="step-top">
-                  <span class="step-badge tabular-nums">#{{ st.step }}</span>
-                  <span class="status-pill pill-primary">{{ st.action }}</span>
+              <div class="session-stats tabular-nums">
+                <span>步数 {{ s.steps_executed }}/{{ s.max_steps }}</span>
+                <span>页面 {{ s.pages_visited_count }}</span>
+                <span :class="{ 'text-danger': s.findings_count > 0 }">缺陷 {{ s.findings_count }}</span>
+                <span>用例 {{ s.cases_proposed_count }}</span>
+                <el-tooltip content="删除此探索记录" placement="top">
                   <el-button
-                    v-if="st.video_clip != null && st.video_offset_s != null && savedClips.has(st.video_clip)"
-                    text type="primary" size="small" :icon="VideoPlay"
-                    :aria-label="`回放第 ${st.step} 步`"
-                    @click="recording?.replay(st.video_clip, st.video_offset_s)"
-                  >回放此步 · 约 {{ Math.floor(st.video_offset_s) }} 秒</el-button>
-                  <code class="step-target">{{ st.target }}</code>
-                  <span v-if="st.revisited" class="status-pill pill-muted">已访问状态</span>
-                  <span v-if="st.console_errors?.length" class="status-pill pill-danger">
-                    JS 报错 {{ st.console_errors.length }}
+                    class="del-btn"
+                    link
+                    type="danger"
+                    :icon="Delete"
+                    aria-label="删除探索记录"
+                    @click.stop="removeSession(s)"
+                  />
+                </el-tooltip>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 右侧：探索详情与步进截图回放 -->
+        <section v-loading="detailLoading" class="detail-panel">
+          <el-empty v-if="!activeSession" description="在左侧选择一次探索，查看每一步操作和发现的问题" :image-size="72" />
+
+          <template v-else>
+            <div class="detail-header">
+              <div>
+                <div class="detail-title-row">
+                  <h2 class="detail-title">{{ activeSession.title }}</h2>
+                  <span class="status-pill" :class="statusPill(activeSession.status).cls">
+                    <span class="status-dot" />
+                    {{ statusPill(activeSession.status).text }}
                   </span>
-                  <span v-if="st.failed_requests?.length" class="status-pill pill-warning">
-                    异常接口 {{ st.failed_requests.length }}
+                  <span class="status-pill pill-muted">{{ personaLabel(activeSession.persona) }}</span>
+                </div>
+                <p class="charter-text">{{ activeSession.charter }}</p>
+              </div>
+            </div>
+
+            <div class="kpi-strip metric-strip num">
+              <div class="kpi-mini">
+                <span class="kpi-label">操作步数</span>
+                <strong class="kpi-val">{{ activeSession.steps_executed }} / {{ activeSession.max_steps }}</strong>
+              </div>
+              <div class="kpi-mini">
+                <span class="kpi-label">逛过页面</span>
+                <strong class="kpi-val">{{ activeSession.pages_visited_count }}</strong>
+              </div>
+              <div class="kpi-mini">
+                <span class="kpi-label">发现 Bug</span>
+                <strong class="kpi-val" :class="{ 'text-danger': activeSession.findings_count > 0 }">
+                  {{ activeSession.findings_count }}
+                </strong>
+              </div>
+              <div class="kpi-mini">
+                <span class="kpi-label">生成用例</span>
+                <strong class="kpi-val">{{ activeSession.cases_proposed_count }}</strong>
+              </div>
+              <div class="kpi-mini">
+                <span class="kpi-label">防误删保护</span>
+                <strong class="kpi-val">{{ activeSession.allow_destructive ? '已放开删除' : '已保护（禁止删除）' }}</strong>
+              </div>
+            </div>
+
+            <div v-if="activeSession.error" class="callout-box callout-danger" style="margin-bottom: 14px">
+              <div><strong>执行异常：</strong>{{ activeSession.error }}</div>
+            </div>
+            <div v-if="activeSession.summary" class="callout-box callout-info" style="margin-bottom: 16px">
+              <div><strong>AI 探索总结：</strong>{{ activeSession.summary }}</div>
+            </div>
+
+            <PageTaskWorkbench
+              v-if="activeSession.task_id"
+              ref="taskWorkbenchRef"
+              :project-id="store.activeProjectId"
+              :version-id="store.activeVersionId"
+              scope="exploration"
+              :fixed-task-id="activeSession.task_id"
+              title="大模型探索决策与浏览器智能体运行细节"
+              style="margin-bottom: 16px"
+              @task-completed="onExploreTaskDone"
+              @task-progress="onExploreTaskProgress"
+            />
+
+            <!-- 发现缺陷与沉淀用例 -->
+            <div v-if="(activeSession.defects?.length || 0) + (activeSession.proposed_cases?.length || 0) > 0" class="outcome-grid">
+              <div v-if="activeSession.defects?.length" class="sub-box">
+                <div class="sub-head">
+                  <span>发现的缺陷（{{ activeSession.defects.length }}）</span>
+                  <el-button link type="primary" @click="router.push('/defects')">前往缺陷中心</el-button>
+                </div>
+                <div v-for="d in activeSession.defects" :key="d.id" class="sub-row">
+                  <span class="status-pill" :class="SEVERITY_MAP[d.severity]?.pill || 'pill-muted'">
+                    {{ SEVERITY_MAP[d.severity]?.label || d.severity }}
                   </span>
-                  <span v-if="st.business_errors?.length" class="status-pill pill-danger">
-                    业务异常 {{ st.business_errors.length }}
-                  </span>
-                </div>
-                <div class="step-url">{{ st.title || '无标题' }} · {{ st.url }}</div>
-                <div v-if="st.review" class="review">
-                  <div v-if="st.review.purpose"><b>操作依据</b>{{ st.review.purpose }}</div>
-                  <div v-if="st.review.expected"><b>预期结果</b>{{ st.review.expected }}</div>
-                  <div><b>实际观察</b>{{ st.review.observation }} <span v-if="st.timings_ms?.total"> · {{ st.timings_ms.total }} ms</span></div>
-                  <div><b>复核建议</b>{{ st.review.advice }}</div>
-                </div>
-                <p v-if="st.note" class="step-note">{{ st.note }}</p>
-                <div v-if="st.console_errors?.length" class="err-box">
-                  <div v-for="(ce, i) in st.console_errors.slice(0, 3)" :key="i" class="err-line">
-                    <el-icon><WarningFilled /></el-icon> {{ ce }}
-                  </div>
-                </div>
-                <div v-if="st.failed_requests?.length" class="err-box">
-                  <div v-for="(fr, i) in st.failed_requests.slice(0, 3)" :key="i" class="err-line">
-                    HTTP {{ fr.status }} {{ fr.method }} {{ fr.url }}
-                  </div>
-                </div>
-                <div v-if="st.business_errors?.length" class="err-box biz-err-box">
-                  <div v-for="(be, i) in st.business_errors.slice(0, 5)" :key="i" class="err-line">
-                    <el-icon><WarningFilled /></el-icon> {{ formatBusinessError(be) }}
-                  </div>
+                  <span class="mono">{{ d.code }}</span>
+                  <span class="sub-text">{{ d.title }}</span>
+                  <span class="status-pill pill-muted">{{ d.defect_type }}</span>
                 </div>
               </div>
 
-              <button
-                v-if="st.screenshot && screenshotBlobs[st.screenshot]"
-                type="button"
-                class="step-thumb"
-                :aria-label="`放大查看第 ${st.step} 步截图`"
-                @click="openPreview(st.screenshot)"
-              >
-                <img :src="screenshotBlobs[st.screenshot]" :alt="`第 ${st.step} 步探索页面截图`" />
-                <span class="thumb-hint"><el-icon><Picture /></el-icon> 放大</span>
-              </button>
+              <div v-if="activeSession.proposed_cases?.length" class="sub-box">
+                <div class="sub-head">
+                  <span>自动整理的用例草稿（{{ activeSession.proposed_cases.length }}）</span>
+                  <el-button link type="primary" @click="router.push('/test-cases')">去评审生效</el-button>
+                </div>
+                <div v-for="c in activeSession.proposed_cases" :key="c.id" class="sub-row">
+                  <span class="status-pill pill-primary">{{ c.priority }}</span>
+                  <span class="mono">{{ c.code }}</span>
+                  <span class="sub-text">{{ c.title }}</span>
+                  <span class="status-pill pill-muted">{{ DIMENSION_LABELS[c.dimension] || c.dimension }}</span>
+                </div>
+              </div>
             </div>
-          </div>
-        </template>
-      </section>
-    </div>
+
+            <RecordingPlayer ref="recording" v-if="activeSession.status !== 'running'" :key="activeSession.id"
+              :meta="activeSession.artifacts_meta" :project="activeSession.project_id" kind="exploration" :source="activeSession.id" />
+
+            <!-- 探索步进时间线 -->
+            <div class="timeline-head">
+              <h3>操作步骤和截图（{{ activeSession.step_logs?.length || 0 }} 步）</h3>
+              <el-checkbox v-model="anomaliesOnly">只看异常</el-checkbox>
+            </div>
+
+            <div class="steps-wrap">
+              <p v-if="anomaliesOnly && !visibleSteps.length" role="status">没有检测到异常。业务结果是否正确，还要看各项检查是否通过。</p>
+              <div v-for="st in visibleSteps" :key="st.step" class="step-card">
+                <div class="step-main">
+                  <div class="step-top">
+                    <span class="step-badge tabular-nums">#{{ st.step }}</span>
+                    <span class="status-pill pill-primary">{{ st.action }}</span>
+                    <el-button
+                      v-if="st.video_clip != null && st.video_offset_s != null && savedClips.has(st.video_clip)"
+                      text type="primary" size="small" :icon="VideoPlay"
+                      :aria-label="`回放第 ${st.step} 步`"
+                      @click="recording?.replay(st.video_clip, st.video_offset_s)"
+                    >回放此步 · 约 {{ Math.floor(st.video_offset_s) }} 秒</el-button>
+                    <code class="step-target">{{ st.target }}</code>
+                    <span v-if="st.revisited" class="status-pill pill-muted">已访问状态</span>
+                    <span v-if="st.console_errors?.length" class="status-pill pill-danger">
+                      JS 报错 {{ st.console_errors.length }}
+                    </span>
+                    <span v-if="st.failed_requests?.length" class="status-pill pill-warning">
+                      异常接口 {{ st.failed_requests.length }}
+                    </span>
+                    <span v-if="st.business_errors?.length" class="status-pill pill-danger">
+                      业务异常 {{ st.business_errors.length }}
+                    </span>
+                  </div>
+                  <div class="step-url">{{ st.title || '无标题' }} · {{ st.url }}</div>
+                  <div v-if="st.review" class="review">
+                    <div v-if="st.review.purpose"><b>操作依据</b>{{ st.review.purpose }}</div>
+                    <div v-if="st.review.expected"><b>预期结果</b>{{ st.review.expected }}</div>
+                    <div><b>实际观察</b>{{ st.review.observation }} <span v-if="st.timings_ms?.total"> · {{ st.timings_ms.total }} ms</span></div>
+                    <div><b>复核建议</b>{{ st.review.advice }}</div>
+                  </div>
+                  <p v-if="st.note" class="step-note">{{ st.note }}</p>
+                  <div v-if="st.console_errors?.length" class="err-box">
+                    <div v-for="(ce, i) in st.console_errors.slice(0, 3)" :key="i" class="err-line">
+                      <el-icon><WarningFilled /></el-icon> {{ ce }}
+                    </div>
+                  </div>
+                  <div v-if="st.failed_requests?.length" class="err-box">
+                    <div v-for="(fr, i) in st.failed_requests.slice(0, 3)" :key="i" class="err-line">
+                      HTTP {{ fr.status }} {{ fr.method }} {{ fr.url }}
+                    </div>
+                  </div>
+                  <div v-if="st.business_errors?.length" class="err-box biz-err-box">
+                    <div v-for="(be, i) in st.business_errors.slice(0, 5)" :key="i" class="err-line">
+                      <el-icon><WarningFilled /></el-icon> {{ formatBusinessError(be) }}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  v-if="st.screenshot && screenshotBlobs[st.screenshot]"
+                  type="button"
+                  class="step-thumb"
+                  :aria-label="`放大查看第 ${st.step} 步截图`"
+                  @click="openPreview(st.screenshot)"
+                >
+                  <img :src="screenshotBlobs[st.screenshot]" :alt="`第 ${st.step} 步探索页面截图`" />
+                  <span class="thumb-hint"><el-icon><Picture /></el-icon> 放大</span>
+                </button>
+              </div>
+            </div>
+          </template>
+        </section>
+      </div>
+    </WorkspacePanel>
 
     <!-- 发起自主探索弹窗 -->
-    <el-dialog v-model="launchOpen" title="发起 AI 自主探索逛页面" width="760px" destroy-on-close>
+    <el-dialog v-model="launchOpen" title="发起 AI 自主探索" width="var(--dialog-wide)" destroy-on-close>
       <div class="suggest-box" v-loading="suggesting">
         <div class="suggest-head">
           <span><el-icon><MagicStick /></el-icon> 根据本版本需求、业务规则和各端的交互推荐以下测试重点，点击即可填入：</span>
@@ -603,7 +597,7 @@ watch(
           />
         </el-form-item>
 
-        <div class="form-row-3">
+        <div class="three-col">
           <el-form-item label="测试角色视角">
             <el-select v-model="form.persona" style="width: 100%">
               <el-option v-for="p in personas" :key="p.id" :label="p.label" :value="p.id">
@@ -624,7 +618,7 @@ watch(
           </el-form-item>
         </div>
 
-        <div class="form-row-3">
+        <div class="three-col">
           <el-form-item label="从哪个页面开始">
             <el-input v-model="form.start_path" placeholder="/ 或 /#/overview" />
           </el-form-item>
@@ -682,11 +676,10 @@ watch(
 <style scoped>
 .explore-grid {
   display: grid;
-  grid-template-columns: 330px minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
+  grid-template-columns: clamp(280px, 27%, 360px) minmax(0, 1fr);
 }
 .list-panel {
+  border-right: 1px solid var(--border-subtle);
   overflow: hidden;
 }
 .detail-panel {
@@ -717,7 +710,7 @@ watch(
   background: var(--bg-hover);
 }
 .session-item.active {
-  border-color: var(--primary);
+  border-color: var(--primary-border);
   background: var(--primary-soft);
 }
 .session-top {
@@ -727,7 +720,7 @@ watch(
   gap: 8px;
 }
 .session-title {
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--text-strong);
   line-height: 1.4;
@@ -751,6 +744,9 @@ watch(
   margin-left: auto;
 }
 .detail-header {
+  padding: 18px;
+  background: var(--primary-soft);
+  border-radius: var(--radius-md);
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
@@ -790,11 +786,11 @@ watch(
   gap: 4px;
 }
 .kpi-label {
-  font-size: 12px;
+  font-size: 14px;
   color: var(--text-muted);
 }
 .kpi-val {
-  font-size: 15px;
+  font-size: 18px;
   color: var(--text-strong);
 }
 .text-danger {
@@ -802,7 +798,7 @@ watch(
 }
 .outcome-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
   gap: 12px;
   margin-bottom: 16px;
 }
@@ -810,7 +806,7 @@ watch(
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 12px;
-  background: #fcfdff;
+  background: var(--bg-hover);
 }
 .sub-head {
   display: flex;
@@ -898,7 +894,7 @@ watch(
   margin-top: 8px;
   padding: 8px 10px;
   border-radius: 6px;
-  background: #fef3f2;
+  background: var(--danger-soft);
   color: var(--danger);
   font-size: 12px;
 }
@@ -948,8 +944,8 @@ watch(
   gap: 3px;
 }
 .suggest-box {
-  background: #f5f8ff;
-  border: 1px solid #d1e0ff;
+  background: var(--primary-soft);
+  border: 1px solid var(--border);
   border-radius: 8px;
   padding: 12px;
 }
@@ -970,7 +966,7 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  border: 1px solid #c2d4ff;
+  border: 1px solid var(--primary-border);
   background: #fff;
   border-radius: 6px;
   padding: 6px 10px;
@@ -983,23 +979,18 @@ watch(
   color: var(--primary);
 }
 .chip-src {
-  background: #edf3ff;
+  background: var(--primary-soft);
   color: var(--primary);
   padding: 1px 6px;
   border-radius: 4px;
   font-weight: 500;
 }
-.form-row-3 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
 @media (max-width: 1100px) {
+  .list-panel { border-right: 0; border-bottom: 1px solid var(--border-subtle); }
   .explore-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
-  .kpi-strip,
-  .form-row-3 {
+  .kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

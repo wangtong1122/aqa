@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import WorkspacePanel from '@/components/WorkspacePanel.vue'
+import { ChartNoAxesCombined } from '@lucide/vue'
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
@@ -8,7 +10,6 @@ import {
   Edit,
   Plus,
   Printer,
-  Refresh,
 } from '@element-plus/icons-vue'
 import { request } from '@/api/client'
 import { reportsApi } from '@/api'
@@ -207,37 +208,36 @@ async function saveTemplate() {
 
 <template>
   <div v-loading="loading" class="page-wrap">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">版本测试报告</h1>
-        <p class="page-desc">
-          按版本汇总上线建议、需求测试情况、核心回归通过率和缺陷明细。可自定义报告模板，并导出为 Word、网页、PDF 或 Markdown。
-        </p>
-      </div>
-      <div class="page-actions">
-        <el-button :icon="Refresh" @click="loadData">刷新</el-button>
+    <WorkspacePanel
+      title="版本测试报告"
+      :icon="ChartNoAxesCombined"
+      hint="汇总上线建议、需求覆盖、核心回归和缺陷，支持导出 Word、网页、PDF 或 Markdown。"
+      refresh-label="刷新报告"
+      @refresh="loadData"
+    >
+      <template #actions>
         <el-button :icon="Edit" :disabled="!store.activeProjectId" @click="openTplDrawer">管理报告模板</el-button>
-      </div>
-    </div>
+      </template>
 
-    <!-- 生成报告工具栏 -->
-    <div class="filter-bar">
-      <div class="filter-group" style="flex: 1">
-        <el-select v-model="genTemplateId" placeholder="选择报告模板" style="width: 260px">
-          <el-option v-for="t in templates" :key="t.id" :label="t.name" :value="t.id" />
-        </el-select>
-        <el-input v-model="genTitle" placeholder="自定义报告标题（可选，留空自动按项目与版本命名）" style="max-width: 340px" clearable />
-        <el-button
-          type="primary"
-          :icon="Document"
-          :loading="generating"
-          :disabled="!store.activeVersionId"
-          @click="handleGenerateReport"
-        >
-          生成版本测试报告
-        </el-button>
+      <!-- 生成报告工具栏 -->
+      <div class="filter-bar report-generator">
+        <div class="filter-group" style="flex: 1">
+          <el-select v-model="genTemplateId" placeholder="选择报告模板" class="report-template">
+            <el-option v-for="t in templates" :key="t.id" :label="t.name" :value="t.id" />
+          </el-select>
+          <el-input v-model="genTitle" placeholder="报告标题（默认使用项目和版本名）" class="report-title-input" clearable />
+          <el-button
+            type="primary"
+            :icon="Document"
+            :loading="generating"
+            :disabled="!store.activeVersionId"
+            @click="handleGenerateReport"
+          >
+            生成版本测试报告
+          </el-button>
+        </div>
       </div>
-    </div>
+    </WorkspacePanel>
 
     <!-- 左右分栏：历史报告清单 + 在线渲染预览 -->
     <div class="reports-layout">
@@ -268,7 +268,7 @@ async function saveTemplate() {
             </div>
             <div class="report-item-by">生成人：{{ rep.created_by }}</div>
           </button>
-          <el-empty v-if="!reports.length" description="暂无报告，请点击上方按钮生成" :image-size="60" />
+          <p v-if="!reports.length" class="page-desc">本版本还没有报告</p>
         </div>
       </aside>
 
@@ -341,13 +341,17 @@ async function saveTemplate() {
           </div>
         </template>
         <div v-else class="panel-body">
-          <el-empty description="生成或选择一份版本测试报告以在线预览并导出" />
+          <div class="report-empty">
+            <img src="@/assets/mint/folder.webp" alt="" />
+            <h2 class="panel-title">报告预览</h2>
+            <p>生成或选择一份报告，即可在这里预览和导出。</p>
+          </div>
         </div>
       </section>
     </div>
 
     <!-- 报告模板编辑抽屉 -->
-    <el-drawer v-model="tplDrawerOpen" title="测试报告模板管理" size="780px" destroy-on-close>
+    <el-drawer v-model="tplDrawerOpen" title="测试报告模板管理" size="var(--drawer-detail)" destroy-on-close>
       <div class="tpl-drawer-body">
         <div class="tpl-head">
           <div class="filter-group">
@@ -365,7 +369,7 @@ async function saveTemplate() {
           <el-button size="small" :icon="Plus" @click="startNewTemplate">新建项目模板</el-button>
         </div>
 
-        <div class="callout-box callout-info">
+        <div class="callout-box callout-info template-variables">
           可用模板变量：<span class="mono">project.name</span>、<span class="mono">version.name</span>、<span class="mono">generated_at</span>、
           <span class="mono">gate (decision / quality_score / summary / checklist)</span>、
           <span class="mono">stats (requirements / cases_approved / reg_pass_rate / defects_open / sev / by_type)</span>、
@@ -397,6 +401,18 @@ async function saveTemplate() {
 </template>
 
 <style scoped>
+.report-generator { border: 0; padding: var(--gutter); }
+.report-generator .filter-group { gap: 14px; }
+.report-template { width: 260px; }
+.report-title-input { max-width: 340px; }
+.report-generator .el-button { margin-left: auto; }
+.report-generator :deep(.el-select__wrapper), .report-generator .el-button { min-height: var(--el-component-size); }
+@media (max-width: 720px) {
+  .report-generator .filter-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .report-generator .filter-group > * { width: 100%; max-width: none; }
+}
+.report-empty { padding: 36px 12px; text-align: center; color: var(--text-muted); }
+.report-empty img { display: block; width: 160px; margin: 0 auto 16px; }
 .reports-layout {
   display: grid;
   grid-template-columns: 300px minmax(0, 1fr);
@@ -440,7 +456,7 @@ async function saveTemplate() {
 }
 
 .report-item-title {
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--text-strong);
   line-height: 1.4;
@@ -468,7 +484,7 @@ async function saveTemplate() {
   gap: 20px;
   flex-wrap: wrap;
   padding: 12px 18px;
-  background: #fafbfd;
+  background: var(--bg-subtle);
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -495,6 +511,7 @@ async function saveTemplate() {
   gap: 14px;
 }
 
+.template-variables { display: block; line-height: 1.8; }
 .tpl-head {
   display: flex;
   align-items: center;
@@ -520,9 +537,4 @@ async function saveTemplate() {
   font-weight: 600;
 }
 
-.two-col {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 12px;
-}
 </style>

@@ -107,9 +107,9 @@ function setPlugin(value: string): void {
 <template>
   <div class="auth-strategy-box" :class="{ 'is-compact': compact }">
     <div class="mode-switch-row">
-      <el-radio-group v-model="isAiAuto" size="small">
-        <el-radio-button :value="true">AI 自动看页面登录（推荐）</el-radio-button>
-        <el-radio-button :value="false">高级：手动配固定接口</el-radio-button>
+      <el-radio-group v-model="isAiAuto" aria-label="登录配置方式">
+        <el-radio-button :value="true">AI 自动登录</el-radio-button>
+        <el-radio-button :value="false">手动配置接口</el-radio-button>
       </el-radio-group>
     </div>
 
@@ -121,18 +121,18 @@ function setPlugin(value: string): void {
           在「测试账号」中填写手机号或用户名，以及密码或固定验证码，AI 会自动在页面上登录。只测接口时可直接填写 Token。无需配置登录接口、加密方式或密钥。
         </div>
       </div>
-      <div class="field-grid">
-        <el-form-item label="登录操作补充说明（可选，用大白话写）">
+      <div class="two-col">
+        <el-form-item label="登录补充说明（可选）">
           <el-input
             :model-value="optStr('login_hint')"
             placeholder="例如：先点「测试模式」，再输入手机号直接登录"
             @update:model-value="setOpt('login_hint', $event)"
           />
         </el-form-item>
-        <el-form-item label="登录页路径（可选，留空直接打开系统首页）">
+        <el-form-item label="登录页路径（可选）">
           <el-input
             :model-value="optStr('login_url')"
-            placeholder="留空自动跳转，如 /login 或 /#/login"
+            placeholder="留空打开首页，如 /login"
             @update:model-value="setOpt('login_url', $event)"
           />
         </el-form-item>
@@ -150,7 +150,7 @@ function setPlugin(value: string): void {
 
       <!-- 策略 1：测试模式手机号直登 -->
       <template v-if="strategy === 'phone_test_mode'">
-        <div class="field-grid">
+        <div class="two-col">
           <el-form-item label="接口登录路径">
             <el-input
               :model-value="optStr('login_path')"
@@ -198,7 +198,7 @@ function setPlugin(value: string): void {
 
       <!-- 策略 2：手机号 + 固定验证码 -->
       <template v-else-if="strategy === 'phone_sms'">
-        <div class="field-grid">
+        <div class="two-col">
           <el-form-item label="登录接口路径">
             <el-input
               :model-value="optStr('login_path')"
@@ -256,7 +256,7 @@ function setPlugin(value: string): void {
 
       <!-- 策略 3：固定 Token -->
       <template v-else-if="strategy === 'static_token'">
-        <div class="field-grid">
+        <div class="two-col">
           <el-form-item label="请求头名称">
             <el-input
               :model-value="optStr('header_name', 'Authorization')"
@@ -290,7 +290,7 @@ function setPlugin(value: string): void {
             @update:model-value="setPlugin($event)"
           />
         </el-form-item>
-        <div class="field-grid">
+        <div class="two-col">
           <el-form-item label="登录接口路径">
             <el-input
               :model-value="optStr('login_path')"
@@ -320,10 +320,11 @@ function setPlugin(value: string): void {
 
 <style scoped>
 .auth-strategy-box {
+  width: 100%;
   padding: 14px 16px 4px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: #fafbfd;
+  background: var(--bg-subtle);
 }
 
 .auth-strategy-box.is-compact {
@@ -354,15 +355,11 @@ function setPlugin(value: string): void {
   line-height: 1.45;
 }
 
-.field-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 14px;
-}
-
-@media (max-width: 760px) {
-  .field-grid {
-    grid-template-columns: 1fr;
-  }
+.auth-strategy-box .el-form-item { margin-bottom: 14px; }
+.mode-switch-row .el-radio-group { display: inline-flex; flex-wrap: nowrap; }
+.mode-switch-row :deep(.el-radio-button__inner) { padding: 9px 12px; font-size: 13px; }
+@media (max-width: 600px) {
+  .auth-strategy-box { padding-inline: 12px; }
+  .mode-switch-row :deep(.el-radio-button__inner) { padding-inline: 7px; }
 }
 </style>

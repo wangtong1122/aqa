@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import WorkspacePanel from '@/components/WorkspacePanel.vue'
+import { FileText } from '@lucide/vue'
+import { useMedia } from '@/utils/useMedia'
 import { reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -9,7 +12,6 @@ import {
   Edit,
   FolderAdd,
   Plus,
-  Refresh,
   Right,
   Upload,
   UploadFilled,
@@ -23,6 +25,7 @@ import MarkdownViewer from '@/components/MarkdownViewer.vue'
 
 const router = useRouter()
 const store = useAppStore()
+const compactTable = useMedia('(max-width: 959px)')
 
 const loading = ref(false)
 const items = ref<RequirementItem[]>([])
@@ -307,98 +310,106 @@ function fileRoleLabel(role: string): string {
 
 <template>
   <div class="page-wrap">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">需求文档（按版本）</h1>
-        <p class="page-desc">
-          按版本管理需求、原型图和技术设计文档。可以一次上传多个文件，系统会自动整理需求名称和验收要点。
-        </p>
-      </div>
-      <div class="page-actions">
-        <el-button :icon="Refresh" @click="loadRequirements">刷新</el-button>
-        <el-button :icon="Plus" :disabled="!store.activeVersionId" @click="openReqModal()">手动新建需求</el-button>
+    <WorkspacePanel
+      title="需求文档"
+      :icon="FileText"
+      hint="上传需求、原型图和技术文档，自动整理需求名称和验收要点。"
+      :badge="loading ? '…' : items.length + ' 条'"
+      refresh-label="刷新需求"
+      @refresh="loadRequirements"
+    >
+      <template #actions>
+        <el-button :icon="Plus" :disabled="!store.activeVersionId" @click="openReqModal()">新建需求</el-button>
         <el-button type="primary" :icon="Upload" :disabled="!store.activeVersionId" @click="openImportDialog">
-          多文件导入生成需求
+          批量导入需求
         </el-button>
-      </div>
-    </div>
+      </template>
 
-    <!-- 当前版本状态横幅 -->
-    <div v-if="store.activeVersion" class="panel version-banner">
-      <div class="version-banner-left">
-        <span class="status-pill" :class="VERSION_STATUS_MAP[store.activeVersion.status]?.pill || 'pill-primary'">
-          <span class="status-dot" />
-          当前版本：{{ store.activeVersion.name }}
-        </span>
-        <span class="version-desc">{{ store.activeVersion.description || '本版本需求目录与顶部全局版本选择器实时联动' }}</span>
+      <!-- 当前版本状态横幅 -->
+      <div v-if="store.activeVersion" class="version-banner">
+        <div class="version-banner-left">
+          <span class="status-pill" :class="VERSION_STATUS_MAP[store.activeVersion.status]?.pill || 'pill-primary'">
+            <span class="status-dot" />
+            当前版本：{{ store.activeVersion.name }}
+          </span>
+          <span v-if="store.activeVersion.description" class="version-desc">{{ store.activeVersion.description }}</span>
+        </div>
+        <div class="filter-group">
+          <el-button size="small" :icon="FolderAdd" @click="versionDialog = true">新建版本</el-button>
+          <el-button size="small" type="danger" plain :icon="Delete" @click="deleteCurrentVersion">删除当前版本</el-button>
+        </div>
       </div>
-      <div class="filter-group">
-        <el-button size="small" :icon="FolderAdd" @click="versionDialog = true">新建版本</el-button>
-        <el-button size="small" type="danger" plain :icon="Delete" @click="deleteCurrentVersion">删除当前版本</el-button>
-      </div>
-    </div>
 
-    <div v-else class="callout-box callout-warning">
-      当前项目暂无可用版本，请先点击顶部或右侧「新建版本」后再维护需求文档。
-    </div>
-
-    <!-- 需求表格 -->
-    <div class="panel">
-      <div class="panel-header">
-        <h2 class="panel-title">本版本需求列表（{{ items.length }}）</h2>
+      <div v-else class="callout-box callout-warning">
+        当前项目暂无可用版本，请先点击顶部或右侧「新建版本」后再维护需求文档。
       </div>
-      <div class="panel-body" style="padding: 0">
-        <el-table v-loading="loading" :data="items" stripe>
-          <el-table-column prop="code" label="需求编号" width="108">
+
+      <!-- 需求表格 -->
+      <div class="workspace-body">
+        <el-table v-loading="loading" :data="items">
+          <el-table-column v-if="compactTable" type="expand" width="36">
+            <template #default="{ row }">
+              <div class="row-detail">{{ row.code }} · {{ formatTime(row.created_at) }}<br />
+                {{ row.file_count }} 个附件 · 已生效 {{ row.approved_case_count }} / {{ row.case_count }} 条用例
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="!compactTable" prop="code" label="需求编号" width="108">
             <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
           </el-table-column>
-          <el-table-column label="需求名称与概要" min-width="280">
+          <el-table-column label="需求名称与概要" :min-width="compactTable ? 140 : 255">
             <template #default="{ row }">
-              <div class="req-title">{{ row.title }}</div>
+              <button class="req-title" @click="openDetail(row.id)">{{ row.title }}</button>
+              <span v-if="compactTable" class="status-pill pill-muted">{{ row.status === 'active' ? '生效中' : row.status === 'draft' ? '草稿' : '已归档' }}</span>
               <div class="req-summary">{{ row.summary || '暂无概要描述' }}</div>
             </template>
           </el-table-column>
-          <el-table-column label="附件数" width="84" align="center">
+          <el-table-column v-if="!compactTable" label="附件数" width="84" align="center">
             <template #default="{ row }"><span class="num">{{ row.file_count }}</span></template>
           </el-table-column>
-          <el-table-column label="已生效 / 总用例" width="132" align="center">
+          <el-table-column v-if="!compactTable" label="已生效 / 总用例" width="132" align="center">
             <template #default="{ row }">
               <span class="num" style="font-weight: 600; color: var(--success)">{{ row.approved_case_count }}</span>
               <span style="margin: 0 4px; color: var(--text-muted)">/</span>
               <span class="num">{{ row.case_count }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="状态" width="90" align="center">
+          <el-table-column v-if="!compactTable" label="状态" width="90" align="center">
             <template #default="{ row }">
               <span class="status-pill" :class="row.status === 'active' ? 'pill-success' : 'pill-muted'">
                 {{ row.status === 'active' ? '生效中' : row.status === 'draft' ? '草稿' : '已归档' }}
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="创建时间" width="144">
+          <el-table-column v-if="!compactTable" label="创建时间" width="144">
             <template #default="{ row }"><span class="num">{{ formatTime(row.created_at) }}</span></template>
           </el-table-column>
-          <el-table-column label="操作" width="290" align="right">
+          <el-table-column label="操作" :width="compactTable ? 72 : 192" align="right">
             <template #default="{ row }">
-              <el-button text type="primary" size="small" :icon="View" @click="openDetail(row.id)">附件与解析</el-button>
-              <el-button text type="primary" size="small" :icon="Edit" @click="openReqModal(row)">编辑</el-button>
-              <el-button text type="success" size="small" @click="goGenerateCases(row.id)">
-                去生成用例
-                <el-icon style="margin-left: 2px"><Right /></el-icon>
-              </el-button>
-              <el-button text type="danger" size="small" :icon="Delete" @click="removeReq(row)">删除</el-button>
+              <el-button v-if="!compactTable" link type="primary" @click="goGenerateCases(row.id)">生成用例</el-button>
+              <el-dropdown trigger="click">
+                <el-button link type="primary" style="margin-left: 10px">更多</el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item :icon="View" @click="openDetail(row.id)">附件与解析</el-dropdown-item>
+                    <el-dropdown-item :icon="Edit" @click="openReqModal(row)">编辑需求</el-dropdown-item>
+                    <el-dropdown-item :icon="Right" @click="goGenerateCases(row.id)">生成用例</el-dropdown-item>
+                    <el-dropdown-item :icon="Delete" @click="removeReq(row)">删除需求</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
             </template>
           </el-table-column>
         </el-table>
       </div>
-    </div>
+    </WorkspacePanel>
 
     <!-- 多文件导入生成需求弹窗 -->
-    <el-dialog v-model="importDialog" title="多文件导入生成需求（支持文档 + 原型图 + 设计稿）" width="600px" destroy-on-close>
+    <el-dialog v-model="importDialog" title="批量导入需求" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
-          <el-form-item label="需求名称（留空则由系统根据文件内容自动提炼）">
-            <el-input v-model="importTitle" placeholder="可选，留空自动生成" />
+          <el-form-item label="需求名称（可选）">
+            <el-input v-model="importTitle" placeholder="留空时从文件中自动提炼" />
           </el-form-item>
           <el-form-item label="文件角色">
             <el-select v-model="importRole" style="width: 100%">
@@ -432,7 +443,7 @@ function fileRoleLabel(role: string): string {
     </el-dialog>
 
     <!-- 手动新建/编辑需求弹窗 -->
-    <el-dialog v-model="editDialog" :title="editingReqId ? '编辑需求文档' : '手动新建需求'" width="620px" destroy-on-close>
+    <el-dialog v-model="editDialog" :title="editingReqId ? '编辑需求文档' : '新建需求'" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="需求名称" required>
           <el-input v-model="reqForm.title" placeholder="例如 企管端批量分配工作号与权限回收" />
@@ -463,7 +474,7 @@ function fileRoleLabel(role: string): string {
     </el-dialog>
 
     <!-- 快捷新建版本弹窗 -->
-    <el-dialog v-model="versionDialog" title="新建项目版本" width="440px" destroy-on-close>
+    <el-dialog v-model="versionDialog" title="新建项目版本" width="var(--dialog-compact)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="版本名称" required>
           <el-input v-model="verForm.name" placeholder="例如 v1.2.0" />
@@ -479,7 +490,7 @@ function fileRoleLabel(role: string): string {
     </el-dialog>
 
     <!-- 需求附件与解析产物抽屉 -->
-    <el-drawer v-model="detailDrawer" title="需求详情与多格式解析预览" size="820px" destroy-on-close>
+    <el-drawer v-model="detailDrawer" title="需求详情与多格式解析预览" size="var(--drawer-detail)" destroy-on-close>
       <div v-loading="loadingDetail" class="req-drawer-body">
         <template v-if="currentReq">
           <div class="req-drawer-head">
@@ -568,7 +579,9 @@ function fileRoleLabel(role: string): string {
 
 <style scoped>
 .version-banner {
-  padding: 12px 16px;
+  background: var(--bg-subtle);
+  padding: 10px var(--gutter);
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -589,6 +602,11 @@ function fileRoleLabel(role: string): string {
 }
 
 .req-title {
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  padding: 0;
+  border: none;
   font-weight: 600;
   color: var(--text-strong);
 }
@@ -603,11 +621,6 @@ function fileRoleLabel(role: string): string {
   overflow: hidden;
 }
 
-.two-col {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 14px;
-}
 
 .req-drawer-body {
   display: flex;

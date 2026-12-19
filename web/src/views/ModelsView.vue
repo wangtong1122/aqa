@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import WorkspacePanel from '@/components/WorkspacePanel.vue'
+import { useMedia } from '@/utils/useMedia'
+import { chartColor } from '@/utils/theme'
+import { Settings, Network, Layers, Diamond, Hexagon, Triangle, Ellipsis, ChevronDown, ChevronUp } from '@lucide/vue'
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -6,12 +10,10 @@ import {
   Check,
   CircleCheck,
   CircleClose,
-  Connection,
   Delete,
   Edit,
   InfoFilled,
   Plus,
-  Refresh,
   User,
   Warning,
 } from '@element-plus/icons-vue'
@@ -26,6 +28,7 @@ import ProjectEvaluations from '@/components/ProjectEvaluations.vue'
 import EChartBox from '@/components/EChartBox.vue'
 
 const store = useAppStore()
+const compactTable = useMedia('(max-width: 959px)')
 
 const activeTab = useRouteTab('models', ['usage', 'evaluations', 'skills', 'users'])
 const usagePanel = ref<InstanceType<typeof ProjectModelUsage>>()
@@ -40,11 +43,15 @@ const routeKeys = [
   'case_design',
   'case_review',
   'script_generation',
+  'vision',
   'failure_triage',
   'exploration',
   'ai_login',
-  'vision',
 ] as const
+const showAllRoutes = ref(false)
+const visibleRoutes = computed(() => showAllRoutes.value ? routeKeys : routeKeys.slice(0, 6))
+const modelIcons = [Diamond, Triangle, Hexagon, Box]
+const modelTones = ['mint', 'sky', 'lavender', 'lemon']
 const routesForm = reactive<Record<string, string>>({
   default: '',
   rule_extraction: '',
@@ -72,7 +79,7 @@ const modelForm = reactive({
   api_key: '',
   api_key_env: '',
   clear_api_key: false,
-  existing_key_masked: '',
+  hasSavedKey: false,
   enable_thinking: false,
   supports_vision: false,
 })
@@ -101,18 +108,20 @@ const userForm = reactive({
 
 const isAdmin = computed(() => store.user?.role === 'admin')
 
-async function loadModels() {
+async function loadModels(preserveDraft = false) {
   loading.value = true
   try {
     const [res, rt] = await Promise.all([
       modelsApi.get(),
       runtimeApi.status().catch(() => null),
     ])
-    config.value = res
     runtimeStatus.value = rt
     for (const key of routeKeys) {
-      routesForm[key] = res.routes?.[key] || ''
+      const draft = routesForm[key]
+      const changed = draft !== (config.value?.routes?.[key] || '')
+      if (!preserveDraft || !changed || (draft && !res.models[draft])) routesForm[key] = res.routes?.[key] || ''
     }
+    config.value = res
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '加载模型配置失败')
   } finally {
@@ -148,6 +157,11 @@ async function loadUsers() {
     loadingUsers.value = false
   }
 }
+
+const refreshLabel = computed(() => {
+  if (activeTab.value === 'evaluations') return undefined
+  return activeTab.value === 'usage' ? '刷新用量' : '刷新状态'
+})
 
 function refreshTab() {
   if (activeTab.value === 'skills') return loadSkills()
@@ -209,17 +223,17 @@ const usageChartOption = computed<EChartsOption | null>(() => {
   if (!usageRows.value.length) return null
   return {
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    legend: { top: 0, textStyle: { fontSize: 12, color: '#344054' } },
+    legend: { top: 0, textStyle: { fontSize: 12, color: chartColor('text') } },
     grid: { left: 110, right: 24, top: 38, bottom: 26 },
     xAxis: {
       type: 'value',
-      axisLabel: { fontSize: 12, color: '#667085' },
-      splitLine: { lineStyle: { color: '#eaecf0' } },
+      axisLabel: { fontSize: 12, color: chartColor('text-muted') },
+      splitLine: { lineStyle: { color: chartColor('border-subtle') } },
     },
     yAxis: {
       type: 'category',
       data: usageRows.value.map((r) => r.alias),
-      axisLabel: { fontSize: 12, color: '#344054' },
+      axisLabel: { fontSize: 12, color: chartColor('text') },
     },
     series: [
       {
@@ -227,7 +241,7 @@ const usageChartOption = computed<EChartsOption | null>(() => {
         type: 'bar',
         stack: 'tokens',
         barMaxWidth: 22,
-        itemStyle: { color: '#165dff' },
+        itemStyle: { color: chartColor('mint-500') },
         data: usageRows.value.map((r) => r.input_tokens),
       },
       {
@@ -235,7 +249,7 @@ const usageChartOption = computed<EChartsOption | null>(() => {
         type: 'bar',
         stack: 'tokens',
         barMaxWidth: 22,
-        itemStyle: { color: '#0b7a5c', borderRadius: [0, 4, 4, 0] },
+        itemStyle: { color: chartColor('lavender-ink'), borderRadius: [0, 4, 4, 0] },
         data: usageRows.value.map((r) => r.output_tokens),
       },
     ],
@@ -265,7 +279,7 @@ function resetModelKey() {
   modelForm.api_key = ''
   modelForm.api_key_env = sameType ? saved.api_key_env || '' : ''
   modelForm.clear_api_key = false
-  modelForm.existing_key_masked = sameType ? saved.api_key_masked || '' : ''
+  modelForm.hasSavedKey = Boolean(sameType && saved.has_api_key)
 }
 
 function openModelDialog(row?: { alias: string; raw: ModelDef }) {
@@ -310,14 +324,12 @@ async function submitModel() {
         clear_api_key: modelForm.clear_api_key,
       }),
     }
-    const payloadRoutes: Record<string, string> = {}
-    for (const [k, v] of Object.entries(routesForm)) {
-      if (v) payloadRoutes[k] = v
-    }
-    await modelsApi.update({ routes: payloadRoutes, models: nextModels })
+    // 单个模型的保存只携带已生效的分配，服务端会清除已删除的别名。
+    await modelsApi.update({ routes: config.value?.routes || {}, models: nextModels })
+    delete testResultMap.value[alias]
     modelDialog.value = false
     ElMessage.success(`模型「${alias}」已保存并热生效`)
-    await loadModels()
+    await loadModels(true)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '保存模型失败')
   } finally {
@@ -330,13 +342,11 @@ async function deleteModel(alias: string) {
     await ElMessageBox.confirm(`确认删除模型配置「${alias}」？`, '删除模型', { type: 'warning' })
     const nextModels: Record<string, Record<string, unknown>> = { ...(config.value?.models || {}) }
     delete nextModels[alias]
-    const payloadRoutes: Record<string, string> = {}
-    for (const [k, v] of Object.entries(routesForm)) {
-      if (v && v !== alias) payloadRoutes[k] = v
-    }
-    await modelsApi.update({ routes: payloadRoutes, models: nextModels })
+    // 单个模型的保存只携带已生效的分配，服务端会清除已删除的别名。
+    await modelsApi.update({ routes: config.value?.routes || {}, models: nextModels })
+    delete testResultMap.value[alias]
     ElMessage.success(`已删除模型「${alias}」`)
-    await loadModels()
+    await loadModels(true)
   } catch (err) {
     if (err !== 'cancel') ElMessage.error(err instanceof Error ? err.message : '删除失败')
   }
@@ -441,372 +451,378 @@ function roleText(role: string): string {
 
 <template>
   <div v-loading="loading && activeTab === 'models'" class="page-wrap">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">AI 模型与系统设置</h1>
-        <p class="page-desc">
-          管理模型、运行环境、测试规范和团队账号，查看项目用量与评测结果。
-        </p>
-      </div>
-      <div v-if="activeTab !== 'evaluations'" class="page-actions">
-        <el-button :icon="Refresh" @click="refreshTab">{{ activeTab === 'usage' ? '刷新用量' : '刷新状态' }}</el-button>
-      </div>
-    </div>
-
-    <div class="panel" style="padding: 8px 18px 18px">
-      <el-tabs v-model="activeTab">
-        <!-- Tab 1: AI 模型与运行环境 -->
-        <el-tab-pane label="AI 模型与运行环境" name="models">
-          <template v-if="config">
-            <!-- 顶部概览 -->
-            <section class="models-kpi-grid" style="margin-bottom: 16px">
-              <div class="kpi-card">
-                <div class="kpi-label">模型连接服务</div>
-                <div style="margin-top: 4px">
-                  <span class="status-pill" :class="config.proxy_healthy ? 'pill-success' : 'pill-danger'">
-                    <el-icon>
-                      <CircleCheck v-if="config.proxy_healthy" />
-                      <CircleClose v-else />
-                    </el-icon>
-                    {{ config.proxy_healthy ? '连接正常' : '未连接或未启动' }}
-                  </span>
+    <WorkspacePanel
+      title="AI 模型与系统设置"
+      :icon="Settings"
+      :refresh-label="refreshLabel"
+      @refresh="refreshTab"
+    >
+      <div class="workspace-tabs settings">
+        <el-tabs v-model="activeTab">
+          <!-- Tab 1: AI 模型与运行环境 -->
+          <el-tab-pane label="模型配置" name="models">
+            <template v-if="config">
+              <!-- 各环节使用模型 -->
+              <section class="sub-panel" style="margin-bottom: 16px">
+                <div class="sub-panel-header">
+                  <h2 class="panel-title"><span class="icon-tile tone-mint"><Network /></span>模型分配</h2>
+                  <el-button v-if="isAdmin" type="primary" :icon="Check" :loading="saving" @click="saveRoutes">
+                    保存分配
+                  </el-button>
                 </div>
-                <div class="kpi-sub mono">{{ config.proxy_url }}</div>
-              </div>
-
-              <div class="kpi-card">
-                <div class="kpi-label">已接入模型类型</div>
-                <div class="kpi-value num">{{ activeTypes.length }}</div>
-                <div class="kpi-sub">
-                  <el-tag v-for="type in activeTypes" :key="type" size="small" effect="plain" type="info">
-                    {{ typeLabels[type] || type }}
-                  </el-tag>
+                <div class="routes-grid">
+                  <div v-for="key in visibleRoutes" :key="key" class="route-card">
+                    <el-tooltip :content="ROUTE_KEY_LABELS[key].desc" placement="top">
+                      <label class="route-title" :for="'model-' + key">{{ ROUTE_KEY_LABELS[key].label }}</label>
+                    </el-tooltip>
+                    <el-select :id="'model-' + key" v-model="routesForm[key]" :disabled="!isAdmin" clearable
+                      :placeholder="key === 'default' ? '选择默认模型' : '沿用默认模型'">
+                      <template v-if="routesForm[key]" #prefix>
+                        <component :is="modelIcons[modelAliases.indexOf(routesForm[key]) % 4]" :size="18" />
+                      </template>
+                      <el-option v-for="alias in modelAliases" :key="alias" :label="alias" :value="alias" />
+                    </el-select>
+                  </div>
                 </div>
-              </div>
+                <el-button class="expand-routes" link type="primary" :aria-expanded="showAllRoutes" @click="showAllRoutes = !showAllRoutes">
+                  {{ showAllRoutes ? '收起更多环节' : '展开更多环节' }}
+                  <ChevronUp v-if="showAllRoutes" :size="16" /><ChevronDown v-else :size="16" />
+                </el-button>
+              </section>
 
-              <div class="kpi-card">
-                <div class="kpi-label">全平台累计 AI 调用次数</div>
-                <div class="kpi-value num">{{ formatNumber(config.usage.requests) }}</div>
-                <div class="kpi-sub">只做统计，不强制中断测试</div>
-              </div>
-
-              <div class="kpi-card">
-                <div class="kpi-label">全平台累计 AI 用量（Token）</div>
-                <div class="kpi-value num">{{ formatNumber(config.usage.input_tokens + config.usage.output_tokens) }}</div>
-                <div class="kpi-sub num">
-                  输入 {{ formatNumber(config.usage.input_tokens) }} / 输出 {{ formatNumber(config.usage.output_tokens) }}
-                </div>
-              </div>
-            </section>
-
-            <!-- 独立容器运行环境 -->
-            <section v-if="runtimeStatus" class="sub-panel" style="margin-bottom: 16px">
-              <div class="sub-panel-header">
-                <div class="sandbox-panel-title">
-                  <el-icon><Box /></el-icon>
-                  <h2 class="panel-title">独立容器运行环境（每个任务单独容器，跑完自动销毁）</h2>
-                </div>
-                <span class="status-pill" :class="runtimeStatus.healthy ? 'pill-success' : 'pill-danger'">
-                  <el-icon>
-                    <CircleCheck v-if="runtimeStatus.healthy" />
-                    <CircleClose v-else />
-                  </el-icon>
-                  {{ runtimeStatus.healthy ? '运行环境就绪' : '需要检查配置或镜像' }}
-                </span>
-              </div>
-              <div class="sandbox-grid">
-                <div class="sandbox-stat">
-                  <div class="sandbox-label">当前运行方式</div>
-                  <div class="sandbox-val">{{ runtimeModeText }}</div>
-                </div>
-                <div class="sandbox-stat">
-                  <div class="sandbox-label">容器镜像</div>
-                  <div class="sandbox-val mono">
-                    {{ runtimeStatus.image }}
-                    <span
-                      v-if="runtimeStatus.mode === 'docker'"
-                      class="status-pill"
-                      :class="runtimeStatus.image_ready ? 'pill-success' : 'pill-warning'"
-                      style="margin-left: 6px"
-                    >
-                      {{ runtimeStatus.image_ready ? '已构建' : '未构建' }}
+              <!-- 已配置模型清单（支持新增/编辑/删除与测通） -->
+              <section class="sub-panel" style="margin-bottom: 16px">
+                <div class="sub-panel-header">
+                  <h2 class="panel-title">
+                    <span class="icon-tile tone-mint"><Layers /></span>可用模型
+                    <span class="status-pill" :class="config.proxy_healthy ? 'pill-success' : 'pill-warning'">
+                      <span class="status-dot" />{{ config.proxy_healthy ? '代理在线' : '代理未连接' }}
                     </span>
-                  </div>
+                  </h2>
+                  <el-button v-if="isAdmin" :icon="Plus" @click="openModelDialog()">新增模型</el-button>
                 </div>
-                <div class="sandbox-stat">
-                  <div class="sandbox-label">正在运行的容器数</div>
-                  <div class="sandbox-val num">{{ runtimeActiveCount }}</div>
-                </div>
-                <div class="sandbox-stat">
-                  <div class="sandbox-label">单个任务资源上限</div>
-                  <div class="sandbox-val num">
-                    {{ runtimeStatus.cpu_limit || '2' }} 核 · {{ runtimeStatus.memory_limit || '2Gi' }} 内存 · 超时
-                    {{ runtimeStatus.timeout_s || 1800 }} 秒
-                  </div>
-                </div>
-              </div>
-
-              <div v-if="runtimeStatus.error" class="callout-box callout-danger" style="margin-top: 12px">
-                <el-icon style="margin-top: 2px; flex-shrink: 0"><Warning /></el-icon>
-                <div>{{ runtimeStatus.error }}</div>
-              </div>
-              <div v-else-if="runtimeStatus.note" class="callout-box callout-info" style="margin-top: 12px">
-                <el-icon style="margin-top: 2px; flex-shrink: 0"><InfoFilled /></el-icon>
-                <div>{{ runtimeStatus.note }}</div>
-              </div>
-            </section>
-
-            <!-- 各环节使用模型 -->
-            <section class="sub-panel" style="margin-bottom: 16px">
-              <div class="sub-panel-header">
-                <h2 class="panel-title">各测试环节使用哪个模型</h2>
-                <el-button type="primary" size="small" :icon="Check" :loading="saving" @click="saveRoutes">
-                  保存分配
-                </el-button>
-              </div>
-              <div class="routes-grid">
-                <div v-for="key in routeKeys" :key="key" class="route-card">
-                  <div class="route-info">
-                    <div class="route-title">{{ ROUTE_KEY_LABELS[key]?.label || key }}</div>
-                    <div class="route-desc">{{ ROUTE_KEY_LABELS[key]?.desc }}</div>
-                  </div>
-                  <el-select v-model="routesForm[key]" clearable placeholder="未指定（沿用默认模型）" style="width: 240px">
-                    <el-option v-for="alias in modelAliases" :key="alias" :label="alias" :value="alias" />
-                  </el-select>
-                </div>
-              </div>
-            </section>
-
-            <!-- 已配置模型清单（支持新增/编辑/删除与测通） -->
-            <section class="sub-panel" style="margin-bottom: 16px">
-              <div class="sub-panel-header">
-                <h2 class="panel-title">可用模型清单（{{ modelRows.length }}）</h2>
-                <el-button type="primary" plain size="small" :icon="Plus" @click="openModelDialog()">
-                  新增模型配置
-                </el-button>
-              </div>
-              <el-table :data="modelRows" stripe border>
-                <el-table-column prop="alias" label="模型名称" min-width="170">
-                  <template #default="{ row }">
-                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-                      <span class="mono" style="font-weight: 600">{{ row.alias }}</span>
-                      <span v-if="row.supports_vision" class="status-pill pill-success">原生多模态</span>
-                    </div>
-                  </template>
-                </el-table-column>
-                <el-table-column label="模型类型" width="135">
-                  <template #default="{ row }">{{ typeLabels[row.type] || row.type }}</template>
-                </el-table-column>
-                <el-table-column prop="upstream_model" label="实际模型标识" min-width="150" show-overflow-tooltip>
-                  <template #default="{ row }"><span class="mono">{{ row.upstream_model }}</span></template>
-                </el-table-column>
-                <el-table-column label="鉴权方式" min-width="160">
-                  <template #default="{ row }">
-                    <span v-if="row.type === 'cangqiong'" class="status-pill pill-primary">AppID 自动鉴权</span>
-                    <template v-else-if="row.has_api_key">
-                      <span class="status-pill pill-success">API Key</span>
-                      <span v-if="row.api_key_masked" class="mono" style="margin-left: 6px; font-size: 12px; color: var(--text-muted)">
-                        {{ row.api_key_masked }}
+                <el-table :data="modelRows">
+                  <el-table-column v-if="compactTable" type="expand" width="36">
+                    <template #default="{ row }">
+                      <div class="row-detail">
+                        {{ typeLabels[row.type] || row.type }} · {{ row.upstream_model }}<br />
+                        深度推理{{ row.enable_thinking ? '开启' : '关闭' }} · {{ row.supports_vision ? '支持原生识图' : '纯文本' }}
+                        <div v-if="isAdmin" class="filter-group">
+                          <el-button link type="primary" :loading="testingAlias === row.alias" @click="handlePingModel(row.alias)">测连通</el-button>
+                          <el-button link type="primary" @click="openModelDialog(row)">编辑</el-button>
+                          <el-button link type="danger" @click="deleteModel(row.alias)">删除</el-button>
+                        </div>
+                      </div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="alias" label="模型名称" :min-width="compactTable ? 128 : 190">
+                    <template #default="{ row, $index }">
+                      <el-tooltip placement="top">
+                        <template #content>
+                          {{ row.upstream_model }} ·
+                          {{ row.type === 'cangqiong' ? 'AppID 自动鉴权' : row.has_api_key ? 'API Key 已配置' : row.api_key_env ? '环境变量已配置' : '未配置凭据' }}
+                        </template>
+                        <span class="model-name">
+                          <span class="icon-tile" :class="'tone-' + modelTones[$index % 4]">
+                            <component :is="modelIcons[$index % 4]" :size="17" />
+                          </span>
+                          {{ row.alias }}
+                        </span>
+                      </el-tooltip>
+                    </template>
+                  </el-table-column>
+                  <el-table-column v-if="!compactTable" label="模型类型" width="135">
+                    <template #default="{ row }">{{ typeLabels[row.type] || row.type }}</template>
+                  </el-table-column>
+                  <el-table-column v-if="!compactTable" label="深度推理" width="90" align="center">
+                    <template #default="{ row }">
+                      <span class="status-pill" :class="row.enable_thinking ? 'pill-primary' : 'pill-muted'">
+                        {{ row.enable_thinking ? '开启' : '关闭' }}
                       </span>
                     </template>
-                    <span v-else-if="row.api_key_env" class="status-pill pill-primary">变量 {{ row.api_key_env }}</span>
-                    <span v-else style="font-size: 12px; color: var(--text-muted)">未配置</span>
+                  </el-table-column>
+                  <el-table-column v-if="!compactTable" label="原生识图" width="110" align="center">
+                    <template #default="{ row }">
+                      <span class="status-pill" :class="row.supports_vision ? 'pill-success' : 'pill-muted'">
+                        {{ row.supports_vision ? '支持直读' : '纯文本' }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="连通状态" :width="compactTable ? 120 : 140" align="center">
+                    <template #default="{ row }">
+                      <span
+                        v-if="testResultMap[row.alias]"
+                        class="status-pill"
+                        :class="testResultMap[row.alias].ok ? 'pill-success' : 'pill-danger'"
+                      >
+                        {{ testResultMap[row.alias].ok ? `正常 ${testResultMap[row.alias].latency_ms}ms` : '连接失败' }}
+                      </span>
+                      <span v-else style="font-size: 12px; color: var(--text-muted)">未测试</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column v-if="isAdmin && !compactTable" label="操作" width="196" align="right">
+                    <template #default="{ row }">
+                      <el-button link type="primary" :loading="testingAlias === row.alias" @click="handlePingModel(row.alias)">测连通</el-button>
+                      <el-button link type="primary" @click="openModelDialog(row)">编辑</el-button>
+                      <el-dropdown trigger="click" style="margin-left: 12px">
+                        <el-button link :icon="Ellipsis" aria-label="更多模型操作" />
+                        <template #dropdown>
+                          <el-dropdown-menu><el-dropdown-item :icon="Delete" @click="deleteModel(row.alias)">删除模型</el-dropdown-item></el-dropdown-menu>
+                        </template>
+                      </el-dropdown>
+                    </template>
+                  </el-table-column>
+                </el-table>
+              </section>
+              <!-- 顶部概览 -->
+              <section class="models-kpi-grid" style="margin-bottom: 16px">
+                <div class="kpi-card">
+                  <div class="kpi-label">模型连接服务</div>
+                  <div style="margin-top: 4px">
+                    <span class="status-pill" :class="config.proxy_healthy ? 'pill-success' : 'pill-danger'">
+                      <el-icon>
+                        <CircleCheck v-if="config.proxy_healthy" />
+                        <CircleClose v-else />
+                      </el-icon>
+                      {{ config.proxy_healthy ? '连接正常' : '未连接或未启动' }}
+                    </span>
+                  </div>
+                  <div class="kpi-sub mono">{{ config.proxy_url }}</div>
+                </div>
+
+                <div class="kpi-card">
+                  <div class="kpi-label">已接入模型类型</div>
+                  <div class="kpi-value num">{{ activeTypes.length }}</div>
+                  <div class="kpi-sub">
+                    <el-tag v-for="type in activeTypes" :key="type" size="small" effect="plain" type="info">
+                      {{ typeLabels[type] || type }}
+                    </el-tag>
+                  </div>
+                </div>
+
+                <div class="kpi-card">
+                  <div class="kpi-label">全平台累计 AI 调用次数</div>
+                  <div class="kpi-value num">{{ formatNumber(config.usage.requests) }}</div>
+                  <div class="kpi-sub">只做统计，不强制中断测试</div>
+                </div>
+
+                <div class="kpi-card">
+                  <div class="kpi-label">全平台累计 AI 用量（Token）</div>
+                  <div class="kpi-value num">{{ formatNumber(config.usage.input_tokens + config.usage.output_tokens) }}</div>
+                  <div class="kpi-sub num">
+                    输入 {{ formatNumber(config.usage.input_tokens) }} / 输出 {{ formatNumber(config.usage.output_tokens) }}
+                  </div>
+                </div>
+              </section>
+
+              <!-- 独立容器运行环境 -->
+              <section v-if="runtimeStatus" class="sub-panel" style="margin-bottom: 16px">
+                <div class="sub-panel-header">
+                  <div class="sandbox-panel-title">
+                    <el-icon><Box /></el-icon>
+                    <h2 class="panel-title">独立容器运行环境（每个任务单独容器，跑完自动销毁）</h2>
+                  </div>
+                  <span class="status-pill" :class="runtimeStatus.healthy ? 'pill-success' : 'pill-danger'">
+                    <el-icon>
+                      <CircleCheck v-if="runtimeStatus.healthy" />
+                      <CircleClose v-else />
+                    </el-icon>
+                    {{ runtimeStatus.healthy ? '运行环境就绪' : '需要检查配置或镜像' }}
+                  </span>
+                </div>
+                <div class="sandbox-grid">
+                  <div class="sandbox-stat">
+                    <div class="sandbox-label">当前运行方式</div>
+                    <div class="sandbox-val">{{ runtimeModeText }}</div>
+                  </div>
+                  <div class="sandbox-stat">
+                    <div class="sandbox-label">容器镜像</div>
+                    <div class="sandbox-val mono">
+                      {{ runtimeStatus.image }}
+                      <span
+                        v-if="runtimeStatus.mode === 'docker'"
+                        class="status-pill"
+                        :class="runtimeStatus.image_ready ? 'pill-success' : 'pill-warning'"
+                        style="margin-left: 6px"
+                      >
+                        {{ runtimeStatus.image_ready ? '已构建' : '未构建' }}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="sandbox-stat">
+                    <div class="sandbox-label">正在运行的容器数</div>
+                    <div class="sandbox-val num">{{ runtimeActiveCount }}</div>
+                  </div>
+                  <div class="sandbox-stat">
+                    <div class="sandbox-label">单个任务资源上限</div>
+                    <div class="sandbox-val num">
+                      {{ runtimeStatus.cpu_limit || '2' }} 核 · {{ runtimeStatus.memory_limit || '2Gi' }} 内存 · 超时
+                      {{ runtimeStatus.timeout_s || 1800 }} 秒
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="runtimeStatus.error" class="callout-box callout-danger" style="margin-top: 12px">
+                  <el-icon style="margin-top: 2px; flex-shrink: 0"><Warning /></el-icon>
+                  <div>{{ runtimeStatus.error }}</div>
+                </div>
+                <div v-else-if="runtimeStatus.note" class="callout-box callout-info" style="margin-top: 12px">
+                  <el-icon style="margin-top: 2px; flex-shrink: 0"><InfoFilled /></el-icon>
+                  <div>{{ runtimeStatus.note }}</div>
+                </div>
+              </section>
+
+
+            </template>
+          </el-tab-pane>
+
+          <el-tab-pane label="模型用量" name="usage" lazy>
+            <ProjectModelUsage v-if="store.activeProject && activeTab === 'usage'" :key="store.activeProject.id"
+              ref="usagePanel" :project="store.activeProject" />
+            <el-empty v-else-if="!store.activeProject" description="选择项目后可查看项目用量" :image-size="64" />
+            <template v-if="config && activeTab === 'usage'">
+              <section class="usage-grid">
+                <div class="sub-panel">
+                  <div class="sub-panel-header">
+                    <h2 class="panel-title">全平台 · 模型消耗分布</h2>
+                  </div>
+                  <EChartBox :option="usageChartOption" height="250px" empty-text="尚无 AI 调用记录，运行一次 AI 测试后自动统计" />
+                </div>
+
+                <div class="sub-panel">
+                  <div class="sub-panel-header">
+                    <h2 class="panel-title">全平台 · 模型调用明细</h2>
+                  </div>
+                  <el-table :data="usageRows" stripe size="small">
+                    <el-table-column prop="alias" label="模型名称" min-width="130">
+                      <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.alias }}</span></template>
+                    </el-table-column>
+                    <el-table-column label="次数" width="80" align="right">
+                      <template #default="{ row }"><span class="num">{{ formatNumber(row.requests) }}</span></template>
+                    </el-table-column>
+                    <el-table-column label="输入量" width="110" align="right">
+                      <template #default="{ row }"><span class="num">{{ formatNumber(row.input_tokens) }}</span></template>
+                    </el-table-column>
+                    <el-table-column label="输出量" width="110" align="right">
+                      <template #default="{ row }"><span class="num">{{ formatNumber(row.output_tokens) }}</span></template>
+                    </el-table-column>
+                    <el-table-column label="合计" width="110" align="right">
+                      <template #default="{ row }"><span class="num" style="font-weight: 600">{{ formatNumber(row.total_tokens) }}</span></template>
+                    </el-table-column>
+                  </el-table>
+                </div>
+              </section>
+            </template>
+          </el-tab-pane>
+
+          <el-tab-pane label="效果评测" name="evaluations" lazy>
+            <ProjectEvaluations v-if="store.activeProject" :key="store.activeProject.id" :project="store.activeProject" />
+            <el-empty v-else description="请先创建或选择项目" />
+          </el-tab-pane>
+
+          <!-- AI 测试规范（提示词模板在线编辑） -->
+          <el-tab-pane label="AI 测试规范" name="skills">
+            <div class="callout-box callout-info" style="margin-bottom: 14px">
+              <el-icon style="margin-top: 2px; flex-shrink: 0"><InfoFilled /></el-icon>
+              <div>
+                AI 在设计和评审用例、编写脚本、分析失败原因及探索页面时会参考这些规范。粘贴团队的测试标准并保存即可生效，无需重启。
+              </div>
+            </div>
+
+            <div v-loading="loadingSkills" class="skills-layout">
+              <aside class="skills-list">
+                <button
+                  v-for="s in skills"
+                  :key="s.id"
+                  type="button"
+                  class="skill-item"
+                  :class="{ active: s.id === selectedSkillId }"
+                  @click="pickSkill(s)"
+                >
+                  <div class="skill-name">{{ s.name }}</div>
+                  <div class="skill-desc">{{ s.desc }}</div>
+                </button>
+              </aside>
+
+              <div v-if="activeSkill" class="skill-editor-pane">
+                <div class="sub-panel-header">
+                  <div>
+                    <div class="panel-title">{{ activeSkill.name }}</div>
+                    <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px">{{ activeSkill.desc }}</div>
+                  </div>
+                  <el-button type="primary" :icon="Check" :loading="savingSkill" @click="saveActiveSkill">
+                    保存规范
+                  </el-button>
+                </div>
+                <el-input
+                  v-model="skillContent"
+                  type="textarea"
+                  :rows="22"
+                  class="code-editor-textarea"
+                  placeholder="请输入该环节的测试规范说明（支持 Markdown）"
+                />
+              </div>
+            </div>
+          </el-tab-pane>
+
+          <!-- 团队账号与权限 -->
+          <el-tab-pane label="团队账号" name="users">
+            <template v-if="isAdmin">
+              <div class="sub-panel-header" style="margin-bottom: 12px">
+                <div style="font-size: 13px; color: var(--text-muted)">
+                  管理平台登录账号、角色权限（管理员 / 测试工程师 / 只读成员）以及可访问的测试项目范围。
+                </div>
+                <el-button type="primary" size="small" :icon="Plus" @click="openUserDialog()">新增团队账号</el-button>
+              </div>
+
+              <el-table v-loading="loadingUsers" :data="users" border stripe>
+                <el-table-column prop="username" label="登录账号" width="150">
+                  <template #default="{ row }">
+                    <span class="mono" style="font-weight: 600">{{ row.username }}</span>
                   </template>
                 </el-table-column>
-                <el-table-column label="深度推理" width="90" align="center">
+                <el-table-column prop="display_name" label="姓名" width="150" />
+                <el-table-column label="角色" width="130" align="center">
                   <template #default="{ row }">
-                    <span class="status-pill" :class="row.enable_thinking ? 'pill-primary' : 'pill-muted'">
-                      {{ row.enable_thinking ? '开启' : '关闭' }}
+                    <span class="status-pill" :class="row.role === 'admin' ? 'pill-primary' : 'pill-muted'">
+                      <el-icon><User /></el-icon>
+                      {{ roleText(row.role) }}
                     </span>
                   </template>
                 </el-table-column>
-                <el-table-column label="原生识图" width="110" align="center">
+                <el-table-column label="可访问项目" min-width="220">
                   <template #default="{ row }">
-                    <span class="status-pill" :class="row.supports_vision ? 'pill-success' : 'pill-muted'">
-                      {{ row.supports_vision ? '支持直读' : '纯文本' }}
+                    <span v-if="row.role === 'admin'" style="font-size: 12px; color: var(--text-muted)">全部项目（管理员）</span>
+                    <template v-else-if="row.project_ids?.length">
+                      <el-tag v-for="pid in row.project_ids" :key="pid" size="small" effect="plain" style="margin-right: 4px">
+                        {{ store.projects.find((p) => p.id === pid)?.name || pid }}
+                      </el-tag>
+                    </template>
+                    <span v-else style="font-size: 12px; color: var(--text-muted)">暂未分配项目</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="状态" width="90" align="center">
+                  <template #default="{ row }">
+                    <span class="status-pill" :class="row.is_active ? 'pill-success' : 'pill-danger'">
+                      {{ row.is_active ? '启用' : '停用' }}
                     </span>
                   </template>
                 </el-table-column>
-                <el-table-column label="连通状态" width="140" align="center">
+                <el-table-column label="操作" width="100" align="right">
                   <template #default="{ row }">
-                    <span
-                      v-if="testResultMap[row.alias]"
-                      class="status-pill"
-                      :class="testResultMap[row.alias].ok ? 'pill-success' : 'pill-danger'"
-                    >
-                      {{ testResultMap[row.alias].ok ? `正常 ${testResultMap[row.alias].latency_ms}ms` : '连接失败' }}
-                    </span>
-                    <span v-else style="font-size: 12px; color: var(--text-muted)">未测试</span>
-                  </template>
-                </el-table-column>
-                <el-table-column label="操作" width="210" align="right">
-                  <template #default="{ row }">
-                    <el-button
-                      text
-                      type="success"
-                      size="small"
-                      :icon="Connection"
-                      :loading="testingAlias === row.alias"
-                      @click="handlePingModel(row.alias)"
-                    >
-                      测连通
-                    </el-button>
-                    <el-button text type="primary" size="small" :icon="Edit" @click="openModelDialog(row)">编辑</el-button>
-                    <el-button text type="danger" size="small" :icon="Delete" @click="deleteModel(row.alias)">删除</el-button>
+                    <el-button text type="primary" size="small" :icon="Edit" @click="openUserDialog(row)">编辑</el-button>
                   </template>
                 </el-table-column>
               </el-table>
-            </section>
-
-          </template>
-        </el-tab-pane>
-
-        <el-tab-pane label="模型用量" name="usage" lazy>
-          <ProjectModelUsage v-if="store.activeProject && activeTab === 'usage'" :key="store.activeProject.id"
-            ref="usagePanel" :project="store.activeProject" />
-          <el-empty v-else-if="!store.activeProject" description="选择项目后可查看项目用量" :image-size="64" />
-          <template v-if="config && activeTab === 'usage'">
-            <section class="usage-grid">
-              <div class="sub-panel">
-                <div class="sub-panel-header">
-                  <h2 class="panel-title">全平台 · 模型消耗分布</h2>
-                </div>
-                <EChartBox :option="usageChartOption" height="250px" empty-text="尚无 AI 调用记录，运行一次 AI 测试后自动统计" />
-              </div>
-
-              <div class="sub-panel">
-                <div class="sub-panel-header">
-                  <h2 class="panel-title">全平台 · 模型调用明细</h2>
-                </div>
-                <el-table :data="usageRows" stripe size="small">
-                  <el-table-column prop="alias" label="模型名称" min-width="130">
-                    <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.alias }}</span></template>
-                  </el-table-column>
-                  <el-table-column label="次数" width="80" align="right">
-                    <template #default="{ row }"><span class="num">{{ formatNumber(row.requests) }}</span></template>
-                  </el-table-column>
-                  <el-table-column label="输入量" width="110" align="right">
-                    <template #default="{ row }"><span class="num">{{ formatNumber(row.input_tokens) }}</span></template>
-                  </el-table-column>
-                  <el-table-column label="输出量" width="110" align="right">
-                    <template #default="{ row }"><span class="num">{{ formatNumber(row.output_tokens) }}</span></template>
-                  </el-table-column>
-                  <el-table-column label="合计" width="110" align="right">
-                    <template #default="{ row }"><span class="num" style="font-weight: 600">{{ formatNumber(row.total_tokens) }}</span></template>
-                  </el-table-column>
-                </el-table>
-              </div>
-            </section>
-          </template>
-        </el-tab-pane>
-
-        <el-tab-pane label="效果评测" name="evaluations" lazy>
-          <ProjectEvaluations v-if="store.activeProject" :key="store.activeProject.id" :project="store.activeProject" />
-          <el-empty v-else description="请先创建或选择项目" />
-        </el-tab-pane>
-
-        <!-- AI 测试规范（提示词模板在线编辑） -->
-        <el-tab-pane label="AI 测试规范（提示词）" name="skills">
-          <div class="callout-box callout-info" style="margin-bottom: 14px">
-            <el-icon style="margin-top: 2px; flex-shrink: 0"><InfoFilled /></el-icon>
-            <div>
-              AI 在设计和评审用例、编写脚本、分析失败原因及探索页面时会参考这些规范。粘贴团队的测试标准并保存即可生效，无需重启。
-            </div>
-          </div>
-
-          <div v-loading="loadingSkills" class="skills-layout">
-            <aside class="skills-list">
-              <button
-                v-for="s in skills"
-                :key="s.id"
-                type="button"
-                class="skill-item"
-                :class="{ active: s.id === selectedSkillId }"
-                @click="pickSkill(s)"
-              >
-                <div class="skill-name">{{ s.name }}</div>
-                <div class="skill-desc">{{ s.desc }}</div>
-              </button>
-            </aside>
-
-            <div v-if="activeSkill" class="skill-editor-pane">
-              <div class="sub-panel-header">
-                <div>
-                  <div class="panel-title">{{ activeSkill.name }}</div>
-                  <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px">{{ activeSkill.desc }}</div>
-                </div>
-                <el-button type="primary" :icon="Check" :loading="savingSkill" @click="saveActiveSkill">
-                  保存规范
-                </el-button>
-              </div>
-              <el-input
-                v-model="skillContent"
-                type="textarea"
-                :rows="22"
-                class="code-editor-textarea"
-                placeholder="请输入该环节的测试规范说明（支持 Markdown）"
-              />
-            </div>
-          </div>
-        </el-tab-pane>
-
-        <!-- 团队账号与权限 -->
-        <el-tab-pane label="团队账号与权限" name="users">
-          <template v-if="isAdmin">
-            <div class="sub-panel-header" style="margin-bottom: 12px">
-              <div style="font-size: 13px; color: var(--text-muted)">
-                管理平台登录账号、角色权限（管理员 / 测试工程师 / 只读成员）以及可访问的测试项目范围。
-              </div>
-              <el-button type="primary" size="small" :icon="Plus" @click="openUserDialog()">新增团队账号</el-button>
-            </div>
-
-            <el-table v-loading="loadingUsers" :data="users" border stripe>
-              <el-table-column prop="username" label="登录账号" width="150">
-                <template #default="{ row }">
-                  <span class="mono" style="font-weight: 600">{{ row.username }}</span>
-                </template>
-              </el-table-column>
-              <el-table-column prop="display_name" label="姓名" width="150" />
-              <el-table-column label="角色" width="130" align="center">
-                <template #default="{ row }">
-                  <span class="status-pill" :class="row.role === 'admin' ? 'pill-primary' : 'pill-muted'">
-                    <el-icon><User /></el-icon>
-                    {{ roleText(row.role) }}
-                  </span>
-                </template>
-              </el-table-column>
-              <el-table-column label="可访问项目" min-width="220">
-                <template #default="{ row }">
-                  <span v-if="row.role === 'admin'" style="font-size: 12px; color: var(--text-muted)">全部项目（管理员）</span>
-                  <template v-else-if="row.project_ids?.length">
-                    <el-tag v-for="pid in row.project_ids" :key="pid" size="small" effect="plain" style="margin-right: 4px">
-                      {{ store.projects.find((p) => p.id === pid)?.name || pid }}
-                    </el-tag>
-                  </template>
-                  <span v-else style="font-size: 12px; color: var(--text-muted)">暂未分配项目</span>
-                </template>
-              </el-table-column>
-              <el-table-column label="状态" width="90" align="center">
-                <template #default="{ row }">
-                  <span class="status-pill" :class="row.is_active ? 'pill-success' : 'pill-danger'">
-                    {{ row.is_active ? '启用' : '停用' }}
-                  </span>
-                </template>
-              </el-table-column>
-              <el-table-column label="操作" width="100" align="right">
-                <template #default="{ row }">
-                  <el-button text type="primary" size="small" :icon="Edit" @click="openUserDialog(row)">编辑</el-button>
-                </template>
-              </el-table-column>
-            </el-table>
-          </template>
-          <el-empty v-else description="仅平台管理员可管理团队账号与项目权限" />
-        </el-tab-pane>
-      </el-tabs>
-    </div>
+            </template>
+            <el-empty v-else description="仅平台管理员可管理团队账号与项目权限" />
+          </el-tab-pane>
+        </el-tabs>
+      </div>
+    </WorkspacePanel>
 
     <!-- 新增/编辑模型弹窗 -->
-    <el-dialog v-model="modelDialog" :title="editingModelAlias ? '编辑模型配置' : '新增模型配置'" width="580px" destroy-on-close>
+    <el-dialog v-model="modelDialog" :title="editingModelAlias ? '编辑模型配置' : '新增模型配置'" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
           <el-form-item label="模型名称（自定义别名）" required>
@@ -830,8 +846,8 @@ function roleText(role: string): string {
           <el-form-item label="API Key">
             <el-input v-model="modelForm.api_key" type="password" show-password autocomplete="new-password"
               :disabled="modelForm.clear_api_key"
-              :placeholder="modelForm.existing_key_masked ? '已保存 ' + modelForm.existing_key_masked + '，留空保留原密钥' : '输入此模型的 API Key'" />
-            <el-checkbox v-if="modelForm.existing_key_masked" v-model="modelForm.clear_api_key"
+              :placeholder="modelForm.hasSavedKey ? '已配置，留空保留原密钥' : '输入此模型的 API Key'" />
+            <el-checkbox v-if="modelForm.hasSavedKey" v-model="modelForm.clear_api_key"
               @change="modelForm.api_key = ''">清除此模型的 API Key</el-checkbox>
           </el-form-item>
           <el-form-item label="API Key 环境变量名（可选）">
@@ -863,7 +879,7 @@ function roleText(role: string): string {
     </el-dialog>
 
     <!-- 新增/编辑团队账号弹窗 -->
-    <el-dialog v-model="userDialog" :title="editingUserId ? '编辑团队账号' : '新增团队账号'" width="500px" destroy-on-close>
+    <el-dialog v-model="userDialog" :title="editingUserId ? '编辑团队账号' : '新增团队账号'" width="var(--dialog-short)" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
           <el-form-item label="登录账号" required>
@@ -916,9 +932,10 @@ function roleText(role: string): string {
 }
 
 .sub-panel {
+  min-width: 0;
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 16px;
+  border-radius: var(--radius-lg);
+  padding: var(--gutter);
   background: var(--bg-surface);
 }
 
@@ -954,7 +971,7 @@ function roleText(role: string): string {
   padding: 12px 14px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: #fafbfd;
+  background: var(--bg-subtle);
 }
 
 .sandbox-label {
@@ -970,34 +987,22 @@ function roleText(role: string): string {
   word-break: break-all;
 }
 
-.routes-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+.settings { min-width: 0; }
+.settings > :deep(.el-tabs > .el-tabs__content > .el-tab-pane:not(#pane-models)) {
+  padding-top: 4px;
 }
-
-.route-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: #fafbfd;
-  flex-wrap: wrap;
+.routes-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 18px 28px; }
+.route-title { display: block; font-size: 14px; font-weight: 600; margin-bottom: 7px; }
+.route-card :deep(.el-select__prefix) { color: var(--primary-hover); }
+.expand-routes { margin-top: 18px; }
+.model-name { display: inline-flex; align-items: center; gap: 10px; font-weight: 600; }
+.model-name .icon-tile { width: 30px; height: 30px; border-radius: var(--radius-sm); }
+@media (max-width: 959px) {
+  .routes-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
 }
-
-.route-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-strong);
-}
-
-.route-desc {
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--text-muted);
+@media (max-width: 600px) {
+  .model-name .icon-tile { display: none; }
+  .routes-grid, .models-kpi-grid, .sandbox-grid { grid-template-columns: minmax(0,1fr); }
 }
 
 .usage-grid {
@@ -1008,7 +1013,7 @@ function roleText(role: string): string {
 
 @media (max-width: 1040px) {
   .usage-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -1066,16 +1071,11 @@ function roleText(role: string): string {
 
 .skill-editor-pane {
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 16px;
+  border-radius: var(--radius-lg);
+  padding: var(--gutter);
   background: var(--bg-surface);
 }
 
-.two-col {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 12px;
-}
 
 .form-tip {
   font-size: 12px;

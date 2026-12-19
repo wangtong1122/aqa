@@ -80,6 +80,7 @@ def test_worker_polls_only_due_tasks_once(client):
         db.get(OutboxRow, "later").ready_at = datetime.now(UTC) + timedelta(minutes=1)
     ops = client.get("/api/v1/projects/orders/operations").json()
     assert ops["mode"] == "mysql"
+    assert ops["task_counts"] == {"queued": 2}
     assert {t["status"] for t in ops["tasks"]} == {"queued"}
     pool = Mock()
     poll_tasks(pool)
@@ -88,6 +89,19 @@ def test_worker_polls_only_due_tasks_once(client):
     with session_scope() as db:
         assert db.get(AgentTaskRow, "now").status == "running"
         assert db.get(AgentTaskRow, "later").status == "queued"
+
+
+def test_operation_counts_cover_the_whole_project(client):
+    from aqa.db.tables import AgentTaskRow, OutboxRow
+
+    with session_scope() as db:
+        tasks = [AgentTaskRow(project_id="orders", workflow="case_design", status="completed") for _ in range(101)]
+        db.add_all(tasks)
+        db.flush()
+        db.add_all(OutboxRow(task_id=t.id, state="done") for t in tasks)
+    ops = client.get("/api/v1/projects/orders/operations").json()
+    assert len(ops["tasks"]) == 100
+    assert ops["task_counts"] == {"completed": 101}
 
 
 def test_schedule_does_not_overlap(client):

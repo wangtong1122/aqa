@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import WorkspacePanel from '@/components/WorkspacePanel.vue'
+import { History } from '@lucide/vue'
+import { chartColor } from '@/utils/theme'
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
@@ -6,7 +9,6 @@ import {
   CircleCheck,
   CircleClose,
   Plus,
-  Refresh,
   Stamp,
 } from '@element-plus/icons-vue'
 import type { EChartsOption } from 'echarts'
@@ -169,12 +171,12 @@ const scoreAndFpOption = computed<EChartsOption | null>(() => {
   if (!list.length) return null
   return {
     tooltip: { trigger: 'axis' },
-    legend: { top: 0, textStyle: { fontSize: 12, color: '#344054' } },
+    legend: { top: 0, textStyle: { fontSize: 12, color: chartColor('text') } },
     grid: { left: 46, right: 48, top: 40, bottom: 28 },
     xAxis: {
       type: 'category',
       data: list.map((t) => t.version_name),
-      axisLabel: { fontSize: 12, color: '#344054' },
+      axisLabel: { fontSize: 12, color: chartColor('text') },
     },
     yAxis: [
       {
@@ -182,17 +184,17 @@ const scoreAndFpOption = computed<EChartsOption | null>(() => {
         name: '质量评分',
         min: 0,
         max: 100,
-        nameTextStyle: { fontSize: 12, color: '#667085' },
-        axisLabel: { fontSize: 12, color: '#667085' },
-        splitLine: { lineStyle: { color: '#eaecf0' } },
+        nameTextStyle: { fontSize: 12, color: chartColor('text-muted') },
+        axisLabel: { fontSize: 12, color: chartColor('text-muted') },
+        splitLine: { lineStyle: { color: chartColor('border-subtle') } },
       },
       {
         type: 'value',
         name: '误报率(%)',
         min: 0,
         max: 100,
-        nameTextStyle: { fontSize: 12, color: '#667085' },
-        axisLabel: { fontSize: 12, color: '#667085', formatter: '{value}%' },
+        nameTextStyle: { fontSize: 12, color: chartColor('text-muted') },
+        axisLabel: { fontSize: 12, color: chartColor('text-muted'), formatter: '{value}%' },
         splitLine: { show: false },
       },
     ],
@@ -203,8 +205,8 @@ const scoreAndFpOption = computed<EChartsOption | null>(() => {
         symbol: 'circle',
         symbolSize: 8,
         connectNulls: false,
-        lineStyle: { width: 2.5, color: '#165dff' },
-        itemStyle: { color: '#165dff' },
+        lineStyle: { width: 2.5, color: chartColor('mint-500') },
+        itemStyle: { color: chartColor('mint-500') },
         data: list.map((t) => t.quality_score),
       },
       {
@@ -213,8 +215,8 @@ const scoreAndFpOption = computed<EChartsOption | null>(() => {
         yAxisIndex: 1,
         symbol: 'triangle',
         symbolSize: 9,
-        lineStyle: { width: 2, type: 'dashed', color: '#b54708' },
-        itemStyle: { color: '#b54708' },
+        lineStyle: { width: 2, type: 'dashed', color: chartColor('warning') },
+        itemStyle: { color: chartColor('warning') },
         data: list.map((t) => t.fp_rate ?? 0),
       },
     ],
@@ -226,39 +228,39 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
   if (!list.length) return null
   return {
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    legend: { top: 0, textStyle: { fontSize: 12, color: '#344054' } },
+    legend: { top: 0, textStyle: { fontSize: 12, color: chartColor('text') } },
     grid: { left: 46, right: 20, top: 40, bottom: 28 },
     xAxis: {
       type: 'category',
       data: list.map((t) => t.version_name),
-      axisLabel: { fontSize: 12, color: '#344054' },
+      axisLabel: { fontSize: 12, color: chartColor('text') },
     },
     yAxis: {
       type: 'value',
       minInterval: 1,
-      axisLabel: { fontSize: 12, color: '#667085' },
-      splitLine: { lineStyle: { color: '#eaecf0' } },
+      axisLabel: { fontSize: 12, color: chartColor('text-muted') },
+      splitLine: { lineStyle: { color: chartColor('border-subtle') } },
     },
     series: [
       {
         name: '已生效用例数',
         type: 'bar',
         barMaxWidth: 24,
-        itemStyle: { color: '#165dff', borderRadius: [4, 4, 0, 0] },
+        itemStyle: { color: chartColor('mint-500'), borderRadius: [4, 4, 0, 0] },
         data: list.map((t) => t.cases_approved),
       },
       {
         name: '核心回归用例数',
         type: 'bar',
         barMaxWidth: 24,
-        itemStyle: { color: '#0b7a5c', borderRadius: [4, 4, 0, 0] },
+        itemStyle: { color: chartColor('lavender-ink'), borderRadius: [4, 4, 0, 0] },
         data: list.map((t) => t.regression_total),
       },
       {
         name: '有效缺陷总数',
         type: 'bar',
         barMaxWidth: 24,
-        itemStyle: { color: '#c4322b', borderRadius: [4, 4, 0, 0] },
+        itemStyle: { color: chartColor('danger'), borderRadius: [4, 4, 0, 0] },
         data: list.map((t) => t.defects_total),
       },
     ],
@@ -268,196 +270,195 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
 
 <template>
   <div v-loading="loading" class="page-wrap">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">历史避坑与质量复盘</h1>
-        <p class="page-desc">
-          记录经常出现或有代表性的缺陷，把它们转成业务规则或评审检查项。也可以查看历次上线评估，比较不同版本的质量。
-        </p>
-      </div>
-      <div class="page-actions">
-        <el-button :icon="Refresh" @click="loadEvolution">刷新</el-button>
+    <WorkspacePanel
+      title="历史避坑与复盘"
+      :icon="History"
+      hint="把典型缺陷转成业务规则和评审检查项，对比历次上线评估。"
+      refresh-label="刷新复盘记录"
+      @refresh="loadEvolution"
+    >
+      <template #actions>
         <el-button :icon="Plus" :disabled="!store.activeProjectId" @click="openPatternDialog">新增避坑记录</el-button>
         <el-button type="primary" :icon="Stamp" :disabled="!store.activeVersionId || !data?.current_gate" @click="openDecisionDialog">
-          记录本次上线结论
+          记录上线结论
         </el-button>
-      </div>
-    </div>
+      </template>
 
-    <div class="panel" style="padding: 8px 18px 18px">
-      <el-tabs v-model="activeTab">
-        <!-- Tab 1: 历史避坑库 -->
-        <el-tab-pane :label="`历史避坑库（${data?.patterns?.length || 0}）`" name="patterns">
-          <div v-if="data?.patterns?.length" class="pattern-grid">
-            <article v-for="p in data.patterns" :key="p.id" class="pattern-card">
-              <div class="pattern-head">
-                <div class="pattern-title">{{ p.title }}</div>
-                <span class="status-pill" :class="SEVERITY_MAP[p.severity]?.pill || 'pill-muted'">
-                  {{ SEVERITY_MAP[p.severity]?.label || p.severity }}
-                </span>
-              </div>
-              <div class="pattern-badges">
-                <el-tag size="small" type="info" effect="plain">{{ p.defect_type }}</el-tag>
-                <span class="status-pill pill-primary num">累计出现 {{ p.occurrence_count }} 次</span>
-                <span v-if="p.linked_defect_ids.length" class="num" style="font-size: 12px; color: var(--text-muted)">
-                  关联缺陷 {{ p.linked_defect_ids.length }} 条
-                </span>
-              </div>
-              <div class="pattern-field">
-                <div class="field-cap">常见表现</div>
-                <div class="field-val">{{ p.symptom || '-' }}</div>
-              </div>
-              <div class="pattern-field">
-                <div class="field-cap">常见原因</div>
-                <div class="field-val">{{ p.root_cause_pattern || '-' }}</div>
-              </div>
-              <div class="pattern-field prevention-box">
-                <div class="field-cap">防坑措施（以后设计用例和评审时重点把关）</div>
-                <div class="field-val">{{ p.prevention_rule || '-' }}</div>
-              </div>
-              <div style="display: flex; gap: 8px; margin-top: 10px; justify-content: flex-end">
-                <el-button
-                  size="small"
-                  plain
-                  type="primary"
-                  :loading="promotingKey === `${p.id}:rule`"
-                  @click="handlePromote(p.id, 'rule')"
-                >
-                  转为业务规则
-                </el-button>
-                <el-button
-                  size="small"
-                  plain
-                  type="success"
-                  :loading="promotingKey === `${p.id}:checklist`"
-                  @click="handlePromote(p.id, 'checklist')"
-                >
-                  加入评审清单
-                </el-button>
-              </div>
-            </article>
-          </div>
-          <el-empty v-else description="暂无历史避坑记录，可在缺陷中心一键归入或点击右上角手动新增" />
-        </el-tab-pane>
-
-        <!-- Tab 2: 上线质量评估与历史结论 -->
-        <el-tab-pane :label="`上线质量评估与记录（${data?.decisions?.length || 0}）`" name="gate">
-          <div v-if="data?.current_gate" class="current-gate-box">
-            <div class="gate-top">
-              <div>
-                <div style="font-size: 15px; font-weight: 600; color: var(--text-strong)">
-                  当前版本上线评估（{{ store.activeVersion?.name || '-' }}）
+      <div class="workspace-tabs">
+        <el-tabs v-model="activeTab">
+          <!-- Tab 1: 历史避坑库 -->
+          <el-tab-pane :label="`历史避坑库（${data?.patterns?.length || 0}）`" name="patterns">
+            <div v-if="data?.patterns?.length" class="pattern-grid">
+              <article v-for="p in data.patterns" :key="p.id" class="pattern-card">
+                <div class="pattern-head">
+                  <div class="pattern-title">{{ p.title }}</div>
+                  <span class="status-pill" :class="SEVERITY_MAP[p.severity]?.pill || 'pill-muted'">
+                    {{ SEVERITY_MAP[p.severity]?.label || p.severity }}
+                  </span>
                 </div>
-                <p style="margin: 4px 0 0; font-size: 13px; color: var(--text)">{{ data.current_gate.summary }}</p>
+                <div class="pattern-badges">
+                  <el-tag size="small" type="info" effect="plain">{{ p.defect_type }}</el-tag>
+                  <span class="status-pill pill-primary num">累计出现 {{ p.occurrence_count }} 次</span>
+                  <span v-if="p.linked_defect_ids.length" class="num" style="font-size: 12px; color: var(--text-muted)">
+                    关联缺陷 {{ p.linked_defect_ids.length }} 条
+                  </span>
+                </div>
+                <div class="pattern-field">
+                  <div class="field-cap">常见表现</div>
+                  <div class="field-val">{{ p.symptom || '-' }}</div>
+                </div>
+                <div class="pattern-field">
+                  <div class="field-cap">常见原因</div>
+                  <div class="field-val">{{ p.root_cause_pattern || '-' }}</div>
+                </div>
+                <div class="pattern-field prevention-box">
+                  <div class="field-cap">防坑措施（以后设计用例和评审时重点把关）</div>
+                  <div class="field-val">{{ p.prevention_rule || '-' }}</div>
+                </div>
+                <div style="display: flex; gap: 8px; margin-top: 10px; justify-content: flex-end">
+                  <el-button
+                    size="small"
+                    plain
+                    type="primary"
+                    :loading="promotingKey === `${p.id}:rule`"
+                    @click="handlePromote(p.id, 'rule')"
+                  >
+                    转为业务规则
+                  </el-button>
+                  <el-button
+                    size="small"
+                    plain
+                    type="success"
+                    :loading="promotingKey === `${p.id}:checklist`"
+                    @click="handlePromote(p.id, 'checklist')"
+                  >
+                    加入评审清单
+                  </el-button>
+                </div>
+              </article>
+            </div>
+            <el-empty v-else description="暂无历史避坑记录，可在缺陷中心一键归入或点击右上角手动新增" />
+          </el-tab-pane>
+
+          <!-- Tab 2: 上线质量评估与历史结论 -->
+          <el-tab-pane :label="`上线质量评估与记录（${data?.decisions?.length || 0}）`" name="gate">
+            <div v-if="data?.current_gate" class="current-gate-box">
+              <div class="gate-top">
+                <div>
+                  <div style="font-size: 15px; font-weight: 600; color: var(--text-strong)">
+                    当前版本上线评估（{{ store.activeVersion?.name || '-' }}）
+                  </div>
+                  <p style="margin: 4px 0 0; font-size: 13px; color: var(--text)">{{ data.current_gate.summary }}</p>
+                </div>
+                <div class="filter-group">
+                  <span class="status-pill" :class="GATE_DECISION_MAP[data.current_gate.decision]?.pill || 'pill-muted'">
+                    {{ GATE_DECISION_MAP[data.current_gate.decision]?.label || data.current_gate.decision }}
+                  </span>
+                  <span v-if="data.current_gate.scope_level === 'partial'" class="status-pill pill-warning">局部结论</span>
+                  <span class="num" style="font-size: 18px; font-weight: 700; color: var(--text-strong)">
+                    {{
+                      data.current_gate.quality_score !== null && data.current_gate.quality_score !== undefined
+                        ? `${data.current_gate.quality_score} / 100`
+                        : '未评估'
+                    }}
+                  </span>
+                  <el-button type="primary" size="small" :icon="Stamp" @click="openDecisionDialog">记录本次结论</el-button>
+                </div>
               </div>
-              <div style="display: flex; align-items: center; gap: 10px">
-                <span class="status-pill" :class="GATE_DECISION_MAP[data.current_gate.decision]?.pill || 'pill-muted'">
-                  {{ GATE_DECISION_MAP[data.current_gate.decision]?.label || data.current_gate.decision }}
-                </span>
-                <span v-if="data.current_gate.scope_level === 'partial'" class="status-pill pill-warning">局部结论</span>
-                <span class="num" style="font-size: 18px; font-weight: 700; color: var(--text-strong)">
-                  {{
-                    data.current_gate.quality_score !== null && data.current_gate.quality_score !== undefined
-                      ? `${data.current_gate.quality_score} / 100`
-                      : '未评估'
-                  }}
-                </span>
-                <el-button type="primary" size="small" :icon="Stamp" @click="openDecisionDialog">记录本次结论</el-button>
-              </div>
+
+              <p v-if="data.current_gate.manifest_id">
+                执行清单 {{ data.current_gate.manifest_id.slice(0, 8) }} · 构建 {{ data.current_gate.build_id || '未填写' }} · 环境 {{ data.current_gate.environment }}
+              </p>
+              <el-alert v-if="data.current_gate.approval_issue" type="warning" :closable="false"
+                :title="'仅可归档 · ' + data.current_gate.approval_issue" />
+              <el-table :data="data.current_gate.checklist" size="small" border style="margin-top: 12px">
+                <el-table-column prop="label" label="上线检查项" min-width="220" />
+                <el-table-column label="检查结果" width="110" align="center">
+                  <template #default="{ row }">
+                    <span class="status-pill" :class="row.passed ? 'pill-success' : 'pill-danger'">
+                      <el-icon>
+                        <CircleCheck v-if="row.passed" />
+                        <CircleClose v-else />
+                      </el-icon>
+                      {{ row.passed ? '通过' : '未通过' }}
+                    </span>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="detail" label="实测详情" min-width="240" />
+              </el-table>
             </div>
 
-            <p v-if="data.current_gate.manifest_id">
-              执行清单 {{ data.current_gate.manifest_id.slice(0, 8) }} · 构建 {{ data.current_gate.build_id || '未填写' }} · 环境 {{ data.current_gate.environment }}
-            </p>
-            <el-alert v-if="data.current_gate.approval_issue" type="warning" :closable="false"
-              :title="'仅可归档 · ' + data.current_gate.approval_issue" />
-            <el-table :data="data.current_gate.checklist" size="small" border style="margin-top: 12px">
-              <el-table-column prop="label" label="上线检查项" min-width="220" />
-              <el-table-column label="检查结果" width="110" align="center">
+            <h3 class="sub-heading">历史上线结论记录</h3>
+            <el-table :data="data?.decisions || []" border stripe>
+              <el-table-column prop="version_name" label="版本" width="120">
+                <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.version_name || '-' }}</span></template>
+              </el-table-column>
+              <el-table-column label="决策结论" width="160">
                 <template #default="{ row }">
-                  <span class="status-pill" :class="row.passed ? 'pill-success' : 'pill-danger'">
-                    <el-icon>
-                      <CircleCheck v-if="row.passed" />
-                      <CircleClose v-else />
-                    </el-icon>
-                    {{ row.passed ? '通过' : '未通过' }}
+                  <span class="status-pill" :class="GATE_DECISION_MAP[row.decision]?.pill || 'pill-muted'">
+                    {{ GATE_DECISION_MAP[row.decision]?.label || row.decision }}
                   </span>
                 </template>
               </el-table-column>
-              <el-table-column prop="detail" label="实测详情" min-width="240" />
+              <el-table-column label="质量评分" width="96" align="right">
+                <template #default="{ row }">
+                  <span class="num" style="font-weight: 600">
+                    {{ row.quality_score !== null && row.quality_score !== undefined ? row.quality_score : '未评估' }}
+                  </span>
+                </template>
+              </el-table-column>
+              <el-table-column label="阻断缺陷数" width="106" align="right">
+                <template #default="{ row }"><span class="num">{{ row.blocking_defect_ids.length }}</span></template>
+              </el-table-column>
+              <el-table-column prop="summary" label="决策摘要" min-width="240" />
+              <el-table-column prop="created_by" label="记录人" width="100" />
+              <el-table-column label="记录时间" width="144">
+                <template #default="{ row }"><span class="num">{{ formatTime(row.created_at) }}</span></template>
+              </el-table-column>
             </el-table>
-          </div>
+          </el-tab-pane>
 
-          <h3 class="sub-heading">历史上线结论记录</h3>
-          <el-table :data="data?.decisions || []" border stripe>
-            <el-table-column prop="version_name" label="版本" width="120">
-              <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.version_name || '-' }}</span></template>
-            </el-table-column>
-            <el-table-column label="决策结论" width="160">
-              <template #default="{ row }">
-                <span class="status-pill" :class="GATE_DECISION_MAP[row.decision]?.pill || 'pill-muted'">
-                  {{ GATE_DECISION_MAP[row.decision]?.label || row.decision }}
-                </span>
-              </template>
-            </el-table-column>
-            <el-table-column label="质量评分" width="96" align="right">
-              <template #default="{ row }">
-                <span class="num" style="font-weight: 600">
-                  {{ row.quality_score !== null && row.quality_score !== undefined ? row.quality_score : '未评估' }}
-                </span>
-              </template>
-            </el-table-column>
-            <el-table-column label="阻断缺陷数" width="106" align="right">
-              <template #default="{ row }"><span class="num">{{ row.blocking_defect_ids.length }}</span></template>
-            </el-table-column>
-            <el-table-column prop="summary" label="决策摘要" min-width="240" />
-            <el-table-column prop="created_by" label="记录人" width="100" />
-            <el-table-column label="记录时间" width="144">
-              <template #default="{ row }"><span class="num">{{ formatTime(row.created_at) }}</span></template>
-            </el-table-column>
-          </el-table>
-        </el-tab-pane>
-
-        <!-- Tab 3: 多版本质量变化趋势 -->
-        <el-tab-pane label="多版本质量变化趋势" name="trend">
-          <div class="charts-grid">
-            <div class="chart-card">
-              <div class="chart-title">质量评分与 AI 误报率变化</div>
-              <EChartBox :option="scoreAndFpOption" height="300px" empty-text="暂无多版本质量评分数据" />
+          <!-- Tab 3: 多版本质量变化趋势 -->
+          <el-tab-pane label="多版本质量变化趋势" name="trend">
+            <div class="charts-grid">
+              <div class="chart-card">
+                <div class="chart-title">质量评分与 AI 误报率变化</div>
+                <EChartBox :option="scoreAndFpOption" height="300px" empty-text="暂无多版本质量评分数据" />
+              </div>
+              <div class="chart-card">
+                <div class="chart-title">已生效用例、核心回归数与缺陷数变化</div>
+                <EChartBox :option="assetsAndDefectsOption" height="300px" empty-text="暂无多版本测试统计数据" />
+              </div>
             </div>
-            <div class="chart-card">
-              <div class="chart-title">已生效用例、核心回归数与缺陷数变化</div>
-              <EChartBox :option="assetsAndDefectsOption" height="300px" empty-text="暂无多版本测试统计数据" />
-            </div>
-          </div>
 
-          <h3 class="sub-heading">各版本质量对比表</h3>
-          <el-table :data="data?.trend || []" border stripe>
-            <el-table-column prop="version_name" label="版本" width="140">
-              <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.version_name }}</span></template>
-            </el-table-column>
-            <el-table-column label="质量评分" width="110" align="right">
-              <template #default="{ row }">
-                <span class="num">
-                  {{ row.quality_score !== null && row.quality_score !== undefined ? row.quality_score : '-' }}
-                </span>
-              </template>
-            </el-table-column>
-            <el-table-column prop="cases_approved" label="已生效用例数" width="130" align="right" />
-            <el-table-column prop="regression_total" label="核心回归数" width="130" align="right" />
-            <el-table-column prop="defects_total" label="有效缺陷数" width="120" align="right" />
-            <el-table-column label="AI 误报率" min-width="120" align="right">
-              <template #default="{ row }">
-                <span class="num">{{ row.fp_rate !== null ? `${row.fp_rate}%` : '-' }}</span>
-              </template>
-            </el-table-column>
-          </el-table>
-        </el-tab-pane>
-      </el-tabs>
-    </div>
+            <h3 class="sub-heading">各版本质量对比表</h3>
+            <el-table :data="data?.trend || []" border stripe>
+              <el-table-column prop="version_name" label="版本" width="140">
+                <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.version_name }}</span></template>
+              </el-table-column>
+              <el-table-column label="质量评分" width="110" align="right">
+                <template #default="{ row }">
+                  <span class="num">
+                    {{ row.quality_score !== null && row.quality_score !== undefined ? row.quality_score : '-' }}
+                  </span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="cases_approved" label="已生效用例数" width="130" align="right" />
+              <el-table-column prop="regression_total" label="核心回归数" width="130" align="right" />
+              <el-table-column prop="defects_total" label="有效缺陷数" width="120" align="right" />
+              <el-table-column label="AI 误报率" min-width="120" align="right">
+                <template #default="{ row }">
+                  <span class="num">{{ row.fp_rate !== null ? `${row.fp_rate}%` : '-' }}</span>
+                </template>
+              </el-table-column>
+            </el-table>
+          </el-tab-pane>
+        </el-tabs>
+      </div>
+    </WorkspacePanel>
 
     <!-- 新增避坑记录弹窗 -->
-    <el-dialog v-model="patternDialog" title="新增历史避坑记录" width="580px" destroy-on-close>
+    <el-dialog v-model="patternDialog" title="新增历史避坑记录" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="问题标题" required>
           <el-input v-model="patternForm.title" placeholder="例如 敏感列表接口缺失权限校验与部门数据隔离" />
@@ -494,7 +495,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
     </el-dialog>
 
     <!-- 记录发布门禁决策弹窗 -->
-    <el-dialog v-model="decisionDialog" title="记录本版本上线结论" width="520px" destroy-on-close>
+    <el-dialog v-model="decisionDialog" title="记录本版本上线结论" width="var(--dialog-short)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="决策意见与审批说明">
           <el-input v-model="decisionSummary" type="textarea" :rows="4" placeholder="记录本次发布检查结论、风险豁免或阻断要求" />
@@ -511,8 +512,8 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
 <style scoped>
 .pattern-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(min(420px,100%),1fr));
+  gap: var(--gutter);
 }
 
 @media (max-width: 1000px) {
@@ -523,8 +524,8 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
 
 .pattern-card {
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  padding: var(--gutter);
   background: var(--bg-surface);
   display: flex;
   flex-direction: column;
@@ -539,7 +540,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
 }
 
 .pattern-title {
-  font-size: 14px;
+  font-size: 18px;
   font-weight: 600;
   color: var(--text-strong);
 }
@@ -552,7 +553,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
 }
 
 .pattern-field {
-  font-size: 12px;
+  font-size: 14px;
 }
 
 .field-cap {
@@ -577,7 +578,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
   padding: 14px 16px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: #fafbfd;
+  background: var(--bg-subtle);
 }
 
 .gate-top {
@@ -621,9 +622,4 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
   margin-bottom: 10px;
 }
 
-.two-col {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 12px;
-}
 </style>

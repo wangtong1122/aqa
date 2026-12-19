@@ -58,5 +58,5 @@ const reason = computed(() => {
 .recording { padding: 12px; border: 1px solid var(--el-border-color); border-radius: 8px; margin: 12px 0; }
 .bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 a { margin-left: auto; color: var(--el-color-primary); }
-video { display: block; width: 100%; max-height: 50vh; margin-top: 12px; background: #111827; border-radius: 6px; }
+video { display: block; width: 100%; max-height: 50vh; margin-top: 12px; background: var(--text); border-radius: 6px; }
 </style>

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import WorkspacePanel from '@/components/WorkspacePanel.vue'
+import { ChevronDown, ClipboardList, Ellipsis, ListFilter, Plus as Add, Sparkles, Upload } from '@lucide/vue'
+import { useMedia } from '@/utils/useMedia'
 import CaseMaterials from "@/components/CaseMaterials.vue"
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
@@ -17,7 +20,6 @@ import {
   Plus,
   Refresh,
   Search,
-  Upload,
   UploadFilled,
   VideoPlay,
   WarningFilled,
@@ -193,6 +195,32 @@ const filteredCases = computed(() => {
   )
 })
 
+const caseCount = computed(() => {
+  if (!store.activeVersionId) return
+  if (loading.value) return '…'
+  return (hasActiveFilters.value ? '匹配 ' : '') + filteredCases.value.length + ' 条'
+})
+
+const narrow = useMedia('(max-width: 959px)')
+const phone = useMedia('(max-width: 479px)')
+const casePage = ref(1)
+const pageSize = ref(10)
+const moreFilters = ref(false)
+const showTechnical = ref(false)
+const pageCases = computed(() => {
+  const start = (casePage.value - 1) * pageSize.value
+  return filteredCases.value.slice(start, start + pageSize.value)
+})
+
+watch([filterReq, filterDimension, filterPriority, filterStatus, filterKeyword, () => store.activeVersionId, () => store.activeProjectId], () => {
+  casePage.value = 1
+  if (selectedCases.value.length) ElMessage.info('筛选范围已更改，已清空跨页选择')
+  clearCaseSelection()
+})
+watch(() => filteredCases.value.length, total => {
+  casePage.value = Math.min(casePage.value, Math.max(1, Math.ceil(total / pageSize.value)))
+})
+
 const reqTitleMap = computed(() => {
   const m: Record<string, string> = {}
   for (const r of requirements.value) {
@@ -222,19 +250,25 @@ async function loadMeta() {
   }
 }
 
+let latestList = 0
 async function loadCases() {
+  const requestId = ++latestList
   if (!store.activeProjectId || !store.activeVersionId) {
     cases.value = []
+    loading.value = false
     return
   }
   loading.value = true
   try {
-    cases.value = await testCasesApi.list(store.activeProjectId, store.activeVersionId, {
+    const items = await testCasesApi.list(store.activeProjectId, store.activeVersionId, {
       requirement_id: filterReq.value || undefined,
       dimension: filterDimension.value || undefined,
       priority: filterPriority.value || undefined,
       status: filterStatus.value || undefined,
     })
+    if (requestId !== latestList) return
+    clearCaseSelection()
+    cases.value = items
     // 若 URL 指定了 ?case=<id>，自动打开抽屉
     if (typeof route.query.case === 'string' && route.query.case) {
       const target = cases.value.find((c) => c.id === route.query.case || c.code === route.query.case)
@@ -243,9 +277,11 @@ async function loadCases() {
       }
     }
   } catch (err) {
+    if (requestId !== latestList) return
+    cases.value = []
     ElMessage.error(err instanceof Error ? err.message : '加载测试用例失败')
   } finally {
-    loading.value = false
+    if (requestId === latestList) loading.value = false
   }
 }
 
@@ -689,7 +725,7 @@ const reviewHistoryDrawer = ref(false)
 const loadingReviews = ref(false)
 
 function openReviewDialog() {
-  reviewForm.requirement_id = filterReq.value || ''
+  reviewForm.requirement_id = selectedCases.value.length ? '' : filterReq.value || ''
   reviewForm.checklist_id = checklists.value[0]?.id || ''
   reviewForm.auto_fix = true
   reviewForm.model = ''
@@ -815,7 +851,33 @@ const runAutoDiagnose = ref(true)
 const runDrawerOpen = ref(false)
 const activeRunId = ref('')
 
+const approvedForRun = ref<TestCaseItem[] | null>(null)
+const runCountError = ref(false)
+const runCount = computed(() => {
+  if (runMode.value === 'selected') return selectedCases.value.length
+  if (!approvedForRun.value) return null
+  return approvedForRun.value.filter(c => !runReqIds.value.length || runReqIds.value.includes(c.requirement_id || '')).length
+})
+watch([runDialog, runMode], async ([open, mode], _, onCleanup) => {
+  if (!open || mode !== 'requirements' || !store.activeProjectId || !store.activeVersionId) return
+  let current = true
+  onCleanup(() => { current = false })
+  approvedForRun.value = null
+  runCountError.value = false
+  try {
+    const items = await testCasesApi.list(store.activeProjectId, store.activeVersionId, { status: 'approved' })
+    if (current) approvedForRun.value = items
+  } catch {
+    if (current) runCountError.value = true
+  }
+})
+watch([() => store.activeProjectId, () => store.activeVersionId], () => { runDialog.value = false })
+
 function openRunDialog() {
+  if (store.isBaselineActive) {
+    ElMessage.warning('请先选择子版本执行用例，基线回归请前往核心回归测试')
+    return
+  }
   runMode.value = selectedCases.value.length ? 'selected' : 'requirements'
   runReqIds.value = filterReq.value ? [filterReq.value] : requirements.value.slice(0, 1).map((r) => r.id)
   runAutoDiagnose.value = true
@@ -1184,102 +1246,251 @@ function compactRef(refStr: string): string {
 
 <template>
   <div class="page-wrap">
-    <div class="page-head">
-      <div>
-        <h1 class="page-title">测试用例工作台</h1>
-        <p class="page-desc">
-          先编写或让 AI 生成用例，再按清单评审。用例通过后，可以生成脚本并批量执行。最高优先级（P0）的用例还可以加入核心回归列表。
-        </p>
-      </div>
-      <div class="page-actions">
-        <el-button :icon="List" :disabled="!store.activeProjectId" @click="openChecklistDrawer">评审检查清单</el-button>
-        <el-button :icon="DocumentChecked" :disabled="!store.activeVersionId" @click="openReviewHistory">评审历史记录</el-button>
-        <el-button :icon="Download" :disabled="!cases.length" @click="openExportDialog">批量导出 xlsx</el-button>
-        <el-button :icon="Plus" :disabled="!store.activeVersionId" @click="openNewCaseDrawer">新建用例</el-button>
-        <el-button type="primary" plain :icon="Upload" :disabled="!store.activeVersionId" @click="openImportCasesDialog">
-          导入旧用例 AI 生成
+    <WorkspacePanel title="测试用例" :icon="ClipboardList" :badge="caseCount">
+      <template #tools>
+        <el-dropdown trigger="click" placement="bottom-end">
+          <el-button text class="more-actions" aria-label="更多用例操作">
+            更多<ChevronDown :size="14" aria-hidden="true" />
+          </el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item :icon="List" :disabled="!store.activeProjectId" @click="openChecklistDrawer">评审检查清单</el-dropdown-item>
+              <el-dropdown-item :icon="DocumentChecked" :disabled="!store.activeVersionId" @click="openReviewHistory">评审历史记录</el-dropdown-item>
+              <el-dropdown-item :icon="Download" :disabled="!cases.length" @click="openExportDialog">批量导出 Excel</el-dropdown-item>
+              <el-dropdown-item :icon="Cpu" :disabled="!store.activeVersionId" @click="openReviewDialog">AI 辅助评审</el-dropdown-item>
+              <el-dropdown-item :icon="VideoPlay" :disabled="!store.activeVersionId" @click="openRunDialog">执行用例</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </template>
+      <template #actions>
+        <el-button :icon="Upload" aria-label="导入用例" :disabled="!store.activeVersionId" @click="openImportCasesDialog">
+          导入<span class="case-suffix">用例</span>
         </el-button>
-        <el-button type="primary" :icon="MagicStick" :disabled="!store.activeVersionId" @click="openGenerateDialog">
-          AI 生成用例
+        <el-button :icon="Add" aria-label="新建用例" :disabled="!store.activeVersionId" @click="openNewCaseDrawer">
+          新建<span class="case-suffix">用例</span>
         </el-button>
-      </div>
-    </div>
-
-    <PageTaskWorkbench
-      ref="taskWorkbenchRef"
-      :project-id="store.activeProjectId"
-      :version-id="store.activeVersionId"
-      scope="test_cases"
-      title="测试用例 AI 任务与智能体运行工作台"
-      @task-completed="onTaskDone"
-      @task-progress="onTaskProgress"
-    />
-
-    <!-- 筛选与批量操作栏 -->
-    <div class="filter-bar">
-      <div class="filter-group">
-        <el-select v-model="filterReq" clearable placeholder="按需求筛选" style="width: 210px">
-          <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
-        </el-select>
-        <el-select v-model="filterDimension" clearable placeholder="测试维度" style="width: 128px">
-          <el-option v-for="d in DIMENSION_OPTIONS" :key="d.value" :label="d.label" :value="d.value" />
-        </el-select>
-        <el-select v-model="filterPriority" clearable placeholder="优先级" style="width: 100px">
-          <el-option v-for="p in PRIORITY_OPTIONS" :key="p" :label="p" :value="p" />
-        </el-select>
-        <el-select v-model="filterStatus" clearable placeholder="用例状态" style="width: 146px">
-          <el-option label="待评审" value="in_review" />
-          <el-option label="已生效" value="approved" />
-          <el-option label="需重新核对" value="rule_changed" />
-          <el-option label="草稿" value="draft" />
-          <el-option label="已淘汰" value="rejected" />
-        </el-select>
-        <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号/标题/模块" style="width: 180px" />
-      </div>
-
-      <div class="filter-group">
-        <el-button :icon="Refresh" size="small" @click="loadCases">刷新</el-button>
-        <el-button size="small" :icon="Cpu" :disabled="!store.activeVersionId" @click="openReviewDialog">
-          AI 辅助评审
+        <el-button type="primary" :icon="Sparkles" aria-label="AI 生成用例" :disabled="!store.activeVersionId" @click="openGenerateDialog">
+          AI 生成<span class="case-suffix">用例</span>
         </el-button>
-        <el-button
-          size="small"
-          type="success"
-          :icon="Finished"
-          :loading="approving"
-          :disabled="!selectedCases.length"
-          @click="handleApproveSelected"
+      </template>
+
+      <PageTaskWorkbench
+        ref="taskWorkbenchRef"
+        :project-id="store.activeProjectId"
+        :version-id="store.activeVersionId"
+        scope="test_cases"
+        title="用例 AI 任务"
+        @task-completed="onTaskDone"
+        @task-progress="onTaskProgress"
+      />
+
+      <div class="case-panel">
+        <div class="case-filters">
+          <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号、标题或模块" />
+          <el-select v-model="filterDimension" clearable placeholder="测试维度">
+            <el-option v-for="d in DIMENSION_OPTIONS" :key="d.value" :label="d.label" :value="d.value" />
+          </el-select>
+          <el-select v-model="filterPriority" clearable placeholder="优先级">
+            <el-option v-for="p in PRIORITY_OPTIONS" :key="p" :label="p" :value="p" />
+          </el-select>
+          <el-select v-model="filterStatus" clearable placeholder="用例状态">
+            <el-option label="待评审" value="in_review" />
+            <el-option label="已生效" value="approved" />
+            <el-option label="需重新核对" value="rule_changed" />
+            <el-option label="草稿" value="draft" />
+            <el-option label="已淘汰" value="rejected" />
+          </el-select>
+          <el-button :icon="ListFilter" :aria-expanded="moreFilters" aria-label="更多筛选与列设置" title="更多筛选与列设置"
+            :type="moreFilters || filterReq ? 'primary' : 'default'" @click="moreFilters = !moreFilters" />
+          <el-button :icon="Refresh" aria-label="刷新用例" title="刷新用例" @click="loadCases" />
+        </div>
+        <div v-if="moreFilters || filterReq || hasActiveFilters" class="filter-group">
+          <el-select v-if="moreFilters || filterReq" v-model="filterReq" clearable placeholder="按需求筛选" style="width: 210px">
+            <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
+          </el-select>
+          <el-checkbox v-if="moreFilters && !narrow" v-model="showTechnical">显示模块、追溯与脚本状态</el-checkbox>
+          <el-button v-if="hasActiveFilters" link type="primary" @click="resetFilters">重置筛选</el-button>
+        </div>
+        <div v-if="selectedCases.length" class="selection-banner">
+          <div class="selection-banner-left" role="status">
+            已选 {{ selectedCases.length }} 条{{ filteredCases.length > pageSize ? '（含跨页）' : '' }}
+            <el-button link type="primary" @click="clearCaseSelection">清空选择</el-button>
+          </div>
+          <div class="filter-group">
+            <el-button :icon="Cpu" @click="openReviewDialog">AI 辅助评审</el-button>
+            <el-button :icon="Finished" :loading="approving" @click="handleApproveSelected">确认生效</el-button>
+            <el-button :loading="generatingScripts" @click="handleGenerateScripts">生成脚本</el-button>
+            <el-button type="primary" :icon="VideoPlay" @click="openRunDialog">执行用例</el-button>
+          </div>
+        </div>
+        <el-table
+          ref="caseTableRef"
+          v-loading="loading"
+          class="clickable-table"
+          :data="pageCases"
+          row-key="id"
+          @selection-change="(rows: TestCaseItem[]) => (selectedCases = rows)"
+          @row-click="(row: TestCaseItem) => openCaseDrawer(row)"
         >
-          确认通过并生效（{{ selectedCases.length }}）
-        </el-button>
-        <el-button
-          size="small"
-          type="primary"
-          plain
-          :loading="generatingScripts"
-          :disabled="!selectedCases.length"
-          @click="handleGenerateScripts"
-        >
-          生成脚本
-        </el-button>
-        <el-button size="small" type="primary" :icon="VideoPlay" :disabled="!store.activeVersionId" @click="openRunDialog">
-          执行用例
-        </el-button>
+          <template #empty>
+            <div v-if="!loading" class="case-empty" role="status">
+              <img src="@/assets/mint/folder.webp" width="108" alt="" />
+              <strong>{{ hasActiveFilters ? '没有匹配的用例' : '暂无测试用例' }}</strong>
+              <span v-if="hasActiveFilters">请调整关键词或重置筛选条件。</span>
+              <span v-else-if="!store.activeProjectId">请先在顶部选择项目。</span>
+              <span v-else-if="!store.activeVersionId">请先在顶部选择或新建版本。</span>
+              <span v-else-if="store.isBaselineActive">基线汇总各子版本的用例。请先切换到子版本，再新建或导入用例。</span>
+              <span v-else>可在右上方导入已有用例、手动新建或使用 AI 生成用例。</span>
+            </div>
+          </template>
+          <el-table-column type="selection" :reserve-selection="true" width="44" />
+          <el-table-column v-if="!narrow" prop="code" label="用例编号" width="144">
+            <template #default="{ row }">
+              <span class="mono" style="font-weight: 600; color: var(--primary)">{{ row.code }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="用例标题" :min-width="narrow ? 128 : 240">
+            <template #default="{ row }">
+              <span v-if="narrow" class="mono">{{ row.code }} · {{ row.priority }}</span>
+              <div class="case-title">{{ row.title }}</div>
+              <span v-if="phone" class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
+                {{ CASE_STATUS_MAP[row.status]?.label || row.status }}
+              </span>
+              <div v-if="showTechnical && !narrow" class="case-sub">
+                <span v-if="row.module">{{ row.module }}</span>
+                <span v-if="row.requirement_id && reqTitleMap[row.requirement_id]"> · {{ reqTitleMap[row.requirement_id] }}</span>
+              </div>
+              <div v-if="showTechnical && !narrow && hasTrace(row.trace)" class="trace-tags">
+                <span
+                  v-for="refItem in extractTraceTags(row.trace).codeRefs.slice(0, 2)"
+                  :key="`c-${refItem}`"
+                  class="trace-chip trace-chip-code mono"
+                  :title="`源码: ${refItem}`"
+                >
+                  源码 {{ compactRef(refItem) }}
+                </span>
+                <span
+                  v-if="extractTraceTags(row.trace).codeRefs.length > 2"
+                  class="trace-chip trace-chip-code mono"
+                  :title="extractTraceTags(row.trace).codeRefs.join('\n')"
+                >
+                  +{{ extractTraceTags(row.trace).codeRefs.length - 2 }}
+                </span>
+                <span
+                  v-for="ep in extractTraceTags(row.trace).apiEndpoints.slice(0, 2)"
+                  :key="`a-${ep}`"
+                  class="trace-chip trace-chip-api mono"
+                  :title="`接口: ${ep}`"
+                >
+                  {{ ep }}
+                </span>
+                <span
+                  v-if="extractTraceTags(row.trace).apiEndpoints.length > 2"
+                  class="trace-chip trace-chip-api mono"
+                  :title="extractTraceTags(row.trace).apiEndpoints.join('\n')"
+                >
+                  +{{ extractTraceTags(row.trace).apiEndpoints.length - 2 }}
+                </span>
+                <span
+                  v-for="tbl in extractTraceTags(row.trace).dbTables.slice(0, 2)"
+                  :key="`d-${tbl}`"
+                  class="trace-chip trace-chip-db mono"
+                  :title="`库表: ${tbl}`"
+                >
+                  表 {{ tbl }}
+                </span>
+                <span
+                  v-if="extractTraceTags(row.trace).dbTables.length > 2"
+                  class="trace-chip trace-chip-db mono"
+                  :title="extractTraceTags(row.trace).dbTables.join('\n')"
+                >
+                  +{{ extractTraceTags(row.trace).dbTables.length - 2 }}
+                </span>
+                <span
+                  v-for="lc in extractTraceTags(row.trace).legacyCodes.slice(0, 2)"
+                  :key="`l-${lc}`"
+                  class="trace-chip trace-chip-legacy mono"
+                  :title="`源自导入历史用例: ${lc}`"
+                >
+                  源用例 {{ lc }}
+                </span>
+                <span
+                  v-if="extractTraceTags(row.trace).legacyCodes.length > 2"
+                  class="trace-chip trace-chip-legacy mono"
+                  :title="extractTraceTags(row.trace).legacyCodes.join('\n')"
+                >
+                  +{{ extractTraceTags(row.trace).legacyCodes.length - 2 }}
+                </span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="!narrow" label="优先级" width="88" align="center">
+            <template #default="{ row }">
+              <span class="priority" :class="'priority-' + row.priority">{{ row.priority }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="!narrow" label="维度" width="104">
+            <template #default="{ row }">
+              <span>{{ DIMENSION_LABELS[row.dimension] || row.dimension }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="!phone" label="状态" :width="narrow ? 108 : 136" align="center">
+            <template #default="{ row }">
+              <span class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
+                <span class="status-dot" />
+                {{ CASE_STATUS_MAP[row.status]?.label || row.status }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="showTechnical && !narrow" label="回归 / 脚本" width="190">
+            <template #default="{ row }">
+              <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center">
+                <span v-if="row.baseline_regression" class="status-pill pill-primary">
+                  基线回归 · {{ row.regression_kind === 'api' ? '接口' : 'UI' }}
+                </span>
+                <template v-if="row.latest_script">
+                  <span class="status-pill pill-muted mono">v{{ row.latest_script.version }}</span>
+                  <el-tooltip
+                    :disabled="!row.latest_script.verification_note"
+                    :content="row.latest_script.verification_note || ''"
+                    placement="top"
+                  >
+                    <span
+                      class="status-pill"
+                      :class="scriptVerificationMeta(row.latest_script.verification_status).pill"
+                      :title="row.latest_script.verification_note || scriptVerificationMeta(row.latest_script.verification_status).label"
+                    >
+                      {{ scriptVerificationMeta(row.latest_script.verification_status).label }}
+                    </span>
+                  </el-tooltip>
+                </template>
+                <span v-else class="status-pill pill-muted">无脚本</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" :width="narrow ? 52 : 120">
+            <template #default="{ row }">
+              <el-button v-if="!narrow" link type="primary" @click.stop="openCaseDrawer(row)">详情</el-button>
+              <el-dropdown trigger="click" @click.stop>
+                <el-button link :icon="Ellipsis" aria-label="更多操作" @click.stop />
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item :icon="Edit" @click="openCaseDrawer(row)">查看详情</el-dropdown-item>
+                    <el-dropdown-item v-if="row.status === 'approved' && row.priority === 'P0'" @click="toggleRegression(row)">
+                      {{ row.baseline_regression ? '移出基线回归' : '加入基线回归' }}
+                    </el-dropdown-item>
+                    <el-dropdown-item :icon="Delete" @click="deleteCase(row)">删除</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-pagination v-if="filteredCases.length" v-model:current-page="casePage" v-model:page-size="pageSize" :total="filteredCases.length"
+          :pager-count="narrow ? 5 : 7" :page-sizes="[10, 20, 50, 100]" :layout="narrow ? 'prev, pager, next, total' : 'total, sizes, ->, prev, pager, next'" />
       </div>
-
-      <div v-if="cases.length || hasActiveFilters" class="filter-meta">
-        <span class="num">显示 {{ filteredCases.length }} / 共 {{ cases.length }} 条</span>
-        <el-button v-if="hasActiveFilters" text type="primary" size="small" @click="resetFilters">重置筛选</el-button>
-      </div>
-    </div>
-
-    <!-- 批量选择提示条 -->
-    <div v-if="selectedCases.length > 0" class="selection-banner" role="status" aria-live="polite">
-      <div class="selection-banner-left">
-        <span>已选择 <strong class="num">{{ selectedCases.length }}</strong> 条用例。可以批量评审、生成脚本或导出 Excel 文件。</span>
-      </div>
-      <el-button text type="primary" size="small" @click="clearCaseSelection">清空选择</el-button>
-    </div>
+    </WorkspacePanel>
 
     <!-- 近期需求执行快捷条 -->
     <div v-if="recentRuns.length" class="recent-runs-bar">
@@ -1297,178 +1508,8 @@ function compactRef(refStr: string): string {
       </button>
     </div>
 
-    <!-- 测试用例主表 -->
-    <div class="panel">
-      <el-table
-        ref="caseTableRef"
-        v-loading="loading"
-        class="clickable-table"
-        :data="filteredCases"
-        stripe
-        row-key="id"
-        @selection-change="(rows: TestCaseItem[]) => (selectedCases = rows)"
-        @row-click="(row: TestCaseItem) => openCaseDrawer(row)"
-      >
-        <template #empty>
-          <el-empty
-            :description="hasActiveFilters ? '当前筛选条件下没有匹配的测试用例' : '本版本还没有用例。可以导入已有用例、让 AI 生成或手动新建。'"
-            :image-size="64"
-          >
-            <div class="empty-action-wrap">
-              <el-button v-if="hasActiveFilters" size="small" @click="resetFilters">重置筛选条件</el-button>
-              <template v-else>
-                <el-button size="small" :icon="Plus" :disabled="!store.activeVersionId" @click="openNewCaseDrawer">新建用例</el-button>
-                <el-button type="primary" plain size="small" :icon="Upload" :disabled="!store.activeVersionId" @click="openImportCasesDialog">
-                  导入旧用例 AI 生成
-                </el-button>
-                <el-button type="primary" size="small" :icon="MagicStick" :disabled="!store.activeVersionId" @click="openGenerateDialog">
-                  AI 生成用例
-                </el-button>
-              </template>
-            </div>
-          </el-empty>
-        </template>
-        <el-table-column type="selection" width="44" />
-        <el-table-column prop="code" label="用例编号" width="144">
-          <template #default="{ row }">
-            <span class="mono" style="font-weight: 600; color: var(--primary)">{{ row.code }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="优先级" width="76" align="center">
-          <template #default="{ row }">
-            <el-tag :type="priorityTagType(row.priority)" size="small" effect="plain">{{ row.priority }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="维度" width="104">
-          <template #default="{ row }">
-            <span>{{ DIMENSION_LABELS[row.dimension] || row.dimension }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="用例标题与所属模块" min-width="280">
-          <template #default="{ row }">
-            <div class="case-title">{{ row.title }}</div>
-            <div class="case-sub">
-              <span v-if="row.module">{{ row.module }}</span>
-              <span v-if="row.requirement_id && reqTitleMap[row.requirement_id]"> · {{ reqTitleMap[row.requirement_id] }}</span>
-            </div>
-            <div v-if="hasTrace(row.trace)" class="trace-tags">
-              <span
-                v-for="refItem in extractTraceTags(row.trace).codeRefs.slice(0, 2)"
-                :key="`c-${refItem}`"
-                class="trace-chip trace-chip-code mono"
-                :title="`源码: ${refItem}`"
-              >
-                源码 {{ compactRef(refItem) }}
-              </span>
-              <span
-                v-if="extractTraceTags(row.trace).codeRefs.length > 2"
-                class="trace-chip trace-chip-code mono"
-                :title="extractTraceTags(row.trace).codeRefs.join('\n')"
-              >
-                +{{ extractTraceTags(row.trace).codeRefs.length - 2 }}
-              </span>
-              <span
-                v-for="ep in extractTraceTags(row.trace).apiEndpoints.slice(0, 2)"
-                :key="`a-${ep}`"
-                class="trace-chip trace-chip-api mono"
-                :title="`接口: ${ep}`"
-              >
-                {{ ep }}
-              </span>
-              <span
-                v-if="extractTraceTags(row.trace).apiEndpoints.length > 2"
-                class="trace-chip trace-chip-api mono"
-                :title="extractTraceTags(row.trace).apiEndpoints.join('\n')"
-              >
-                +{{ extractTraceTags(row.trace).apiEndpoints.length - 2 }}
-              </span>
-              <span
-                v-for="tbl in extractTraceTags(row.trace).dbTables.slice(0, 2)"
-                :key="`d-${tbl}`"
-                class="trace-chip trace-chip-db mono"
-                :title="`库表: ${tbl}`"
-              >
-                表 {{ tbl }}
-              </span>
-              <span
-                v-if="extractTraceTags(row.trace).dbTables.length > 2"
-                class="trace-chip trace-chip-db mono"
-                :title="extractTraceTags(row.trace).dbTables.join('\n')"
-              >
-                +{{ extractTraceTags(row.trace).dbTables.length - 2 }}
-              </span>
-              <span
-                v-for="lc in extractTraceTags(row.trace).legacyCodes.slice(0, 2)"
-                :key="`l-${lc}`"
-                class="trace-chip trace-chip-legacy mono"
-                :title="`源自导入历史用例: ${lc}`"
-              >
-                源用例 {{ lc }}
-              </span>
-              <span
-                v-if="extractTraceTags(row.trace).legacyCodes.length > 2"
-                class="trace-chip trace-chip-legacy mono"
-                :title="extractTraceTags(row.trace).legacyCodes.join('\n')"
-              >
-                +{{ extractTraceTags(row.trace).legacyCodes.length - 2 }}
-              </span>
-            </div>
-          </template>
-        </el-table-column>
-        <el-table-column label="状态" width="136" align="center">
-          <template #default="{ row }">
-            <span class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
-              <span class="status-dot" />
-              {{ CASE_STATUS_MAP[row.status]?.label || row.status }}
-            </span>
-          </template>
-        </el-table-column>
-        <el-table-column label="回归 / 脚本" width="224">
-          <template #default="{ row }">
-            <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center">
-              <span v-if="row.baseline_regression" class="status-pill pill-primary">
-                基线回归 · {{ row.regression_kind === 'api' ? '接口' : 'UI' }}
-              </span>
-              <template v-if="row.latest_script">
-                <span class="status-pill pill-muted mono">v{{ row.latest_script.version }}</span>
-                <el-tooltip
-                  :disabled="!row.latest_script.verification_note"
-                  :content="row.latest_script.verification_note || ''"
-                  placement="top"
-                >
-                  <span
-                    class="status-pill"
-                    :class="scriptVerificationMeta(row.latest_script.verification_status).pill"
-                    :title="row.latest_script.verification_note || scriptVerificationMeta(row.latest_script.verification_status).label"
-                  >
-                    {{ scriptVerificationMeta(row.latest_script.verification_status).label }}
-                  </span>
-                </el-tooltip>
-              </template>
-              <span v-else class="status-pill pill-muted">无脚本</span>
-            </div>
-          </template>
-        </el-table-column>
-        <el-table-column label="操作" width="210" align="right">
-          <template #default="{ row }">
-            <el-button
-              v-if="row.status === 'approved' && row.priority === 'P0'"
-              text
-              type="primary"
-              size="small"
-              @click.stop="toggleRegression(row)"
-            >
-              {{ row.baseline_regression ? '移出基线回归' : '加入基线回归' }}
-            </el-button>
-            <el-button text type="primary" size="small" :icon="Edit" @click.stop="openCaseDrawer(row)">详情</el-button>
-            <el-button text type="danger" size="small" :icon="Delete" @click.stop="deleteCase(row)">删除</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-    </div>
-
     <!-- AI 生成用例弹窗（支持不选需求 + 用文字描述测试目的由 AI 结合已知资料自主生成） -->
-    <el-dialog v-model="genDialog" title="AI 生成测试用例" width="600px" destroy-on-close>
+    <el-dialog v-model="genDialog" title="AI 生成测试用例" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="目标需求（选填）">
           <el-select
@@ -1522,7 +1563,7 @@ function compactRef(refStr: string): string {
     </el-dialog>
 
     <!-- 导入历史测试用例并由 AI 智能体生成本平台用例弹窗 -->
-    <el-dialog v-model="importDialog" title="导入历史用例 · AI 生成本平台标准测试用例" width="880px" destroy-on-close>
+    <el-dialog v-model="importDialog" title="导入历史用例 · AI 生成本平台标准测试用例" width="var(--dialog-table)" destroy-on-close>
       <div class="import-dialog-body">
         <el-upload
           drag
@@ -1743,7 +1784,7 @@ function compactRef(refStr: string): string {
     </el-dialog>
 
     <!-- AI 辅助评审弹窗 -->
-    <el-dialog v-model="reviewDialog" title="AI 辅助评审测试用例" width="540px" destroy-on-close>
+    <el-dialog v-model="reviewDialog" title="AI 辅助评审测试用例" width="var(--dialog-short)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="待评审需求（选填）">
           <el-select
@@ -1774,9 +1815,10 @@ function compactRef(refStr: string): string {
         <el-form-item label="自动修改策略">
           <el-switch
             v-model="reviewForm.auto_fix"
-            active-text="发现严重问题时让 AI 直接修改草稿用例"
-            inactive-text="仅给出评审意见与漏测场景，由人工决定"
+            aria-label="允许 AI 修改草稿用例"
+            active-text="自动修改草稿"
           />
+          <div class="strategy-note">{{ reviewForm.auto_fix ? '发现严重问题时，AI 会直接修改草稿用例。' : '仅提供评审意见和漏测场景，由人工决定是否修改。' }}</div>
         </el-form-item>
       </el-form>
       <template #footer>
@@ -1786,8 +1828,12 @@ function compactRef(refStr: string): string {
     </el-dialog>
 
     <!-- 执行测试用例弹窗 -->
-    <el-dialog v-model="runDialog" title="执行测试用例" width="540px" destroy-on-close>
+    <el-dialog v-model="runDialog" title="执行测试用例" width="var(--dialog-short)" destroy-on-close>
       <el-form label-position="top">
+        <div class="selection-banner" style="margin-bottom: 14px" role="status">
+          {{ store.activeProject?.name }} · {{ store.activeVersion?.name }} ·
+          {{ runCount === null ? (runCountError ? '读取失败，请重新打开执行窗口' : '正在核对用例数') : '本次选择 ' + runCount + ' 条用例' }}
+        </div>
         <el-form-item label="执行范围">
           <el-radio-group v-model="runMode">
             <el-radio value="selected">执行当前已勾选的用例（{{ selectedCases.length }} 条）</el-radio>
@@ -1805,12 +1851,12 @@ function compactRef(refStr: string): string {
       </el-form>
       <template #footer>
         <el-button @click="runDialog = false">取消</el-button>
-        <el-button type="primary" :icon="VideoPlay" :loading="triggeringRun" @click="submitRun">立即执行</el-button>
+        <el-button type="primary" :icon="VideoPlay" :loading="triggeringRun" :disabled="!runCount" @click="submitRun">立即执行</el-button>
       </template>
     </el-dialog>
 
     <!-- 自定义评审清单抽屉 -->
-    <el-drawer v-model="checklistDrawer" title="自定义评审规则与检查清单" size="780px" destroy-on-close>
+    <el-drawer v-model="checklistDrawer" title="自定义评审规则与检查清单" size="var(--drawer-detail)" destroy-on-close>
       <div class="checklist-layout">
         <div class="checklist-head">
           <div class="filter-group">
@@ -1852,14 +1898,14 @@ function compactRef(refStr: string): string {
           <div class="ck-items-list">
             <div v-for="(item, idx) in checklistForm.items" :key="idx" class="ck-item-card">
               <div class="ck-item-top">
-                <el-input v-model="item.id" size="small" style="width: 84px" placeholder="CK-1" />
-                <el-input v-model="item.title" size="small" style="flex: 1" placeholder="检查项标题" />
-                <el-select v-model="item.severity" size="small" style="width: 108px">
+                <el-input v-model="item.id" aria-label="检查项编号" size="small" placeholder="CK-1" />
+                <el-input v-model="item.title" aria-label="检查项标题" size="small" placeholder="检查项标题" />
+                <el-select v-model="item.severity" aria-label="严重程度" size="small">
                   <el-option label="阻断项" value="blocking" />
                   <el-option label="建议项" value="advisory" />
                 </el-select>
-                <el-switch v-model="item.enabled" size="small" />
-                <el-button text type="danger" size="small" :icon="Delete" @click="removeChecklistItem(idx)" />
+                <el-switch v-model="item.enabled" aria-label="启用检查项" size="small" />
+                <el-button text type="danger" size="small" :icon="Delete" aria-label="移除检查项" @click="removeChecklistItem(idx)" />
               </div>
               <el-input v-model="item.rule" size="small" placeholder="具体检查要求与判定标准" style="margin-top: 6px" />
             </div>
@@ -1873,7 +1919,7 @@ function compactRef(refStr: string): string {
     </el-drawer>
 
     <!-- AI 评审历史报告抽屉 -->
-    <el-drawer v-model="reviewHistoryDrawer" title="AI 用例评审历史记录" size="760px" destroy-on-close>
+    <el-drawer v-model="reviewHistoryDrawer" title="AI 用例评审历史记录" size="var(--drawer-detail)" destroy-on-close>
       <div v-loading="loadingReviews" class="review-history-body">
         <div v-for="rev in reviews" :key="rev.id" class="review-card">
           <div class="review-card-head">
@@ -1934,7 +1980,7 @@ function compactRef(refStr: string): string {
     <el-drawer
       v-model="caseDrawerOpen"
       :title="isNewCase ? '新建测试用例' : `${drawerCase?.code || ''} · 用例详情与脚本`"
-      size="840px"
+      size="var(--drawer-detail)"
       destroy-on-close
     >
       <div v-if="!isNewCase && drawerCase?.status === 'approved'" class="callout-box callout-info" style="margin-bottom: 12px">
@@ -2021,16 +2067,16 @@ function compactRef(refStr: string): string {
             <div class="exp-list">
               <div v-for="(exp, idx) in caseForm.expectations" :key="idx" class="exp-card">
                 <div class="exp-row">
-                  <el-input v-model="exp.id" size="small" style="width: 68px" placeholder="E1" />
-                  <el-select v-model="exp.check" size="small" style="width: 110px">
+                  <el-input v-model="exp.id" size="small" aria-label="预期编号" placeholder="E1" />
+                  <el-select v-model="exp.check" size="small" aria-label="校验类型">
                     <el-option label="API 响应" value="api" />
                     <el-option label="权限校验" value="permission" />
                     <el-option label="页面 UI" value="ui" />
                     <el-option label="只读库对账" value="db" />
                   </el-select>
-                  <el-input v-model="exp.text" size="small" style="flex: 1" placeholder="客观可判定的预期结果描述" />
-                  <el-input v-model="exp.key_values_text" size="small" style="width: 170px" placeholder="关键值(逗号隔开, 如 403)" />
-                  <el-button text type="danger" size="small" :icon="Delete" :disabled="caseForm.expectations.length <= 1" @click="removeExpectation(idx)" />
+                  <el-input v-model="exp.text" size="small" aria-label="预期结果" placeholder="客观可判定的预期结果描述" />
+                  <el-input v-model="exp.key_values_text" size="small" aria-label="关键值" placeholder="关键值(逗号隔开, 如 403)" />
+                  <el-button text type="danger" size="small" :icon="Delete" aria-label="移除预期" :disabled="caseForm.expectations.length <= 1" @click="removeExpectation(idx)" />
                 </div>
               </div>
             </div>
@@ -2204,13 +2250,13 @@ function compactRef(refStr: string): string {
     />
 
     <!-- 自定义批量导出 xlsx 弹窗 -->
-    <el-dialog v-model="exportDialog" title="自定义批量导出测试用例（xlsx）" width="780px" destroy-on-close>
+    <el-dialog v-model="exportDialog" title="自定义批量导出测试用例（xlsx）" width="var(--dialog-wide)" destroy-on-close>
       <div class="callout-box callout-info" style="margin-bottom: 14px">
         默认使用标准模板列（一级/二级/三级/四级模块、用例名称、优先级、用例类型、测试层级、前置条件、步骤描述、预期结果、第一轮测试、第二轮测试、备注、是否回归用例、是否导入系统），内置表头样式、列宽和自动换行；可自定义勾选附加字段。
       </div>
       <el-form label-position="top">
         <el-form-item label="导出范围">
-          <el-radio-group v-model="exportScope">
+          <el-radio-group v-model="exportScope" class="scope-options">
             <el-radio-button value="selected" :disabled="!selectedCases.length">
               选中项（{{ selectedCases.length }}）
             </el-radio-button>
@@ -2255,6 +2301,61 @@ function compactRef(refStr: string): string {
 </template>
 
 <style scoped>
+@media (min-width: 960px) {
+  .case-panel :deep(td.el-table__cell) { padding-block: 10px; }
+}
+.more-actions svg { margin-left: 5px; }
+@media (max-width: 520px) {
+  .case-panel .selection-banner .filter-group { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .selection-banner .filter-group .el-button { padding-inline: 4px; font-size: 13px; }
+}
+@media (max-width: 365px) {
+  .case-suffix { display: none; }
+}
+.case-panel { padding: var(--gutter); display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; }
+.case-filters {
+  display: grid;
+  grid-template-columns: minmax(190px,2fr) repeat(3,minmax(112px,1fr)) auto auto;
+  gap: 10px;
+}
+.case-filters :deep(.el-input__wrapper),
+.case-filters :deep(.el-select__wrapper),
+.case-filters .el-button { min-height: var(--el-component-size); }
+.case-filters .el-button { width: var(--el-component-size); margin: 0; padding: 0; font-size: 16px; }
+.case-panel :deep(.el-table__empty-text) { width: 100%; line-height: 1.6; }
+.case-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: clamp(260px, 40vh, 400px);
+  padding: 28px 16px;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.case-empty strong { font-size: 16px; font-weight: 600; color: var(--text-strong); margin-top: 6px; }
+.selection-banner { background: var(--bg-active); border: 0; }
+.priority { display: inline-block; background: var(--bg-subtle); padding: 0 10px; font-weight: 600; border-radius: 7px; }
+.priority-P0 { background: var(--peach); color: var(--peach-ink); }
+.priority-P1 { background: var(--lemon); color: var(--lemon-ink); }
+.priority-P2 { background: var(--lavender); color: var(--lavender-ink); }
+.case-panel :deep(.el-dropdown) { vertical-align: middle; margin-left: 10px; }
+@media (max-width: 959px) {
+  .case-filters { grid-template-columns: repeat(2,minmax(0,1fr)) var(--el-component-size); gap: 8px; }
+  .case-filters > :nth-child(4) { grid-column: 1 / -1; }
+  .case-filters > :last-child { grid-column: 3; grid-row: 2; }
+  .case-panel :deep(.el-table .cell) { padding-inline: 5px; }
+  .case-filters .el-input { grid-column: span 2; }
+  .case-panel .mono { font-size: 12px; }
+  .case-panel .el-table .case-title { margin-block: 5px; }
+  .case-filters .el-button:first-of-type { grid-area: 1 / 3; }
+  .case-panel { padding: 12px; }
+  .case-empty { min-height: 240px; padding: 22px 8px; }
+  .case-empty img { width: 88px; }
+  .case-panel :deep(.el-dropdown) { margin-left: 0; }
+}
+
 .recent-runs-bar {
   display: flex;
   align-items: center;
@@ -2287,7 +2388,7 @@ function compactRef(refStr: string): string {
 }
 
 .case-title {
-  font-weight: 500;
+  font-weight: 550;
   color: var(--text-strong);
 }
 
@@ -2379,9 +2480,10 @@ function compactRef(refStr: string): string {
   flex-wrap: wrap;
 }
 
+.strategy-note { flex-basis: 100%; font-size: 12px; color: var(--text-muted); }
 .import-mode-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
   gap: 8px;
   width: 100%;
 }
@@ -2433,17 +2535,6 @@ function compactRef(refStr: string): string {
   background: var(--bg-hover);
 }
 
-.two-col {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 12px;
-}
-
-.three-col {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0 12px;
-}
 
 .section-row {
   display: flex;
@@ -2470,16 +2561,21 @@ function compactRef(refStr: string): string {
   padding: 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: #fafbfd;
+  background: var(--bg-subtle);
 }
 
-.exp-row,
-.ck-item-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.exp-row, .ck-item-top { display: grid; align-items: center; gap: 8px; }
+.exp-row { grid-template-columns: 68px 110px minmax(0, 1fr) 170px 30px; }
+.ck-item-top { grid-template-columns: 84px minmax(0, 1fr) 108px auto 30px; }
+.exp-row > *, .ck-item-top > * { min-width: 0; }
+@media (max-width: 720px) {
+  .exp-row { grid-template-columns: 68px minmax(0, 1fr) 30px; }
+  .ck-item-top { grid-template-columns: 56px minmax(0,1fr) auto 30px; }
+  .exp-row > :nth-child(3), .exp-row > :nth-child(4), .ck-item-top > :nth-child(2) { grid-column: 1 / -1; }
+  .exp-row > .el-button, .ck-item-top > .el-button { grid-area: 1 / -2; }
+  .ck-item-top > .el-select { grid-area: 1 / 2; }
+  .ck-item-top > .el-switch { grid-area: 1 / 3; }
 }
-
 .checklist-layout {
   display: flex;
   flex-direction: column;
@@ -2569,7 +2665,7 @@ function compactRef(refStr: string): string {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   margin-bottom: 10px;
-  background: #fafbfd;
+  background: var(--bg-subtle);
 }
 
 .case-run-top {
@@ -2594,14 +2690,4 @@ function compactRef(refStr: string): string {
   margin-bottom: 8px;
 }
 
-.export-col-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  max-height: 260px;
-  overflow-y: auto;
-}
 </style>

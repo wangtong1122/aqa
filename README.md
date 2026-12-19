@@ -193,6 +193,7 @@ uv run --locked python scripts/export_handbook.py  # 输出 dist/aqa-handbook.ht
 ```
 
 
+- [薄荷助手 UI 规范与组件用法](web/DESIGN.md)
 - [架构与功能设计](docs/architecture.md)
 - [系统 AI 功能实现全览指南](docs/ai-capabilities-guide.md)
 - [基线版本与子版本](docs/baseline-version.md)

@@ -5,30 +5,22 @@ import { ElMessage } from 'element-plus'
 import type { InputInstance } from 'element-plus'
 import {
   Bell,
-  Box,
   Calendar,
-  Compass,
-  Cpu,
   DataAnalysis,
-  Document,
   Expand,
-  Files,
   Fold,
-  FolderOpened,
-  List,
   MagicStick,
   Menu,
-  Notebook,
   Plus,
-  QuestionFilled,
-  RefreshRight,
   Search,
   SwitchButton,
   TrendCharts,
-  User,
   UserFilled,
-  WarningFilled,
 } from '@element-plus/icons-vue'
+import { LayoutDashboard, Folder, BookOpen, FileText, ListChecks, RotateCcw, CalendarCheck,
+  Compass, Bug, History, ChartNoAxesCombined, Settings, Search as SearchIcon,
+  CircleHelp, GitBranch, PanelLeftClose, PanelLeftOpen } from '@lucide/vue'
+import { useMedia } from '@/utils/useMedia'
 import PersonalInbox from '@/components/PersonalInbox.vue'
 import { projectsApi } from '@/api'
 import { useAppStore } from '@/stores/app'
@@ -65,36 +57,36 @@ interface CommandEntry {
 const navGroups: NavGroup[] = [
   {
     title: '质量概览',
-    items: [{ path: '/cockpit', label: '质量驾驶舱', icon: DataAnalysis, keywords: '驾驶舱 上线评估 雷达 指标 总览' }],
+    items: [{ path: '/cockpit', label: '质量驾驶舱', icon: LayoutDashboard, keywords: '驾驶舱 上线评估 雷达 指标 总览' }],
   },
   {
     title: '项目与规则',
     items: [
-      { path: '/projects', label: '项目管理', icon: FolderOpened, keywords: '项目 系统入口 仓库 登录 账号 数据库 版本' },
-      { path: '/rules', label: '业务规则与知识库', icon: Notebook, keywords: '业务规则 知识库 历史资料 扫描' },
+      { path: '/projects', label: '项目管理', icon: Folder, keywords: '项目 系统入口 仓库 登录 账号 数据库 版本' },
+      { path: '/rules', label: '业务规则与知识库', icon: BookOpen, keywords: '业务规则 知识库 历史资料 扫描' },
     ],
   },
   {
     title: '测试设计与执行',
     items: [
-      { path: '/requirements', label: '需求文档', icon: Document, keywords: '需求 原型 导入 解析' },
-      { path: '/test-cases', label: '测试用例', icon: List, keywords: '用例 生成 评审 脚本 执行' },
-      { path: '/regression', label: '核心回归测试', icon: RefreshRight, keywords: '回归 P0 P1 沿用 改动 接口自动化' },
-      { path: '/tasks', label: '任务管理', icon: Calendar, keywords: '任务 调度队列 并发上限' },
+      { path: '/requirements', label: '需求文档', icon: FileText, keywords: '需求 原型 导入 解析' },
+      { path: '/test-cases', label: '测试用例', icon: ListChecks, keywords: '用例 生成 评审 脚本 执行' },
+      { path: '/regression', label: '核心回归测试', icon: RotateCcw, keywords: '回归 P0 P1 沿用 改动 接口自动化' },
+      { path: '/tasks', label: '任务管理', icon: CalendarCheck, keywords: '任务 调度队列 并发上限' },
       { path: '/exploration', label: 'AI 自主探索', icon: Compass, keywords: '探索 自主 逛页面 截图 巡检' },
     ],
   },
   {
     title: '缺陷与复盘',
     items: [
-      { path: '/defects', label: '缺陷中心', icon: WarningFilled, keywords: '缺陷 Bug 致命 严重 误报 原因' },
-      { path: '/evolution', label: '历史避坑与复盘', icon: TrendCharts, keywords: '复盘 避坑 错题 上线评估 趋势' },
-      { path: '/reports', label: '版本测试报告', icon: Files, keywords: '报告 模板 导出 Word PDF HTML Markdown' },
+      { path: '/defects', label: '缺陷中心', icon: Bug, keywords: '缺陷 Bug 致命 严重 误报 原因' },
+      { path: '/evolution', label: '历史避坑与复盘', icon: History, keywords: '复盘 避坑 错题 上线评估 趋势' },
+      { path: '/reports', label: '版本测试报告', icon: ChartNoAxesCombined, keywords: '报告 模板 导出 Word PDF HTML Markdown' },
     ],
   },
   {
     title: '系统设置',
-    items: [{ path: '/models', label: 'AI 模型与系统设置', icon: Cpu, keywords: '模型 测试规范 提示词 容器 账号 权限' }],
+    items: [{ path: '/models', label: '设置', icon: Settings, keywords: 'AI 模型与系统设置 测试规范 提示词 容器 账号 权限' }],
   },
 ]
 
@@ -102,12 +94,17 @@ const allNavItems = navGroups.flatMap((g) => g.items.map((item) => ({ ...item, g
 
 // ---- 响应式侧边栏折叠与移动端抽屉
 const SIDEBAR_STORAGE_KEY = 'aqa_sidebar_collapsed'
-const sidebarCollapsed = ref(localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1')
+const compact = useMedia('(max-width: 1199px)')
+const mobile = useMedia('(max-width: 959px)')
+const savedCollapsed = () => compact.value || localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1'
+const sidebarCollapsed = ref(savedCollapsed())
+watch(compact, () => { sidebarCollapsed.value = savedCollapsed() })
 const mobileNavOpen = ref(false)
+watch(mobile, () => { mobileNavOpen.value = false })
 
 function toggleSidebarCollapsed() {
   sidebarCollapsed.value = !sidebarCollapsed.value
-  localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarCollapsed.value ? '1' : '0')
+  if (!compact.value) localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarCollapsed.value ? '1' : '0')
 }
 
 watch(
@@ -372,7 +369,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="shell-root">
+  <div class="shell-root" :class="{ compact: sidebarCollapsed }">
     <!-- 无障碍跳转主内容链接 -->
     <a href="#main-content" class="skip-link">跳至主内容</a>
 
@@ -381,23 +378,19 @@ onBeforeUnmount(() => {
 
     <!-- 左侧固定导航栏（支持桌面折叠与移动端滑出） -->
     <aside
-      class="shell-sidebar"
+      class="shell-sidebar" :inert="mobile && !mobileNavOpen"
       :class="{ collapsed: sidebarCollapsed, 'mobile-open': mobileNavOpen }"
       aria-label="应用侧边栏"
     >
-      <router-link to="/cockpit" class="brand-header" :title="sidebarCollapsed ? 'AQA 智测平台' : undefined">
-        <div class="brand-mark">
-          <el-icon :size="18"><Box /></el-icon>
-        </div>
+      <router-link to="/cockpit" class="brand-header" aria-label="AQA 智测平台首页" @click="mobileNavOpen = false" :title="sidebarCollapsed ? 'AQA 智测平台' : undefined">
+        <img class="brand-mark" src="@/assets/mint/mark.webp" alt="AQA" />
         <div v-show="!sidebarCollapsed || mobileNavOpen" class="brand-info">
           <div class="brand-name">AQA 智测平台</div>
-          <div class="brand-sub">AI 驱动质量保障 v2</div>
         </div>
       </router-link>
 
       <nav class="sidebar-nav" aria-label="主导航">
         <div v-for="group in navGroups" :key="group.title" class="nav-group">
-          <div v-show="!sidebarCollapsed || mobileNavOpen" class="nav-group-title">{{ group.title }}</div>
           <el-tooltip
             v-for="item in group.items"
             :key="item.path"
@@ -408,7 +401,7 @@ onBeforeUnmount(() => {
           >
             <router-link
               :to="item.path"
-              class="nav-item"
+              class="nav-item" @click="mobileNavOpen = false"
               :class="{ active: route.path === item.path }"
               :aria-current="route.path === item.path ? 'page' : undefined"
               :aria-label="item.label"
@@ -420,43 +413,22 @@ onBeforeUnmount(() => {
         </div>
       </nav>
 
-      <div class="sidebar-footer">
-        <el-tooltip
-          :content="`快速跳转 (${shortcutLabel})`"
-          placement="right"
-          :disabled="!sidebarCollapsed || mobileNavOpen"
-        >
-          <button
-            type="button"
-            class="cmd-trigger"
-            aria-label="快速跳转页面与操作"
-            @click="openCommandPalette"
-          >
-            <el-icon><Search /></el-icon>
-            <span v-show="!sidebarCollapsed || mobileNavOpen">快速跳转页面</span>
-            <kbd v-show="!sidebarCollapsed || mobileNavOpen" class="kbd-chip">{{ shortcutLabel }}</kbd>
-          </button>
-        </el-tooltip>
-
-        <button
-          type="button"
-          class="collapse-btn"
-          :aria-label="sidebarCollapsed ? '展开导航栏' : '收起导航栏'"
-          :title="sidebarCollapsed ? '展开导航栏' : '收起导航栏'"
-          @click="toggleSidebarCollapsed"
-        >
-          <el-icon>
-            <Expand v-if="sidebarCollapsed" />
-            <Fold v-else />
-          </el-icon>
-        </button>
-      </div>
     </aside>
 
     <!-- 右侧主工作区 -->
-    <div class="shell-main">
+    <div class="shell-main" :inert="mobile && mobileNavOpen">
       <header class="shell-topbar">
         <div class="topbar-left">
+          <button
+            type="button"
+            class="collapse-btn"
+            :aria-label="sidebarCollapsed ? '展开导航栏' : '收起导航栏'"
+            :title="sidebarCollapsed ? '展开导航栏' : '收起导航栏'"
+            @click="toggleSidebarCollapsed"
+          >
+            <PanelLeftOpen v-if="sidebarCollapsed" :size="18" />
+            <PanelLeftClose v-else :size="18" />
+          </button>
           <button
             type="button"
             class="mobile-menu-btn"
@@ -467,45 +439,35 @@ onBeforeUnmount(() => {
             <el-icon :size="18"><Menu /></el-icon>
           </button>
 
+          <span class="mobile-brand">AQA 智测平台</span>
           <div class="topbar-context">
             <div class="selector-wrap">
-              <span class="selector-label">项目</span>
               <el-select
                 :model-value="store.activeProjectId"
                 placeholder="选择项目"
                 class="project-select"
+                :title="store.activeProject?.name"
                 filterable
                 :loading="store.loadingContext"
                 aria-label="切换当前项目"
                 @update:model-value="onProjectChange"
               >
+                <template #prefix><Folder :size="16" /></template>
                 <el-option v-for="p in store.projects" :key="p.id" :label="`${p.name} (${p.code})`" :value="p.id" />
               </el-select>
             </div>
 
             <div class="selector-wrap">
-              <span class="selector-label">
-                版本
-                <el-tooltip placement="bottom" :trigger="['hover', 'focus']">
-                  <template #content>
-                    <div class="version-help-text">
-                      <strong>基线版本</strong>汇总所有子版本的需求、用例、缺陷和执行记录，也可以管理和运行核心回归测试。<br />
-                      <strong>子版本</strong>用于新增需求、用例和缺陷，以及运行需求测试和 AI 自主探索。
-                    </div>
-                  </template>
-                  <button type="button" class="version-help" aria-label="查看基线版本和子版本说明">
-                    <el-icon><QuestionFilled /></el-icon>
-                  </button>
-                </el-tooltip>
-              </span>
               <el-select
                 :model-value="store.activeVersionId"
                 placeholder="选择版本"
                 class="version-select"
+                :title="store.activeVersion?.name"
                 :disabled="!store.activeProjectId"
                 aria-label="切换当前版本"
                 @update:model-value="onVersionChange"
               >
+                <template #prefix><GitBranch :size="16" /></template>
                 <el-option v-for="v in store.versions" :key="v.id" :label="v.name" :value="v.id">
                   <div class="ver-option-row">
                     <span>{{ v.name }}</span>
@@ -517,8 +479,21 @@ onBeforeUnmount(() => {
                 </el-option>
               </el-select>
               <el-tooltip content="在当前项目下快速新建子版本" placement="bottom">
-                <el-button size="small" :icon="Plus" @click="openCreateVersion">新建版本</el-button>
+                <el-button aria-label="新建版本" class="new-version" :icon="Plus" @click="openCreateVersion" />
               </el-tooltip>
+              <span class="selector-label">
+                <el-tooltip placement="bottom" :trigger="['hover', 'focus']">
+                  <template #content>
+                    <div class="version-help-text">
+                      <strong>基线版本</strong>汇总所有子版本的需求、用例、缺陷和执行记录，也可以管理和运行核心回归测试。<br />
+                      <strong>子版本</strong>用于新增需求、用例和缺陷，以及运行需求测试和 AI 自主探索。
+                    </div>
+                  </template>
+                  <button type="button" class="version-help" aria-label="查看基线版本和子版本说明">
+                    <CircleHelp :size="16" />
+                  </button>
+                </el-tooltip>
+              </span>
             </div>
           </div>
         </div>
@@ -531,26 +506,20 @@ onBeforeUnmount(() => {
               aria-label="打开快速跳转面板"
               @click="openCommandPalette"
             >
-              <el-icon><Search /></el-icon>
-              <span class="topbar-cmd-text">跳转</span>
-              <kbd class="kbd-chip">{{ shortcutLabel }}</kbd>
+              <SearchIcon :size="16" />
+              <span>快速跳转</span>
+              <kbd>{{ shortcutLabel }}</kbd>
             </button>
           </el-tooltip>
 
           <PersonalInbox ref="inbox" />
           <el-dropdown trigger="click">
             <button type="button" class="user-menu-btn" aria-label="用户账号菜单">
-              <span class="user-avatar">
-                <el-icon><User /></el-icon>
-              </span>
-              <span class="user-meta">
-                <span class="user-name">{{ store.user?.display_name || store.user?.username }}</span>
-                <span class="user-role">{{ roleLabel }}</span>
-              </span>
+              <img class="user-avatar" src="@/assets/mint/avatar.webp" alt="" />
             </button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item disabled>账号：{{ store.user?.username }}</el-dropdown-item>
+                <el-dropdown-item disabled>{{ store.user?.display_name }} ({{ store.user?.username }}) · {{ roleLabel }}</el-dropdown-item>
                 <el-dropdown-item divided :icon="SwitchButton" @click="handleLogout">退出登录</el-dropdown-item>
               </el-dropdown-menu>
             </template>
@@ -571,7 +540,7 @@ onBeforeUnmount(() => {
     <el-dialog
       v-model="versionDialogOpen"
       title="新建项目版本"
-      width="440px"
+      width="var(--dialog-compact)"
       destroy-on-close
       @opened="focusVersionInput"
     >
@@ -606,7 +575,7 @@ onBeforeUnmount(() => {
     <el-dialog
       v-model="cmdOpen"
       title="快速跳转与操作"
-      width="500px"
+      width="var(--dialog-short)"
       destroy-on-close
       @opened="focusCmdInput"
     >
@@ -656,414 +625,129 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .shell-root {
-  display: flex;
-  min-height: 100vh;
-  background: var(--bg-canvas);
+  --rail: 212px;
+  --pad: clamp(18px, 1.65vw, 28px);
+  --header-height: 60px;
 }
-
-.mobile-backdrop {
-  display: none;
-}
-
+.shell-root.compact { --rail: 64px; }
 .shell-sidebar {
-  width: 236px;
-  flex-shrink: 0;
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 40;
+  width: var(--rail);
+  display: flex;
+  flex-direction: column;
   background: var(--bg-surface);
   border-right: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  position: sticky;
-  top: 0;
-  height: 100vh;
-  transition: width var(--transition-base);
-  z-index: 30;
 }
-
-.shell-sidebar.collapsed {
-  width: 68px;
-}
-
-.brand-header {
-  height: 56px;
-  padding: 0 16px;
+.brand-header, .nav-item {
   display: flex;
   align-items: center;
-  gap: 10px;
-  border-bottom: 1px solid var(--border-subtle);
-  text-decoration: none;
-  cursor: pointer;
-  transition: background-color var(--transition-fast);
-}
-
-.shell-sidebar.collapsed .brand-header {
-  justify-content: center;
-  padding: 0 10px;
-}
-
-.brand-header:hover {
-  background: var(--bg-hover);
-}
-
-.brand-mark {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-md);
-  background: var(--primary);
-  color: #ffffff;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.brand-name {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text-strong);
-  line-height: 1.25;
-  white-space: nowrap;
-}
-
-.brand-sub {
-  font-size: 12px;
-  color: var(--text-muted);
-  line-height: 1.25;
-  white-space: nowrap;
-}
-
-.sidebar-nav {
-  flex: 1;
-  overflow-y: auto;
-  padding: 12px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.nav-group {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.nav-group-title {
-  padding: 4px 10px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
-.nav-item {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
+  gap: 12px;
   color: var(--text);
   text-decoration: none;
-  font-size: 13px;
+  white-space: nowrap;
+}
+.brand-header {
+  min-height: var(--header-height);
+  padding-inline: 20px;
+  gap: 9px;
+  border-bottom: 1px solid var(--border);
+}
+.brand-mark { width: 31px; }
+.brand-name { font-size: 17px; font-weight: 700; color: var(--text-strong); }
+.sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 14px 10px 10px;
+}
+.nav-group:last-child { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
+.nav-item {
+  height: 40px;
+  padding-inline: 14px;
+  border-radius: 9px;
+  font-size: 14px;
   font-weight: 500;
-  transition:
-    background-color var(--transition-fast),
-    color var(--transition-fast);
-  white-space: nowrap;
+  margin-bottom: 4px;
 }
-
-.shell-sidebar.collapsed .nav-item {
-  justify-content: center;
-  padding: 9px;
-}
-
-.nav-item:hover {
-  background: var(--bg-hover);
-  color: var(--text-strong);
-}
-
-.nav-item.active {
-  background: var(--primary-soft);
-  color: var(--primary);
-  font-weight: 600;
-}
-
-.nav-icon {
-  font-size: 16px;
-  flex-shrink: 0;
-}
-
-.nav-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.sidebar-footer {
-  padding: 10px 10px;
-  border-top: 1px solid var(--border-subtle);
+.nav-icon { font-size: 18px; color: var(--text-muted); }
+.nav-item:hover { background: var(--bg-hover); }
+.nav-item.active { background: var(--bg-active); color: var(--primary); font-weight: 600; }
+.nav-item.active .nav-icon { color: inherit; }
+.collapsed:not(.mobile-open) :is(.brand-header,.nav-item) { justify-content: center; padding: 0; }
+.shell-main { margin-left: var(--rail); }
+.shell-topbar, .topbar-left, .topbar-context, .selector-wrap, .topbar-actions, .ver-option-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-}
-
-.shell-sidebar.collapsed .sidebar-footer {
-  flex-direction: column;
-}
-
-.cmd-trigger {
-  flex: 1;
   min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--bg-hover);
-  color: var(--text-muted);
-  font-size: 12px;
-  cursor: pointer;
-  transition:
-    border-color var(--transition-fast),
-    color var(--transition-fast),
-    background-color var(--transition-fast);
+  gap: 12px;
 }
-
-.shell-sidebar.collapsed .cmd-trigger {
-  width: 100%;
-  justify-content: center;
-  padding: 8px;
-}
-
-.cmd-trigger:hover {
-  border-color: var(--border-strong);
-  color: var(--text-strong);
-  background: var(--bg-surface);
-}
-
-.collapse-btn {
-  width: 32px;
-  height: 32px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text-muted);
-  cursor: pointer;
-  transition:
-    border-color var(--transition-fast),
-    color var(--transition-fast),
-    background-color var(--transition-fast);
-}
-
-.shell-sidebar.collapsed .collapse-btn {
-  width: 100%;
-}
-
-.collapse-btn:hover {
-  border-color: var(--primary-border);
-  color: var(--primary);
-  background: var(--primary-soft);
-}
-
-.kbd-chip {
-  margin-left: auto;
-  padding: 1px 6px;
-  border-radius: 4px;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  font-size: 12px;
-  font-family: inherit;
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
-.shell-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
 .shell-topbar {
-  min-height: 56px;
-  height: auto;
-  padding: 8px 22px;
+  justify-content: space-between;
+  min-height: var(--header-height);
+  padding-inline: var(--pad);
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px 16px;
-  flex-wrap: wrap;
-  position: sticky;
-  top: 0;
-  z-index: 20;
 }
-
-.topbar-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.mobile-menu-btn {
-  display: none;
-  width: 34px;
-  height: 34px;
+.shell-content { padding: 20px var(--pad) 32px; outline: none; }
+.shell-topbar button:where(:not(.el-button)) {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text-strong);
-  cursor: pointer;
-}
-
-.topbar-context {
-  display: flex;
-  align-items: center;
-  gap: 12px 14px;
-  flex-wrap: wrap;
-}
-
-.selector-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.selector-label {
-  display: inline-flex;
-  align-items: center;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
-.version-help {
-  display: inline-flex;
-  padding: 5px;
-  margin-right: -4px;
+  padding: 0;
   border: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: inherit;
-  font-size: 14px;
-  cursor: help;
-}
-
-.version-help:hover,
-.version-help:focus-visible {
-  color: var(--primary);
-}
-
-.version-help-text {
-  max-width: min(320px, 80vw);
-  line-height: 1.7;
-}
-
-.project-select {
-  width: 220px;
-}
-
-.version-select {
-  width: 176px;
-}
-
-.ver-option-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-}
-
-.topbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-left: auto;
-}
-
-.topbar-cmd-btn {
-  display: none;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--bg-hover);
   color: var(--text-muted);
-  font-size: 12px;
   cursor: pointer;
 }
-
-.topbar-cmd-btn:hover {
-  border-color: var(--border-strong);
-  color: var(--text-strong);
-}
-
-.user-menu-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 8px;
-  border-radius: var(--radius-md);
-  border: 1px solid transparent;
-  background: transparent;
-  cursor: pointer;
-  transition:
-    background-color var(--transition-fast),
-    border-color var(--transition-fast);
-}
-
-.user-menu-btn:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-subtle);
-}
-
-.user-avatar {
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: var(--primary-soft);
-  color: var(--primary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.user-meta {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  line-height: 1.25;
-}
-
-.user-name {
+.shell-topbar button:not(.el-button):hover { color: var(--primary); background: var(--bg-hover); }
+.topbar-left { gap: 10px; }
+.collapse-btn, .mobile-menu-btn, .version-help { width: 32px; height: 34px; }
+.collapse-btn, .mobile-menu-btn { margin-left: -6px; }
+.shell-topbar .mobile-menu-btn, .mobile-brand { display: none; }
+.topbar-context { gap: 10px; }
+.topbar-context::before { content: ''; height: 18px; border-left: 1px solid var(--border); margin-right: 4px; }
+.selector-wrap { gap: 6px; }
+.project-select { width: clamp(180px,16vw,256px); }
+.version-select { width: clamp(194px,14vw,234px); }
+.selector-wrap :deep(.el-select__wrapper), .new-version {
+  min-height: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  border: 0;
+  box-shadow: inset 0 0 0 1px var(--border);
   font-size: 13px;
-  font-weight: 600;
-  color: var(--text-strong);
+  font-weight: 500;
 }
-
-.user-role {
-  font-size: 12px;
-  color: var(--text-muted);
+.selector-wrap :deep(.el-select__wrapper:hover), .new-version:hover { box-shadow: inset 0 0 0 1px var(--border-strong); }
+.selector-wrap :deep(.el-select__wrapper.is-focused) { box-shadow: inset 0 0 0 1px var(--primary); }
+.selector-wrap :deep(.el-select__prefix) { color: var(--primary-hover); }
+.new-version { width: 34px; flex: none; font-size: 16px; padding: 0; }
+.version-help-text { max-width: min(340px,80vw); line-height: 1.8; }
+.selector-label { display: flex; }
+.ver-option-row { justify-content: space-between; }
+.topbar-actions { gap: 14px; }
+.shell-topbar .topbar-cmd-btn {
+  height: 34px;
+  padding: 0 8px 0 11px;
+  background: var(--bg-subtle);
+  gap: 8px;
+  font-size: 13px;
 }
-
-.shell-content {
-  flex: 1;
-  padding: 20px 24px 28px;
-  max-width: 1600px;
-  width: 100%;
-  margin: 0 auto;
-  outline: none;
+.topbar-cmd-btn kbd {
+  margin-left: 16px;
+  padding: 1px 5px;
+  font: inherit; font-size: 12px; line-height: 18px;
+  background: var(--bg-surface);
+  box-shadow: inset 0 0 0 1px var(--border);
+  border-radius: 5px;
 }
-
+.topbar-actions > :deep(.el-dropdown) { border-left: 1px solid var(--border); padding-left: 16px; }
+.user-avatar { width: 32px; height: 32px; border-radius: 50%; }
 .cmd-list {
   margin-top: 12px;
   display: flex;
@@ -1140,76 +824,32 @@ onBeforeUnmount(() => {
   color: var(--text);
 }
 
-@media (max-width: 960px) {
-  .mobile-menu-btn,
-  .topbar-cmd-btn {
-    display: inline-flex;
-  }
-
-  .mobile-backdrop {
-    display: block;
-    position: fixed;
-    inset: 0;
-    background: rgba(16, 24, 40, 0.36);
-    z-index: 39;
-  }
-
-  .shell-sidebar {
-    position: fixed;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 248px !important;
-    transform: translateX(-100%);
-    transition: transform var(--transition-base);
-    z-index: 40;
-    box-shadow: var(--shadow-md);
-  }
-
-  .shell-sidebar.mobile-open {
-    transform: translateX(0);
-  }
-
-  .collapse-btn {
-    display: none;
-  }
-
-  .shell-topbar {
-    padding: 8px 14px;
-  }
-
-  .shell-content {
-    padding: 14px 14px 22px;
-  }
+@media (max-width: 1120px) {
+  .topbar-cmd-btn span, .topbar-cmd-btn kbd { display: none; }
+  .shell-topbar .topbar-cmd-btn { width: 34px; background: transparent; padding: 0; }
 }
-
-@media (max-width: 640px) {
-  .topbar-left {
-    display: contents;
-  }
-
-  .topbar-context {
-    order: 1;
-    width: 100%;
-    gap: 8px;
-  }
-
-  .topbar-context .selector-wrap {
-    flex-wrap: wrap;
-  }
-
-  .project-select {
-    width: 170px;
-  }
-
-  .version-select {
-    width: min(170px, 44vw);
-  }
-
-  .topbar-cmd-text,
-  .topbar-cmd-btn .kbd-chip,
-  .user-meta {
-    display: none;
-  }
+@media (max-width: 959px) {
+  .shell-root { --pad: 14px; --header-height: 54px; }
+  .shell-main { margin: 0; }
+  .shell-content { padding-top: 16px; }
+  .shell-topbar .mobile-menu-btn { display: inline-flex; }
+  .mobile-backdrop { position: fixed; inset: 0; z-index: 39; background: rgb(6 46 35 / 30%); }
+  .shell-sidebar { display: none; width: 224px; }
+  .shell-sidebar.mobile-open { display: flex; }
+  .shell-topbar .collapse-btn { display: none; }
+  .topbar-actions { gap: 8px; }
+}
+@media (max-width: 720px) {
+  .shell-topbar { display: grid; grid-template-columns: auto 1fr auto; gap: 6px; padding-block: 9px 12px; }
+  .topbar-left { display: contents; }
+  .mobile-brand { display: block; font-weight: 650; font-size: 15px; }
+  .topbar-context { grid-row: 2; grid-column: 1 / -1; gap: 6px; margin-top: 3px; }
+  .topbar-context::before, .selector-wrap :deep(.el-select__prefix) { display: none; }
+  .selector-wrap { flex: 1; gap: 4px; }
+  .selector-wrap:last-child { flex: 1.45; }
+  .selector-wrap :deep(.el-select) { width: 100%; min-width: 0; }
+  .selector-wrap :deep(.el-select__wrapper) { padding-inline: 8px; gap: 3px; }
+  .version-help { width: 24px; }
+  .topbar-actions > :deep(.el-dropdown) { padding-left: 10px; }
 }
 </style>

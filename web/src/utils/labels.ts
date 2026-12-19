@@ -180,15 +180,15 @@ export const SCRIPT_STATUS_MAP: Record<string, { label: string; pill: string }> 
 }
 
 export const ROUTE_KEY_LABELS: Record<string, { label: string; desc: string }> = {
-  default: { label: '全局默认模型', desc: '下面未单独指定的环节，统一默认使用这个模型' },
-  rule_extraction: { label: '提炼业务规则（代码/历史资料）', desc: '扫描本地代码库、整理历史资料并提炼项目业务规则' },
-  case_design: { label: 'AI 生成测试用例', desc: '参考需求、业务规则和代码，从不同角度设计测试用例' },
-  case_review: { label: 'AI 辅助评审用例', desc: '按照检查清单和业务规则找出用例中的错误和遗漏，并自动修改' },
-  script_generation: { label: '自动化脚本编写', desc: '根据已生效的用例生成自动化测试脚本或接口回归脚本' },
-  failure_triage: { label: '分析失败原因并尝试修复脚本', desc: '判断失败是因为产品缺陷、脚本错误、环境不稳定，还是预期结果需要更新' },
-  exploration: { label: 'AI 自主探索页面', desc: '操作浏览器，检查页面报错、服务器错误和访问权限问题' },
-  ai_login: { label: 'AI 自动看页面登录', desc: '识别登录页控件结构并规划自动登录步骤（仅看结构，不碰密码）' },
-  vision: { label: '识别原型图和截图', desc: '上传 png/jpg 原型图或设计稿时，用来自动看懂页面布局与按钮' },
+  default: { label: '全局默认', desc: '下面未单独指定的环节，统一默认使用这个模型' },
+  rule_extraction: { label: '规则提炼', desc: '扫描本地代码库、整理历史资料并提炼项目业务规则' },
+  case_design: { label: '用例生成', desc: '参考需求、业务规则和代码，从不同角度设计测试用例' },
+  case_review: { label: '用例评审', desc: '按照检查清单和业务规则找出用例中的错误和遗漏，并自动修改' },
+  script_generation: { label: '脚本编写', desc: '根据已生效的用例生成自动化测试脚本或接口回归脚本' },
+  failure_triage: { label: '失败分析与修复', desc: '判断失败是因为产品缺陷、脚本错误、环境不稳定，还是预期结果需要更新' },
+  exploration: { label: '自主探索', desc: '操作浏览器，检查页面报错、服务器错误和访问权限问题' },
+  ai_login: { label: '自动登录', desc: '识别登录页控件结构并规划自动登录步骤（仅看结构，不碰密码）' },
+  vision: { label: '原型图识别', desc: '上传 png/jpg 原型图或设计稿时，用来自动看懂页面布局与按钮' },
 }
 
 export function formatTime(iso: string | null | undefined): string {

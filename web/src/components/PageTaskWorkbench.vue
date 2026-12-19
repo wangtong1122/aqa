@@ -2160,8 +2160,8 @@ async function handleCleanupFinished() {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 12px 16px;
-  background: var(--bg-surface);
+  padding: 14px 18px;
+  background: var(--primary-soft);
 }
 
 .workbench-head.clickable {
@@ -2180,8 +2180,8 @@ async function handleCleanupFinished() {
 }
 
 .wb-icon-box {
-  width: 34px;
-  height: 34px;
+  width: 42px;
+  height: 42px;
   border-radius: var(--radius-md);
   background: var(--primary-soft);
   border: 1px solid var(--primary-border);
@@ -2202,7 +2202,7 @@ async function handleCleanupFinished() {
 
 .wb-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--text-strong);
 }
@@ -2220,9 +2220,22 @@ async function handleCleanupFinished() {
 
 .wb-head-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+
+.wb-head-actions .el-button + .el-button { margin-left: 0; }
+.wb-head-left > div { min-width: 0; overflow-wrap: anywhere; }
+
+@media (max-width: 760px) {
+  .workbench-head { flex-direction: column; align-items: stretch; gap: 10px; padding: 12px; }
+  .wb-head-actions { justify-content: flex-end; }
+  .wb-title-row { gap: 6px; }
+  .wb-title { flex-basis: 100%; }
+  .wb-icon-box { display: none; }
+  .wb-sub { margin-top: 6px; }
 }
 
 .workbench-body {
@@ -2479,7 +2492,7 @@ async function handleCleanupFinished() {
 }
 
 .trace-row.trace-kind-model_turn {
-  background: #f5f8ff;
+  background: var(--primary-soft);
   border-color: var(--primary-border);
 }
 
@@ -2625,25 +2638,25 @@ async function handleCleanupFinished() {
 .stage-running .autopilot-stage-num {
   border-color: var(--primary);
   background: var(--primary);
-  color: #ffffff;
+  color: var(--bg-surface);
 }
 
 .stage-completed .autopilot-stage-num {
   border-color: var(--success);
   background: var(--success);
-  color: #ffffff;
+  color: var(--bg-surface);
 }
 
 .stage-warning .autopilot-stage-num {
   border-color: var(--warning);
   background: var(--warning);
-  color: #ffffff;
+  color: var(--bg-surface);
 }
 
 .stage-failed .autopilot-stage-num {
   border-color: var(--danger);
   background: var(--danger);
-  color: #ffffff;
+  color: var(--bg-surface);
 }
 
 .autopilot-stage-label {
