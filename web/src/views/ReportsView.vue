@@ -252,6 +252,7 @@ async function saveTemplate() {
             type="button"
             class="report-item"
             :class="{ active: activeReport?.id === rep.id }"
+            :aria-pressed="activeReport?.id === rep.id"
             @click="selectedReportId = rep.id"
           >
             <div class="report-item-title">{{ rep.title }}</div>
@@ -272,7 +273,7 @@ async function saveTemplate() {
         </div>
       </aside>
 
-      <section class="panel report-preview-pane">
+      <section :key="activeReport?.id" class="panel report-preview-pane">
         <template v-if="activeReport">
           <div class="panel-header">
             <div>
@@ -420,10 +421,19 @@ async function saveTemplate() {
   align-items: start;
 }
 
-@media (max-width: 1040px) {
-  .reports-layout {
-    grid-template-columns: 1fr;
+/* 桌面两列共用可用高度，窄屏让报告正文随页面滚动。 */
+@media (min-width: 1041px) {
+  .report-list-pane, .report-preview-pane {
+    display: flex;
+    flex-direction: column;
+    max-height: max(320px, calc(100dvh - 260px));
+    overflow-y: auto;
   }
+  .report-items { overflow-y: auto; }
+  .panel-header, .report-kpi-strip { flex-shrink: 0; }
+}
+@media (min-width: 1041px) and (min-height: 700px) {
+  .report-render-box { overflow-y: auto; }
 }
 
 .report-items {
@@ -431,12 +441,11 @@ async function saveTemplate() {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: calc(100vh - 260px);
-  overflow-y: auto;
 }
 
 .report-item {
   width: 100%;
+  overflow-wrap: anywhere;
   text-align: left;
   padding: 11px 12px;
   border-radius: var(--radius-md);
@@ -465,6 +474,7 @@ async function saveTemplate() {
 .report-item-meta {
   margin-top: 6px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -476,6 +486,13 @@ async function saveTemplate() {
   margin-top: 4px;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+@media (max-width: 1040px) {
+  .reports-layout { grid-template-columns: minmax(0, 1fr); }
+  .report-items { flex-direction: row; overflow-x: auto; }
+  .report-item { flex: 0 0 min(88%, 300px); min-width: 0; }
+  .report-item:only-child { flex-basis: 100%; }
 }
 
 .report-kpi-strip {
@@ -498,11 +515,6 @@ async function saveTemplate() {
 .r-kpi-label {
   font-size: 12px;
   color: var(--text-muted);
-}
-
-.report-render-box {
-  max-height: calc(100vh - 300px);
-  overflow-y: auto;
 }
 
 .tpl-drawer-body {

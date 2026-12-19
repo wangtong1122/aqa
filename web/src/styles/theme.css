@@ -484,7 +484,7 @@ h4,
 .el-table {
   --el-table-header-bg-color: var(--bg-subtle);
   --el-table-header-text-color: var(--text-muted);
-  --el-table-row-hover-bg-color: var(--bg-hover);
+  --el-table-row-hover-bg-color: transparent;
   --el-table-border-color: var(--border-subtle);
   --el-table-current-row-bg-color: var(--primary-soft);
   font-size: 14px;
@@ -499,15 +499,19 @@ h4,
   padding: 12px 0;
 }
 
-/* 可点击行表格反馈 */
-.clickable-table .el-table__row {
-  cursor: pointer;
-  transition: background-color var(--transition-fast);
+/* 滚动时指针会依次经过多行，直接切换高亮，避免每个单元格持续重绘。 */
+.el-table--enable-row-transition .el-table__body td.el-table__cell {
+  transition: none;
 }
 
-.clickable-table .el-table__row:hover > td.el-table__cell {
-  background-color: var(--bg-hover) !important;
+.clickable-table .el-table__row {
+  cursor: pointer;
 }
+
+.el-table .el-table__row--striped { --el-table-row-hover-bg-color: var(--el-fill-color-lighter); }
+.el-table .el-table__row.current-row { --el-table-row-hover-bg-color: var(--el-table-current-row-bg-color); }
+.el-table .el-table__row[data-hover-ready] { --el-table-row-hover-bg-color: var(--bg-hover); }
+.el-table .el-button { transition: none; }
 
 /* 表单按可用宽度切换列数，长标签占用同一行的高度。 */
 .two-col {

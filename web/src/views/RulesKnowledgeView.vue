@@ -402,7 +402,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
       <div class="workspace-tabs">
         <el-tabs v-model="activeTab">
           <!-- Tab 1: 业务规则中心 -->
-          <el-tab-pane :label="`业务规则中心 (${rules.length})`" name="rules">
+          <el-tab-pane :label="`业务规则中心 (${rules.length})`" name="rules" lazy>
             <div class="tab-bar">
               <div class="filter-group">
                 <el-select v-model="filterCategory" clearable placeholder="规则分类" style="width: 160px">
@@ -470,7 +470,7 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
           </el-tab-pane>
 
           <!-- Tab 2: 项目知识库与历史资料导入 -->
-          <el-tab-pane :label="`项目知识库与历史资料 (${docs.length})`" name="knowledge">
+          <el-tab-pane :label="`项目知识库与历史资料 (${docs.length})`" name="knowledge" lazy>
             <div class="upload-panel">
               <div class="upload-left">
                 <div class="upload-head">批量导入历史资料（自动整理成文档供 AI 参考）</div>

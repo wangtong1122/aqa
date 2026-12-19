@@ -1261,7 +1261,7 @@ async function submitCreate() {
 .defect-layout { display: grid; gap: var(--gutter); grid-template-columns: minmax(0,1fr); align-items: start; }
 .defect-layout.split { grid-template-columns: minmax(0, .88fr) minmax(0,1.12fr); }
 .defect-list { padding: 14px; }
-.split > * { max-height: max(520px, calc(100dvh - 274px)); overflow: auto; }
+.split > * { max-height: max(300px, calc(100dvh - 274px)); overflow: auto; }
 .defect-list .filter-group { margin-bottom: 10px; }
 .filter-meta { margin-bottom: 6px; }
 .defect-list :deep(.selected) { --el-table-tr-bg-color: var(--primary-soft); }

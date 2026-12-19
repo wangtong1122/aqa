@@ -57,7 +57,7 @@ onMounted(load)
       <el-button link type="primary" @click="load">刷新</el-button>
     </header>
     <el-alert v-if="error" type="error" :title="error" :closable="false" />
-    <el-table :data="members" max-height="360" empty-text="暂无项目成员">
+    <el-table :data="members" empty-text="暂无项目成员">
       <el-table-column label="成员" prop="name" min-width="110" />
       <el-table-column label="项目权限" min-width="145">
         <template #default="{ row }">
@@ -72,7 +72,7 @@ onMounted(load)
     </el-table>
     <template v-if="owner">
       <header><h3 class="panel-title">审计记录</h3><span class="page-desc">最近 200 条项目操作</span></header>
-      <el-table :data="audit" max-height="440" empty-text="暂无审计记录">
+      <el-table :data="audit" empty-text="暂无审计记录">
         <el-table-column label="时间" width="170">
           <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
         </el-table-column>

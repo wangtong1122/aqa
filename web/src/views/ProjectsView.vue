@@ -95,7 +95,12 @@ const contextVersion = computed(() => {
   return v && !v.is_baseline && v.project_id === selectedProjectId.value ? v.id : undefined
 })
 let contextSequence = 0
-watch(contextVersion, () => { void loadContextStatus(selectedProjectId.value) })
+watch(contextVersion, () => {
+  // 切换项目时详情加载完会按最新版本查询一次。
+  if (!loadingDetail.value && detail.value?.id === selectedProjectId.value) {
+    void loadContextStatus(selectedProjectId.value)
+  }
+})
 
 async function loadContextStatus(pid: string) {
   const seq = ++contextSequence
@@ -1670,7 +1675,7 @@ watch(
               </nav>
               <el-tabs v-model="activeTab" class="project-tabs">
                 <!-- Tab 1: 基本信息与登录方式 -->
-                <el-tab-pane label="基本信息与登录方式" name="basic">
+                <el-tab-pane label="基本信息与登录方式" name="basic" lazy>
                   <el-form label-position="top" class="tab-form">
                     <div class="two-col">
                       <el-form-item label="项目名称" required>
@@ -1763,7 +1768,7 @@ watch(
                 </el-tab-pane>
 
                 <!-- Tab 2: 系统入口 -->
-                <el-tab-pane :label="`系统入口 (${detail.surfaces.length})`" name="surfaces">
+                <el-tab-pane :label="`系统入口 (${detail.surfaces.length})`" name="surfaces" lazy>
                   <div class="tab-toolbar">
                     <span class="tab-hint">配置 PC 后台、H5 手机端、接口服务、小程序等测试环境访问地址。</span>
                     <el-button type="primary" size="small" :icon="Plus" @click="openSurfaceModal()">新增系统入口</el-button>
@@ -1796,7 +1801,7 @@ watch(
                 </el-tab-pane>
 
                 <!-- Tab 3: 多代码库 -->
-                <el-tab-pane :label="`代码库 (${detail.repos?.length || 0})`" name="repos">
+                <el-tab-pane :label="`代码库 (${detail.repos?.length || 0})`" name="repos" lazy>
                   <div class="tab-toolbar">
                     <span class="tab-hint">如果不能直接连接 Git 仓库，请到<el-button link type="primary" @click="activeTab = 'versions'">版本目录上传源码压缩包（ZIP）</el-button>。此处维护项目共用的代码库。</span>
                     <el-button type="primary" size="small" :icon="Plus" @click="openRepoModal()">新增代码库</el-button>
@@ -1834,7 +1839,7 @@ watch(
                 </el-tab-pane>
 
                 <!-- Tab 3: 跨端联动关系 -->
-                <el-tab-pane :label="`跨端联动关系 (${detail.contracts.length})`" name="contracts">
+                <el-tab-pane :label="`跨端联动关系 (${detail.contracts.length})`" name="contracts" lazy>
                   <div class="tab-toolbar">
                     <span class="tab-hint">说明一个操作会影响哪些端。例如，企管端下发任务后，员工端应能收到并处理任务。</span>
                     <el-button type="primary" size="small" :icon="Plus" @click="openContractModal()">新增跨端联动</el-button>
@@ -1869,7 +1874,7 @@ watch(
                 </el-tab-pane>
 
                 <!-- Tab 4: 测试账号管理 -->
-                <el-tab-pane :label="`测试账号 (${detail.accounts.length})`" name="accounts">
+                <el-tab-pane :label="`测试账号 (${detail.accounts.length})`" name="accounts" lazy>
                   <div class="tab-toolbar">
                     <span class="tab-hint">可为管理员、员工等不同角色添加测试账号。平台加密保存密码，登录时不会把密码原文发给 AI。</span>
                     <el-button type="primary" size="small" :icon="Plus" @click="openAccountModal()">新增测试账号</el-button>
@@ -1910,7 +1915,7 @@ watch(
                 </el-tab-pane>
 
                 <!-- Tab 5: 测试数据库（仅查不改） -->
-                <el-tab-pane :label="`测试数据库（只读） (${detail.databases.length})`" name="databases">
+                <el-tab-pane :label="`测试数据库（只读） (${detail.databases.length})`" name="databases" lazy>
                   <div class="tab-toolbar">
                     <span class="tab-hint">可以添加多个测试数据库。填写地址、端口、库名、用户名和密码后，平台会加密保存密码，只允许查询数据。</span>
                     <el-button type="primary" size="small" :icon="Plus" @click="openDbModal()">新增测试数据库</el-button>
@@ -1972,7 +1977,7 @@ watch(
                 </el-tab-pane>
 
                 <!-- Tab 6: 版本目录 -->
-                <el-tab-pane :label="`版本目录 (${detail.versions.length})`" name="versions">
+                <el-tab-pane :label="`版本目录 (${detail.versions.length})`" name="versions" lazy>
                   <div class="tab-toolbar">
                     <span class="tab-hint">基线版本用来查看整个项目的测试记录。每次迭代可以新建一个子版本，例如「12 月迭代」，在该版本下添加需求、编写用例和执行测试。</span>
                     <el-button type="primary" size="small" :icon="Plus" @click="openVersionModal()">新建版本</el-button>

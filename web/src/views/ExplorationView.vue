@@ -700,10 +700,6 @@ watch(
   padding: 12px;
   cursor: pointer;
   background: var(--bg-surface);
-  transition:
-    border-color var(--transition-fast),
-    background-color var(--transition-fast),
-    box-shadow var(--transition-fast);
 }
 .session-item:hover {
   border-color: var(--primary-border);

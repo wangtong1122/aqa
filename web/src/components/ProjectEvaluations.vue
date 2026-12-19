@@ -87,7 +87,7 @@ onMounted(load)
         <el-button type="primary" :disabled="!selected || !findings.trim() || loading" :loading="saving" @click="score">校验并评分</el-button>
       </div>
     </template>
-    <el-table :data="evaluations?.rows" max-height="400" empty-text="暂无手工评测结果">
+    <el-table :data="evaluations?.rows" empty-text="暂无手工评测结果">
       <el-table-column label="评测时间" width="170"><template #default="{ row }">{{ formatTime(row.time) }}</template></el-table-column>
       <el-table-column label="模型" prop="run.model" min-width="130" />
       <el-table-column label="检出率 %" prop="metrics.mutant_detection_rate" min-width="100" />

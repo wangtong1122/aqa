@@ -287,7 +287,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
       <div class="workspace-tabs">
         <el-tabs v-model="activeTab">
           <!-- Tab 1: 历史避坑库 -->
-          <el-tab-pane :label="`历史避坑库（${data?.patterns?.length || 0}）`" name="patterns">
+          <el-tab-pane :label="`历史避坑库（${data?.patterns?.length || 0}）`" name="patterns" lazy>
             <div v-if="data?.patterns?.length" class="pattern-grid">
               <article v-for="p in data.patterns" :key="p.id" class="pattern-card">
                 <div class="pattern-head">
@@ -341,7 +341,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
           </el-tab-pane>
 
           <!-- Tab 2: 上线质量评估与历史结论 -->
-          <el-tab-pane :label="`上线质量评估与记录（${data?.decisions?.length || 0}）`" name="gate">
+          <el-tab-pane :label="`上线质量评估与记录（${data?.decisions?.length || 0}）`" name="gate" lazy>
             <div v-if="data?.current_gate" class="current-gate-box">
               <div class="gate-top">
                 <div>
@@ -419,7 +419,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
           </el-tab-pane>
 
           <!-- Tab 3: 多版本质量变化趋势 -->
-          <el-tab-pane label="多版本质量变化趋势" name="trend">
+          <el-tab-pane label="多版本质量变化趋势" name="trend" lazy>
             <div class="charts-grid">
               <div class="chart-card">
                 <div class="chart-title">质量评分与 AI 误报率变化</div>

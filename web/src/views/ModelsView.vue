@@ -460,7 +460,7 @@ function roleText(role: string): string {
       <div class="workspace-tabs settings">
         <el-tabs v-model="activeTab">
           <!-- Tab 1: AI 模型与运行环境 -->
-          <el-tab-pane label="模型配置" name="models">
+          <el-tab-pane label="模型配置" name="models" lazy>
             <template v-if="config">
               <!-- 各环节使用模型 -->
               <section class="sub-panel" style="margin-bottom: 16px">
@@ -721,7 +721,7 @@ function roleText(role: string): string {
           </el-tab-pane>
 
           <!-- AI 测试规范（提示词模板在线编辑） -->
-          <el-tab-pane label="AI 测试规范" name="skills">
+          <el-tab-pane label="AI 测试规范" name="skills" lazy>
             <div class="callout-box callout-info" style="margin-bottom: 14px">
               <el-icon style="margin-top: 2px; flex-shrink: 0"><InfoFilled /></el-icon>
               <div>
@@ -766,7 +766,7 @@ function roleText(role: string): string {
           </el-tab-pane>
 
           <!-- 团队账号与权限 -->
-          <el-tab-pane label="团队账号" name="users">
+          <el-tab-pane label="团队账号" name="users" lazy>
             <template v-if="isAdmin">
               <div class="sub-panel-header" style="margin-bottom: 12px">
                 <div style="font-size: 13px; color: var(--text-muted)">

@@ -77,7 +77,7 @@ defineExpose({ load, loading })
   <section v-loading="loading" class="operations">
     <el-alert v-if="error" type="error" :title="error" :closable="false" />
     <el-tabs v-if="ops" v-model="tab">
-      <el-tab-pane label="调度队列" name="queue">
+      <el-tab-pane label="调度队列" name="queue" lazy>
         <div class="queue-overview">
           <div class="queue-hero">
             <img src="@/assets/mint/working.webp" alt="" />
@@ -137,7 +137,7 @@ defineExpose({ load, loading })
         </el-table>
         </div>
       </el-tab-pane>
-      <el-tab-pane label="定时测试" name="schedules" class="panel panel-body">
+      <el-tab-pane label="定时测试" name="schedules" class="panel panel-body" lazy>
         <p class="page-desc">计划按北京时间执行全自动测试。若项目已有全自动测试在运行，本次计划会跳过。</p>
         <div v-if="owner" class="controls schedule">
           <el-select v-model="version" aria-label="测试版本" placeholder="选择进行中的版本" style="width: 210px">

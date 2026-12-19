@@ -45,7 +45,7 @@ defineExpose({ load })
     </el-table>
     <h3 class="panel-title">最近 100 次会话</h3>
     <p class="page-desc">展开会话查看任务 ID、提示词与技能版本。</p>
-    <el-table :data="usage?.runs" max-height="360" empty-text="暂无会话">
+    <el-table :data="usage?.runs" empty-text="暂无会话">
       <el-table-column type="expand">
         <template #default="{ row }">
           {{ row.task_id }}

@@ -55,7 +55,7 @@ watch(version,load,{immediate:true})
     <el-tabs v-if="data" v-model="activeTab">
       <el-tab-pane name="coverage" label="需求和用例对照">
         <p>共 {{ data.requirements.length }} 条有效需求，{{ missing }} 条未关联用例。历史记录仅供参考。判断当前版本能否发布，请查看本次上线检查结果。</p>
-        <el-table :data="data.requirements" max-height="490">
+        <el-table :data="data.requirements">
           <el-table-column label="需求" prop="title" min-width="170"/>
           <el-table-column label="用例 · 规则 · 脚本 · 证据 · 关联缺陷" min-width="320"><template #default="{row}">
             <el-tag v-if="!row.cases.length" type="warning">待补用例</el-tag>
