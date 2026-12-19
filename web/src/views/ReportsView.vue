@@ -21,7 +21,9 @@ import MarkdownViewer from '@/components/MarkdownViewer.vue'
 
 const store = useAppStore()
 
-const loading = ref(false)
+const loadingTemplates = ref(false)
+const loadingReports = ref(false)
+const loading = computed(() => loadingTemplates.value || loadingReports.value)
 const generating = ref(false)
 const exporting = ref(false)
 const templates = ref<ReportTemplate[]>([])
@@ -36,29 +38,47 @@ const activeReport = computed(
   () => reports.value.find((r) => r.id === selectedReportId.value) || reports.value[0] || null
 )
 
-const beginLoad = useLatestRequest()
+const beginTemplates = useLatestRequest()
+const beginReports = useLatestRequest()
 const beginSave = useLatestRequest()
 
-async function loadData() {
-  const current = beginLoad()
-  const { activeProjectId: project, activeVersionId: version } = store
-  loading.value = Boolean(project)
+async function loadTemplates() {
+  const current = beginTemplates()
+  const project = store.activeProjectId
+  loadingTemplates.value = Boolean(project)
   if (!project) return
   try {
-    const [tpls, list] = await Promise.all([
-      reportsApi.listTemplates(project),
-      version ? reportsApi.list(project, version) : [],
-    ])
+    const list = await reportsApi.listTemplates(project)
     if (!current()) return
-    templates.value = tpls
-    if (!tpls.some(t => t.id === genTemplateId.value)) genTemplateId.value = tpls[0]?.id || ''
+    templates.value = list
+    if (!list.some(t => t.id === genTemplateId.value)) genTemplateId.value = list[0]?.id || ''
+  } catch (err) {
+    if (current()) ElMessage.error(err instanceof Error ? err.message : '加载报告模板失败')
+  } finally {
+    if (current()) loadingTemplates.value = false
+  }
+}
+
+async function loadReports() {
+  const current = beginReports()
+  const { activeProjectId: project, activeVersionId: version } = store
+  loadingReports.value = Boolean(project && version)
+  if (!project || !version) return
+  try {
+    const list = await reportsApi.list(project, version)
+    if (!current()) return
     reports.value = list
     if (!list.some(r => r.id === selectedReportId.value)) selectedReportId.value = list[0]?.id || ''
   } catch (err) {
     if (current()) ElMessage.error(err instanceof Error ? err.message : '加载版本测试报告失败')
   } finally {
-    if (current()) loading.value = false
+    if (current()) loadingReports.value = false
   }
+}
+
+function refreshAll() {
+  void loadTemplates()
+  void loadReports()
 }
 
 async function handleGenerateReport() {
@@ -76,7 +96,7 @@ async function handleGenerateReport() {
       return
     }
     genTitle.value = ''
-    await loadData()
+    await loadReports()
     selectedReportId.value = rep.id
     ElMessage.success('版本测试报告已生成')
   } catch (err) {
@@ -156,8 +176,9 @@ watch(
       templates.value = []
       genTemplateId.value = ''
       tplDrawerOpen.value = false
+      void loadTemplates()
     }
-    void loadData()
+    void loadReports()
   },
   { immediate: true }
 )
@@ -212,7 +233,7 @@ async function saveTemplate() {
     // 创建已成功，即使列表刷新失败，再次保存也应更新同一模板。
     editingTplId.value = saved.id
     ElMessage.success('测试报告模板已保存')
-    await loadData()
+    await loadTemplates()
   } catch (err) {
     if (current()) ElMessage.error(err instanceof Error ? err.message : '保存报告模板失败')
   } finally {
@@ -228,7 +249,7 @@ async function saveTemplate() {
       :icon="ChartNoAxesCombined"
       hint="汇总上线建议、需求覆盖、核心回归和缺陷，支持导出 Word、网页、PDF 或 Markdown。"
       refresh-label="刷新报告"
-      @refresh="loadData"
+      @refresh="refreshAll"
     >
       <template #actions>
         <el-button :icon="Edit" :disabled="!store.activeProjectId || savingTpl" @click="openTplDrawer">管理报告模板</el-button>

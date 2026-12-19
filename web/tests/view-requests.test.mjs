@@ -167,3 +167,26 @@ test('the shared template warning only applies while editing a global template',
   view.startNewTemplate()
   assert.equal(view.editingGlobal.value, false)
 })
+
+test('template refreshes and report loads are independent', async t => {
+  const error = t.mock.method(ElMessage, 'error', () => {})
+  t.mock.method(ElMessage, 'success', () => {})
+  const templates = t.mock.method(api.reportsApi, 'listTemplates', async () => [{ id: 'template' }])
+  const reports = t.mock.method(api.reportsApi, 'list', async () => { throw new Error('报告暂时不可用') })
+  t.mock.method(api.reportsApi, 'createTemplate', async () => ({ id: 'new' }))
+  const view = await setup(t, 'views/ReportsView')
+  view.store.activeProjectId = 'orders'
+  view.store.activeVersionId = '1'
+  await tick()
+  assert.equal(error.mock.callCount(), 1)
+  assert.equal(view.genTemplateId.value, 'template')
+  view.startNewTemplate()
+  view.tplForm.name = 'Local'
+  await view.saveTemplate()
+  assert.equal(reports.mock.callCount(), 1)
+  reports.mock.mockImplementation(async () => [{ id: 'current' }])
+  view.store.activeVersionId = '2'
+  await tick()
+  assert.equal(templates.mock.callCount(), 2)
+  assert.equal(view.activeReport.value.id, 'current')
+})
