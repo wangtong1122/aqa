@@ -172,8 +172,8 @@ const scoreAndFpOption = computed<EChartsOption | null>(() => {
   if (!list.length) return null
   return {
     tooltip: { trigger: 'axis' },
-    legend: { top: 0, textStyle: { fontSize: 12, color: chartColor('text') } },
-    grid: { left: 46, right: 48, top: 40, bottom: 28 },
+    legend: { type: 'scroll', top: 0, textStyle: { fontSize: 12, color: chartColor('text') } },
+    grid: { left: 46, right: 48, top: 62, bottom: 28 },
     xAxis: {
       type: 'category',
       data: list.map((t) => t.version_name),
@@ -229,7 +229,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
   if (!list.length) return null
   return {
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    legend: { top: 0, textStyle: { fontSize: 12, color: chartColor('text') } },
+    legend: { type: 'scroll', top: 0, textStyle: { fontSize: 12, color: chartColor('text') } },
     grid: { left: 46, right: 20, top: 40, bottom: 28 },
     xAxis: {
       type: 'category',
@@ -424,11 +424,11 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
             <div class="charts-grid">
               <div class="chart-card">
                 <div class="chart-title">质量评分与 AI 误报率变化</div>
-                <EChartBox :option="scoreAndFpOption" height="300px" empty-text="暂无多版本质量评分数据" />
+                <EChartBox title="质量评分与 AI 误报率变化" :option="scoreAndFpOption" height="300px" empty-text="暂无多版本质量评分数据" />
               </div>
               <div class="chart-card">
                 <div class="chart-title">已生效用例、核心回归数与缺陷数变化</div>
-                <EChartBox :option="assetsAndDefectsOption" height="300px" empty-text="暂无多版本测试统计数据" />
+                <EChartBox title="已生效用例、核心回归数与缺陷数变化" :option="assetsAndDefectsOption" height="300px" empty-text="暂无多版本测试统计数据" />
               </div>
             </div>
 
@@ -605,7 +605,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
 
 @media (max-width: 1040px) {
   .charts-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
