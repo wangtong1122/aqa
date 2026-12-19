@@ -746,15 +746,15 @@ const contextManifestView = computed(() => {
 
   const countDefs: Array<{ label: string; keys: string[] }> = [
     { label: '业务规则', keys: ['rules', 'active_rules', 'business_rules'] },
-    { label: '跨端契约', keys: ['contracts', 'surface_contracts'] },
-    { label: '知识库', keys: ['knowledge', 'knowledge_docs'] },
-    { label: '需求条目', keys: ['requirements'] },
+    { label: '不同端之间的交互规则', keys: ['contracts', 'surface_contracts'] },
+    { label: '知识库文档', keys: ['knowledge', 'knowledge_docs'] },
+    { label: '需求', keys: ['requirements'] },
     { label: '需求附件', keys: ['requirement_files'] },
-    { label: '原型/内嵌图', keys: ['images', 'embedded_images', 'requirement_images'] },
+    { label: '原型图和文档配图', keys: ['images', 'embedded_images', 'requirement_images'] },
     { label: '测试用例', keys: ['test_cases', 'cases'] },
     { label: '参考脚本', keys: ['reference_scripts', 'passed_scripts'] },
     { label: '历史缺陷', keys: ['defects'] },
-    { label: '缺陷模式', keys: ['defect_patterns'] },
+    { label: '常见缺陷特征', keys: ['defect_patterns'] },
     { label: '运行证据', keys: ['evidence_runs', 'evidence', 'evidence_files'] },
   ]
 
@@ -1840,17 +1840,17 @@ async function handleCleanupFinished() {
                 <div class="manifest-head">
                   <div class="ctx-title" style="margin-bottom: 0">
                     <el-icon><FolderOpened /></el-icon>
-                    原生挂载项目上下文 (<code class="mono">.aqa-context/</code>)
+                    本次任务可用的 AI 测试资料
                   </div>
                   <div class="manifest-meta num">
                     <span v-if="contextManifestView.totalFiles !== null">
-                      共 {{ formatNumber(contextManifestView.totalFiles) }} 文件
+                      共 {{ formatNumber(contextManifestView.totalFiles) }} 个文件
                     </span>
                     <span v-if="contextManifestView.totalBytes !== null">
                       · {{ formatBytes(contextManifestView.totalBytes) }}
                     </span>
                     <span v-if="liveMetrics.finalToolCalls.Task">
-                      · 子智能体 Task ×{{ liveMetrics.finalToolCalls.Task }}
+                      · AI 分配了 {{ liveMetrics.finalToolCalls.Task }} 次子任务
                     </span>
                     <span v-if="contextManifestView.generatedAt">
                       · {{ formatTime(contextManifestView.generatedAt) }}
@@ -1860,7 +1860,7 @@ async function handleCleanupFinished() {
 
                 <div class="manifest-summary-grid">
                   <div class="manifest-metric">
-                    <div class="manifest-metric-k">挂载代码仓</div>
+                    <div class="manifest-metric-k">代码库</div>
                     <div class="manifest-metric-v num">{{ contextManifestView.repos.length }} 个</div>
                     <div v-if="contextManifestView.repos.length" class="manifest-tags">
                       <span v-for="r in contextManifestView.repos" :key="r.name" class="manifest-tag mono">
@@ -1870,23 +1870,23 @@ async function handleCleanupFinished() {
                   </div>
 
                   <div class="manifest-metric">
-                    <div class="manifest-metric-k">语义图谱 (code_map)</div>
+                    <div class="manifest-metric-k">接口和页面入口</div>
                     <div class="manifest-metric-v num">
-                      {{ formatNumber(contextManifestView.backendApis) }} 接口 · {{ formatNumber(contextManifestView.frontendRoutes) }} 路由
+                      {{ formatNumber(contextManifestView.backendApis) }} 个接口 · {{ formatNumber(contextManifestView.frontendRoutes) }} 个页面入口
                     </div>
                     <div class="manifest-metric-sub">
-                      {{ contextManifestView.openApiCount > 0 ? `OpenAPI 已抓取 ${contextManifestView.openApiCount} 端` : '静态全仓提取' }}
+                      {{ contextManifestView.openApiCount > 0 ? `已获取 ${contextManifestView.openApiCount} 份在线接口文档` : '根据代码分析' }}
                     </div>
                   </div>
 
                   <div class="manifest-metric">
-                    <div class="manifest-metric-k">只读数据库画像</div>
+                    <div class="manifest-metric-k">测试数据库（只读）</div>
                     <div class="manifest-metric-v num">
-                      {{ contextManifestView.databases.length }} 库 · {{ formatNumber(contextManifestView.totalDbTables) }} 表
+                      {{ contextManifestView.databases.length }} 个数据库 · {{ formatNumber(contextManifestView.totalDbTables) }} 张表
                     </div>
                     <div v-if="contextManifestView.databases.length" class="manifest-tags">
                       <span v-for="d in contextManifestView.databases" :key="d.name" class="manifest-tag mono">
-                        {{ d.name }}<template v-if="d.tableCount"> ({{ d.tableCount }}表)</template><template v-if="d.dirtyRows > 0"> · 脏数据 {{ d.dirtyRows }}</template>
+                        {{ d.name }}<template v-if="d.tableCount"> ({{ d.tableCount }} 张表)</template><template v-if="d.dirtyRows > 0"> · 未清理的测试数据 {{ d.dirtyRows }} 条</template>
                       </span>
                     </div>
                   </div>

@@ -10,6 +10,7 @@ import {
   Edit,
   MagicStick,
   Plus,
+  QuestionFilled,
   Refresh,
   Right,
   Search,
@@ -91,7 +92,7 @@ async function loadContextStatus(pid: string) {
   } catch (err) {
     if (seq !== contextSequence) return
     contextStatus.value = null
-    contextError.value = err instanceof Error ? err.message : '加载原生上下文状态失败'
+    contextError.value = err instanceof Error ? err.message : '无法查看 AI 测试资料'
   } finally {
     if (seq === contextSequence) loadingContext.value = false
   }
@@ -109,9 +110,9 @@ async function handleRefreshContext() {
     } else {
       await loadContextStatus(detail.value.id)
     }
-    ElMessage.success('已强制刷新代码语义图谱与只读库深层画像缓存')
+    ElMessage.success('分析已结束，请查看下方各项结果')
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '刷新上下文缓存失败')
+    ElMessage.error(err instanceof Error ? err.message : '重新分析代码和数据库失败')
   } finally {
     refreshingContext.value = false
   }
@@ -302,16 +303,16 @@ const platformAssetStats = computed(() => {
   } as Record<string, unknown>
   const groups: Array<{ keys: string[]; label: string }> = [
     { keys: ['rules', 'active_rules', 'business_rules'], label: '业务规则' },
-    { keys: ['contracts', 'surface_contracts'], label: '跨端契约' },
+    { keys: ['contracts', 'surface_contracts'], label: '不同端之间的交互规则' },
     { keys: ['knowledge', 'knowledge_docs'], label: '知识库文档' },
-    { keys: ['requirements'], label: '需求条目' },
+    { keys: ['requirements'], label: '需求' },
     { keys: ['requirement_files'], label: '需求附件' },
-    { keys: ['images', 'embedded_images', 'requirement_images'], label: '原型/内嵌图' },
+    { keys: ['images', 'embedded_images', 'requirement_images'], label: '原型图和文档配图' },
     { keys: ['test_cases', 'cases'], label: '测试用例' },
-    { keys: ['passed_scripts'], label: '双跑通过脚本' },
-    { keys: ['reference_scripts'], label: '参考脚本池' },
+    { keys: ['passed_scripts'], label: '验证通过的脚本' },
+    { keys: ['reference_scripts'], label: '可供 AI 参考的脚本' },
     { keys: ['defects'], label: '历史缺陷' },
-    { keys: ['defect_patterns'], label: '缺陷模式' },
+    { keys: ['defect_patterns'], label: '常见缺陷特征' },
   ]
   const usedKeys = new Set<string>()
   const items: Array<{ label: string; value: number }> = []
@@ -1646,25 +1647,44 @@ watch(
                     <el-input v-model="basicForm.description" type="textarea" :rows="2" />
                   </el-form-item>
 
-                  <div class="two-col">
+                  <div class="request-settings">
                     <el-form-item label="允许访问域名白名单（逗号或换行分隔）">
+                      <template #label="{ label }">
+                        {{ label }}
+                        <el-tooltip placement="top" :trigger="['hover', 'focus']">
+                          <template #content>
+                            <div class="host-help-text">
+                              AI 探索和测试脚本只能访问白名单内的主机及其子域名。留空时，系统仍会自动允许访问各端 Base URL 的主机及其子域名。<br />
+                              如需访问其他登录或接口服务，请补充域名或 IP，例如 sso.example.com, 127.0.0.1。无需填写协议、端口或路径。
+                            </div>
+                          </template>
+                          <button type="button" class="host-help" aria-label="查看域名白名单说明">
+                            <el-icon><QuestionFilled /></el-icon>
+                          </button>
+                        </el-tooltip>
+                      </template>
                       <el-input v-model="basicForm.allowed_hosts_text" placeholder="127.0.0.1, localhost, test.internal" />
                     </el-form-item>
-                    <el-form-item label="请求超时 (秒) & 缺陷确认策略">
-                      <div style="display: flex; align-items: center; gap: 16px; width: 100%">
-                        <el-input-number v-model="basicForm.timeout_s" :min="5" :max="120" style="width: 130px" />
-                        <el-switch
-                          v-model="basicForm.auto_confirm_repro_defect"
-                          active-text="首次观察后，再独立复现 2 次（共 3 次命中同一断言）自动转未修复"
-                          inactive-text="先入待确认队列"
-                        />
-                        <el-switch
-                          v-model="basicForm.record_video_on_failure"
-                          active-text="探索全程录屏，脚本失败保留"
-                          inactive-text="关闭录屏"
-                        />
-                      </div>
+                    <el-form-item label="请求超时（秒）">
+                      <el-input-number v-model="basicForm.timeout_s" :min="5" :max="120" style="width: 150px" />
                     </el-form-item>
+                  </div>
+
+                  <div class="test-options">
+                    <div class="test-option">
+                      <el-switch v-model="basicForm.auto_confirm_repro_defect" aria-label="自动确认缺陷" />
+                      <div>
+                        自动确认缺陷
+                        <p>开启后，首次发现的问题再独立复现 2 次，系统就会自动确认缺陷并标为“未修复”。关闭后，需人工确认。</p>
+                      </div>
+                    </div>
+                    <div class="test-option">
+                      <el-switch v-model="basicForm.record_video_on_failure" aria-label="测试录屏" />
+                      <div>
+                        测试录屏
+                        <p>开启后，AI 探索和浏览器脚本都会录屏。探索录像始终保留，脚本录像默认只在用例失败或报错时保留。</p>
+                      </div>
+                    </div>
                   </div>
 
                   <el-form-item label="登录方式（默认由 AI 自动看页面登录，无需填接口和密钥）">
@@ -1977,12 +1997,13 @@ watch(
           <div>
             <h2 class="panel-title">
               <el-icon><Cpu /></el-icon>
-              智能体原生挂载上下文状态 (<code class="mono">.aqa-context/</code>)
+              <span title="资料目录：.aqa-context/">AI 测试资料</span>
             </h2>
+            <div class="ctx-sub-time">AI 可查阅这些资料，了解业务规则、设计测试用例和排查缺陷。</div>
             <div v-if="contextStatus?.checked_at || contextStatus?.generated_at" class="ctx-sub-time num">
               最近检查：{{ formatTime(contextStatus.checked_at || contextStatus.generated_at) }}
               <template v-if="contextStatus.total_files">
-                · 累计 {{ formatNumber(contextStatus.total_files) }} 文件
+                · 共 {{ formatNumber(contextStatus.total_files) }} 个文件
               </template>
               <template v-if="contextStatus.total_bytes">
                 · {{ formatBytes(contextStatus.total_bytes) }}
@@ -1992,10 +2013,10 @@ watch(
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
             <span v-if="totalDirtyRows > 0" class="status-pill pill-danger">
               <el-icon><WarningFilled /></el-icon>
-              残留 {{ formatNumber(totalDirtyRows) }} 条 {{ detail.data_prefix || '[AQA-TEST]' }} 脏数据
+              发现 {{ formatNumber(totalDirtyRows) }} 条未清理的测试数据
             </span>
             <el-button size="small" :icon="Refresh" :loading="loadingContext" @click="loadContextStatus(detail.id)">
-              重新检测
+              查看最新状态
             </el-button>
             <el-button
               type="primary"
@@ -2004,7 +2025,7 @@ watch(
               :loading="refreshingContext"
               @click="handleRefreshContext"
             >
-              一键刷新上下文缓存
+              重新分析代码和数据库
             </el-button>
           </div>
         </div>
@@ -2019,51 +2040,52 @@ watch(
             <!-- 1. 代码语义图谱 (code_map) 与平台资产总览 -->
             <div class="ctx-kpi-grid">
               <div class="ctx-kpi-box">
-                <div class="ctx-kpi-label">后端接口图谱 (code_map)</div>
-                <div class="ctx-kpi-val num">{{ formatNumber(codeMapSummary.backendApis) }}</div>
+                <div class="ctx-kpi-label">从代码中找到的接口</div>
+                <div class="ctx-kpi-val num">{{ codeMapSummary.cached ? formatNumber(codeMapSummary.backendApis) : '—' }}</div>
                 <div class="ctx-kpi-meta">
-                  <span v-if="codeMapSummary.filesScanned" class="num">已扫描 {{ formatNumber(codeMapSummary.filesScanned) }} 文件</span>
-                  <span v-else>全仓静态接口/权限提取</span>
+                  <span v-if="codeMapSummary.filesScanned" class="num">已分析 {{ formatNumber(codeMapSummary.filesScanned) }} 个文件</span>
+                  <span v-else>{{ repoStatusRows.length ? '暂无文件统计' : '尚未添加代码库' }}</span>
                 </div>
               </div>
 
               <div class="ctx-kpi-box">
-                <div class="ctx-kpi-label">前端路由图谱 (code_map)</div>
-                <div class="ctx-kpi-val num">{{ formatNumber(codeMapSummary.frontendRoutes) }}</div>
+                <div class="ctx-kpi-label">从代码中找到的页面入口</div>
+                <div class="ctx-kpi-val num">{{ codeMapSummary.cached ? formatNumber(codeMapSummary.frontendRoutes) : '—' }}</div>
                 <div class="ctx-kpi-meta">
                   <span class="status-pill" :class="codeMapSummary.cached ? 'pill-success' : 'pill-muted'">
-                    {{ codeMapSummary.cached ? 'Commit 缓存命中' : '待索引/实时生成' }}
+                    {{ codeMapSummary.cached ? '已有分析结果' : '暂无分析结果' }}
                   </span>
                 </div>
               </div>
 
               <div class="ctx-kpi-box">
-                <div class="ctx-kpi-label">在线 OpenAPI 契约</div>
+                <div class="ctx-kpi-label">在线接口文档</div>
                 <div class="ctx-kpi-val">
                   <span class="status-pill" :class="codeMapSummary.openApiCount > 0 ? 'pill-success' : 'pill-muted'">
-                    {{ codeMapSummary.openApiCount > 0 ? `已抓取 ${codeMapSummary.openApiCount} 端` : '未探测到' }}
+                    {{ codeMapSummary.openApiCount > 0 ? `已获取 ${codeMapSummary.openApiCount} 份` : '暂未获取' }}
                   </span>
                 </div>
                 <div class="ctx-kpi-meta mono">
-                  {{ codeMapSummary.openApiNames.length ? codeMapSummary.openApiNames.join(', ') : '仅对白名单地址只读探测' }}
+                  {{ codeMapSummary.openApiNames.length ? codeMapSummary.openApiNames.join(', ') : '只从白名单内的地址获取' }}
                 </div>
               </div>
 
               <div class="ctx-kpi-box">
-                <div class="ctx-kpi-label">代码仓 / 只读库</div>
-                <div class="ctx-kpi-val num">
-                  {{ repoStatusRows.length }} 仓 · {{ dbStatusRows.length }} 库
+                <div class="ctx-kpi-label">项目资料来源</div>
+                <div class="ctx-kpi-val ctx-sources num">
+                  <span>{{ repoStatusRows.length }} 个代码库</span>
+                  <span>{{ dbStatusRows.length }} 个数据库</span>
                 </div>
                 <div class="ctx-kpi-meta">
-                  <span v-if="codeMapSummary.updatedAt" class="num">图谱缓存 {{ formatTime(codeMapSummary.updatedAt) }}</span>
-                  <span v-else>任务启动前自动全量挂载</span>
+                  <span v-if="codeMapSummary.updatedAt" class="num">代码分析时间 {{ formatTime(codeMapSummary.updatedAt) }}</span>
+                  <span v-else>测试开始前自动准备资料</span>
                 </div>
               </div>
             </div>
 
             <!-- 2. 平台资产统计 -->
             <div v-if="platformAssetStats.length" class="ctx-section">
-              <div class="ctx-section-title">平台业务与测试资产总量</div>
+              <div class="ctx-section-title">项目文档和测试记录</div>
               <div class="ctx-asset-chips">
                 <span v-for="stat in platformAssetStats" :key="stat.label" class="ctx-asset-chip">
                   <span class="ctx-asset-k">{{ stat.label }}</span>
@@ -2074,7 +2096,7 @@ watch(
 
             <!-- 3. 各本地代码仓 Git 状态 -->
             <div class="ctx-section">
-              <div class="ctx-section-title">{{ contextVersion ? store.activeVersion?.name : '项目默认' }} · 源码状态（{{ repoStatusRows.length }}）</div>
+              <div class="ctx-section-title">{{ contextVersion ? store.activeVersion?.name : '项目默认' }} · 代码库（{{ repoStatusRows.length }}）</div>
               <el-table v-if="repoStatusRows.length" :data="repoStatusRows" size="small" border stripe>
                 <el-table-column label="代码库" min-width="150">
                   <template #default="{ row }">
@@ -2082,36 +2104,37 @@ watch(
                     <span v-if="row.repoType" class="ctx-inline-meta">{{ repoTypeLabel(row.repoType) }}</span>
                   </template>
                 </el-table-column>
-                <el-table-column label="分支 / HEAD" width="180">
+                <el-table-column label="代码分支 / 提交编号" width="180">
                   <template #default="{ row }">
                     <span class="mono">{{ row.branch }}</span>
                     <span class="mono ctx-inline-meta">@{{ row.headShort }}</span>
                   </template>
                 </el-table-column>
-                <el-table-column label="工作区状态" width="160" align="center">
+                <el-table-column label="代码状态" width="160" align="center">
                   <template #default="{ row }">
-                    <span v-if="!row.exists" class="status-pill pill-danger">路径不存在</span>
-                    <span v-else-if="row.snapshot" class="status-pill pill-success">版本源码包</span>
-                    <span v-else-if="!row.isGit" class="status-pill pill-muted">非 Git 目录</span>
+                    <span v-if="!row.exists" class="status-pill pill-danger">找不到代码目录</span>
+                    <span v-else-if="row.snapshot" class="status-pill pill-success">已上传的源码包</span>
+                    <span v-else-if="!row.isGit" class="status-pill pill-muted">未使用版本管理</span>
                     <span v-else-if="row.isDirty" class="status-pill pill-warning">
-                      有未提交改动{{ row.dirtyCount ? ` (${row.dirtyCount})` : '' }}
+                      {{ row.dirtyCount ? `${row.dirtyCount} 个文件未提交` : '有未提交的修改' }}
                     </span>
-                    <span v-else class="status-pill pill-success">工作区干净</span>
+                    <span v-else class="status-pill pill-success">无未提交的修改</span>
                   </template>
                 </el-table-column>
-                <el-table-column label="本地路径 / 备注" min-width="220" show-overflow-tooltip>
+                <el-table-column label="代码位置 / 说明" min-width="220" show-overflow-tooltip>
                   <template #default="{ row }">
                     <div v-if="row.path" class="mono">{{ row.path }}</div>
                     <div v-if="row.note" style="font-size: 12px; color: var(--text-muted)">{{ row.note }}</div>
                   </template>
                 </el-table-column>
               </el-table>
-              <div v-else class="ctx-empty-hint">暂未配置本地代码仓，可在上方「代码库」页签添加</div>
+              <div v-else class="ctx-empty-hint">还没有代码库，请在上方「代码库」中添加</div>
             </div>
 
             <!-- 4. 只读数据库深层画像缓存 -->
             <div class="ctx-section">
-              <div class="ctx-section-title">只读数据库深层画像缓存（{{ dbStatusRows.length }}）</div>
+              <div class="ctx-section-title">测试数据库（只读，共 {{ dbStatusRows.length }} 个）</div>
+              <p v-if="dbStatusRows.length" class="ctx-sub-time">下表显示上次检查的结果。系统通过前缀 <code>{{ detail.data_prefix || '[AQA-TEST]' }}</code> 识别测试数据。</p>
               <el-table v-if="dbStatusRows.length" :data="dbStatusRows" size="small" border stripe>
                 <el-table-column label="数据库" min-width="140">
                   <template #default="{ row }">
@@ -2119,34 +2142,35 @@ watch(
                     <span v-if="row.dialect" class="ctx-inline-meta">{{ row.dialect }}</span>
                   </template>
                 </el-table-column>
-                <el-table-column label="缓存状态" width="120" align="center">
+                <el-table-column label="资料状态" width="120" align="center">
                   <template #default="{ row }">
-                    <span v-if="row.error" class="status-pill pill-danger" :title="row.error">采集异常</span>
-                    <span v-else-if="!row.cached" class="status-pill pill-muted">未缓存</span>
-                    <span v-else-if="row.stale" class="status-pill pill-warning">缓存已过期</span>
-                    <span v-else class="status-pill pill-success">缓存有效</span>
+                    <span v-if="row.error" class="status-pill pill-danger" :title="row.error">获取异常</span>
+                    <span v-else-if="!row.cached" class="status-pill pill-muted">尚未获取</span>
+                    <span v-else-if="row.stale" class="status-pill pill-warning">需要更新</span>
+                    <span v-else class="status-pill pill-success">可用</span>
                   </template>
                 </el-table-column>
-                <el-table-column label="表 / 字典小表" min-width="190">
+                <el-table-column label="数据表和账号信息" min-width="190">
                   <template #default="{ row }">
-                    <span class="num">{{ formatNumber(row.tableCount) }} 表</span>
-                    <span class="num ctx-inline-meta">· {{ formatNumber(row.dictCount) }} 字典</span>
+                    <span v-if="!row.cached">—</span>
+                    <span v-else class="num">{{ formatNumber(row.tableCount) }} 张表</span>
+                    <span v-if="row.cached" class="num ctx-inline-meta">· {{ formatNumber(row.dictCount) }} 张表记录状态、类型等选项</span>
                     <span v-if="row.hasAccountMap" class="status-pill pill-primary" style="margin-left: 6px">
-                      账号画像{{ row.accountMatchesCount > 0 ? ` (${row.accountMatchesCount})` : '' }}
+                      关联账号数据{{ row.accountMatchesCount > 0 ? ` (${row.accountMatchesCount})` : '' }}
                     </span>
                   </template>
                 </el-table-column>
-                <el-table-column label="[AQA-TEST] 残留脏数据" width="175" align="center">
+                <el-table-column label="未清理的测试数据" width="175" align="center">
                   <template #default="{ row }">
                     <span v-if="row.dirtyRows > 0" class="status-pill pill-danger">
                       <el-icon><WarningFilled /></el-icon>
-                      残留 {{ formatNumber(row.dirtyRows) }} 行
+                      {{ formatNumber(row.dirtyRows) }} 条
                     </span>
-                    <span v-else-if="row.cached" class="status-pill pill-success">无残留</span>
-                    <span v-else style="font-size: 12px; color: var(--text-muted)">待扫描</span>
+                    <span v-else-if="row.cached" class="status-pill pill-success">未发现</span>
+                    <span v-else style="font-size: 12px; color: var(--text-muted)">尚未检查</span>
                   </template>
                 </el-table-column>
-                <el-table-column label="缓存时间 / 说明" min-width="170" show-overflow-tooltip>
+                <el-table-column label="获取时间 / 说明" min-width="170" show-overflow-tooltip>
                   <template #default="{ row }">
                     <div class="num">{{ row.cachedAt ? formatTime(row.cachedAt) : '-' }}</div>
                     <div v-if="row.error" style="font-size: 12px; color: var(--danger)">{{ row.error }}</div>
@@ -2157,7 +2181,7 @@ watch(
             </div>
           </template>
           <div v-else-if="!loadingContext && !contextError" class="ctx-empty-hint">
-            暂无上下文状态数据，可点击右上角「一键刷新上下文缓存」立即采集。
+            暂无资料，请点击「重新分析代码和数据库」。
           </div>
         </div>
       </section>
@@ -2906,15 +2930,9 @@ watch(
 
 .ctx-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
   gap: 10px;
   margin-bottom: 14px;
-}
-
-@media (max-width: 1180px) {
-  .ctx-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 
 .ctx-kpi-box {
@@ -2939,12 +2957,17 @@ watch(
   line-height: 1.3;
 }
 
+.ctx-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 14px;
+}
+
 .ctx-kpi-meta {
   font-size: 12px;
   color: var(--text-subtle);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .ctx-section {
@@ -3077,6 +3100,60 @@ watch(
 
 .tab-form {
   max-width: 920px;
+}
+
+.request-settings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 14px;
+}
+
+.request-settings > :first-child {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+
+.test-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 12px 14px;
+  margin-bottom: 18px;
+}
+
+.test-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 14px;
+  line-height: 32px;
+}
+
+.test-option p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.host-help {
+  display: inline-flex;
+  vertical-align: middle;
+  padding: 3px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  cursor: help;
+}
+
+.host-help:hover,
+.host-help:focus-visible {
+  color: var(--el-color-primary);
+}
+
+.host-help-text {
+  max-width: min(320px, 80vw);
+  line-height: 1.6;
 }
 
 .two-col {
