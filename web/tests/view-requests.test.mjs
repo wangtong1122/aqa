@@ -197,3 +197,19 @@ test('the report gate labels distinguish zero from missing scores', async t => {
   assert.equal(gateSummary({ decision: 'UNASSESSED', quality_score: null }), '未评估')
   assert.equal(gateSummary({ decision: 'BLOCK', quality_score: 0 }), '暂不建议上线 · 0 分')
 })
+
+test('logout stops inbox reloads and invalidates pending unread counts', async t => {
+  const calls = defer(t, globalThis, 'fetch')
+  const view = await setup(t, 'components/PersonalInbox')
+  view.store.user = { role: 'admin' }
+  view.store.projects = [{ id: 'orders' }]
+  await tick()
+  assert.equal(calls.length, 1)
+  view.store.clearSession()
+  await tick()
+  calls[0].resolve(Response.json({ unread: 4 }))
+  await tick()
+  assert.equal(calls.length, 1)
+  assert.equal(view.unread.value, 0)
+  assert.equal(view.loading.value, false)
+})

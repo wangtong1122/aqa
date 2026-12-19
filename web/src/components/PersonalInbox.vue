@@ -65,6 +65,15 @@ async function inboxRequest<T>(path: string, options: Parameters<typeof request>
 
 async function load() {
   const current = ++revision
+  // 退出时清空项目也会触发监听。先废弃旧请求，避免未读数回填或 401 反复清空会话。
+  if (!store.isAuthenticated) {
+    opened.value = false
+    loading.value = false
+    unread.value = 0
+    total.value = 0
+    notices.value = []
+    return
+  }
   const full = opened.value
   loading.value = full
   error.value = ''
@@ -120,7 +129,7 @@ function open() {
   changePage(1)
 }
 
-watch([() => store.lastCompletedSeq, () => store.projects], () => {
+watch([() => store.isAuthenticated, () => store.lastCompletedSeq, () => store.projects], () => {
   if (project.value && !store.projects.some(p => p.id === project.value)) project.value = ''
   void load()
 }, { immediate: true })
