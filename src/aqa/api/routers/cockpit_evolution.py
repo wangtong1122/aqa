@@ -46,7 +46,7 @@ from aqa.config import (
 from aqa.coordination.events import recent_batch, recent_with_cursor, stream
 from aqa.coordination.queue import submit
 from aqa.db.auth_hash import decode_access_token
-from aqa.db.model_configs import SCOPE, encode_models, ensure_models, read_models
+from aqa.db.model_configs import SCOPE, encode_models, read_models
 from aqa.db.session import get_session, session_scope, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -57,6 +57,7 @@ from aqa.db.tables import (
     ModelConfigRow,
     ProjectMemberRow,
     ProjectRow,
+    QuotaRow,
     ReleaseDecisionRow,
     ReportTemplateRow,
     ReviewChecklistRow,
@@ -865,8 +866,10 @@ def _publish_text(target: Path, content: str) -> None:
 def update_models_config(
     body: ModelsRoutePatch, _: UserRow = Depends(require_admin), db: Session = Depends(get_session),
 ) -> dict[str, Any]:
-    row = db.get(ModelConfigRow, SCOPE, with_for_update=True) or ensure_models(db)
-    raw = json.loads(row.config_json)
+    # 首次保存时配置行还不存在，先锁住固定的全局行，串行化并发写入。
+    db.scalars(select(QuotaRow).filter_by(scope=SCOPE).with_for_update()).one()
+    row = db.get(ModelConfigRow, SCOPE, with_for_update=True)
+    raw = json.loads(row.config_json) if row is not None else {}
 
     providers: dict[str, dict[str, Any]] = raw.setdefault("providers", {})
     existing_models: dict[str, dict[str, Any]] = raw.get("models") or {}
@@ -929,7 +932,11 @@ def update_models_config(
 
     try:
         config = ModelsConfig.model_validate(raw)
-        row.config_json = encode_models(config)
+        encoded = encode_models(config)
+        if row is None:
+            db.add(ModelConfigRow(scope=SCOPE, config_json=encoded))
+        else:
+            row.config_json = encoded
     except SecretError as exc:
         raise HTTPException(422, str(exc)) from exc
     db.commit()

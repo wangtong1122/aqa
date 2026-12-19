@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 from pydantic import ValidationError
 from sqlalchemy import select
 
@@ -51,6 +50,7 @@ from aqa.store import Store
 from aqa.workflows import autopilot as wf_autopilot
 from aqa.workflows import exploration as wf_exploration
 from aqa.workflows import runtime_bridge as wf_bridge
+from tests.helpers import seed_models
 
 # ---------------------------------------------------------------- Helpers
 
@@ -73,10 +73,6 @@ def _setup_test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         },
         "routes": {"default": "glm-5.1"},
     }
-    (cfg_dir / "models.yaml").write_text(
-        yaml.safe_dump(models_data, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
@@ -89,6 +85,7 @@ def _setup_test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     reset_sandbox_driver()
     reset_engine()
     init_db()
+    seed_models(models_data)
     return cfg_dir
 
 

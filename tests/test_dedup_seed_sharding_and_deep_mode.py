@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 from sqlalchemy import select
 
 from aqa import workflows
@@ -36,6 +35,7 @@ from aqa.secrets import encrypt_value, generate_master_key
 from aqa.store import Store
 from aqa.workflows import autopilot as wf_autopilot
 from aqa.workflows import defects as wf_defects
+from tests.helpers import seed_models
 
 
 def _init_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -56,10 +56,6 @@ def _init_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         },
         "routes": {"default": "test-llm"},
     }
-    (cfg_dir / "models.yaml").write_text(
-        yaml.safe_dump(models_data, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
@@ -72,6 +68,7 @@ def _init_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reset_sandbox_driver()
     reset_engine()
     init_db()
+    seed_models(models_data)
 
 
 def _teardown_isolated_env() -> None:

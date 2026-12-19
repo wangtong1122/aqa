@@ -94,7 +94,6 @@ def platform(tmp_path, monkeypatch):
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "workspace"))
     monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'platform.db'}")
-    monkeypatch.setenv("AQA_MODELS_CONFIG", str(ROOT / "config/models.example.yaml"))
     monkeypatch.setenv("AQA_ADMIN_PASSWORD", "LocalDemo@123")
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "")
@@ -107,6 +106,19 @@ def platform(tmp_path, monkeypatch):
         with TestClient(create_app(), base_url="http://testserver/api/v1/") as client:
             auth = client.post("auth/login", json={"username": "admin", "password": "LocalDemo@123"})
             client.headers["Authorization"] = "Bearer " + auth.raise_for_status().json()["access_token"]
+            client.put(
+                "models",
+                json={
+                    "routes": {},
+                    "models": {
+                        "offline": {
+                            "provider": "local-openai",
+                            "upstream_model": "offline",
+                            "upstream_url": "http://127.0.0.1:1",
+                        }
+                    },
+                },
+            ).raise_for_status()
             yield client
     finally:
         reset_engine()

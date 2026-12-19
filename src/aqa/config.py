@@ -220,6 +220,8 @@ class ModelsConfig(BaseModel):
 
     def model_for(self, workflow: str, override: str | None = None) -> str:
         """按“显式覆盖 > 工作流路由 > 环节回退 > default > 首个模型”解析模型别名。"""
+        if not self.models:
+            raise ValueError("尚未配置模型，请管理员先在「AI 模型」页面添加模型")
         wf = normalize_workflow(workflow)
         alias = (override or "").strip() or self.routes.get(wf)
         if not alias:

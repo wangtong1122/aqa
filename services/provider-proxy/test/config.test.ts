@@ -1,25 +1,17 @@
 import { strict as assert } from "node:assert";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
-import { buildLoadedConfig, ConfigError, loadConfig, REPO_ROOT, resolveModelAlias } from "../src/config.js";
+import { buildLoadedConfig, ConfigError, resolveModelAlias } from "../src/config.js";
 import { baseRawConfig, TEST_SECRET } from "./helpers.js";
 
 const env = { AQA_TASK_TOKEN_SECRET: TEST_SECRET, NODE_ENV: "test", AQA_HOME: "/tmp/aqa-home" };
 
-test("models.example.yaml from the repo passes validation", () => {
-  const loaded = loadConfig(env, resolve(REPO_ROOT, "config", "models.example.yaml"));
-  assert.ok(loaded.config.models["glm-5.1"]);
-  assert.equal(loaded.config.models["glm-5.1"]!.protocol, "openai_chat");
-  assert.equal(loaded.config.models["glm-5.1"]!.supports_vision, false);
+test("empty database model list still has proxy defaults", () => {
+  const loaded = buildLoadedConfig({ providers: {}, models: {} }, env);
+  assert.deepEqual(loaded.config.models, {});
   assert.equal(loaded.port, 8790);
   assert.equal(loaded.usageLogPath, "/tmp/aqa-home/.aqa/usage/usage.jsonl");
   assert.equal(loaded.trace.dir, "/tmp/aqa-home/.aqa/traces");
-  assert.ok(!loaded.warnings.some((w) => w.includes("CANGQIONG_APP_ID")));
-  const cq = loaded.config.providers.cangqiong;
-  assert.equal(cq?.type, "cangqiong");
-  if (cq?.type === "cangqiong") {
-    assert.equal(cq.data_return_headers.x_systemname, "集中运营平台");
-  }
 });
 
 test("legacy provider credentials are ignored by the proxy", () => {

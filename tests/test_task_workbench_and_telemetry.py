@@ -30,7 +30,7 @@ from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import AgentTaskRow, TaskEventRow
 from aqa.guard.hooks import GuardPolicy
 from aqa.sandbox_driver import reset_sandbox_driver
-from tests.helpers import seed_demo_projects
+from tests.helpers import seed_demo_projects, seed_models
 
 
 @pytest.mark.asyncio
@@ -79,26 +79,19 @@ async def test_runner_telemetry_events_and_helpers(tmp_path: Path, monkeypatch: 
     # 准备运行环境与 mock ClaudeSDKClient
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir(parents=True)
-    (cfg_dir / "models.yaml").write_text(
-        """
-providers:
-  cangqiong:
-    type: cangqiong
-models:
-  glm-5.1:
-    provider: cangqiong
-    protocol: openai_chat
-    upstream_model: GLM-5.1
-routes:
-  default: glm-5.1
-  case_design: glm-5.1
-""",
-        encoding="utf-8",
-    )
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'models.db'}")
     init_db()
+    seed_models(
+        {
+            "providers": {"cangqiong": {"type": "cangqiong"}},
+            "models": {
+                "glm-5.1": {"provider": "cangqiong", "protocol": "openai_chat", "upstream_model": "GLM-5.1"}
+            },
+            "routes": {"default": "glm-5.1", "case_design": "glm-5.1"},
+        }
+    )
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "workspace"))
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
 

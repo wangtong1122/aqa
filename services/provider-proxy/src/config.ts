@@ -1,12 +1,10 @@
-import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
 /** 服务根目录（services/provider-proxy）；src/ 与 dist/ 下的本文件都位于其下一层。 */
 export const SERVICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-/** 仓库根目录（aqa-v2）。容器内该推导无意义，应显式设置 AQA_MODELS_CONFIG / AQA_HOME。 */
+/** 仓库根目录（aqa-v2）。容器内该推导无意义，应显式设置 AQA_HOME。 */
 export const REPO_ROOT = resolve(SERVICE_ROOT, "..", "..");
 
 export class ConfigError extends Error {
@@ -142,7 +140,7 @@ export type ModelConfig = Omit<ParsedModelConfig, "supports_vision"> & {
 
 /** 运行期配置：校验后的配置 + 解析后的路径与密钥。 */
 export type LoadedConfig = {
-  /** 配置来源（主库、文件路径或 "<inline>"）。 */
+  /** 配置来源（主库或 "<inline>"）。 */
   source: string;
   config: ModelsConfig;
   /** 相对路径的解析基准（AQA_HOME 或仓库根目录）。 */
@@ -160,44 +158,7 @@ export type LoadedConfig = {
 
 export type Env = Record<string, string | undefined>;
 
-/**
- * 解析配置文件路径：
- * 1. AQA_MODELS_CONFIG（相对路径按 cwd 解析，不存在直接报错）；
- * 2. <repo>/config/models.yaml；
- * 3. 非生产环境回退 <repo>/config/models.example.yaml。
- */
-export function resolveConfigPath(env: Env = process.env): string {
-  const explicit = env.AQA_MODELS_CONFIG?.trim();
-  if (explicit) {
-    const path = resolve(explicit);
-    if (!existsSync(path)) {
-      throw new ConfigError(`AQA_MODELS_CONFIG 指向的配置文件不存在：${path}`);
-    }
-    return path;
-  }
-  const primary = resolve(REPO_ROOT, "config", "models.yaml");
-  if (existsSync(primary)) return primary;
-  const example = resolve(REPO_ROOT, "config", "models.example.yaml");
-  if (env.NODE_ENV !== "production" && existsSync(example)) return example;
-  throw new ConfigError(
-    `找不到模型配置：${primary}（可通过 AQA_MODELS_CONFIG 指定；生产环境不会回退到 models.example.yaml）`
-  );
-}
-
-/** 从磁盘读取、解析并校验配置。 */
-export function loadConfig(env: Env = process.env, path = resolveConfigPath(env)): LoadedConfig {
-  let raw: unknown;
-  try {
-    raw = parseYaml(readFileSync(path, "utf8"));
-  } catch (error) {
-    throw new ConfigError(
-      `读取/解析配置文件失败 ${path}：${error instanceof Error ? error.message : String(error)}`
-    );
-  }
-  return buildLoadedConfig(raw, env, path);
-}
-
-/** 校验原始配置对象（YAML 解析结果）并解析路径和密钥；测试可直接传入对象。 */
+/** 校验数据库快照，解析路径与密钥。 */
 export function buildLoadedConfig(raw: unknown, env: Env = process.env, source = "<inline>"): LoadedConfig {
   const parsed = modelsConfigSchema.safeParse(raw);
   if (!parsed.success) {
@@ -207,10 +168,6 @@ export function buildLoadedConfig(raw: unknown, env: Env = process.env, source =
     throw new ConfigError(`模型配置校验失败（${source}）：\n${details}`);
   }
   const config = parsed.data;
-  // 管理员可删除最后一个模型，数据库模式仍应能列出空清单并接收后续新增。
-  if (source !== "mysql:model_configs" && Object.keys(config.models).length === 0) {
-    throw new ConfigError("至少需要配置一个模型别名");
-  }
   const production = env.NODE_ENV === "production";
   const warnings: string[] = [];
 

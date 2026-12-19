@@ -118,13 +118,9 @@ spec:
           args:
             - |
               mkdir -p /data/storage/_sources /data/workspace /data/config /data/.aqa /data/skills
-              if [ ! -s /data/config/models.yaml ]; then
-                cp /bootstrap/models.yaml /data/config/models.yaml
-              fi
               cp -Rn /opt/aqa/skills/. /data/skills/
           volumeMounts:
             - { name: data, mountPath: /data }
-            - { name: bootstrap, mountPath: /bootstrap, readOnly: true }
       containers:
         - name: api
           image: aqa-v2-api:latest
@@ -175,9 +171,6 @@ spec:
               cpu: "2"
               memory: 2Gi
       volumes:
-        - name: bootstrap
-          secret:
-            secretName: aqa-models-bootstrap
         - name: data
           persistentVolumeClaim:
             claimName: aqa-data-pvc

@@ -32,7 +32,7 @@ docker exec -i "$db" sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -uaqa aqa' < "$sql"
 common=(--network "$network" --read-only --tmpfs "/data:uid=10000,gid=10000" --tmpfs /tmp
     -e AQA_TASK_TOKEN_SECRET -e AQA_SECRET_KEY)
 api=$(docker run -d "${common[@]}" -e AQA_PROFILE=production -e AQA_DATABASE_URL -e AQA_ADMIN_PASSWORD \
-    -e AQA_PROXY_URL=http://proxy:8790 -v "$PWD/config/models.example.yaml:/opt/aqa/config/models.yaml:ro" \
+    -e AQA_PROXY_URL=http://proxy:8790 \
     "${API_IMAGE:-aqa-v2-api:enterprise}")
 for ((n=0; n<60; n++)); do
     if docker exec "$api" python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4810/api/v1/ready')" >/dev/null 2>&1; then break; fi

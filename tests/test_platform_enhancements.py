@@ -313,34 +313,11 @@ def test_multi_repos_and_structured_multi_databases(tmp_path: Path, monkeypatch:
 
 def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """验证模型独立密钥加密、脱敏、保留和清除，苍穹不接收模型密钥。"""
-    import yaml
 
     from aqa.secrets import generate_master_key
 
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir(parents=True)
-    (cfg_dir / "models.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "providers": {
-                    "local-openai": {"type": "openai", "api_key_env": "LOCAL_OPENAI_API_KEY"},
-                    "local-anthropic": {"type": "anthropic", "api_key_env": "LOCAL_ANTHROPIC_API_KEY"},
-                },
-                "models": {
-                    "m-base": {
-                        "provider": "local-openai",
-                        "protocol": "openai_chat",
-                        "upstream_url": "https://api.example.com/v1/chat/completions",
-                        "upstream_model": "gpt-4o-mini",
-                    }
-                },
-                "routes": {"default": "m-base"},
-            },
-            allow_unicode=True,
-        ),
-        encoding="utf-8",
-    )
-
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
@@ -400,8 +377,6 @@ def test_model_api_key_encryption_masking_and_preservation(tmp_path: Path, monke
             stored = db.get(ModelConfigRow, "global").config_json
         assert "sk-test-deepseek-9876" not in stored
         assert "cq-app-live-8899" not in stored
-        assert "my-deepseek" not in (cfg_dir / "models.yaml").read_text()
-        (cfg_dir / "models.yaml").unlink()
         cfg = load_models()
         assert cfg.model_for("case_design") == "my-deepseek"
         assert cfg.models["my-deepseek"]["api_key"].startswith("enc:v1:")

@@ -9,7 +9,6 @@ from aqa.db.tables import SourceSnapshotRow, UserRow
 def test_production_bootstrap_and_probes(tmp_path, monkeypatch):
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_PROFILE", "production")
-    monkeypatch.setenv("AQA_MODELS_CONFIG", "config/models.example.yaml")
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'test.db'}")
     monkeypatch.setenv("AQA_ADMIN_PASSWORD", "for-this-test-only")
     reset_engine()

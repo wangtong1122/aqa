@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 import pytest
-import yaml
 from sqlalchemy import select
 
 from aqa import workflows
@@ -29,6 +28,7 @@ from aqa.db.tables import (
 )
 from aqa.secrets import generate_master_key
 from aqa.store import Store
+from tests.helpers import seed_models
 
 
 def _setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -47,7 +47,6 @@ def _setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         },
         "routes": {"default": "test-model", "case_design": "test-model", "case_review": "test-model"},
     }
-    (cfg_dir / "models.yaml").write_text(yaml.safe_dump(models, allow_unicode=True), encoding="utf-8")
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
@@ -59,6 +58,7 @@ def _setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
     reset_engine()
     init_db()
+    seed_models(models)
     return cfg_dir
 
 

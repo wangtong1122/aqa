@@ -15,7 +15,6 @@ from typing import Any, Self
 
 import docx
 import pytest
-import yaml
 from claude_agent_sdk import (
     AssistantMessage,
     ResultMessage,
@@ -73,7 +72,7 @@ from aqa.sandbox_driver import DockerSandboxDriver, SandboxConfig, TaskLaunchSpe
 from aqa.secrets import encrypt_value, generate_master_key
 from aqa.store import Store
 from aqa.workflows import defects as wf_defects
-from tests.helpers import pending_tasks, seed_demo_projects
+from tests.helpers import pending_tasks, seed_demo_projects, seed_models
 
 # ---------------------------------------------------------------- Helpers
 
@@ -95,13 +94,11 @@ def _init_git_repo(repo: Path) -> None:
     _git(repo, "config", "user.email", "tester@aqa.local")
 
 
-def _write_models_yaml(
-    cfg_dir: Path,
+def _seed_models(
     *,
     supports_vision: bool = False,
     with_vision_route: bool = True,
-) -> Path:
-    cfg_dir.mkdir(parents=True, exist_ok=True)
+) -> None:
     models_data: dict[str, Any] = {
         "proxy": {"host": "127.0.0.1", "port": 8790, "allow_unauthenticated": True},
         "providers": {"local-openai": {"type": "openai"}},
@@ -131,9 +128,7 @@ def _write_models_yaml(
             **({"vision": "vision-vlm"} if with_vision_route else {}),
         },
     }
-    path = cfg_dir / "models.yaml"
-    path.write_text(yaml.safe_dump(models_data, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    return path
+    seed_models(models_data)
 
 
 def _setup_platform_env(
@@ -144,7 +139,7 @@ def _setup_platform_env(
 ) -> tuple[str, Path]:
     secret_key = generate_master_key()
     cfg_dir = tmp_path / "config"
-    _write_models_yaml(cfg_dir)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
@@ -157,6 +152,7 @@ def _setup_platform_env(
     reset_sandbox_driver()
     reset_engine()
     init_db()
+    _seed_models()
     if seed_demo:
         with session_scope() as db:
             seed_demo_projects(db)

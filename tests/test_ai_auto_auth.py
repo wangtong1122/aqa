@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from aqa.config import Account, AuthConfig, EnvironmentConfig, ProjectConfig
 from aqa.runtime.auth import AuthManager
 from aqa.secrets import encrypt_value, generate_master_key
+from tests.helpers import seed_models
 
 _TEST_MODE_LOGIN_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -332,14 +333,23 @@ def test_ai_auto_llm_planner_never_sends_plaintext_secrets(
 
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir(parents=True)
-    (cfg_dir / "models.yaml").write_text(
-        "providers:\n  p:\n    type: openai\nmodels:\n  test-m:\n    provider: p\n    protocol: openai_chat\n"
-        "    upstream_url: http://127.0.0.1:9/v1/chat/completions\n    upstream_model: m\nroutes:\n  default: test-m\n",
-        encoding="utf-8",
-    )
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'models.db'}")
     init_db()
+    seed_models(
+        {
+            "providers": {"p": {"type": "openai"}},
+            "models": {
+                "test-m": {
+                    "provider": "p",
+                    "protocol": "openai_chat",
+                    "upstream_url": "http://127.0.0.1:9/v1/chat/completions",
+                    "upstream_model": "m",
+                }
+            },
+            "routes": {"default": "test-m"},
+        }
+    )
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
     base_url, state = mock_login_sites

@@ -14,7 +14,6 @@ from typing import ClassVar
 
 import httpx
 import pytest
-import yaml
 
 from aqa.secrets import sign_task_token
 
@@ -76,7 +75,7 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path) -> None:
     up_port = upstream.server_address[1]
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
 
-    # 2. 写临时 models.yaml 并启动真实 Node provider-proxy
+    # 2. 用内存快照启动真实 Node 代理，避免接触开发库
     proxy_port = _free_port()
     secret = "interop-secret-key-at-least-32-chars-long"
     usage_rel = ".aqa/usage/usage.jsonl"
@@ -102,19 +101,29 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path) -> None:
         },
         "routes": {"default": "glm-5.1"},
     }
-    cfg_path = tmp_path / "models.yaml"
-    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
-
+    # 仅替换读取主库的回调，保留校验、转发、签名和用量记录。
+    launcher = """
+        import { databaseLoader } from "./database.js";
+        import { createProxyApp, createProxyContext } from "./proxy.js";
+        import { silentLogger } from "./logger.js";
+        const load = databaseLoader(process.env, async () => process.env.TEST_SNAPSHOT);
+        const cfg = await load();
+        const ctx = createProxyContext(cfg, process.env, silentLogger);
+        ctx.loadModels = load;
+        createProxyApp(ctx).server.listen(cfg.port, cfg.host);
+    """
     env = {
         **os.environ,
         "AQA_HOME": str(tmp_path),
-        "AQA_MODELS_CONFIG": str(cfg_path),
-        "AQA_PROXY_CONFIG_SOURCE": "file",
+        "TEST_SNAPSHOT": json.dumps(cfg),
         "AQA_TASK_TOKEN_SECRET": secret,
         "LOCAL_OPENAI_API_KEY": "upstream-real-key",
         "NODE_ENV": "test",
     }
-    proc = subprocess.Popen(["node", str(proxy_entry)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(
+        ["node", "--input-type=module", "-e", launcher], cwd=proxy_entry.parent,
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
     try:
         base = f"http://127.0.0.1:{proxy_port}"
         for _ in range(40):

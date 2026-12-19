@@ -316,3 +316,15 @@ def seed_demo_projects(db: Session) -> list[str]:
 
     db.commit()
     return created
+
+
+def seed_models(data: dict) -> None:
+    """为临时平台库写入测试模型，避免依赖开发环境配置。"""
+    from aqa.config import ModelsConfig
+    from aqa.db.model_configs import SCOPE, encode_models
+    from aqa.db.session import session_scope
+    from aqa.db.tables import ModelConfigRow
+
+    with session_scope() as db:
+        config = ModelsConfig.model_validate(data)
+        db.add(ModelConfigRow(scope=SCOPE, config_json=encode_models(config)))

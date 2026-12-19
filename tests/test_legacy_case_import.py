@@ -11,7 +11,6 @@ from typing import Any
 import docx
 import openpyxl
 import pytest
-import yaml
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -33,7 +32,7 @@ from aqa.ingest.legacy_cases import (
 from aqa.ingest.parser import parse_file
 from aqa.sandbox_driver import reset_sandbox_driver
 from aqa.secrets import generate_master_key
-from tests.helpers import pending_tasks, seed_demo_projects
+from tests.helpers import pending_tasks, seed_demo_projects, seed_models
 
 # ---------------------------------------------------------------- 夹具与样本构造
 
@@ -208,7 +207,6 @@ def _setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
         },
         "routes": {"default": "glm-5.1", "case_design": "glm-5.1", "case_review": "glm-5.1"},
     }
-    (cfg_dir / "models.yaml").write_text(yaml.safe_dump(models_data, allow_unicode=True), encoding="utf-8")
 
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
@@ -222,6 +220,7 @@ def _setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     reset_sandbox_driver()
     reset_engine()
     init_db()
+    seed_models(models_data)
     with session_scope() as db:
         seed_demo_projects(db)
 

@@ -1,10 +1,10 @@
 import { strict as assert } from "node:assert";
 import { createCipheriv, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { loadConfig } from "../src/config.js";
+import { databaseLoader } from "../src/database.js";
 import { createLogger } from "../src/logger.js";
 import { createProxyApp, createProxyContext } from "../src/proxy.js";
 import { decryptSecretValue } from "../src/secret.js";
@@ -105,30 +105,15 @@ test("model keys are isolated and Cangqiong always uses its fixed AppID", () => 
   assert.equal(cqHeaders.has("x-api-key"), false);
 });
 
-test("proxy hot-reloads models.yaml when a new model with encrypted api_key is saved", async () => {
+test("empty database starts and picks up the first encrypted model without a restart", async () => {
   const dir = mkdtempSync(join(tmpdir(), "aqa-hotreload-"));
-  const cfgPath = join(dir, "models.yaml");
   const keyB64 = randomBytes(32).toString("base64");
   const encKey = encryptLikePython("sk-reloaded-777", keyB64);
 
-  writeFileSync(
-    cfgPath,
-    `
-providers:
-  local-openai:
-    type: openai
-models:
-  m1:
-    provider: local-openai
-    protocol: openai_chat
-    upstream_url: http://mock.upstream/v1/chat/completions
-    upstream_model: m1-real
-`,
-    "utf8"
-  );
-
   const env = { AQA_TASK_TOKEN_SECRET: TEST_SECRET, AQA_SECRET_KEY: keyB64, AQA_HOME: dir, NODE_ENV: "test" };
-  const loaded = loadConfig(env, cfgPath);
+  let stored: string | undefined;
+  const load = databaseLoader(env, async () => stored);
+  const loaded = await load();
   const seenAuth: string[] = [];
   const fakeFetch: typeof fetch = async (_input, init) => {
     const hdrs = new Headers(init?.headers);
@@ -143,7 +128,9 @@ models:
     );
   };
 
-  const app = createProxyApp(createProxyContext(loaded, env, createLogger({ level: "error" }), { fetchImpl: fakeFetch }));
+  const ctx = createProxyContext(loaded, env, createLogger({ level: "error" }), { fetchImpl: fakeFetch });
+  ctx.loadModels = load;
+  const app = createProxyApp(ctx);
   await new Promise<void>((r) => app.server.listen(0, "127.0.0.1", r));
   const addr = app.server.address();
   const port = typeof addr === "object" && addr ? addr.port : 0;
@@ -153,40 +140,21 @@ models:
   );
 
   try {
-    // 写入新模型 m2 并推进 mtime（确保跨文件系统粒度可感知）
-    writeFileSync(
-      cfgPath,
-      `
-providers:
-  local-openai:
-    type: openai
-models:
-  m1:
-    provider: local-openai
-    protocol: openai_chat
-    upstream_url: http://mock.upstream/v1/chat/completions
-    upstream_model: m1-real
-  m2:
-    provider: local-openai
-    protocol: openai_chat
-    upstream_url: http://mock.upstream/v1/chat/completions
-    upstream_model: deepseek-v3
-    api_key: "${encKey}"
-`,
-      "utf8"
-    );
-    const future = new Date(Date.now() + 5000);
-    utimesSync(cfgPath, future, future);
-
-    const resp = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    const call = () => fetch(`http://127.0.0.1:${port}/v1/messages`, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "anthropic-version": "2023-06-01",
-        authorization: `Bearer ${tok}`,
-      },
+      headers: { "content-type": "application/json", authorization: `Bearer ${tok}` },
       body: JSON.stringify({ model: "m2", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
     });
+    const empty = await call();
+    assert.equal(empty.status, 503);
+    assert.match(await empty.text(), /尚未配置模型/);
+    assert.deepEqual(seenAuth, []);
+    stored = JSON.stringify({
+      providers: { p: { type: "openai" } },
+      models: { m2: { provider: "p", protocol: "openai_chat", upstream_model: "deepseek-v3",
+        upstream_url: "http://mock.upstream/v1/chat/completions", api_key: encKey } },
+    });
+    const resp = await call();
     assert.equal(resp.status, 200);
     assert.deepEqual(seenAuth, ["Bearer sk-reloaded-777"]);
   } finally {

@@ -41,7 +41,9 @@ test("authenticated requests see the latest database snapshot and never fall bac
     assert.deepEqual(list.data.map((m) => m.id), ["replacement"]);
     stored = JSON.stringify({ ...raw, models: {}, routes: {} });
     assert.deepEqual((await load()).config.models, {});
-    for (stored of [undefined, "invalid", "{}"]) {
+    stored = undefined;
+    assert.deepEqual((await load()).config.models, {});
+    for (stored of ["", "invalid", "{}"]) {
       assert.equal((await fetch(url, { headers })).status, 503);
     }
     stored = JSON.stringify(raw);

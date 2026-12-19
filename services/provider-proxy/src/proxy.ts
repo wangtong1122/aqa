@@ -1,12 +1,8 @@
 import { reserveModel } from "./limits.js";
 import { randomUUID } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { resolve } from "node:path";
 import {
   ConfigError,
-  loadConfig,
-  REPO_ROOT,
   resolveModelAlias,
   type Env,
   type LoadedConfig,
@@ -40,9 +36,6 @@ const ERROR_READ_DEADLINE_MS = 2_000;
 export type ProxyContext = {
   loaded: LoadedConfig;
   loadModels?: () => Promise<LoadedConfig>;
-  /** 热重载检测：记录上次加载的配置文件路径与 mtimeMs（<inline> 时不启用）。 */
-  configPath?: string;
-  configMtimeMs?: number;
   env: Env;
   logger: Logger;
   usage: UsageRecorder;
@@ -66,20 +59,8 @@ export function createProxyContext(
   logger: Logger,
   overrides: Partial<Pick<ProxyContext, "upstreamTimeoutMs" | "maxBodyBytes" | "fetchImpl">> = {}
 ): ProxyContext {
-  let configPath: string | undefined;
-  let configMtimeMs: number | undefined;
-  if (loaded.source && loaded.source !== "<inline>" && existsSync(loaded.source)) {
-    configPath = loaded.source;
-    try {
-      configMtimeMs = statSync(configPath).mtimeMs;
-    } catch {
-      configMtimeMs = undefined;
-    }
-  }
   return {
     loaded,
-    configPath,
-    configMtimeMs,
     env,
     logger,
     usage: new UsageRecorder(loaded.usageLogPath, logger),
@@ -182,8 +163,6 @@ async function handleRequest(ctx: ProxyContext, req: IncomingMessage, res: Serve
     return;
   }
 
-  maybeHotReloadConfig(ctx);
-
   const auth = authenticate(ctx, req);
   if (!auth.ok) {
     drainRequest(req);
@@ -201,6 +180,11 @@ async function handleRequest(ctx: ProxyContext, req: IncomingMessage, res: Serve
       sendError(res, 503, "Model configuration unavailable");
       return;
     }
+  }
+  if (route !== "models" && Object.keys(ctx.loaded.config.models).length === 0) {
+    drainRequest(req);
+    sendError(res, 503, "尚未配置模型，请管理员先在「AI 模型」页面添加模型");
+    return;
   }
   const rc: RequestContext = { requestId, req, res, url, identity: auth.identity };
 
@@ -226,40 +210,6 @@ async function handleRequest(ctx: ProxyContext, req: IncomingMessage, res: Serve
       await handleChatCompletions(ctx, rc, body);
       return;
     }
-  }
-}
-
-function maybeHotReloadConfig(ctx: ProxyContext): void {
-  if (!ctx.configPath) return;
-  let targetPath = ctx.configPath;
-  // 若启动时回退到了 models.example.yaml，而 Web 控制台随后生成了 config/models.yaml，自动切换过去
-  if (targetPath.endsWith("models.example.yaml") && !ctx.env.AQA_MODELS_CONFIG?.trim()) {
-    const primary = resolve(REPO_ROOT, "config", "models.yaml");
-    if (existsSync(primary)) {
-      targetPath = primary;
-    }
-  }
-  let mtime: number;
-  try {
-    mtime = statSync(targetPath).mtimeMs;
-  } catch {
-    return;
-  }
-  if (targetPath === ctx.configPath && mtime === ctx.configMtimeMs) return;
-  try {
-    const refreshed = loadConfig(ctx.env, targetPath);
-    ctx.loaded = refreshed;
-    ctx.configPath = targetPath;
-    ctx.configMtimeMs = mtime;
-    ctx.logger.info("检测到模型配置变更，已自动热重载", {
-      config: targetPath,
-      models: Object.keys(refreshed.config.models),
-    });
-  } catch (error) {
-    ctx.logger.warn("模型配置热重载校验失败，继续使用上一份有效配置", {
-      config: targetPath,
-      error: error instanceof Error ? error.message : String(error),
-    });
   }
 }
 

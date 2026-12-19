@@ -309,7 +309,7 @@ async function submitModel() {
     const saved = editingModel.value
     const provider = saved && modelType(saved) === modelForm.type
       ? saved.provider
-      : modelForm.type === 'cangqiong' ? 'cangqiong' : 'local-openai'
+      : modelForm.type === 'cangqiong' ? 'cangqiong' : modelForm.type === 'anthropic' ? 'local-anthropic' : 'local-openai'
     const nextModels: Record<string, Record<string, unknown>> = { ...config.value?.models }
     nextModels[alias] = {
       provider,
@@ -501,7 +501,7 @@ function roleText(role: string): string {
                   </h2>
                   <el-button v-if="isAdmin" :icon="Plus" @click="openModelDialog()">新增模型</el-button>
                 </div>
-                <el-table :data="modelRows">
+                <el-table :data="modelRows" empty-text="尚未配置模型，请管理员先添加模型">
                   <el-table-column v-if="compactTable" type="expand" width="36">
                     <template #default="{ row }">
                       <div class="row-detail">

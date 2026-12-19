@@ -44,15 +44,13 @@ kubeconform -strict -summary .
 - 空库使用 init.sql。旧库按当前修订号选择 upgrade-from-0004.sql、upgrade-from-0005.sql、upgrade-from-0006.sql、upgrade-from-0011.sql 或 upgrade-from-0012.sql。只执行其中一份，DBA 审核后执行。核查 `SELECT version_num FROM alembic_version`。服务启动不执行 DDL。
 - 确认 kubectl 上下文，按顺序应用以下文件。首次申请双 PV 需要集群存储管理员权限。已有存储时可由运维提供同名的两份 RWX PVC，必须映射同一目录。禁止为两者分别动态分配空盘。
 - 将 03-secret.example.yaml 交给密钥管理系统填写并以 aqa-secrets 下发至 aqa-control，严禁直接应用示例。密钥轮换前备份加密配置。生产首次启动只创建 admin，后续修改 Secret 不会重设数据库密码。
-- 用不含明文密钥的 models.yaml 初始化模型路由。示例中的 MODEL_FILE 指向运维准备的文件。API 首次启动将共享目录的配置导入主库 model_configs 表。先确认 API 就绪，再启动代理。后续通过控制台修改，代理和新任务直接读取主库。代理可使用 AQA_PROXY_DATABASE_URL 配置该表的只读账号。保留初始化 Secret 供 Pod 重建使用。
+- 模型表可以为空。管理员登录后在「AI 模型」页面配置模型及路由，代理通过 `AQA_PROXY_DATABASE_URL` 可使用主库的只读账号。
 
 ```bash
 kubectl apply -f 00-namespaces-rbac.yaml
 kubectl apply -f 01-network-policy.yaml
 kubectl apply -f 02-quota-limitrange.yaml
 kubectl apply -f 03-storage.yaml
-kubectl -n aqa-control create secret generic aqa-models-bootstrap \
-  --from-file=models.yaml="$MODEL_FILE" --dry-run=client -o yaml | kubectl apply -f -
 # 确认 aqa-secrets、镜像拉取 Secret 和 PVC 已就绪后再发布
 kubectl apply -f 04-deployments.yaml
 kubectl -n aqa-control rollout status deploy/aqa-api --timeout=5m
@@ -64,7 +62,7 @@ kubectl -n aqa-control rollout status deploy/aqa-provider-proxy --timeout=5m
 ## 3. 验收、升级与回滚
 
 1. 检查 /api/v1/health 和 /api/v1/ready。前者查进程，后者确认数据库可查询源码快照表和项目技能列。到模型管理页测连通。
-2. 上传一个测试 ZIP，跑一条受控用例。看 aqa-sandbox 中 Job 的日志与状态，Pod 退出后验证源码、截图、录像仍可读。缺失时分别核查两个 PVC 的 NFS server/path、子目录权限与空间。API 读写 /data，沙箱仅写 workspace 和 storage，模型配置、技能和源码快照只读挂载。
+2. 上传一个测试 ZIP，跑一条受控用例。看 aqa-sandbox 中 Job 的日志与状态，Pod 退出后验证源码、截图、录像仍可读。缺失时分别核查两个 PVC 的 NFS server/path、子目录权限与空间。API 读写 /data，沙箱仅写 workspace 和 storage，技能和源码快照只读挂载。
 3. 升级时先停发并等待任务结束，备份 MySQL 与共享目录，记录当前镜像版本。初始化只补缺失文件，团队修改过的技能和模型不会被镜像覆盖。升级内置技能时对比 SKILL.md 后按需在控制台发布。
 4. 回滚时用上一版 04-deployments.yaml 同步恢复 API、代理和沙箱镜像。回滚到 0012 或更早版本时，旧服务只读 YAML，需先将升级后修改的模型配置同步回旧文件。确认数据库兼容后恢复流量，涉及破坏性迁移时由 DBA 按备份恢复。不要删除 PVC。监控存储增长，按团队留存周期清理过期证据，保留在用版本及缺陷引用。
 
@@ -72,7 +70,7 @@ kubectl -n aqa-control rollout status deploy/aqa-provider-proxy --timeout=5m
 
 ## 4. 发布前在本机验收队列
 
-在仓库根目录执行。准备 Bash、OpenSSL、Docker 和上一节构建的 API、代理镜像。Docker 还需能取得 mysql:8.4.9。各环境使用相同的示例模型配置，测试过程不会请求模型。
+在仓库根目录执行。准备 Bash、OpenSSL、Docker 和上一节构建的 API、代理镜像。Docker 还需能取得 mysql:8.4.9。模型表保持为空，测试过程不会请求模型。
 
 ```bash
 API_IMAGE="$REG/aqa-v2-api:$TAG" PROXY_IMAGE="$REG/aqa-v2-provider-proxy:$TAG" \

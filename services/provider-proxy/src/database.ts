@@ -35,8 +35,9 @@ export function databaseOptions(env: Env): PoolOptions {
 export function databaseLoader(env: Env, read: () => Promise<string | undefined>) {
   let previous: { json: string; loaded: LoadedConfig } | undefined;
   return async (): Promise<LoadedConfig> => {
-    const json = await read();
-    if (!json) throw new ConfigError("平台模型配置尚未初始化，请先启动 API");
+    const stored = await read();
+    // 仅缺少 global 行表示尚未配置，连接异常和无效 JSON 仍然报错。
+    const json = stored === undefined ? '{"providers":{},"models":{}}' : stored;
     if (previous?.json === json) return previous.loaded;
     let raw: unknown;
     try {

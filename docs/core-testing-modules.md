@@ -1,7 +1,7 @@
 # AQA v2 核心测试模块功能、流程与智能体指南
 
 > **代码基线**：分支 `v2` @ `1cbc6ad`（2026-12-17）｜**API 全局前缀**：`/api/v1`（`src/aqa/api/app.py:62-65`）  
-> **编写依据**：全部结论核自仓库实际源码与 `skills/` 定义，未读取或输出 `.env` 与 `config/models.yaml` 中的任何密钥；文内路径均为仓库相对路径并附精确行号。
+> **编写依据**：全部结论核自仓库实际源码与 `skills/` 定义，未读取或输出 `.env` 中的任何密钥；文内路径均为仓库相对路径并附精确行号。
 
 ## 目录
 
@@ -126,7 +126,7 @@ API 在业务事务中写入 `agent_tasks` 和 `task_outbox`。Worker 通过 `co
 - **模型路由解析**（`src/aqa/config.py:192-232`）：`ModelsConfig.model_for(workflow, override)` 按 **5 级优先级**解析：
   `显式 override` ＞ `routes[wf]` ＞ `_ROUTE_FALLBACKS[wf]` ＞ `routes["default"]` ＞ `models` 首个键。
 
-| Route Key | `models.example.yaml` 默认值 | `_ROUTE_FALLBACKS` 回退链 | 主要调用方 / 解析方式 |
+| Route Key | 页面分配示例（无预置模型） | `_ROUTE_FALLBACKS` 回退链 | 主要调用方 / 解析方式 |
 | --- | --- | --- | --- |
 | `default` | `glm-5.2` | — | 全局兜底（`model_for`） |
 | `rule_extraction` | `glm-5.2` | `("case_design",)` | `rules.py:110`（`model_for`） |
@@ -137,10 +137,10 @@ API 在业务事务中写入 `agent_tasks` 和 `task_outbox`。Worker 通过 `co
 | `exploration` | `glm-5.2` | `("case_design",)` | `exploration.py:648`（`model_for`） |
 | `ai_login` | `deepseek-v4-flash` | `("failure_triage",)` | `runtime/auth.py:381`（无 override） |
 | `vision` | `qwen3.8-flash` | 无（不走 `model_for`） | `resolve_vision_route`（`common.py:305-344`）：`inspect_image` 允许回退首个 `supports_vision=true`；文档导入**不回退** |
-| `case_import` / `full_auto`（未在 yaml 列出） | 走回退 | `("case_design",)` | `case_import.py:395` / `autopilot.py:2092` |
+| `case_import` / `full_auto` | 走回退 | `("case_design",)` | `case_import.py:395` / `autopilot.py:2092` |
 
 - **`services/provider-proxy` 机制**（默认 `:8790`）：
-  - **任务令牌**：Python `sign_task_token`（`src/aqa/secrets.py:76-87`）与 TS `verifyTaskToken` 共用 `AQA_TASK_TOKEN_SECRET`（≥32 字符），签发 `aqa1.<b64url(payload)>.<b64url(HMAC_SHA256)>`（含 `tid/prj/wf/exp/mdl?`，默认 TTL `4h`）。`NODE_ENV=production` 禁止 `allow_unauthenticated=true` 及回退 `models.example.yaml`。
+  - **任务令牌**：Python `sign_task_token`（`src/aqa/secrets.py:76-87`）与 TS `verifyTaskToken` 共用 `AQA_TASK_TOKEN_SECRET`（≥32 字符），签发 `aqa1.<b64url(payload)>.<b64url(HMAC_SHA256)>`（含 `tid/prj/wf/exp/mdl?`，默认 TTL `4h`）。`NODE_ENV=production` 禁止 `allow_unauthenticated=true` 。
   - **协议转换与适配**：暴露 `/health`、`/v1/models`、`/v1/messages`、`/v1/messages/count_tokens`、`/v1/chat/completions`。请求 `model` 为空或以 `claude` 开头时自动回退至 token 的 `mdl`。`openai_chat` 模式执行 Anthropic ⇄ OpenAI 请求/SSE 实时翻译；`anthropic_messages` 模式原样透传。支持苍穹网关 `csid` 动态签名与 `data_return_headers` Base64 编码；`enable_thinking` 注入 `chat_template_kwargs`；`supports_vision=false` 时自动将 `tool_result` 内图片替换为引导调用 `mcp__aqa__inspect_image` 的占位文本。
   - **在线编辑与热重载**：`GET/PUT /api/v1/models`、`POST /api/v1/models/test`。内联密钥经 AES-256-GCM 加密后写入 MySQL 的 `model_configs` 表。Proxy 在每次请求时读取主库，并记账至 `.aqa/usage/usage.jsonl`。
 

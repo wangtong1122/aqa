@@ -18,7 +18,6 @@ from aqa.config import (
     Account,
     AuthConfig,
     EnvironmentConfig,
-    ModelsConfig,
     ProjectConfig,
     RepoConfig,
     RuntimeSettings,
@@ -34,6 +33,7 @@ from aqa.runtime.auth import (
     check_managed_account_mutation,
 )
 from aqa.secrets import encrypt_value, generate_master_key
+from tests.helpers import seed_models
 
 
 def _make_project(
@@ -381,14 +381,23 @@ def test_plan_login_with_llm_strips_think_block_and_uses_2048_tokens(
 ) -> None:
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir(parents=True)
-    (cfg_dir / "models.yaml").write_text(
-        "providers:\n  p:\n    type: openai\nmodels:\n  cq-think:\n    provider: p\n    protocol: openai_chat\n"
-        "    upstream_url: http://127.0.0.1:9/v1/chat/completions\n    upstream_model: m\nroutes:\n  ai_login: cq-think\n",
-        encoding="utf-8",
-    )
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'models.db'}")
     init_db()
+    seed_models(
+        {
+            "providers": {"p": {"type": "openai"}},
+            "models": {
+                "cq-think": {
+                    "provider": "p",
+                    "protocol": "openai_chat",
+                    "upstream_url": "http://127.0.0.1:9/v1/chat/completions",
+                    "upstream_model": "m",
+                }
+            },
+            "routes": {"ai_login": "cq-think"},
+        }
+    )
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
 
     captured_payloads: list[dict[str, Any]] = []
@@ -556,61 +565,37 @@ def test_explorer_route_handler_blocks_managed_account_mutation(
         srv.shutdown()
 
 
-async def test_models_example_yaml_and_inspect_image_vision_route(
+async def test_database_inspect_image_vision_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo_root = Path(__file__).resolve().parents[1]
-    example_path = repo_root / "config" / "models.example.yaml"
-    cfg = ModelsConfig.model_validate(yaml.safe_load(example_path.read_text(encoding="utf-8")))
-
-    assert cfg.routes["vision"] == "qwen3.8-flash"
-    assert cfg.models["qwen3.8-flash"]["supports_vision"] is True
-    for wf in (
-        "default",
-        "rule_extraction",
-        "case_design",
-        "case_review",
-        "script_generation",
-        "failure_triage",
-        "exploration",
-        "ai_login",
-    ):
-        alias = cfg.model_for(wf)
-        assert cfg.models[alias]["provider"] == "cangqiong"
-        assert alias in ("glm-5.2", "deepseek-v4-flash")
-
     # inspect_image 必须优先采用 routes.vision，即使前面还有别的 supports_vision=true 模型
     cfg_dir = tmp_path / "cfg_v"
     cfg_dir.mkdir()
-    (cfg_dir / "models.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "providers": {"p": {"type": "openai"}},
-                "models": {
-                    "other-vlm": {
-                        "provider": "p",
-                        "protocol": "openai_chat",
-                        "upstream_url": "http://127.0.0.1:9/v1/chat/completions",
-                        "upstream_model": "other",
-                        "supports_vision": True,
-                    },
-                    "qwen3.8-flash": {
-                        "provider": "p",
-                        "protocol": "openai_chat",
-                        "upstream_url": "http://127.0.0.1:9/v1/chat/completions",
-                        "upstream_model": "qwen3.8-flash",
-                        "supports_vision": True,
-                    },
-                },
-                "routes": {"default": "other-vlm", "vision": "qwen3.8-flash"},
-            },
-            allow_unicode=True,
-        ),
-        encoding="utf-8",
-    )
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'models.db'}")
     init_db()
+    seed_models(
+        {
+            "providers": {"p": {"type": "openai"}},
+            "models": {
+                "other-vlm": {
+                    "provider": "p",
+                    "protocol": "openai_chat",
+                    "upstream_url": "http://127.0.0.1:9/v1/chat/completions",
+                    "upstream_model": "other",
+                    "supports_vision": True,
+                },
+                "qwen3.8-flash": {
+                    "provider": "p",
+                    "protocol": "openai_chat",
+                    "upstream_url": "http://127.0.0.1:9/v1/chat/completions",
+                    "upstream_model": "qwen3.8-flash",
+                    "supports_vision": True,
+                },
+            },
+            "routes": {"default": "other-vlm", "vision": "qwen3.8-flash"},
+        }
+    )
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
 
     seen_models: list[str] = []

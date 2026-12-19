@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -41,7 +40,7 @@ from aqa.sandbox_driver import DockerSandboxDriver, SandboxConfig, TaskLaunchSpe
 from aqa.sandbox_driver.dispatcher import execute_task_in_process
 from aqa.secrets import encrypt_value, generate_master_key
 from aqa.store import Store
-from tests.helpers import pending_tasks, seed_demo_projects
+from tests.helpers import pending_tasks, seed_demo_projects, seed_models
 
 # ---------------------------------------------------------------- Helpers
 
@@ -82,8 +81,7 @@ def _init_sample_fastapi_repo(repo: Path) -> None:
     _git(repo, "commit", "-m", "feat: add orders and admin audit routes")
 
 
-def _write_models_yaml(cfg_dir: Path, *, design_model: str = "glm-5.1") -> Path:
-    cfg_dir.mkdir(parents=True, exist_ok=True)
+def _seed_models(*, design_model: str = "glm-5.1") -> None:
     models_data: dict[str, Any] = {
         "proxy": {"host": "127.0.0.1", "port": 8790, "allow_unauthenticated": True},
         "providers": {"local-openai": {"type": "openai"}},
@@ -112,9 +110,7 @@ def _write_models_yaml(cfg_dir: Path, *, design_model: str = "glm-5.1") -> Path:
             "script_generation": "glm-5.1",
         },
     }
-    path = cfg_dir / "models.yaml"
-    path.write_text(yaml.safe_dump(models_data, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    return path
+    seed_models(models_data)
 
 
 def _setup_env(
@@ -126,7 +122,7 @@ def _setup_env(
 ) -> Path:
     secret_key = generate_master_key()
     cfg_dir = tmp_path / "config"
-    _write_models_yaml(cfg_dir, design_model=design_model)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "ws"))
@@ -139,6 +135,7 @@ def _setup_env(
     reset_sandbox_driver()
     reset_engine()
     init_db()
+    _seed_models(design_model=design_model)
     if seed_demo:
         with session_scope() as db:
             seed_demo_projects(db)

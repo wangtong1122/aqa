@@ -33,14 +33,13 @@ COPY README.md alembic.ini ./
 COPY migrations ./migrations
 COPY src ./src
 COPY skills ./skills
-COPY config/models.example.yaml ./config/models.example.yaml
 COPY --from=web-build /web/dist ./web/dist
 
 RUN uv sync --frozen --no-dev --no-editable --no-cache
 
 RUN groupadd -g 10000 runtime \
     && useradd -u 10000 -g 10000 -M -d /tmp/aqa-home -s /bin/bash runtime \
-    && mkdir -p /data/workspace /data/storage /opt/aqa/.aqa \
+    && mkdir -p /data/workspace /data/storage /opt/aqa/.aqa /opt/aqa/config \
     && chown -R 10000:10000 /data /opt/aqa/.aqa /opt/aqa/config /opt/aqa/skills
 
 USER 10000:10000

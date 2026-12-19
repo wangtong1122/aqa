@@ -1,5 +1,5 @@
 // 来源：data-agent/apps/api/src/modules/agent/services/cangqiong-openai-auth.ts
-// 差异：数据回流头不再引用固定常量 cangqiongDataReturnHeaders，而是由 models.yaml
+// 差异：数据回流头不再引用固定常量 cangqiongDataReturnHeaders，而是由 主库模型配置
 // providers.<name>.data_return_headers 提供原始业务值，在此处按 UTF-8 做标准 Base64 编码
 // （编码方式同 data-agent/apps/api/src/config/cangqiong-data-return.ts）。
 import { randomUUID } from "node:crypto";

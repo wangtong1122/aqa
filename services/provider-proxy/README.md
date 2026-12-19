@@ -43,16 +43,14 @@ provider-proxy ──(openai_chat：翻译为 /chat/completions；anthropic_mess
 
 ## 配置
 
-模型配置与 Python 侧共用，schema 见仓库 [`config/models.example.yaml`](../../config/models.example.yaml)（`proxy` / `providers` / `models` / `routes`）。
+模型、供应商和路由由管理员在平台页面维护，代理按请求从 MySQL 的 `model_configs` 表加载。字段定义见 [config.ts](src/config.ts)。
 
-- 首次运行请先迁移数据库并启动平台 API，等待它将配置导入 `model_configs`。生产代理需要设置 `AQA_DATABASE_URL` 或 `AQA_PROXY_DATABASE_URL`。
-- 启动时用 zod 校验，任何错误都会打印明确的字段路径并 **拒绝启动**（未知 provider、协议与 provider 类型不匹配、URL 非法、routes 指向不存在的别名、任务 token 密钥缺失/过短等）。
+- 首次运行前准备好平台表。生产代理需要设置 `AQA_DATABASE_URL` 或 `AQA_PROXY_DATABASE_URL`。
+- 启动只解析环境变量和默认监听配置，连接池在首次已鉴权的模型请求时建连。未配置模型时，模型清单为空，推理请求返回 503 并提示管理员新增模型。
 - 相对路径（`proxy.usage_log`、`proxy.trace.dir`）相对 `AQA_HOME`（未设置时为仓库根目录）解析。
 - 苍穹使用代理内置的固定 AppID，每次请求动态生成 csid，无需 API Key。修改 AppID 后需要重新构建并重启代理。
 - OpenAI 兼容和已有的 Anthropic 模型优先使用本模型的 `api_key`，其次读取本模型 `api_key_env` 指定的环境变量。控制台保存的密钥由代理使用与 API 相同的 `AQA_SECRET_KEY` 解密。
-- 升级时先启动新版 API。旧平台凭据只迁移给当时依赖它的非苍穹模型。独立文件调试模式需将原来的平台密钥引用移到对应模型上。
-- 每个通过鉴权的请求读取主库中最新的模型、供应商和路由。读取或校验失败返回 503，避免继续使用已撤销的密钥。监听端口、任务鉴权和日志设置在启动时加载。
-- 独立调试代理可设置 `AQA_PROXY_CONFIG_SOURCE=file`，此时只读 YAML，平台控制台修改不会同步到独立代理。
+- 每个通过鉴权的请求读取主库中最新的模型、供应商和路由。读取或校验失败返回 503，避免继续使用已撤销的密钥。监听端口、任务鉴权和日志使用进程启动配置。
 
 Provider 类型：
 
@@ -72,9 +70,8 @@ Provider 类型：
 | --- | --- | --- |
 | `AQA_DATABASE_URL` | 开发环境为本地 3311 端口的 aqa_platform | 与平台 API 连接同一 MySQL 库 |
 | `AQA_PROXY_DATABASE_URL` | 同上 | 可选，代理专用只读账号连接串 |
-| `AQA_MODELS_CONFIG` | `<repo>/config/models.yaml` | 仅在独立文件模式下使用 |
 | `AQA_HOME` | 仓库根目录 | 相对路径解析基准（容器内为 `/data`） |
-| `AQA_TASK_TOKEN_SECRET` | — | 任务 token HMAC 密钥（≥ 32 字符；变量名由 `proxy.task_token_secret_env` 决定） |
+| `AQA_TASK_TOKEN_SECRET` | — | 任务 token HMAC 密钥（≥ 32 字符） |
 | `AQA_SECRET_KEY` | — | 解密 `enc:v1:` 密文 API Key 的主密钥（Base64，32 字节；与平台后端共用）。配置中没有密文时可不设 |
 | `LOCAL_OPENAI_API_KEY` / … | — | 具体模型 `api_key_env` 指定的密钥 |
 | `AQA_PROXY_HOST` / `AQA_PROXY_PORT` | `proxy.host` / `proxy.port` | 覆盖监听地址 |

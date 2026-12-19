@@ -108,7 +108,7 @@ flowchart TB
 
 - **思想钢印（[prompts.py](../src/aqa/agent/prompts.py) + [skills/](../skills/)）**：所有工作流动态融合 **“全栈业务与用户体验缺陷猎手（Full-Stack Business & UX Bug Hunter）”** 准则——严守真值优先级（严防白盒顺从洗白 Bug）、UI ↔ API ↔ DB 三角对账预言机、三幕纵深有状态与双标签陈旧态并发协议、灰盒 API 搭桥穿透上游阻断、访客/已登录双漏斗、业务优先与一洞一单精准路由标题。
 - **四层确定性硬守卫**：
-  1. **`PreToolUse` 路径与命令守卫（[hooks.py](../src/aqa/guard/hooks.py)）**：阻断访问 `.env`/密钥/`config/models.yaml`；被测代码仓严格只读（含 Bash 词法级检测输出重定向、`sed -i`/`rm`/`mv`/`cp` 及修改类 `git`）；禁止直接运行 `pytest`、数据库客户端、`curl`/`wget`、`docker`/`kubectl` 等；
+  1. **`PreToolUse` 路径与命令守卫（[hooks.py](../src/aqa/guard/hooks.py)）**：阻断访问 `.env`/密钥；被测代码仓严格只读（含 Bash 词法级检测输出重定向、`sed -i`/`rm`/`mv`/`cp` 及修改类 `git`）；禁止直接运行 `pytest`、数据库客户端、`curl`/`wget`、`docker`/`kubectl` 等；
   2. **`sqlglot` 只读 SQL AST 守卫（[sql.py](../src/aqa/guard/sql.py)）**：解析完整 SQL 语法树，拒绝多语句、任何写/删/改节点与危险函数，自动强制追加 `LIMIT`，叠加数据库会话级只读事务；
   3. **Python AST 断言防削弱与运行期核验（[assertions.py](../src/aqa/guard/assertions.py)）**：强制脚本中每条锁定预期 `E1..En` 均有 `check()`/`check_ui()` 断言、覆盖 `key_values`、禁止 `skip`/`xfail`/吞异常/硬编码常量/永真断言/0 执行假通过，且自愈前后断言集合必须 **100% 一致**；
   4. **运行时护栏与一次性容器隔离（[plugin.py](../src/aqa/runtime/plugin.py) · [auth.py](../src/aqa/runtime/auth.py) · [dispatcher.py](../src/aqa/sandbox_driver/dispatcher.py)）**：出口域名白名单、**托管账号零破坏拦截**（`check_managed_account_mutation`，自动阻断对共享账号改密/重置/注销/改敏）、LIFO `finally` 测试数据清理、Docker/K8s 非 root（`10000:10000`）只读根文件系统一次性容器（跑完即毁、支持一键强制销毁）。
