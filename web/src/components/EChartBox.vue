@@ -1,8 +1,20 @@
+<script lang="ts">
+import { init, use } from 'echarts/core'
+import { BarChart, LineChart, RadarChart } from 'echarts/charts'
+import { AriaComponent, GridComponent, LegendComponent, RadarComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+
+use([
+  BarChart, LineChart, RadarChart,
+  AriaComponent, GridComponent, LegendComponent, RadarComponent, TooltipComponent,
+  CanvasRenderer,
+])
+</script>
+
 <script setup lang="ts">
 import { chartColor } from '@/utils/theme'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import * as echarts from 'echarts'
-import type { ECharts, EChartsOption } from 'echarts'
+import type { EChartsOption } from 'echarts'
 
 const props = withDefaults(
   defineProps<{
@@ -19,7 +31,7 @@ const props = withDefaults(
 )
 
 const containerRef = ref<HTMLDivElement | null>(null)
-let chart: ECharts | null = null
+let chart: ReturnType<typeof init> | null = null
 let observer: ResizeObserver | null = null
 
 function renderChart() {
@@ -29,7 +41,7 @@ function renderChart() {
     return
   }
   if (!chart) {
-    chart = echarts.init(containerRef.value)
+    chart = init(containerRef.value)
   }
   const baseTooltip =
     props.option.tooltip && !Array.isArray(props.option.tooltip)
