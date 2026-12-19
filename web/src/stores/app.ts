@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { authApi, projectsApi, tasksApi } from '@/api'
+import { authApi, projectsApi } from '@/api'
 import { getStoredToken, setStoredToken } from '@/api/client'
 import type { ProjectSummary, ProjectVersion, UserInfo } from '@/types/api'
 
@@ -15,19 +15,25 @@ export const useAppStore = defineStore('app', () => {
 
   // ---- 全局项目与版本上下文
   const projects = ref<ProjectSummary[]>([])
-  const activeProjectId = ref<string>(localStorage.getItem(PROJECT_KEY) || '')
+  const activeProjectId = ref('')
   const versions = ref<ProjectVersion[]>([])
-  const activeVersionId = ref<string>(localStorage.getItem(VERSION_KEY) || '')
+  const activeVersionId = ref('')
   const loadingContext = ref(false)
+  const projectsReady = ref(false)
+  const contextError = ref('')
+  let projectRequest = 0
+  let versionRequest = 0
 
   // ---- 跨页面任务完成信号（供驾驶舱、缺陷中心等视图监听刷新）
   const lastCompletedSeq = ref(0)
-  const lastCompletedWorkflow = ref('')
+  const canEdit = computed(() => user.value?.role === 'qa' || user.value?.role === 'admin')
 
   const isAuthenticated = computed(() => Boolean(user.value))
   const activeProject = computed(() => projects.value.find((p) => p.id === activeProjectId.value) || null)
   const activeVersion = computed(() => versions.value.find((v) => v.id === activeVersionId.value) || null)
   const isBaselineActive = computed(() => Boolean(activeVersion.value?.is_baseline))
+
+  const canWriteVersion = computed(() => canEdit.value && !!activeVersion.value && !isBaselineActive.value)
 
   async function initAuth(): Promise<boolean> {
     if (!token.value) {
@@ -55,7 +61,6 @@ export const useAppStore = defineStore('app', () => {
     setStoredToken(resp.access_token)
     user.value = resp.user
     authReady.value = true
-    await loadProjects()
   }
 
   async function logout(): Promise<void> {
@@ -71,77 +76,88 @@ export const useAppStore = defineStore('app', () => {
     token.value = ''
     setStoredToken('')
     user.value = null
+    projectRequest++
+    versionRequest++
+    projectsReady.value = false
+    loadingContext.value = false
+    contextError.value = ''
     projects.value = []
+    activeProjectId.value = ''
     versions.value = []
+    activeVersionId.value = ''
   }
 
-  async function loadProjects(): Promise<void> {
+  async function loadProjects(preferredProjectId?: string): Promise<void> {
+    const request = ++projectRequest
     loadingContext.value = true
+    contextError.value = ''
     try {
       const list = await projectsApi.list()
+      if (request !== projectRequest) return
       projects.value = list
-      if (!list.length) {
-        activeProjectId.value = ''
-        versions.value = []
-        activeVersionId.value = ''
-        return
-      }
-      const exists = list.some((p) => p.id === activeProjectId.value)
-      const targetProjectId = exists ? activeProjectId.value : list[0].id
-      await selectProject(targetProjectId)
+      projectsReady.value = true
+      const saved = preferredProjectId || activeProjectId.value || localStorage.getItem(PROJECT_KEY)
+      const project = list.find(p => p.id === saved) || list[0]
+      await selectProject(project?.id || '')
+    } catch (err) {
+      if (request !== projectRequest) return
+      contextError.value ||= '项目列表加载失败，请重试。'
+      throw err
     } finally {
-      loadingContext.value = false
+      if (request === projectRequest) loadingContext.value = false
+    }
+  }
+
+  // 手动切换和重试由顶栏统一展示失败状态。依赖加载结果的业务操作仍需接收异常。
+  async function switchProject(projectId?: string): Promise<void> {
+    try {
+      if (projectId) await selectProject(projectId)
+      else await loadProjects()
+    } catch {
+      // contextError 已保留失败原因。
     }
   }
 
   async function selectProject(projectId: string): Promise<void> {
-    // 版本属于项目。切换时先清空旧值，避免各页面用新项目和旧版本发起请求。
+    const restore = !activeProjectId.value && projectId === localStorage.getItem(PROJECT_KEY)
+    const preferred = restore ? localStorage.getItem(VERSION_KEY) || undefined : undefined
     if (projectId !== activeProjectId.value) {
       versions.value = []
       activeVersionId.value = ''
-      localStorage.removeItem(VERSION_KEY)
     }
     activeProjectId.value = projectId
-    localStorage.setItem(PROJECT_KEY, projectId)
-    await refreshVersions()
+    if (projectId) localStorage.setItem(PROJECT_KEY, projectId)
+    else localStorage.removeItem(PROJECT_KEY)
+    await refreshVersions(preferred)
   }
 
   async function refreshVersions(preferVersionId?: string): Promise<void> {
-    if (!activeProjectId.value) {
-      versions.value = []
-      activeVersionId.value = ''
-      return
-    }
+    const request = ++versionRequest
     const projectId = activeProjectId.value
-    const list = await projectsApi.listVersions(projectId)
-    if (activeProjectId.value !== projectId) return
-    versions.value = list
-    if (!list.length) {
-      activeVersionId.value = ''
-      localStorage.removeItem(VERSION_KEY)
-      return
-    }
-    if (preferVersionId && list.some((v) => v.id === preferVersionId)) {
-      selectVersion(preferVersionId)
-    } else if (list.some((v) => v.id === activeVersionId.value)) {
-      // 保留当前选中版本
-    } else {
-      selectVersion(list[0].id)
+    contextError.value = ''
+    try {
+      const list = projectId ? await projectsApi.listVersions(projectId) : []
+      if (request !== versionRequest) return
+      versions.value = list
+      const selected = list.find(v => v.id === preferVersionId)
+        || list.find(v => v.id === activeVersionId.value)
+        || list[0]
+      selectVersion(selected?.id || '')
+    } catch (err) {
+      if (request !== versionRequest) return
+      contextError.value = '版本列表加载失败，请重试。'
+      throw err
     }
   }
 
   function selectVersion(versionId: string): void {
     activeVersionId.value = versionId
-    localStorage.setItem(VERSION_KEY, versionId)
+    if (versionId) localStorage.setItem(VERSION_KEY, versionId)
+    else localStorage.removeItem(VERSION_KEY)
   }
 
-  function notifyTaskCompleted(workflow: string): void {
-    lastCompletedWorkflow.value = workflow
+  function notifyTaskCompleted(): void {
     lastCompletedSeq.value += 1
-  }
-
-  async function cancelTask(taskId: string): Promise<{ cancelled: boolean; task_id: string; container_ref: string }> {
-    return tasksApi.cancel(taskId)
   }
 
   return {
@@ -158,16 +174,19 @@ export const useAppStore = defineStore('app', () => {
     isBaselineActive,
     loadingContext,
     lastCompletedSeq,
-    lastCompletedWorkflow,
+    projectsReady,
+    contextError,
+    canEdit,
+    canWriteVersion,
     initAuth,
     login,
     logout,
     clearSession,
     loadProjects,
+    switchProject,
     selectProject,
     refreshVersions,
     selectVersion,
     notifyTaskCompleted,
-    cancelTask,
   }
 })

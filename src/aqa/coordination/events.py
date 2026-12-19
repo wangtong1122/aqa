@@ -59,11 +59,19 @@ def wait_for_change(task_id, offset):
     return offset
 
 
-def recent(db, task_id):
-    rows = db.scalars(
-        select(TaskEventRow.payload).filter_by(task_id=task_id).order_by(TaskEventRow.id.desc()).limit(500)
+def recent_with_cursor(db, task_id):
+    """从同一次查询得到事件和游标，订阅时只需补读此后的更新。"""
+    rows = db.execute(
+        select(TaskEventRow.id, TaskEventRow.payload)
+        .filter_by(task_id=task_id)
+        .order_by(TaskEventRow.id.desc())
+        .limit(500)
     ).all()
-    return list(reversed(rows))
+    return [row.payload for row in reversed(rows)], rows[0].id if rows else 0
+
+
+def recent(db, task_id):
+    return recent_with_cursor(db, task_id)[0]
 
 
 def read_page(task_id, cursor):
@@ -85,8 +93,12 @@ async def stream(request, task_id):
     raw = request.headers.get("last-event-id", "")
     cursor = int(raw) if raw.isdigit() and len(raw) < 11 else 0
     offset = "$"
+    previous_status = None
     while not await request.is_disconnected():
         rows, status = await asyncio.to_thread(read_page, task_id, cursor)
+        if status in ("queued", "running") and status != previous_status:
+            yield {"data": json.dumps({"type": "task_status", "status": status})}
+            previous_status = status
         for cursor, ev in rows:
             yield {"id": str(cursor), "data": json.dumps(ev, ensure_ascii=False)}
         if len(rows) == 200:

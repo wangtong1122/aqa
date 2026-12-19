@@ -205,11 +205,14 @@ const latestPassRateText = computed(() => {
   return `${((passed / total) * 100).toFixed(1)}% (${passed}/${total})`
 })
 
+let latestList = 0
 async function loadData() {
+  const request = ++latestList
   if (!store.activeProjectId || !baselineVersionId.value) {
     cases.value = []
     candidates.value = []
     runs.value = []
+    loading.value = false
     return
   }
   loading.value = true
@@ -218,6 +221,7 @@ async function loadData() {
       testCasesApi.baselineRegression(store.activeProjectId),
       runsApi.list(store.activeProjectId, baselineVersionId.value, 'regression'),
     ])
+    if (request !== latestList) return
     cases.value = reg.items
     candidates.value = reg.candidates
     runs.value = regRuns
@@ -226,14 +230,14 @@ async function loadData() {
       void ensureRunDetail(regRuns[0].id)
     }
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加载基线核心回归用例失败')
+    if (request === latestList) ElMessage.error(err instanceof Error ? err.message : '加载基线核心回归用例失败')
   } finally {
-    loading.value = false
+    if (request === latestList) loading.value = false
   }
 }
 
 watch(
-  () => [store.activeProjectId, baselineVersionId.value, store.lastCompletedSeq],
+  () => [store.activeProjectId, baselineVersionId.value],
   () => {
     void loadData()
   },
@@ -385,7 +389,6 @@ function compactRef(refStr: string): string {
         scope="regression"
         title="回归 AI 任务"
         @task-completed="loadData"
-        @task-progress="loadData"
       />
 
       <!-- 汇总指标条 -->

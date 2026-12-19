@@ -97,8 +97,6 @@ const router = createRouter({
   ],
 })
 
-let projectsBootstrapped = false
-
 router.beforeEach(async (to) => {
   const store = useAppStore()
   if (!store.authReady) {
@@ -106,7 +104,7 @@ router.beforeEach(async (to) => {
   }
 
   if (to.meta.title) {
-    document.title = `${String(to.meta.title)} · AQA 智能质量保障平台`
+    document.title = `${String(to.meta.title)} · AQA 智测平台`
   }
 
   if (to.meta.public) {
@@ -117,16 +115,15 @@ router.beforeEach(async (to) => {
   }
 
   if (!store.isAuthenticated) {
-    projectsBootstrapped = false
     return { path: '/login', query: { redirect: to.fullPath } }
   }
 
-  if (!projectsBootstrapped || !store.projects.length) {
-    projectsBootstrapped = true
+  if (!store.projectsReady) {
     try {
       await store.loadProjects()
     } catch {
-      // 忽略首次加载异常，由页面提示
+      // 已登录时由顶栏提供重试入口。
+      if (!store.isAuthenticated) return { path: '/login', query: { redirect: to.fullPath } }
     }
   }
   return true

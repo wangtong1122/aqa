@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import VersionWriteHint from '@/components/VersionWriteHint.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import { FileText } from '@lucide/vue'
 import { useMedia } from '@/utils/useMedia'
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { UploadFile, UploadUserFile } from 'element-plus'
@@ -10,17 +11,16 @@ import {
   Delete,
   Download,
   Edit,
-  FolderAdd,
   Plus,
   Right,
   Upload,
   UploadFilled,
   View,
 } from '@element-plus/icons-vue'
-import { projectsApi, requirementsApi } from '@/api'
+import { requirementsApi } from '@/api'
 import { useAppStore } from '@/stores/app'
 import type { RequirementFile, RequirementItem } from '@/types/api'
-import { REQUIREMENT_FILE_ROLES, VERSION_STATUS_MAP, formatBytes, formatTime } from '@/utils/labels'
+import { REQUIREMENT_FILE_ROLES, formatBytes, formatTime } from '@/utils/labels'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
 
 const router = useRouter()
@@ -30,71 +30,32 @@ const compactTable = useMedia('(max-width: 959px)')
 const loading = ref(false)
 const items = ref<RequirementItem[]>([])
 
+const versionNames = computed(() => new Map(store.versions.map(v => [v.id, v.name])))
+const fileTypes = '.doc,.docx,.xlsx,.md,.markdown,.txt,.csv,.pdf,.png,.jpg,.jpeg,.webp,.html,.htm'
+let latestList = 0
+
 async function loadRequirements() {
+  const request = ++latestList
   if (!store.activeProjectId || !store.activeVersionId) {
     items.value = []
+    loading.value = false
     return
   }
   loading.value = true
   try {
-    items.value = await requirementsApi.list(store.activeProjectId, store.activeVersionId)
+    const rows = await requirementsApi.list(store.activeProjectId, store.activeVersionId)
+    if (request === latestList) items.value = rows
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加载版本需求失败')
+    if (request === latestList) ElMessage.error(err instanceof Error ? err.message : '加载需求失败')
   } finally {
-    loading.value = false
+    if (request === latestList) loading.value = false
   }
 }
 
-watch(
-  () => [store.activeProjectId, store.activeVersionId],
-  () => {
-    void loadRequirements()
-  },
-  { immediate: true }
-)
-
-// ---- 快捷版本新建 / 删除
-const versionDialog = ref(false)
-const creatingVer = ref(false)
-const verForm = reactive({ name: '', description: '', status: 'active' })
-
-async function submitQuickVersion() {
-  if (!store.activeProjectId || !verForm.name.trim()) {
-    ElMessage.warning('请输入版本名称')
-    return
-  }
-  creatingVer.value = true
-  try {
-    const v = await projectsApi.createVersion(store.activeProjectId, {
-      name: verForm.name.trim(),
-      description: verForm.description.trim(),
-      status: verForm.status,
-    })
-    await store.refreshVersions(v.id)
-    versionDialog.value = false
-    verForm.name = ''
-    verForm.description = ''
-    ElMessage.success(`已新建并切换到版本 ${v.name}`)
-  } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '创建版本失败')
-  } finally {
-    creatingVer.value = false
-  }
-}
-
-async function deleteCurrentVersion() {
-  if (!store.activeProjectId || !store.activeVersion) return
-  try {
-    await ElMessageBox.confirm(`确认删除当前版本「${store.activeVersion.name}」及其下全部需求与用例？`, '删除版本确认', {
-      type: 'warning',
-    })
-    await projectsApi.deleteVersion(store.activeProjectId, store.activeVersion.id)
-    await store.refreshVersions()
-    ElMessage.success('已删除版本')
-  } catch (err) {
-    if (err !== 'cancel') ElMessage.error(err instanceof Error ? err.message : '删除版本失败')
-  }
-}
+watch([() => store.activeProjectId, () => store.activeVersionId], () => {
+  items.value = []
+  void loadRequirements()
+}, { immediate: true })
 
 // ---- 多文件导入生成需求
 const importDialog = ref(false)
@@ -125,9 +86,10 @@ async function submitImport() {
       files: rawFiles,
     })
     importDialog.value = false
+    if (created.version_id !== store.activeVersionId) return
+    showDetail(created)
+    reportParsing(created.files || [], `已创建需求「${created.title}」`)
     await loadRequirements()
-    ElMessage.success(`需求「${created.title}」已自动解析生成`)
-    await openDetail(created.id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '导入解析需求失败')
   } finally {
@@ -193,7 +155,9 @@ async function submitReq() {
 async function removeReq(row: RequirementItem) {
   if (!store.activeProjectId || !store.activeVersionId) return
   try {
-    await ElMessageBox.confirm(`确认删除需求「${row.code} ${row.title}」？`, '删除确认', { type: 'warning' })
+    await ElMessageBox.confirm(`删除「${row.title}」及其 ${row.file_count} 个附件？关联的 ${row.case_count} 条用例将保留。此操作无法撤销。`, '删除需求', {
+      type: 'warning', confirmButtonText: '删除需求', cancelButtonText: '取消',
+    })
     await requirementsApi.remove(store.activeProjectId, store.activeVersionId, row.id)
     await loadRequirements()
     ElMessage.success('已删除需求')
@@ -207,44 +171,68 @@ const detailDrawer = ref(false)
 const loadingDetail = ref(false)
 const currentReq = ref<RequirementItem | null>(null)
 const selectedFile = ref<RequirementFile | null>(null)
-const attachRole = ref('prototype')
+const attachRole = ref('prd')
 const attachList = ref<UploadUserFile[]>([])
 const uploadingAttach = ref(false)
 const reparsingFileId = ref('')
 
+function needsAttention(file: RequirementFile) {
+  return parseStatusPill(file.parse_status) !== 'pill-success'
+}
+
+function reportParsing(files: RequirementFile[], message: string) {
+  const incomplete = files.filter(needsAttention).length
+  if (incomplete) ElMessage.warning(`${message}，${incomplete} 个文件未完整解析，请查看附件详情。`)
+  else ElMessage.success(message)
+}
+
+function showDetail(req: RequirementItem) {
+  detailDrawer.value = true
+  currentReq.value = req
+  attachRole.value = req.files?.[0]?.file_role || 'prd'
+  selectedFile.value = req.files?.find(needsAttention) || req.files?.[0] || null
+}
+
+let detailRequest = 0
 async function openDetail(reqId: string) {
   if (!store.activeProjectId || !store.activeVersionId) return
+  const request = ++detailRequest
+  currentReq.value = null
   detailDrawer.value = true
   loadingDetail.value = true
   selectedFile.value = null
   attachList.value = []
   try {
     const res = await requirementsApi.get(store.activeProjectId, store.activeVersionId, reqId)
-    currentReq.value = res
-    if (res.files?.length) {
-      selectedFile.value = res.files[0]
-    }
+    if (request === detailRequest && detailDrawer.value) showDetail(res)
   } catch (err) {
+    if (request !== detailRequest) return
+    detailDrawer.value = false
     ElMessage.error(err instanceof Error ? err.message : '加载需求详情失败')
   } finally {
-    loadingDetail.value = false
+    if (request === detailRequest) loadingDetail.value = false
   }
 }
 
-async function handleAttachChange(uploadFile: UploadFile) {
-  if (!currentReq.value || !store.activeProjectId || !store.activeVersionId || !uploadFile.raw) return
+async function handleAttachChange(uploadFile: UploadFile, files: UploadUserFile[]) {
+  // Element Plus 为每个文件触发一次 change，同一批只提交一次。
+  if (uploadFile.uid !== files.at(-1)?.uid || uploadingAttach.value) return
+  const req = currentReq.value
+  const raw = files.flatMap(f => f.raw ? [f.raw] : [])
+  if (!req || !raw.length || !store.canWriteVersion) return
   uploadingAttach.value = true
   try {
-    await requirementsApi.uploadFiles(store.activeProjectId, store.activeVersionId, currentReq.value.id, attachRole.value, [
-      uploadFile.raw,
-    ])
-    attachList.value = []
-    await openDetail(currentReq.value.id)
+    const { added } = await requirementsApi.uploadFiles(req.project_id, req.version_id, req.id, attachRole.value, raw)
+    if (currentReq.value === req) {
+      req.files = [...(req.files || []), ...added]
+      selectedFile.value = added.find(needsAttention) || added[0] || null
+    }
+    reportParsing(added, `已上传 ${added.length} 个附件`)
     await loadRequirements()
-    ElMessage.success(`附件「${uploadFile.name}」已上传并解析完成`)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '上传附件失败')
   } finally {
+    attachList.value = []
     uploadingAttach.value = false
   }
 }
@@ -259,12 +247,13 @@ async function handleReparse(file: RequirementFile) {
       currentReq.value.id,
       file.id
     )
-    if (currentReq.value.files) {
-      const idx = currentReq.value.files.findIndex((f) => f.id === file.id)
-      if (idx >= 0) currentReq.value.files[idx] = updated
-    }
+    const files = currentReq.value?.files
+    const index = files?.findIndex(item => item.id === file.id) ?? -1
+    if (!files || index < 0) return
+    files[index] = updated
     selectedFile.value = updated
-    ElMessage.success(`「${file.filename}」已重新解析完成`)
+    if (needsAttention(updated)) ElMessage.warning(`「${file.filename}」未完整解析，请查看文件预览。`)
+    else ElMessage.success(`「${file.filename}」已重新解析`)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '重新解析失败')
   } finally {
@@ -288,7 +277,7 @@ async function handleDownload(file: RequirementFile) {
 }
 
 function goGenerateCases(reqId: string) {
-  void router.push({ path: '/test-cases', query: { req: reqId } })
+  void router.push({ path: '/test-cases', query: { req: reqId, generate: '1' } })
 }
 
 function parseStatusPill(status: string): string {
@@ -319,34 +308,16 @@ function fileRoleLabel(role: string): string {
       @refresh="loadRequirements"
     >
       <template #actions>
-        <el-button :icon="Plus" :disabled="!store.activeVersionId" @click="openReqModal()">新建需求</el-button>
-        <el-button type="primary" :icon="Upload" :disabled="!store.activeVersionId" @click="openImportDialog">
-          批量导入需求
+        <el-button :icon="Plus" :disabled="!store.canWriteVersion" @click="openReqModal()">新建需求</el-button>
+        <el-button type="primary" :icon="Upload" :disabled="!store.canWriteVersion" @click="openImportDialog">
+          从文件创建
         </el-button>
       </template>
-
-      <!-- 当前版本状态横幅 -->
-      <div v-if="store.activeVersion" class="version-banner">
-        <div class="version-banner-left">
-          <span class="status-pill" :class="VERSION_STATUS_MAP[store.activeVersion.status]?.pill || 'pill-primary'">
-            <span class="status-dot" />
-            当前版本：{{ store.activeVersion.name }}
-          </span>
-          <span v-if="store.activeVersion.description" class="version-desc">{{ store.activeVersion.description }}</span>
-        </div>
-        <div class="filter-group">
-          <el-button size="small" :icon="FolderAdd" @click="versionDialog = true">新建版本</el-button>
-          <el-button size="small" type="danger" plain :icon="Delete" @click="deleteCurrentVersion">删除当前版本</el-button>
-        </div>
-      </div>
-
-      <div v-else class="callout-box callout-warning">
-        当前项目暂无可用版本，请先点击顶部或右侧「新建版本」后再维护需求文档。
-      </div>
+      <VersionWriteHint action="新建或修改需求" />
 
       <!-- 需求表格 -->
       <div class="workspace-body">
-        <el-table v-loading="loading" :data="items">
+        <el-table v-loading="loading" :data="items" empty-text="暂无需求文档">
           <el-table-column v-if="compactTable" type="expand" width="36">
             <template #default="{ row }">
               <div class="row-detail">{{ row.code }} · {{ formatTime(row.created_at) }}<br />
@@ -361,6 +332,7 @@ function fileRoleLabel(role: string): string {
             <template #default="{ row }">
               <button class="req-title" @click="openDetail(row.id)">{{ row.title }}</button>
               <span v-if="compactTable" class="status-pill pill-muted">{{ row.status === 'active' ? '生效中' : row.status === 'draft' ? '草稿' : '已归档' }}</span>
+              <div v-if="store.isBaselineActive" class="req-version">所属版本 · {{ versionNames.get(row.version_id) || '未知版本' }}</div>
               <div class="req-summary">{{ row.summary || '暂无概要描述' }}</div>
             </template>
           </el-table-column>
@@ -384,20 +356,22 @@ function fileRoleLabel(role: string): string {
           <el-table-column v-if="!compactTable" label="创建时间" width="144">
             <template #default="{ row }"><span class="num">{{ formatTime(row.created_at) }}</span></template>
           </el-table-column>
-          <el-table-column label="操作" :width="compactTable ? 72 : 192" align="right">
+          <el-table-column label="操作" :width="compactTable ? 84 : store.canWriteVersion ? 164 : 108" align="right">
             <template #default="{ row }">
-              <el-button v-if="!compactTable" link type="primary" @click="goGenerateCases(row.id)">生成用例</el-button>
-              <el-dropdown trigger="click">
+              <el-button v-if="store.isBaselineActive && versionNames.has(row.version_id)" link type="primary" :aria-label="`切换到 ${versionNames.get(row.version_id)}`" @click="store.selectVersion(row.version_id)">切换版本</el-button>
+              <el-button v-else-if="!compactTable && store.canWriteVersion" link type="primary" @click="goGenerateCases(row.id)">生成用例</el-button>
+              <el-dropdown v-if="store.canWriteVersion" trigger="click">
                 <el-button link type="primary" style="margin-left: 10px">更多</el-button>
                 <template #dropdown>
                   <el-dropdown-menu>
                     <el-dropdown-item :icon="View" @click="openDetail(row.id)">附件与解析</el-dropdown-item>
                     <el-dropdown-item :icon="Edit" @click="openReqModal(row)">编辑需求</el-dropdown-item>
-                    <el-dropdown-item :icon="Right" @click="goGenerateCases(row.id)">生成用例</el-dropdown-item>
+                    <el-dropdown-item v-if="compactTable" :icon="Right" @click="goGenerateCases(row.id)">生成用例</el-dropdown-item>
                     <el-dropdown-item :icon="Delete" @click="removeReq(row)">删除需求</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
+              <el-button v-else-if="!store.isBaselineActive" link type="primary" @click="openDetail(row.id)">查看</el-button>
             </template>
           </el-table-column>
         </el-table>
@@ -405,32 +379,32 @@ function fileRoleLabel(role: string): string {
     </WorkspacePanel>
 
     <!-- 多文件导入生成需求弹窗 -->
-    <el-dialog v-model="importDialog" title="批量导入需求" width="var(--dialog-form)" destroy-on-close>
+    <el-dialog v-model="importDialog" title="从文件创建需求" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <div class="two-col">
           <el-form-item label="需求名称（可选）">
-            <el-input v-model="importTitle" placeholder="留空时从文件中自动提炼" />
+            <el-input v-model="importTitle" maxlength="256" placeholder="留空时从文件中自动提炼" />
           </el-form-item>
-          <el-form-item label="文件角色">
+          <el-form-item label="文件类型">
             <el-select v-model="importRole" style="width: 100%">
               <el-option v-for="r in REQUIREMENT_FILE_ROLES" :key="r.value" :label="r.label" :value="r.value" />
             </el-select>
           </el-form-item>
         </div>
-        <el-form-item label="上传文件（支持同时选择多个格式文件）" required>
+        <el-form-item label="上传文件（多个文件合并为一条需求）" required>
           <el-upload
             v-model:file-list="importFiles"
             drag
             multiple
             :auto-upload="false"
             style="width: 100%"
-            accept=".doc,.docx,.xlsx,.md,.txt,.csv,.pdf,.png,.jpg,.jpeg,.html,.htm"
+            :accept="fileTypes"
           >
             <el-icon class="el-icon--upload"><UploadFilled /></el-icon>
             <div class="el-upload__text">拖拽需求文档 / 原型图 / 设计文档到此处，或<em>点击选择</em></div>
             <template #tip>
               <div class="el-upload__tip">
-                支持 doc / docx / xlsx / md / csv / pdf / png / jpg / html；系统会自动识别原型图中的按钮等可操作内容。如果已配置图片识别模型，会优先使用该模型。
+                支持 Word、XLSX、Markdown、TXT、CSV、PDF、HTML 及 PNG、JPG、WebP 图片。配置识图模型后可提取图片内容。
               </div>
             </template>
           </el-upload>
@@ -446,7 +420,7 @@ function fileRoleLabel(role: string): string {
     <el-dialog v-model="editDialog" :title="editingReqId ? '编辑需求文档' : '新建需求'" width="var(--dialog-form)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="需求名称" required>
-          <el-input v-model="reqForm.title" placeholder="例如 企管端批量分配工作号与权限回收" />
+          <el-input v-model="reqForm.title" maxlength="256" placeholder="例如 企管端批量分配工作号与权限回收" />
         </el-form-item>
         <el-form-item label="需求概要">
           <el-input v-model="reqForm.summary" type="textarea" :rows="2" />
@@ -473,24 +447,8 @@ function fileRoleLabel(role: string): string {
       </template>
     </el-dialog>
 
-    <!-- 快捷新建版本弹窗 -->
-    <el-dialog v-model="versionDialog" title="新建项目版本" width="var(--dialog-compact)" destroy-on-close>
-      <el-form label-position="top">
-        <el-form-item label="版本名称" required>
-          <el-input v-model="verForm.name" placeholder="例如 v1.2.0" />
-        </el-form-item>
-        <el-form-item label="版本说明">
-          <el-input v-model="verForm.description" type="textarea" :rows="3" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="versionDialog = false">取消</el-button>
-        <el-button type="primary" :loading="creatingVer" @click="submitQuickVersion">创建并切换</el-button>
-      </template>
-    </el-dialog>
-
     <!-- 需求附件与解析产物抽屉 -->
-    <el-drawer v-model="detailDrawer" title="需求详情与多格式解析预览" size="var(--drawer-detail)" destroy-on-close>
+    <el-drawer v-model="detailDrawer" title="需求详情与附件" size="var(--drawer-detail)" destroy-on-close>
       <div v-loading="loadingDetail" class="req-drawer-body">
         <template v-if="currentReq">
           <div class="req-drawer-head">
@@ -501,7 +459,7 @@ function fileRoleLabel(role: string): string {
               </div>
               <p class="req-drawer-sub">{{ currentReq.summary || '暂无概要' }}</p>
             </div>
-            <el-button type="primary" @click="goGenerateCases(currentReq.id)">
+            <el-button v-if="store.canWriteVersion" type="primary" @click="goGenerateCases(currentReq.id)">
               去生成测试用例
               <el-icon style="margin-left: 4px"><Right /></el-icon>
             </el-button>
@@ -515,26 +473,29 @@ function fileRoleLabel(role: string): string {
           <div class="sub-card">
             <div class="sub-card-head">
               <span class="sub-card-title">需求附件与解析结果（{{ currentReq.files?.length || 0 }}）</span>
-              <div class="filter-group">
-                <el-select v-model="attachRole" size="small" style="width: 140px">
+              <div v-if="store.canWriteVersion" class="filter-group">
+                <el-select v-model="attachRole" aria-label="附件类型" size="small" style="width: 140px">
                   <el-option v-for="r in REQUIREMENT_FILE_ROLES" :key="r.value" :label="r.label" :value="r.value" />
                 </el-select>
                 <el-upload
                   v-model:file-list="attachList"
+                  :disabled="uploadingAttach"
                   multiple
                   :auto-upload="false"
                   :show-file-list="false"
-                  accept=".doc,.docx,.xlsx,.md,.txt,.csv,.pdf,.png,.jpg,.jpeg,.html,.htm"
+                  :accept="fileTypes"
                   :on-change="handleAttachChange"
                 >
-                  <el-button size="small" type="primary" plain :icon="Upload" :loading="uploadingAttach">追加上传文件</el-button>
+                  <span class="el-button el-button--small el-button--primary is-plain">
+                    <el-icon><Upload /></el-icon><span>{{ uploadingAttach ? '上传中…' : '追加上传文件' }}</span>
+                  </span>
                 </el-upload>
               </div>
             </div>
 
             <el-table v-if="currentReq.files?.length" :data="currentReq.files" size="small" border stripe>
               <el-table-column prop="filename" label="文件名" min-width="180" show-overflow-tooltip />
-              <el-table-column label="角色" width="120">
+              <el-table-column label="类型" width="120">
                 <template #default="{ row }">{{ fileRoleLabel(row.file_role) }}</template>
               </el-table-column>
               <el-table-column label="大小" width="88" align="right">
@@ -552,6 +513,8 @@ function fileRoleLabel(role: string): string {
                     text
                     type="primary"
                     size="small"
+                    v-if="store.canWriteVersion"
+                    :disabled="!!reparsingFileId"
                     :loading="reparsingFileId === row.id"
                     @click="handleReparse(row)"
                   >
@@ -561,15 +524,15 @@ function fileRoleLabel(role: string): string {
                 </template>
               </el-table-column>
             </el-table>
-            <el-empty v-else description="暂无上传附件，可点击右上角追加上传" :image-size="56" />
+            <el-empty v-else description="暂无附件" :image-size="56" />
           </div>
 
           <div v-if="selectedFile" class="sub-card">
             <div class="sub-card-head">
-              <span class="sub-card-title">解析后 Markdown 预览：{{ selectedFile.filename }}</span>
+              <span class="sub-card-title">文件预览 · {{ selectedFile.filename }}</span>
               <span v-if="selectedFile.parse_error" class="status-pill pill-danger">{{ selectedFile.parse_error }}</span>
             </div>
-            <MarkdownViewer :content="selectedFile.parsed_md" empty-text="该文件未产出可预览 Markdown 内容" />
+            <MarkdownViewer :content="selectedFile.parsed_md" empty-text="未提取到可预览的内容，请下载原文件查看。" />
           </div>
         </template>
       </div>
@@ -578,27 +541,10 @@ function fileRoleLabel(role: string): string {
 </template>
 
 <style scoped>
-.version-banner {
-  background: var(--bg-subtle);
-  padding: 10px var(--gutter);
-  overflow-wrap: anywhere;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.version-banner-left {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.version-desc {
-  font-size: 13px;
+.req-version {
   color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .req-title {

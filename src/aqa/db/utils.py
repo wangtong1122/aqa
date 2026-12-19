@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,9 @@ from aqa.db.tables import (
     ProjectDatabaseRow,
     ProjectRepoRow,
     ProjectRow,
+    RequirementRow,
     TestCaseRow,
+    VersionRow,
 )
 from aqa.secrets import decrypt_value
 
@@ -100,6 +103,22 @@ def next_seq_code(db: Session, model_cls: Any, project_id: str, prefix: str, *, 
         if m:
             nums.append(int(m.group(1)))
     return f"{prefix}-{max(nums) + 1:0{width}d}"
+
+
+def lock_requirement_version(db: Session, version_id: str) -> None:
+    """同一版本的手动新建、附件导入和历史用例同步串行分配需求编号。"""
+    db.execute(select(VersionRow.id).where(VersionRow.id == version_id).with_for_update()).one()
+
+
+def next_requirement_number(codes: Iterable[str]) -> int:
+    numbers = (int(m[1]) for code in codes if (m := re.fullmatch(r"REQ-([0-9]+)", code.strip(), re.IGNORECASE)))
+    return max(numbers, default=0) + 1
+
+
+def next_requirement_code(db: Session, version_id: str) -> str:
+    lock_requirement_version(db, version_id)
+    codes = db.scalars(select(RequirementRow.code).where(RequirementRow.version_id == version_id).with_for_update())
+    return f"REQ-{next_requirement_number(codes):03d}"
 
 
 def collect_project_repos(db: Session, project_id: str, version_id: str | None = None) -> list[dict[str, Any]]:

@@ -42,6 +42,7 @@ function fillAccount(username: string, password: string) {
 }
 
 async function handleLogin() {
+  if (submitting.value) return
   errorMsg.value = ''
   if (!form.username.trim()) {
     errorMsg.value = '请输入用户名'

@@ -36,7 +36,7 @@ from aqa.db.tables import (
     UserRow,
     VersionRow,
 )
-from aqa.db.utils import collect_project_repos
+from aqa.db.utils import collect_project_repos, lock_requirement_version, next_requirement_number
 from aqa.db.utils import next_seq_code as _next_code
 from aqa.export_xlsx import (
     RESULT_LABEL,
@@ -639,11 +639,12 @@ def trigger_import_generate(
     synced_requirements: list[dict[str, Any]] = []
 
     if not req_id and body.auto_match_requirements and filtered.cases:
+        lock_requirement_version(db, version_id)
         existing_reqs = db.scalars(
             select(RequirementRow).where(
                 RequirementRow.project_id == project_id,
                 RequirementRow.version_id == version_id,
-            )
+            ).with_for_update()
         ).all()
         by_code: dict[str, RequirementRow] = {
             r.code.strip().lower(): r for r in existing_reqs if (r.code or "").strip()
@@ -651,7 +652,6 @@ def trigger_import_generate(
         by_title: dict[str, RequirementRow] = {
             r.title.strip(): r for r in existing_reqs if (r.title or "").strip()
         }
-        req_seq = len(existing_reqs)
 
         req_groups: dict[tuple[str, str], list[Any]] = {}
         for item in filtered.cases:
@@ -659,13 +659,16 @@ def trigger_import_generate(
             if rc or rt:
                 req_groups.setdefault((rc, rt), []).append(item)
 
+        # 预留本批次明确指定的编号，避免无编号需求误关联到同批的另一条需求。
+        req_seq = next_requirement_number([*by_code, *(code for code, _ in req_groups)])
         synced_by_req_id: dict[str, dict[str, Any]] = {}
         for (rc, rt), group_items in req_groups.items():
             matched_req = (by_code.get(rc.lower()) if rc else None) or (by_title.get(rt) if rt else None)
             created_flag = False
             if not matched_req:
-                req_seq += 1
                 new_code = rc[:48] if rc else f"REQ-{req_seq:03d}"
+                if not rc:
+                    req_seq += 1
                 if new_code.lower() in by_code:
                     matched_req = by_code[new_code.lower()]
                 else:

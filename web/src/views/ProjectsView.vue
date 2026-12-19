@@ -64,7 +64,7 @@ const autopilotWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>
 const autopilotWorkbenchWrapRef = ref<HTMLElement | null>(null)
 
 const loadingDetail = ref(false)
-const selectedProjectId = ref('')
+const selectedProjectId = computed(() => store.activeProjectId)
 const detail = ref<ProjectDetail | null>(null)
 const activeTab = useRouteTab('basic', [
   'skills', 'permissions', 'quality', 'surfaces', 'repos', 'contracts', 'accounts', 'databases', 'versions', 'materials',
@@ -412,16 +412,6 @@ async function loadProjectDetail(pid: string) {
 }
 
 watch(
-  () => store.activeProjectId,
-  (pid) => {
-    if (pid !== selectedProjectId.value) {
-      selectedProjectId.value = pid
-    }
-  },
-  { immediate: true }
-)
-
-watch(
   selectedProjectId,
   (pid) => {
     void loadProjectDetail(pid)
@@ -430,9 +420,8 @@ watch(
 )
 
 function pickProject(pid: string) {
-  selectedProjectId.value = pid
   if (store.activeProjectId !== pid) {
-    void store.selectProject(pid)
+    void store.switchProject(pid)
   }
 }
 
@@ -686,10 +675,7 @@ async function submitCreateProject(autoStartAutopilot = false) {
     }
 
     createProjDialog.value = false
-    await store.loadProjects()
-    await store.selectProject(created.id)
-    selectedProjectId.value = created.id
-    await loadProjectDetail(created.id)
+    await store.loadProjects(created.id)
 
     if (!autoStartAutopilot) {
       ElMessage.success(`项目「${created.name}」已创建（默认启用 AI 自动看页面登录）`)
@@ -728,7 +714,6 @@ async function handleDeleteProject(pid: string, pname: string) {
     await projectsApi.remove(pid)
     ElMessage.success(`已删除项目 ${pname}`)
     await store.loadProjects()
-    selectedProjectId.value = store.activeProjectId
   } catch (err) {
     if (err !== 'cancel') {
       ElMessage.error(err instanceof Error ? err.message : '删除项目失败')
@@ -1239,7 +1224,9 @@ async function removeVersion(row: ProjectVersion) {
     return
   }
   try {
-    await ElMessageBox.confirm(`确认删除版本「${row.name}」及其关联的需求、用例和缺陷数据？`, '删除确认', { type: 'warning' })
+    await ElMessageBox.confirm(`将永久删除「${row.name}」及关联的需求、用例和缺陷。只想停用此版本，请选择归档。`, '删除版本', {
+      type: 'warning', confirmButtonText: '永久删除', cancelButtonText: '取消',
+    })
     await projectsApi.deleteVersion(detail.value.id, row.id)
     await loadProjectDetail(detail.value.id)
     await store.refreshVersions()
@@ -2228,7 +2215,7 @@ watch(
             ref="autopilotWorkbenchRef"
             :project-id="detail.id"
             scope="autopilot"
-            title="项目全自动 AI 测试流水线（全智能体串联）"
+            title="全自动测试进度"
             @task-completed="onAutopilotCompleted"
           />
         </div>

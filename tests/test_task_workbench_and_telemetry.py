@@ -27,7 +27,7 @@ from aqa.agent.runner import (
 )
 from aqa.config import EnvironmentConfig, ModelsConfig, ProjectConfig, RuntimeSettings
 from aqa.db.session import init_db, reset_engine, session_scope
-from aqa.db.tables import AgentTaskRow
+from aqa.db.tables import AgentTaskRow, TaskEventRow
 from aqa.guard.hooks import GuardPolicy
 from aqa.sandbox_driver import reset_sandbox_driver
 from tests.helpers import seed_demo_projects
@@ -273,6 +273,22 @@ def test_task_scope_filtering_delete_and_cleanup_api(tmp_path: Path, monkeypatch
     exp_list = client.get(f"/api/v1/tasks?project_id=finops&version_id={vid}&scope=exploration", headers=headers).json()
     assert [x["id"] for x in exp_list] == [ids["exp"]]
 
+    # 即使最近三条都是其他页面的任务，也能拿到本页最新一条。
+    latest = client.get("/api/v1/tasks?project_id=finops&scope=rules&limit=1", headers=headers)
+    assert [t["id"] for t in latest.json()] == [ids["rules"]]
+
+    # 详情和 SSE 使用同一游标，切换到实时进度后不重复播放历史。
+    with session_scope() as db:
+        db.add(TaskEventRow(task_id=ids["exp"], payload={"type": "first"}))
+    detail = client.get(f"/api/v1/tasks/{ids['exp']}", headers=headers).json()
+    assert detail["events"] == [{"type": "first"}]
+    with session_scope() as db:
+        db.add(TaskEventRow(task_id=ids["exp"], payload={"type": "next"}))
+    stream = client.get(
+        f"/api/v1/events/tasks/{ids['exp']}", headers={**headers, "Last-Event-ID": detail["event_cursor"]}
+    )
+    assert '"first"' not in stream.text and '"next"' in stream.text and '"done"' in stream.text
+
     # 2. 单条删除：运行中任务返回 409，已结束任务返回 200
     del_running = client.delete(f"/api/v1/tasks/{ids['tc_review']}", headers=headers)
     assert del_running.status_code == 409
@@ -282,13 +298,24 @@ def test_task_scope_filtering_delete_and_cleanup_api(tmp_path: Path, monkeypatch
     assert del_done.json()["deleted"] == ids["tc_design"]
 
     # 3. 批量清理仅清理目标作用域已结束任务，保留运行中任务与其他作用域任务
+    scope = {"project_id": "finops", "version_id": vid, "scope": "test_cases"}
+    selected_url = "/api/v1/tasks/cleanup-selected"
+    for invalid in [scope, {**scope, "task_ids": None}]:
+        assert client.post(selected_url, headers=headers, json=invalid).status_code == 422
+    for task_ids, count in [([], 0), ([ids["tc_run"], ids["reg_run"], ids["tc_review"]], 1)]:
+        response = client.post(selected_url, headers=headers, json={**scope, "task_ids": task_ids})
+        assert response.json() == {"deleted_count": count}
+    assert client.get(f"/api/v1/tasks/{ids['tc_script']}", headers=headers).status_code == 200
+    assert client.post("/api/v1/tasks/cleanup", headers=headers, json={**scope, "scope": "typo"}).status_code == 422
+
+    # 旧客户端仍可按作用域清理剩余任务。
     cleanup = client.post(
         "/api/v1/tasks/cleanup",
         headers=headers,
         json={"project_id": "finops", "version_id": vid, "scope": "test_cases"},
     )
     assert cleanup.status_code == 200
-    assert cleanup.json()["deleted_count"] == 2  # tc_script + tc_run
+    assert cleanup.json()["deleted_count"] == 1  # tc_script
 
     tc_after = client.get(f"/api/v1/tasks?project_id=finops&version_id={vid}&scope=test_cases", headers=headers).json()
     assert [x["id"] for x in tc_after] == [ids["tc_review"]]

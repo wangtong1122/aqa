@@ -38,24 +38,29 @@ const recordingDecision = ref(false)
 const runDrawerOpen = ref(false)
 const selectedRunId = ref('')
 
+let latestRequest = 0
 async function loadCockpit() {
+  const request = ++latestRequest
   if (!store.activeProjectId) {
     data.value = null
+    loading.value = false
     return
   }
   loading.value = true
   try {
-    data.value = await cockpitApi.get(store.activeProjectId, store.activeVersionId || undefined)
+    const result = await cockpitApi.get(store.activeProjectId, store.activeVersionId || undefined)
+    if (request === latestRequest) data.value = result
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加载质量驾驶舱失败')
+    if (request === latestRequest) ElMessage.error(err instanceof Error ? err.message : '加载质量驾驶舱失败')
   } finally {
-    loading.value = false
+    if (request === latestRequest) loading.value = false
   }
 }
 
 watch(
   () => [store.activeProjectId, store.activeVersionId, store.lastCompletedSeq],
-  () => {
+  ([project, version], previous) => {
+    if (project !== previous?.[0] || version !== previous?.[1]) data.value = null
     void loadCockpit()
   },
   { immediate: true }

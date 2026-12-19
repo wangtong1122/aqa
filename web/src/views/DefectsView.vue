@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import VersionWriteHint from '@/components/VersionWriteHint.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import DetailPane from '@/components/DetailPane.vue'
 import { useMedia } from '@/utils/useMedia'
@@ -207,13 +208,16 @@ async function loadDefects() {
   }
 }
 
+let metaRequest = 0
 async function loadMeta() {
+  const request = ++metaRequest
   if (!store.activeProjectId || !store.activeVersionId) return
   try {
     const [reqs, tcs] = await Promise.all([
       requirementsApi.list(store.activeProjectId, store.activeVersionId),
       testCasesApi.list(store.activeProjectId, store.activeVersionId),
     ])
+    if (request !== metaRequest) return
     requirements.value = reqs
     cases.value = tcs
   } catch {
@@ -417,10 +421,10 @@ async function submitVerifyFix() {
     if (res.status === 'blocked') {
       ElMessage.warning(res.verification.summary || '主复测用例缺少可执行脚本，复测受阻（未关单）')
     } else {
-      ElMessage.success(`已发起修复复测任务（构建 ${verifyForm.fix_build_id.trim()}）`)
+      ElMessage.success(`已验证修复结果任务（构建 ${verifyForm.fix_build_id.trim()}）`)
     }
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '发起修复复测失败')
+    ElMessage.error(err instanceof Error ? err.message : '验证修复结果失败')
   } finally {
     verifyingFix.value = false
   }
@@ -484,6 +488,8 @@ watch([() => store.activeProjectId, () => store.activeVersionId], () => {
   activeDefect.value = null
   detailDrawer.value = false
   verifyDialog.value = false
+  requirements.value = []
+  cases.value = []
   defects.value = []
 })
 
@@ -633,10 +639,11 @@ async function submitCreate() {
         <el-button :icon="Download" :disabled="!defects.length" @click="openExportDialog">
           导出
         </el-button>
-        <el-button type="primary" :icon="Plus" :disabled="!store.activeVersionId" @click="openCreateDialog">
+        <el-button type="primary" :icon="Plus" :disabled="!store.canWriteVersion" @click="openCreateDialog">
           录入缺陷
         </el-button>
       </template>
+      <VersionWriteHint action="录入缺陷" />
 
       <!-- 状态统计快捷胶囊 -->
       <div class="status-bar" role="group" aria-label="按缺陷状态快速筛选">
@@ -733,9 +740,6 @@ async function submitCreate() {
           >
             <div class="empty-action-wrap">
               <el-button v-if="hasActiveFilters" size="small" @click="resetFilters">重置筛选条件</el-button>
-              <el-button v-else type="primary" size="small" :icon="Plus" :disabled="!store.activeVersionId" @click="openCreateDialog">
-                录入缺陷
-              </el-button>
             </div>
           </el-empty>
         </template>
@@ -753,7 +757,7 @@ async function submitCreate() {
         </el-table-column>
         <el-table-column label="操作" width="78" align="right">
           <template #default="{ row }">
-            <el-dropdown trigger="click">
+            <el-dropdown v-if="store.canEdit" trigger="click">
               <el-button :icon="Ellipsis" aria-label="快捷操作" link :loading="patchingId === row.id" @click.stop />
               <template #dropdown>
                 <el-dropdown-menu>
@@ -961,15 +965,15 @@ async function submitCreate() {
           </el-tabs>
         </div>
 
-        <div class="filter-group verify-actions">
+        <div v-if="store.canEdit" class="filter-group verify-actions">
           <el-button :icon="Refresh" :loading="reproducing" @click="handleReproduceDefect">独立复现</el-button>
-          <el-button type="primary" :icon="VideoPlay" @click="openVerifyDialog">发起修复复测</el-button>
+          <el-button type="primary" :icon="VideoPlay" @click="openVerifyDialog">验证修复结果</el-button>
         </div>
         <!-- AQA-08 首屏证据摘要卡 -->
         <div v-if="evidenceSummary" class="sub-box" style="background: var(--bg-subtle)">
           <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
-            <div class="section-cap">首屏证据摘要</div>
-            <el-tag size="small" type="warning" effect="plain">AI 根因为推测，请以证据为准</el-tag>
+            <div class="section-cap">失败证据摘要</div>
+            <el-tag size="small" type="warning" effect="plain">AI 分析仅供参考，请以证据为准</el-tag>
           </div>
           <div v-if="evidenceSummary.first_failed_assertion" style="margin-top: 6px; font-size: 12px">
             <strong>第一个未通过的检查项：</strong>
@@ -997,7 +1001,6 @@ async function submitCreate() {
         <div class="sub-box" v-loading="verificationsLoading">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px">
             <div class="section-cap" style="margin-bottom: 0">修复复测记录（{{ verifications.length }} 条）</div>
-            <el-button size="small" type="primary" plain @click="openVerifyDialog">发起复测</el-button>
           </div>
           <el-table v-if="verifications.length" :data="verifications" size="small" border>
             <el-table-column label="状态" width="90" align="center">
@@ -1020,7 +1023,7 @@ async function submitCreate() {
         <div class="sub-box" v-loading="observationsLoading">
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px">
             <div class="section-cap" style="margin-bottom: 0">观察与独立复现记录（{{ observations.length }} 条）</div>
-            <div v-if="observations.length > 1" style="display: flex; gap: 6px; align-items: center">
+            <div v-if="store.canEdit && observations.length > 1" style="display: flex; gap: 6px; align-items: center">
               <el-input
                 v-model="splitTitle"
                 size="small"
@@ -1050,7 +1053,7 @@ async function submitCreate() {
             border
             @selection-change="(rows: DefectObservationItem[]) => (selectedObservationIds = rows.map((r) => r.id))"
           >
-            <el-table-column type="selection" width="38" />
+            <el-table-column v-if="store.canEdit" type="selection" width="38" />
             <el-table-column label="结果" width="98" align="center">
               <template #default="{ row }">
                 <span class="status-pill" :class="OBSERVATION_OUTCOME_MAP[row.outcome]?.pill || 'pill-muted'">
@@ -1083,7 +1086,7 @@ async function submitCreate() {
           <div v-else class="muted-note">暂无结构化观察记录（历史缺陷或手动录入）</div>
         </div>
 
-        <div class="sub-box">
+        <div v-if="store.canEdit" class="sub-box">
           <div class="section-cap">确认缺陷和更新状态</div>
           <el-input v-model="drawerReviewNote" type="textarea" :rows="2" placeholder="可选：填写确认说明、修复验证备注或误报原因" style="margin-top: 8px" />
           <el-input
@@ -1102,7 +1105,7 @@ async function submitCreate() {
               :loading="patchingId === activeDefect.id"
               @click="transitionDefect(activeDefect, 'open', drawerRecordPattern, drawerReviewNote)"
             >
-              确认→未修复
+              确认未修复
             </el-button>
             <el-button
               type="success"
@@ -1230,7 +1233,7 @@ async function submitCreate() {
       </template>
     </el-dialog>
 
-    <!-- AQA-07 发起修复复测弹窗 -->
+    <!-- AQA-07 验证修复结果弹窗 -->
     <el-dialog v-model="verifyDialog" title="发起缺陷修复复测" width="var(--dialog-compact)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="修复构建标识 / Commit（fix_build_id）" required>

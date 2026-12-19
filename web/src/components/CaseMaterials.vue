@@ -3,6 +3,9 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Download, Refresh, Upload } from '@element-plus/icons-vue'
 import { request, uploadForm, downloadFile } from '@/api/client'
+import { useAppStore } from '@/stores/app'
+
+const store = useAppStore()
 
 interface Revision {
   id: string
@@ -115,7 +118,7 @@ onMounted(() => perform(refresh))
       <el-button :icon="Refresh" @click="perform(refresh)">刷新</el-button>
     </header>
     <p>支持表格、文档、图片、音视频、JSON 和 ZIP 等。单份最多 8 MiB，合计 32 MiB。同名上传将保留旧版。请先移除或替换敏感信息。AI 会看到文件名和说明。</p>
-    <div class="actions">
+    <div v-if="store.canEdit" class="actions">
       <el-input v-model="note" maxlength="500" placeholder="测试文件用途，例如用于订单批量导入，第二行应报错" />
       <input ref="input" type="file" hidden @change="choose">
       <el-button type="primary" :icon="Upload" @click="input?.click()">上传文件</el-button>
@@ -137,13 +140,13 @@ onMounted(() => perform(refresh))
       <el-table-column width="130" label="操作">
         <template #default="{ row }">
           <el-button link type="primary" :icon="Download" @click="perform(() => downloadFile(root + '/materials/' + row.id, row.filename))">下载</el-button>
-          <el-button v-if="!row.retired_at" link type="danger" @click="remove(row)">移除</el-button>
+          <el-button v-if="store.canEdit && !row.retired_at" link type="danger" @click="remove(row)">移除</el-button>
         </template>
       </el-table-column>
     </el-table>
     <header><strong>数据模板与外部回调</strong>
-      <el-button @click="edit('data.json')">编辑数据模板</el-button>
-      <el-button @click="edit('callback.json')">{{ callback ? '修改回调' : '添加回调' }}</el-button>
+      <el-button v-if="store.canEdit" @click="edit('data.json')">编辑数据模板</el-button>
+      <el-button v-if="store.canEdit" @click="edit('callback.json')">{{ callback ? '修改回调' : '添加回调' }}</el-button>
     </header>
     <p>每组参数会生成一份测试数据。添加回调后，每次测试都要收到外部系统的通知并核对内容。首次启用后请重新生成脚本。</p>
     <el-alert v-if="!enabled" type="warning" :closable="false" title="平台还缺少回调地址或密钥。可以先保存，但需要回调的测试暂时无法通过。" />

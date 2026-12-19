@@ -110,7 +110,7 @@ async function loadSurfaces() {
 }
 
 watch(
-  () => [store.activeProjectId, store.lastCompletedSeq],
+  () => store.activeProjectId,
   () => {
     void loadRules()
     void loadKnowledge()
@@ -351,11 +351,6 @@ function onTaskDone() {
   void loadKnowledge()
 }
 
-function onTaskProgress() {
-  void loadRules()
-  void loadKnowledge()
-}
-
 function onDocSelectionChange(rows: KnowledgeDoc[]) {
   selectedDocIds.value = rows.map((r) => r.id)
 }
@@ -396,7 +391,6 @@ function onDocSelectionChange(rows: KnowledgeDoc[]) {
         scope="rules"
         title="规则提炼任务"
         @task-completed="onTaskDone"
-        @task-progress="onTaskProgress"
       />
 
       <div class="workspace-tabs">

@@ -9,14 +9,14 @@ import re
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import Select, func, select
 from sqlalchemy.orm import Session
 from sse_starlette.sse import EventSourceResponse
 
@@ -43,7 +43,7 @@ from aqa.config import (
     normalize_workflow,
     workspace_root,
 )
-from aqa.coordination.events import recent, recent_batch, stream
+from aqa.coordination.events import recent_batch, recent_with_cursor, stream
 from aqa.coordination.queue import submit
 from aqa.db.auth_hash import decode_access_token
 from aqa.db.model_configs import SCOPE, encode_models, ensure_models, read_models
@@ -1195,38 +1195,45 @@ def get_runtime_status(_: UserRow = Depends(get_current_user)) -> dict[str, Any]
     return get_sandbox_driver().health()
 
 
+TaskScope = Literal["rules", "autopilot", "test_cases", "regression", "exploration"]
+
+
 class TaskCleanupReq(BaseModel):
     project_id: str
     version_id: str | None = None
-    scope: str | None = None
+    scope: TaskScope | None = None
+    task_ids: list[str] | None = Field(default=None, max_length=200)
 
 
-def _task_matches_scope(t: AgentTaskRow, scope: str | None) -> bool:
-    if not scope:
-        return True
-    wf = normalize_workflow(t.workflow)
-    payload = t.payload or {}
+class SelectedTaskCleanupReq(TaskCleanupReq):
+    task_ids: list[str] = Field(max_length=200)
+
+
+def _scoped_tasks(db: Session, version_id: str | None, scope: TaskScope | None) -> Select:
+    """列表和清理共用同一范围，先筛选再分页。规则和全自动任务按项目展示。"""
+    stmt = select(AgentTaskRow)
+    workflow = AgentTaskRow.workflow
     if scope == "rules":
-        return wf == "rule_extraction"
+        return stmt.where(workflow == "rule_extraction")
     if scope == "autopilot":
-        return wf == "full_auto"
-    if scope == "test_cases":
-        if wf in ("case_design", "case_import", "case_review"):
-            return True
-        if wf == "script_generation":
-            return payload.get("kind") != "regression_api"
-        if wf == "test_execution":
-            return payload.get("kind") != "regression"
-        return False
-    if scope == "regression":
-        if wf == "script_generation":
-            return payload.get("kind") == "regression_api"
-        if wf == "test_execution":
-            return payload.get("kind") == "regression"
-        return False
+        return stmt.where(workflow == "full_auto")
+    if version_id and not is_baseline_version(db, version_id):
+        stmt = stmt.where(AgentTaskRow.version_id == version_id)
     if scope == "exploration":
-        return wf == "exploration"
-    return True
+        return stmt.where(workflow == "exploration")
+    if scope in ("test_cases", "regression"):
+        # 旧任务可能没有 kind，此时归入普通用例。
+        kind = func.coalesce(AgentTaskRow.payload["kind"].as_string(), "")
+        script = workflow == "script_generation"
+        execution = workflow == "test_execution"
+        if scope == "regression":
+            return stmt.where((script & (kind == "regression_api")) | (execution & (kind == "regression")))
+        return stmt.where(
+            workflow.in_(("case_design", "case_import", "case_review"))
+            | (script & (kind != "regression_api"))
+            | (execution & (kind != "regression"))
+        )
+    return stmt
 
 
 def _serialize_task(t: AgentTaskRow, history: list | None = None) -> dict[str, Any]:
@@ -1256,14 +1263,13 @@ def list_tasks(
     project_id: str | None = None,
     version_id: str | None = None,
     workflow: str | None = None,
-    scope: str | None = None,
+    scope: TaskScope | None = None,
     limit: int = 50,
     user: UserRow = Depends(get_current_user),
     db: Session = Depends(get_session),
 ) -> list[dict[str, Any]]:
     capped_limit = max(1, min(limit, 200))
-    candidate_limit = min(200, capped_limit * 3) if scope else capped_limit
-    stmt = select(AgentTaskRow).order_by(AgentTaskRow.started_at.desc()).limit(candidate_limit)
+    stmt = _scoped_tasks(db, version_id, scope).order_by(AgentTaskRow.started_at.desc()).limit(capped_limit)
     if project_id:
         assert_project_access(db, user, project_id)
         stmt = stmt.where(AgentTaskRow.project_id == project_id)
@@ -1271,18 +1277,13 @@ def list_tasks(
         stmt = stmt.where(AgentTaskRow.project_id.in_(
             select(ProjectMemberRow.project_id).where(ProjectMemberRow.user_id == user.id)
         ))
-    if version_id and scope not in ("rules", "autopilot") and not is_baseline_version(db, version_id):
-        stmt = stmt.where(AgentTaskRow.version_id == version_id)
-    if scope == "autopilot" and not workflow:
-        stmt = stmt.where(AgentTaskRow.workflow == "full_auto")
     if workflow:
         wfs = list(dict.fromkeys(normalize_workflow(w) for w in workflow.split(",") if normalize_workflow(w)))
         if len(wfs) == 1:
             stmt = stmt.where(AgentTaskRow.workflow == wfs[0])
         elif wfs:
             stmt = stmt.where(AgentTaskRow.workflow.in_(wfs))
-    rows = db.scalars(stmt).all()
-    matched = [t for t in rows if _task_matches_scope(t, scope)][:capped_limit]
+    matched = db.scalars(stmt).all()
     histories = recent_batch(db, [t.id for t in matched])
     return [_serialize_task(t, histories.get(t.id)) for t in matched]
 
@@ -1293,7 +1294,8 @@ def get_task(task_id: str, user: UserRow = Depends(get_current_user), db: Sessio
     if not t:
         raise HTTPException(status_code=404, detail="任务不存在")
     assert_project_access(db, user, t.project_id)
-    return _serialize_task(t, recent(db, t.id))
+    events, cursor = recent_with_cursor(db, t.id)
+    return {**_serialize_task(t, events), "event_cursor": str(cursor)}
 
 
 @router.post("/tasks/{task_id}/cancel")
@@ -1332,20 +1334,26 @@ def cleanup_tasks(
 ) -> dict[str, int]:
     """按项目/版本/页面作用域批量清理已结束的 AI 任务记录。"""
     assert_project_access(db, user, body.project_id)
-    stmt = select(AgentTaskRow).where(
+    stmt = _scoped_tasks(db, body.version_id, body.scope).where(
         AgentTaskRow.project_id == body.project_id,
         AgentTaskRow.status.in_(["completed", "failed", "cancelled"]),
     )
-    if body.version_id and body.scope not in ("rules", "autopilot") and not is_baseline_version(db, body.version_id):
-        stmt = stmt.where(AgentTaskRow.version_id == body.version_id)
+    # 旧客户端未指定 ID 时仍按范围清理。显式空列表不能扩大为全部记录。
+    if body.task_ids is not None:
+        stmt = stmt.where(AgentTaskRow.id.in_(body.task_ids))
     rows = db.scalars(stmt).all()
-    deleted_count = 0
-    for t in rows:
-        if _task_matches_scope(t, body.scope):
-            db.delete(t)
-            deleted_count += 1
+    for task in rows:
+        db.delete(task)
     db.commit()
-    return {"deleted_count": deleted_count}
+    return {"deleted_count": len(rows)}
+
+
+@router.post("/tasks/cleanup-selected")
+def cleanup_selected_tasks(
+    body: SelectedTaskCleanupReq, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)
+) -> dict[str, int]:
+    """仅清理指定记录。使用独立路径，避免旧服务忽略 task_ids 后清空整个范围。"""
+    return cleanup_tasks(body, user, db)
 
 
 @router.get("/events/tasks/{task_id}")

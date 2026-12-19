@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import VersionWriteHint from '@/components/VersionWriteHint.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import { Compass } from '@lucide/vue'
-import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -27,7 +28,6 @@ import { DIMENSION_LABELS, SEVERITY_MAP } from '@/utils/labels'
 
 const router = useRouter()
 const store = useAppStore()
-const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
 const loading = ref(false)
 const sessions = ref<ExplorationSessionItem[]>([])
@@ -86,20 +86,37 @@ const personaLabel = (id: string) => personas.value.find((p) => p.id === id)?.la
 
 const statusPill = (status: string) => {
   if (status === 'completed') return { text: '已完成', cls: 'pill-success' }
+  if (status === 'cancelled') return { text: '已取消', cls: 'pill-muted' }
+  if (status === 'queued') return { text: '排队中', cls: 'pill-muted' }
   if (status === 'failed') return { text: '异常结束', cls: 'pill-danger' }
   return { text: '探索中', cls: 'pill-primary' }
 }
 
-function revokeBlobs() {
+let listRequest = 0
+let detailRequest = 0
+let screenshotController = new AbortController()
+
+function resetSession() {
+  detailRequest++
+  activeSession.value = null
+  detailLoading.value = false
+  previewVisible.value = false
+  previewUrl.value = ''
+  screenshotController.abort()
+  screenshotController = new AbortController()
   for (const url of Object.values(screenshotBlobs.value)) {
     URL.revokeObjectURL(url)
   }
   screenshotBlobs.value = {}
 }
 
-onBeforeUnmount(revokeBlobs)
+onBeforeUnmount(() => {
+  listRequest++
+  resetSession()
+})
 
-async function loadAll() {
+async function loadAll(preferredId?: string) {
+  const request = ++listRequest
   if (!store.activeProjectId || !store.activeVersionId) return
   loading.value = true
   try {
@@ -108,54 +125,56 @@ async function loadAll() {
       projectsApi.get(store.activeProjectId),
       requirementsApi.list(store.activeProjectId, store.activeVersionId),
     ])
+    if (request !== listRequest) return
     sessions.value = expResp.items
     personas.value = expResp.personas
     projectDetail.value = detail
     requirements.value = reqs
 
-    if (sessions.value.length) {
-      const keep = activeSession.value && sessions.value.find((s) => s.id === activeSession.value?.id)
-      await selectSession((keep || sessions.value[0]).id)
-    } else {
-      activeSession.value = null
-      revokeBlobs()
-    }
+    const keep = preferredId || activeSession.value?.id
+    const selected = sessions.value.find(s => s.id === keep) || sessions.value[0]
+    if (selected) await selectSession(selected.id)
+    else resetSession()
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加载探索记录失败')
+    if (request === listRequest) ElMessage.error(err instanceof Error ? err.message : '加载探索记录失败')
   } finally {
-    loading.value = false
+    if (request === listRequest) loading.value = false
   }
 }
 
-async function selectSession(sessionId: string) {
-  if (!store.activeProjectId || !store.activeVersionId) return
-  detailLoading.value = true
+async function selectSession(sessionId: string, background = false) {
+  const { activeProjectId: projectId, activeVersionId: versionId } = store
+  if (!projectId || !versionId) return
+  if (sessionId !== activeSession.value?.id) resetSession()
+  const request = ++detailRequest
+  if (!background) detailLoading.value = true
   try {
-    const detail = await explorationsApi.detail(store.activeProjectId, store.activeVersionId, sessionId)
+    const detail = await explorationsApi.detail(projectId, versionId, sessionId)
+    if (request !== detailRequest) return
     activeSession.value = detail
-    revokeBlobs()
+    const { signal } = screenshotController
     const token = getStoredToken()
-    const shots = (detail.step_logs || []).map((s) => s.screenshot).filter(Boolean) as string[]
-    await Promise.all(
-      shots.map(async (fn) => {
-        try {
-          const url = explorationsApi.screenshotUrl(store.activeProjectId, store.activeVersionId, sessionId, fn)
-          const res = await fetch(url, {
-            credentials: 'include',
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
-          })
-          if (res.ok) {
-            screenshotBlobs.value[fn] = URL.createObjectURL(await res.blob())
-          }
-        } catch {
-          // 忽略单张截图加载异常
-        }
+    const shots = new Set((detail.step_logs || []).map(step => step.screenshot))
+    for (const filename of shots) {
+      if (!filename || filename in screenshotBlobs.value) continue
+      const url = explorationsApi.screenshotUrl(projectId, versionId, sessionId, filename)
+      // 同一场探索只加载新增截图。离开时中止请求，避免旧截图覆盖同名文件。
+      screenshotBlobs.value[filename] = ''
+      void fetch(url, {
+        credentials: 'include', signal,
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      }).then(async response => {
+        if (!response.ok) throw new Error('截图暂不可用')
+        const blob = await response.blob()
+        if (!signal.aborted) screenshotBlobs.value[filename] = URL.createObjectURL(blob)
+      }).catch(() => {
+        if (!signal.aborted) delete screenshotBlobs.value[filename]
       })
-    )
+    }
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加载探索详情失败')
+    if (!background && request === detailRequest) ElMessage.error(err instanceof Error ? err.message : '加载探索详情失败')
   } finally {
-    detailLoading.value = false
+    if (request === detailRequest) detailLoading.value = false
   }
 }
 
@@ -164,6 +183,9 @@ async function openLaunchDialog() {
     ElMessage.warning('请先选择项目与版本')
     return
   }
+  form.title = ''
+  form.charter = ''
+  form.persona = 'flow_walker'
   form.surface_code = uiSurfaces.value[0]?.code || 'web'
   form.actor = accounts.value[0]?.alias || ''
   form.requirement_id = ''
@@ -234,11 +256,8 @@ async function submitLaunch() {
       model: form.model.trim() || null,
     })
     launchOpen.value = false
-    ElMessage.success('AI 已开始探索，可实时查看操作记录')
-    await loadAll()
-    await selectSession(resp.session_id)
-    await nextTick()
-    await taskWorkbenchRef.value?.watchTask(resp.task_id)
+    ElMessage.success('已提交探索任务，可在本页查看进度。')
+    await loadAll(resp.session_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '发起探索失败')
   } finally {
@@ -246,40 +265,8 @@ async function submitLaunch() {
   }
 }
 
-async function onExploreTaskProgress() {
-  if (!store.activeProjectId || !store.activeVersionId || !activeSession.value) return
-  try {
-    const sid = activeSession.value.id
-    const detail = await explorationsApi.detail(store.activeProjectId, store.activeVersionId, sid)
-    if (activeSession.value?.id !== sid) return
-    activeSession.value = detail
-    const token = getStoredToken()
-    const shots = (detail.step_logs || [])
-      .map((s) => s.screenshot)
-      .filter((fn): fn is string => typeof fn === 'string' && fn.length > 0 && !screenshotBlobs.value[fn])
-    await Promise.all(
-      shots.map(async (fn) => {
-        try {
-          const url = explorationsApi.screenshotUrl(store.activeProjectId, store.activeVersionId, sid, fn)
-          const res = await fetch(url, {
-            credentials: 'include',
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
-          })
-          if (res.ok) {
-            screenshotBlobs.value[fn] = URL.createObjectURL(await res.blob())
-          }
-        } catch {
-          // 忽略单张截图加载异常
-        }
-      })
-    )
-  } catch {
-    // 忽略增量刷新异常
-  }
-}
-
-async function onExploreTaskDone() {
-  await loadAll()
+function onExploreTaskProgress() {
+  if (activeSession.value) void selectSession(activeSession.value.id, true)
 }
 
 async function removeSession(s: ExplorationSessionItem) {
@@ -288,8 +275,8 @@ async function removeSession(s: ExplorationSessionItem) {
     await explorationsApi.remove(store.activeProjectId, store.activeVersionId, s.id)
     ElMessage.success('已删除')
     await loadAll()
-  } catch {
-    // 取消
+  } catch (error) {
+    if (error instanceof Error) ElMessage.error(error.message)
   }
 }
 
@@ -319,9 +306,14 @@ function formatBusinessError(be: Record<string, unknown>): string {
 }
 
 watch(
-  () => [store.activeProjectId, store.activeVersionId, store.lastCompletedSeq],
+  () => [store.activeProjectId, store.activeVersionId],
   () => {
-    loadAll()
+    resetSession()
+    sessions.value = []
+    requirements.value = []
+    projectDetail.value = null
+    loading.value = false
+    void loadAll()
   },
   { immediate: true }
 )
@@ -334,11 +326,12 @@ watch(
       :icon="Compass"
       hint="回放 AI 浏览器操作，查看截图、发现的缺陷和生成的用例草稿。"
       refresh-label="刷新探索记录"
-      @refresh="loadAll"
+      @refresh="loadAll()"
     >
       <template #actions>
-        <el-button type="primary" :icon="VideoPlay" @click="openLaunchDialog">开始自主探索</el-button>
+        <el-button type="primary" :icon="VideoPlay" :disabled="!store.canWriteVersion" @click="openLaunchDialog">开始自主探索</el-button>
       </template>
+      <VersionWriteHint action="开始探索" />
 
       <div v-loading="loading" class="explore-grid">
         <!-- 左侧：历史探索记录列表 -->
@@ -381,7 +374,7 @@ watch(
                 <span>页面 {{ s.pages_visited_count }}</span>
                 <span :class="{ 'text-danger': s.findings_count > 0 }">缺陷 {{ s.findings_count }}</span>
                 <span>用例 {{ s.cases_proposed_count }}</span>
-                <el-tooltip content="删除此探索记录" placement="top">
+                <el-tooltip v-if="store.canEdit" content="删除此探索记录" placement="top">
                   <el-button
                     class="del-btn"
                     link
@@ -398,7 +391,7 @@ watch(
 
         <!-- 右侧：探索详情与步进截图回放 -->
         <section v-loading="detailLoading" class="detail-panel">
-          <el-empty v-if="!activeSession" description="在左侧选择一次探索，查看每一步操作和发现的问题" :image-size="72" />
+          <el-empty v-if="!activeSession" description="选择一条探索记录，查看操作步骤和发现的问题" :image-size="72" />
 
           <template v-else>
             <div class="detail-header">
@@ -449,14 +442,13 @@ watch(
 
             <PageTaskWorkbench
               v-if="activeSession.task_id"
-              ref="taskWorkbenchRef"
               :project-id="store.activeProjectId"
               :version-id="store.activeVersionId"
               scope="exploration"
               :fixed-task-id="activeSession.task_id"
-              title="大模型探索决策与浏览器智能体运行细节"
+              title="探索进度与操作记录"
               style="margin-bottom: 16px"
-              @task-completed="onExploreTaskDone"
+              @task-completed="loadAll()"
               @task-progress="onExploreTaskProgress"
             />
 
@@ -571,7 +563,7 @@ watch(
     <el-dialog v-model="launchOpen" title="发起 AI 自主探索" width="var(--dialog-wide)" destroy-on-close>
       <div class="suggest-box" v-loading="suggesting">
         <div class="suggest-head">
-          <span><el-icon><MagicStick /></el-icon> 根据本版本需求、业务规则和各端的交互推荐以下测试重点，点击即可填入：</span>
+          <span><el-icon><MagicStick /></el-icon> 选择推荐的测试重点，自动填写下方表单。</span>
           <el-button link type="primary" @click="loadCharterSuggestions">换一批</el-button>
         </div>
         <div class="suggest-list">
@@ -598,7 +590,7 @@ watch(
         </el-form-item>
 
         <div class="three-col">
-          <el-form-item label="测试角色视角">
+          <el-form-item label="探索角色">
             <el-select v-model="form.persona" style="width: 100%">
               <el-option v-for="p in personas" :key="p.id" :label="p.label" :value="p.id">
                 <div>{{ p.label }}</div>
@@ -606,7 +598,7 @@ watch(
               </el-option>
             </el-select>
           </el-form-item>
-          <el-form-item label="要逛哪个系统入口">
+          <el-form-item label="测试入口">
             <el-select v-model="form.surface_code" style="width: 100%">
               <el-option v-for="s in uiSurfaces" :key="s.code" :label="`${s.name} (${s.code})`" :value="s.code" />
             </el-select>
@@ -627,7 +619,7 @@ watch(
               <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
             </el-select>
           </el-form-item>
-          <el-form-item label="最多点击操作步数（3~500）">
+          <el-form-item label="最多操作步数（3–500）">
             <div style="width: 100%">
               <el-input-number v-model="form.max_steps" :min="3" :max="500" style="width: 100%" />
               <el-slider v-model="form.max_steps" :min="3" :max="500" size="small" style="margin-top: 2px" />
@@ -635,7 +627,7 @@ watch(
           </el-form-item>
         </div>
 
-        <el-form-item label="本次探索重点（告诉 AI 重点逛哪里、查什么问题）" required :error="launchErrors.charter">
+        <el-form-item label="探索重点" required :error="launchErrors.charter">
           <el-input
             v-model="form.charter"
             type="textarea"

@@ -1263,6 +1263,7 @@ export interface AgentTelemetry {
 }
 
 export interface AgentTaskItem {
+  event_cursor?: string
   id: string
   project_id: string
   version_id: string | null

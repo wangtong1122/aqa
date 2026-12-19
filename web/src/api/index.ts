@@ -873,10 +873,11 @@ export const tasksApi = {
     }),
   remove: (taskId: string) => request<{ deleted: string }>(`/tasks/${taskId}`, { method: 'DELETE' }),
   cleanup: (body: {
+    task_ids: string[]
     project_id: string
     version_id?: string | null
     scope?: TaskScope
-  }) => request<{ deleted_count: number }>('/tasks/cleanup', { method: 'POST', body }),
+  }) => request<{ deleted_count: number }>('/tasks/cleanup-selected', { method: 'POST', body }),
 }
 
 

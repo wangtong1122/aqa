@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import VersionWriteHint from '@/components/VersionWriteHint.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import { ChevronDown, ClipboardList, Ellipsis, ListFilter, Plus as Add, Sparkles, Upload } from '@lucide/vue'
 import { useMedia } from '@/utils/useMedia'
 import CaseMaterials from "@/components/CaseMaterials.vue"
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { TableInstance, UploadUserFile } from 'element-plus'
 import {
@@ -41,6 +42,7 @@ import type {
   ProjectAccount,
   RequirementItem,
   ReviewChecklist,
+  TaskEventItem,
   TestCaseItem,
   TestReviewRecord,
   TestRunDetail,
@@ -59,18 +61,18 @@ import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
 const route = useRoute()
+const router = useRouter()
 const store = useAppStore()
 const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
 function onTaskDone() {
   void loadMeta()
-  void loadCases()
-  void loadReviews()
+  void loadCases(true)
+  if (reviewHistoryDrawer.value) void loadReviews()
 }
 
-function onTaskProgress() {
-  void loadMeta()
-  void loadCases()
+function onTaskProgress(event: TaskEventItem) {
+  if (['cases_saved', 'review_submitted', 'script_saved'].includes(event.type)) void loadCases(true)
 }
 
 const loading = ref(false)
@@ -229,7 +231,9 @@ const reqTitleMap = computed(() => {
   return m
 })
 
+let latestMeta = 0
 async function loadMeta() {
+  const request = ++latestMeta
   if (!store.activeProjectId || !store.activeVersionId) return
   try {
     const [reqs, cks, rls, proj, runs] = await Promise.all([
@@ -239,26 +243,37 @@ async function loadMeta() {
       projectsApi.get(store.activeProjectId),
       runsApi.list(store.activeProjectId, store.activeVersionId, 'requirement'),
     ])
+    if (request !== latestMeta) return
     requirements.value = reqs
     checklists.value = cks
     rules.value = rls
     surfaces.value = proj.surfaces || []
     accounts.value = proj.accounts || []
     recentRuns.value = runs
-  } catch {
-    // 忽略局部元数据错误
+    if (route.name !== 'test-cases') return
+    if (filterReq.value && !reqs.some(r => r.id === filterReq.value)) {
+      filterReq.value = ''
+      void router.replace({ query: { ...route.query, req: undefined, generate: undefined } })
+      ElMessage.info('当前版本找不到这条需求，已清除需求筛选。')
+    } else if (route.query.generate === '1') {
+      if (store.canWriteVersion && filterReq.value) openGenerateDialog()
+      void router.replace({ query: { ...route.query, generate: undefined } })
+    }
+  } catch (error) {
+    if (request === latestMeta) ElMessage.error(error instanceof Error ? error.message : '加载用例相关资料失败')
   }
 }
 
 let latestList = 0
-async function loadCases() {
+async function loadCases(background = false) {
+  if (background && loading.value) return
   const requestId = ++latestList
   if (!store.activeProjectId || !store.activeVersionId) {
     cases.value = []
     loading.value = false
     return
   }
-  loading.value = true
+  loading.value = !background
   try {
     const items = await testCasesApi.list(store.activeProjectId, store.activeVersionId, {
       requirement_id: filterReq.value || undefined,
@@ -267,17 +282,28 @@ async function loadCases() {
       status: filterStatus.value || undefined,
     })
     if (requestId !== latestList) return
-    clearCaseSelection()
+    // 任务更新时保留跨页勾选。若所选用例已失效，避免用旧数据发起批量操作。
+    if (background && selectedCases.value.length) {
+      const byId = new Map(items.map(item => [item.id, item]))
+      if (selectedCases.value.every(item => byId.has(item.id))) {
+        selectedCases.value = selectedCases.value.map(item => byId.get(item.id)!)
+      } else {
+        clearCaseSelection()
+        ElMessage.info('部分用例已不在当前列表中，请重新勾选。')
+      }
+    } else if (!background) {
+      clearCaseSelection()
+    }
     cases.value = items
     // 若 URL 指定了 ?case=<id>，自动打开抽屉
-    if (typeof route.query.case === 'string' && route.query.case) {
+    if (!background && typeof route.query.case === 'string' && route.query.case) {
       const target = cases.value.find((c) => c.id === route.query.case || c.code === route.query.case)
       if (target && (!drawerCase.value || drawerCase.value.id !== target.id)) {
         void openCaseDrawer(target)
       }
     }
   } catch (err) {
-    if (requestId !== latestList) return
+    if (requestId !== latestList || background) return
     cases.value = []
     ElMessage.error(err instanceof Error ? err.message : '加载测试用例失败')
   } finally {
@@ -288,24 +314,33 @@ async function loadCases() {
 watch(
   () => route.query,
   (q) => {
+    if (route.name !== 'test-cases') return
     if (typeof q.req === 'string') filterReq.value = q.req
     if (typeof q.status === 'string') filterStatus.value = q.status
   },
   { immediate: true }
 )
 
-watch(
-  () => [store.activeProjectId, store.activeVersionId, store.lastCompletedSeq],
-  () => {
-    void loadMeta()
-    void loadCases()
-  },
-  { immediate: true }
-)
+watch([() => store.activeProjectId, () => store.activeVersionId], (_, previous) => {
+  if (previous.length) {
+    filterReq.value = ''
+    cases.value = []
+    requirements.value = []
+    checklists.value = []
+    rules.value = []
+    accounts.value = []
+    surfaces.value = []
+    recentRuns.value = []
+    reviews.value = []
+    if (route.query.req || route.query.case || route.query.generate) {
+      void router.replace({ query: { ...route.query, req: undefined, case: undefined, generate: undefined } })
+    }
+  }
+  void loadMeta()
+}, { immediate: true })
 
-watch([filterReq, filterDimension, filterPriority, filterStatus], () => {
-  void loadCases()
-})
+watch([() => store.activeProjectId, () => store.activeVersionId, filterReq, filterDimension, filterPriority, filterStatus],
+  () => { void loadCases() }, { immediate: true })
 
 // ---- AI 生成用例（支持关联需求、纯文字描述测试目的，或完全留空由 AI 基于已有资料自主生成）
 const genDialog = ref(false)
@@ -315,7 +350,6 @@ const genForm = reactive({
   requirement_id: '',
   custom_prompt: '',
   dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
-  target: 0,
   defer_review: false,
   model: '',
 })
@@ -333,7 +367,6 @@ function openGenerateDialog() {
   genForm.requirement_id = filterReq.value || ''
   genForm.custom_prompt = ''
   genForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
-  genForm.target = 0
   genForm.defer_review = false
   genForm.model = ''
   genDialog.value = true
@@ -355,18 +388,11 @@ async function submitGenerate() {
       requirement_id: genForm.requirement_id || null,
       custom_prompt: genForm.custom_prompt.trim(),
       dimensions: genForm.dimensions,
-      target: genForm.target,
       defer_review: genForm.defer_review,
       model: genForm.model || null,
     })
     genDialog.value = false
-    ElMessage.success(
-      genForm.requirement_id
-        ? '已开始按所选需求 AI 生成测试用例'
-        : genForm.custom_prompt.trim()
-          ? '已开始按您的文字描述结合已有资料 AI 生成测试用例'
-          : '已开始由 AI 根据业务规则、知识库与代码库自主生成测试用例'
-    )
+    ElMessage.success('已提交用例生成任务，可在本页查看进度。')
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '启动 AI 生成用例失败')
@@ -425,7 +451,7 @@ const IMPORT_MODE_OPTIONS: Array<{ value: CaseImportGenerationMode; label: strin
   },
   {
     value: 'strict_1to1',
-    label: '严格逐条规范化转化',
+    label: '只整理原用例',
     desc: '逐条整理原用例的账号、测试入口、数据清理方式、预期结果和来源，不增加新场景。',
   },
   {
@@ -588,7 +614,7 @@ async function submitImportGenerate() {
   }
   const hasStructured = importPreviewData.value.total_cases > 0
   if (hasStructured && !selectedLegacyCases.value.length && importPreviewData.value.unstructured_doc_count === 0) {
-    ElMessage.warning('请至少勾选一条需要转化的历史测试用例')
+    ElMessage.warning('请至少选择一条要导入的用例')
     return
   }
   if (!importGenForm.dimensions.length) {
@@ -619,10 +645,10 @@ async function submitImportGenerate() {
     const reqNote = res.synced_requirements?.length
       ? `（已自动关联 ${res.synced_requirements.length} 条版本需求）`
       : ''
-    ElMessage.success(`已启动 AI 转化生成任务：共导入 ${res.imported_count} 条历史用例${reqNote}`)
+    ElMessage.success(`已提交导入任务，共 ${res.imported_count} 条历史用例${reqNote}`)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '启动导入转化生成失败')
+    ElMessage.error(err instanceof Error ? err.message : '提交导入任务失败')
   } finally {
     importSubmitting.value = false
   }
@@ -806,9 +832,9 @@ async function handleApproveSelected() {
       case_ids: selectedCases.value.map((c) => c.id),
     })
     const regMsg = res.added_to_regression.length
-      ? `；其中 ${res.added_to_regression.length} 条 P0/P1 用例已进入回归候选，P0 可在「核心回归测试」手动加入核心回归列表`
+      ? `，其中 ${res.added_to_regression.length} 条已加入版本回归`
       : ''
-    ElMessage.success(`已锁定 ${res.approved.length} 条用例预期（SHA-256 防篡改）${regMsg}`)
+    ElMessage.success(`已确认 ${res.approved.length} 条用例并锁定预期结果${regMsg}`)
     await loadCases()
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '保存评审结果失败')
@@ -874,10 +900,6 @@ watch([runDialog, runMode], async ([open, mode], _, onCleanup) => {
 watch([() => store.activeProjectId, () => store.activeVersionId], () => { runDialog.value = false })
 
 function openRunDialog() {
-  if (store.isBaselineActive) {
-    ElMessage.warning('请先选择子版本执行用例，基线回归请前往核心回归测试')
-    return
-  }
   runMode.value = selectedCases.value.length ? 'selected' : 'requirements'
   runReqIds.value = filterReq.value ? [filterReq.value] : requirements.value.slice(0, 1).map((r) => r.id)
   runAutoDiagnose.value = true
@@ -1257,23 +1279,24 @@ function compactRef(refStr: string): string {
               <el-dropdown-item :icon="List" :disabled="!store.activeProjectId" @click="openChecklistDrawer">评审检查清单</el-dropdown-item>
               <el-dropdown-item :icon="DocumentChecked" :disabled="!store.activeVersionId" @click="openReviewHistory">评审历史记录</el-dropdown-item>
               <el-dropdown-item :icon="Download" :disabled="!cases.length" @click="openExportDialog">批量导出 Excel</el-dropdown-item>
-              <el-dropdown-item :icon="Cpu" :disabled="!store.activeVersionId" @click="openReviewDialog">AI 辅助评审</el-dropdown-item>
-              <el-dropdown-item :icon="VideoPlay" :disabled="!store.activeVersionId" @click="openRunDialog">执行用例</el-dropdown-item>
+              <el-dropdown-item :icon="Cpu" :disabled="!store.canWriteVersion" @click="openReviewDialog">AI 辅助评审</el-dropdown-item>
+              <el-dropdown-item :icon="VideoPlay" :disabled="!store.canWriteVersion" @click="openRunDialog">执行用例</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
       </template>
       <template #actions>
-        <el-button :icon="Upload" aria-label="导入用例" :disabled="!store.activeVersionId" @click="openImportCasesDialog">
+        <el-button :icon="Upload" aria-label="导入用例" :disabled="!store.canWriteVersion" @click="openImportCasesDialog">
           导入<span class="case-suffix">用例</span>
         </el-button>
-        <el-button :icon="Add" aria-label="新建用例" :disabled="!store.activeVersionId" @click="openNewCaseDrawer">
+        <el-button :icon="Add" aria-label="新建用例" :disabled="!store.canWriteVersion" @click="openNewCaseDrawer">
           新建<span class="case-suffix">用例</span>
         </el-button>
-        <el-button type="primary" :icon="Sparkles" aria-label="AI 生成用例" :disabled="!store.activeVersionId" @click="openGenerateDialog">
+        <el-button type="primary" :icon="Sparkles" aria-label="AI 生成用例" :disabled="!store.canWriteVersion" @click="openGenerateDialog">
           AI 生成<span class="case-suffix">用例</span>
         </el-button>
       </template>
+      <VersionWriteHint action="新建、导入、AI 评审或执行用例" />
 
       <PageTaskWorkbench
         ref="taskWorkbenchRef"
@@ -1303,7 +1326,7 @@ function compactRef(refStr: string): string {
           </el-select>
           <el-button :icon="ListFilter" :aria-expanded="moreFilters" aria-label="更多筛选与列设置" title="更多筛选与列设置"
             :type="moreFilters || filterReq ? 'primary' : 'default'" @click="moreFilters = !moreFilters" />
-          <el-button :icon="Refresh" aria-label="刷新用例" title="刷新用例" @click="loadCases" />
+          <el-button :icon="Refresh" aria-label="刷新用例" title="刷新用例" @click="loadCases()" />
         </div>
         <div v-if="moreFilters || filterReq || hasActiveFilters" class="filter-group">
           <el-select v-if="moreFilters || filterReq" v-model="filterReq" clearable placeholder="按需求筛选" style="width: 210px">
@@ -1318,10 +1341,10 @@ function compactRef(refStr: string): string {
             <el-button link type="primary" @click="clearCaseSelection">清空选择</el-button>
           </div>
           <div class="filter-group">
-            <el-button :icon="Cpu" @click="openReviewDialog">AI 辅助评审</el-button>
-            <el-button :icon="Finished" :loading="approving" @click="handleApproveSelected">确认生效</el-button>
-            <el-button :loading="generatingScripts" @click="handleGenerateScripts">生成脚本</el-button>
-            <el-button type="primary" :icon="VideoPlay" @click="openRunDialog">执行用例</el-button>
+            <el-button :icon="Cpu" :disabled="!store.canWriteVersion" @click="openReviewDialog">AI 辅助评审</el-button>
+            <el-button :icon="Finished" :disabled="!store.canEdit" :loading="approving" @click="handleApproveSelected">确认生效</el-button>
+            <el-button :disabled="!store.canEdit" :loading="generatingScripts" @click="handleGenerateScripts">生成脚本</el-button>
+            <el-button type="primary" :icon="VideoPlay" :disabled="!store.canWriteVersion" @click="openRunDialog">执行用例</el-button>
           </div>
         </div>
         <el-table
@@ -1338,10 +1361,7 @@ function compactRef(refStr: string): string {
               <img src="@/assets/mint/folder.webp" width="108" alt="" />
               <strong>{{ hasActiveFilters ? '没有匹配的用例' : '暂无测试用例' }}</strong>
               <span v-if="hasActiveFilters">请调整关键词或重置筛选条件。</span>
-              <span v-else-if="!store.activeProjectId">请先在顶部选择项目。</span>
-              <span v-else-if="!store.activeVersionId">请先在顶部选择或新建版本。</span>
-              <span v-else-if="store.isBaselineActive">基线汇总各子版本的用例。请先切换到子版本，再新建或导入用例。</span>
-              <span v-else>可在右上方导入已有用例、手动新建或使用 AI 生成用例。</span>
+              <span v-else-if="store.canWriteVersion">可在右上方导入已有用例、手动新建或使用 AI 生成用例。</span>
             </div>
           </template>
           <el-table-column type="selection" :reserve-selection="true" width="44" />
@@ -1471,12 +1491,12 @@ function compactRef(refStr: string): string {
           </el-table-column>
           <el-table-column label="操作" :width="narrow ? 52 : 120">
             <template #default="{ row }">
-              <el-button v-if="!narrow" link type="primary" @click.stop="openCaseDrawer(row)">详情</el-button>
-              <el-dropdown trigger="click" @click.stop>
+              <el-button v-if="!narrow || !store.canEdit" link type="primary" @click.stop="openCaseDrawer(row)">详情</el-button>
+              <el-dropdown v-if="store.canEdit" trigger="click" @click.stop>
                 <el-button link :icon="Ellipsis" aria-label="更多操作" @click.stop />
                 <template #dropdown>
                   <el-dropdown-menu>
-                    <el-dropdown-item :icon="Edit" @click="openCaseDrawer(row)">查看详情</el-dropdown-item>
+                    <el-dropdown-item v-if="narrow" :icon="Edit" @click="openCaseDrawer(row)">查看详情</el-dropdown-item>
                     <el-dropdown-item v-if="row.status === 'approved' && row.priority === 'P0'" @click="toggleRegression(row)">
                       {{ row.baseline_regression ? '移出基线回归' : '加入基线回归' }}
                     </el-dropdown-item>
@@ -1516,17 +1536,17 @@ function compactRef(refStr: string): string {
             v-model="genForm.requirement_id"
             clearable
             style="width: 100%"
-            placeholder="不关联特定需求（由 AI 根据业务规则、知识库与代码库自主分析）"
+            placeholder="不限定需求，使用项目资料"
           >
             <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="测试目的 / 用例作用描述（选填，用大白话写即可）">
+        <el-form-item label="重点测试什么（选填）">
           <el-input
             v-model="genForm.custom_prompt"
             type="textarea"
             :rows="4"
-            placeholder="例如：重点测试工作号绑定与换绑频次限制（当月2次、此后每3个月1次）、Excel 批量导入异常格式校验与敏感操作短信验证。&#10;如果不选需求也不填说明，AI 会根据业务规则、知识库和代码生成用例。"
+            placeholder="例如，批量导入订单时，检查重复订单号、空金额和无权限操作。&#10;如果不选需求也不填说明，AI 会根据业务规则、知识库和代码生成用例。"
           />
         </el-form-item>
         <el-form-item label="覆盖维度">
@@ -1563,7 +1583,7 @@ function compactRef(refStr: string): string {
     </el-dialog>
 
     <!-- 导入历史测试用例并由 AI 智能体生成本平台用例弹窗 -->
-    <el-dialog v-model="importDialog" title="导入历史用例 · AI 生成本平台标准测试用例" width="var(--dialog-table)" destroy-on-close>
+    <el-dialog v-model="importDialog" title="导入历史用例" width="var(--dialog-table)" destroy-on-close>
       <div class="import-dialog-body">
         <el-upload
           drag
@@ -1697,7 +1717,7 @@ function compactRef(refStr: string): string {
         </div>
 
         <el-form label-position="top" style="margin-top: 14px">
-          <el-form-item label="AI 转化生成策略">
+          <el-form-item label="导入方式">
             <div class="import-mode-grid">
               <button
                 v-for="opt in IMPORT_MODE_OPTIONS"
@@ -1778,7 +1798,7 @@ function compactRef(refStr: string): string {
           :disabled="!importPreviewData || importPreviewLoading"
           @click="submitImportGenerate"
         >
-          开始 AI 转化生成
+          开始导入
         </el-button>
       </template>
     </el-dialog>
@@ -1871,10 +1891,10 @@ function compactRef(refStr: string): string {
               {{ ck.name }}
             </button>
           </div>
-          <el-button size="small" :icon="Plus" @click="startNewChecklist">新建清单</el-button>
+          <el-button v-if="store.canEdit" size="small" :icon="Plus" @click="startNewChecklist">新建清单</el-button>
         </div>
 
-        <el-form label-position="top">
+        <el-form label-position="top" :disabled="!store.canEdit">
           <div class="two-col">
             <el-form-item label="清单名称" required>
               <el-input v-model="checklistForm.name" placeholder="例如 核心支付与越权严格评审清单" />
@@ -1983,14 +2003,14 @@ function compactRef(refStr: string): string {
       size="var(--drawer-detail)"
       destroy-on-close
     >
-      <div v-if="!isNewCase && drawerCase?.status === 'approved'" class="callout-box callout-info" style="margin-bottom: 12px">
+      <div v-if="store.canEdit && !isNewCase && drawerCase?.status === 'approved'" class="callout-box callout-info" style="margin-bottom: 12px">
         用例已通过评审。AI 修复脚本时不能降低通过标准。手动修改并保存后，用例会回到「待评审」状态。
       </div>
 
       <el-tabs v-model="caseDrawerTab">
         <!-- Tab 1: 用例与步骤/预期编辑 -->
         <el-tab-pane label="用例信息与步骤预期" name="edit">
-          <el-form label-position="top">
+          <el-form label-position="top" :disabled="!store.canEdit">
             <el-form-item label="用例标题" required>
               <el-input v-model="caseForm.title" />
             </el-form-item>
@@ -2116,7 +2136,7 @@ function compactRef(refStr: string): string {
             </div>
 
             <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px">
-              <el-button @click="caseDrawerOpen = false">关闭</el-button>
+              <el-button :disabled="false" @click="caseDrawerOpen = false">关闭</el-button>
               <el-button type="primary" :icon="Check" :loading="savingCase" @click="saveCase">保存测试用例</el-button>
             </div>
           </el-form>
@@ -2161,7 +2181,7 @@ function compactRef(refStr: string): string {
             </div>
           </div>
 
-          <el-form label-position="top">
+          <el-form label-position="top" :disabled="!store.canEdit">
             <div class="three-col">
               <el-form-item label="脚本文件名">
                 <el-input v-model="scriptForm.filename" />

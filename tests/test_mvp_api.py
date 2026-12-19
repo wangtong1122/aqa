@@ -383,3 +383,44 @@ def test_baseline_version_and_regression_lifecycle(tmp_path: Path, monkeypatch: 
             assert [c["id"] for c in pool1["items"]] == [p0["id"]]
     finally:
         reset_engine()
+
+
+def test_requirement_numbering_and_version_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aqa.api.app import create_app
+
+    monkeypatch.setenv("AQA_HOME", str(tmp_path))
+    monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'requirements.db'}")
+    reset_engine()
+    init_db()
+    try:
+        with TestClient(create_app()) as client:
+            login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"})
+            client.headers.update({"Authorization": f"Bearer {login.json()['access_token']}"})
+            project = client.post("/api/v1/projects", json={"id": "orders", "code": "ORD", "name": "订单"}).json()
+            versions = "/api/v1/projects/orders/versions"
+            baseline = f"{versions}/{project['latest_version']['id']}/requirements"
+            sub = client.post(versions, json={"name": "v1"}).json()
+            other = client.post(versions, json={"name": "v2"}).json()
+            reqs = f"{versions}/{sub['id']}/requirements"
+            first = client.post(reqs, json={"title": "下单"}).json()
+            second = client.post(reqs, json={"title": "付款"}).json()
+            assert client.delete(f"{reqs}/{first['id']}").status_code == 200
+            files = [("files", ("order.md", b"Order", "text/markdown")), ("files", ("pay.txt", b"Pay", "text/plain"))]
+            imported = client.post(f"{reqs}/import", files=files).json()
+            assert second["code"] == "REQ-002" and imported["code"] == "REQ-003"
+            assert imported["file_count"] == len(imported["files"]) == 2
+            listing = client.get(baseline).json()
+            assert {r["code"]: r["file_count"] for r in listing} == {"REQ-002": 0, "REQ-003": 2}
+            assert all("files" not in row and row["case_count"] == row["approved_case_count"] == 0 for row in listing)
+            path = f"/{imported['id']}/files/{imported['files'][0]['id']}"
+            assert client.get(baseline + path + "/download").status_code == 200
+            assert client.get(f"{versions}/{other['id']}/requirements{path}/download").status_code == 404
+            assert client.post(baseline + path + "/reparse").status_code == 400
+            assert client.put(f"{baseline}/{imported['id']}", json={"title": "修改"}).status_code == 400
+            assert client.delete(f"{baseline}/{imported['id']}").status_code == 400
+            assert client.get(f"{reqs}/{imported['id']}").json()["title"] == imported["title"]
+            assert client.post(f"{reqs}/{imported['id']}/files", files=files).status_code == 200
+            assert client.get(f"{reqs}/{imported['id']}").json()["file_count"] == 4
+    finally:
+        reset_engine()

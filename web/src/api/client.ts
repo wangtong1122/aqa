@@ -208,6 +208,7 @@ export async function postDownload(path: string, body: unknown, fallbackFilename
 export function subscribeTaskStream(
   taskId: string,
   callbacks: {
+    cursor?: string
     onEvent: (ev: TaskEventItem) => void
     onDone?: (status?: string) => void
     onError?: (err: Error) => void
@@ -220,7 +221,10 @@ export function subscribeTaskStream(
     try {
       const resp = await fetch(url, {
         method: 'GET',
-        headers: buildAuthHeaders({ Accept: 'text/event-stream' }),
+        headers: buildAuthHeaders({
+          Accept: 'text/event-stream',
+          ...(callbacks.cursor ? { 'Last-Event-ID': callbacks.cursor } : {}),
+        }),
         credentials: 'include',
         signal: controller.signal,
       })
@@ -231,35 +235,32 @@ export function subscribeTaskStream(
       const decoder = new TextDecoder('utf-8')
       let buffer = ''
 
-      while (true) {
+      while (!controller.signal.aborted) {
         const { done, value } = await reader.read()
-        if (done) break
+        if (done) throw new Error('任务进度连接中断')
+        // 服务端使用 CRLF，代理也可能转成 LF。保留末尾不完整的事件，等待下一段。
         buffer += decoder.decode(value, { stream: true })
-        const chunks = buffer.split('\n\n')
+        const chunks = buffer.split(/\r?\n\r?\n/)
         buffer = chunks.pop() || ''
         for (const chunk of chunks) {
-          const lines = chunk.split('\n')
-          for (const line of lines) {
-            if (!line.startsWith('data:')) continue
-            const payload = line.slice(5).trim()
-            if (!payload) continue
-            try {
-              const ev = JSON.parse(payload) as TaskEventItem
-              callbacks.onEvent(ev)
-              if (ev.type === 'done') {
-                callbacks.onDone?.(ev.status)
-                return
-              }
-            } catch {
-              // 忽略无法解析的保活行
-            }
+          if (controller.signal.aborted) return
+          const payload = chunk.split(/\r?\n/)
+            .filter(line => line.startsWith('data:'))
+            .map(line => line.slice(5).trimStart())
+            .join('\n')
+          if (!payload) continue
+          const ev = JSON.parse(payload) as TaskEventItem
+          if (ev.type === 'done') {
+            callbacks.onDone?.(ev.status)
+            return
           }
+          callbacks.onEvent(ev)
         }
       }
-      callbacks.onDone?.()
     } catch (err) {
-      if ((err as { name?: string })?.name === 'AbortError') return
-      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)))
+      if (!controller.signal.aborted) callbacks.onError?.(err instanceof Error ? err : new Error(String(err)))
+    } finally {
+      controller.abort()
     }
   })()
 

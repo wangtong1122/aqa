@@ -126,6 +126,10 @@ const versionForm = reactive({
 })
 
 function openCreateVersion() {
+  if (!store.canEdit) {
+    ElMessage.info('只读账号无法新建版本，请联系项目负责人。')
+    return
+  }
   if (!store.activeProjectId) {
     ElMessage.warning('请先创建并选择一个项目')
     return
@@ -155,9 +159,10 @@ function onVersionFormKeydown(e: KeyboardEvent) {
 }
 
 async function submitCreateVersion() {
+  if (creatingVersion.value) return
   versionError.value = ''
   if (!versionForm.name.trim()) {
-    versionError.value = '请输入版本名称，例如 v1.1.0 或 2026Q4-Sprint1'
+    versionError.value = '请输入版本名称，例如 v1.2.0'
     void nextTick(() => versionNameInputRef.value?.focus())
     return
   }
@@ -168,8 +173,13 @@ async function submitCreateVersion() {
       description: versionForm.description.trim(),
       status: versionForm.status,
     })
-    await store.refreshVersions(created.id)
     versionDialogOpen.value = false
+    try {
+      await store.refreshVersions(created.id)
+    } catch {
+      ElMessage.warning(`版本「${created.name}」已创建，请重新加载版本列表。`)
+      return
+    }
     ElMessage.success(`已创建并切换至版本 ${created.name}`)
   } catch (err) {
     versionError.value = err instanceof Error ? err.message : '创建版本失败'
@@ -339,14 +349,6 @@ function handleGlobalKeydown(e: KeyboardEvent) {
   }
 }
 
-async function onProjectChange(pid: string) {
-  await store.selectProject(pid)
-}
-
-function onVersionChange(vid: string) {
-  store.selectVersion(vid)
-}
-
 async function handleLogout() {
   await store.logout()
   void router.replace('/login')
@@ -450,7 +452,7 @@ onBeforeUnmount(() => {
                 filterable
                 :loading="store.loadingContext"
                 aria-label="切换当前项目"
-                @update:model-value="onProjectChange"
+                @update:model-value="store.switchProject"
               >
                 <template #prefix><Folder :size="16" /></template>
                 <el-option v-for="p in store.projects" :key="p.id" :label="`${p.name} (${p.code})`" :value="p.id" />
@@ -465,7 +467,7 @@ onBeforeUnmount(() => {
                 :title="store.activeVersion?.name"
                 :disabled="!store.activeProjectId"
                 aria-label="切换当前版本"
-                @update:model-value="onVersionChange"
+                @update:model-value="store.selectVersion"
               >
                 <template #prefix><GitBranch :size="16" /></template>
                 <el-option v-for="v in store.versions" :key="v.id" :label="v.name" :value="v.id">
@@ -479,7 +481,7 @@ onBeforeUnmount(() => {
                 </el-option>
               </el-select>
               <el-tooltip content="在当前项目下快速新建子版本" placement="bottom">
-                <el-button aria-label="新建版本" class="new-version" :icon="Plus" @click="openCreateVersion" />
+                <el-button :disabled="!store.activeProjectId || !store.canEdit" aria-label="新建版本" class="new-version" :icon="Plus" @click="openCreateVersion" />
               </el-tooltip>
               <span class="selector-label">
                 <el-tooltip placement="bottom" :trigger="['hover', 'focus']">
@@ -528,6 +530,10 @@ onBeforeUnmount(() => {
       </header>
 
       <main id="main-content" tabindex="-1" class="shell-content">
+        <div v-if="store.contextError" class="callout-box callout-warning" role="alert">
+          {{ store.contextError }}
+          <el-button link type="primary" :loading="store.loadingContext" @click="store.switchProject()">重新加载</el-button>
+        </div>
         <router-view v-slot="{ Component }">
           <transition name="page-fade" mode="out-in">
             <component :is="Component" />
@@ -549,7 +555,8 @@ onBeforeUnmount(() => {
           <el-input
             ref="versionNameInputRef"
             v-model="versionForm.name"
-            placeholder="例如 S.2.40.1 或 20261216迭代"
+            placeholder="例如 v1.2.0 或 12 月迭代"
+            maxlength="64"
             @input="clearVersionError"
             @keydown="onVersionFormKeydown"
           />
