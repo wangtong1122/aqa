@@ -190,3 +190,10 @@ test('template refreshes and report loads are independent', async t => {
   assert.equal(templates.mock.callCount(), 2)
   assert.equal(view.activeReport.value.id, 'current')
 })
+
+test('the report gate labels distinguish zero from missing scores', async t => {
+  const { gateSummary } = await setup(t, 'views/ReportsView')
+  assert.equal(gateSummary(), '未评估')
+  assert.equal(gateSummary({ decision: 'UNASSESSED', quality_score: null }), '未评估')
+  assert.equal(gateSummary({ decision: 'BLOCK', quality_score: 0 }), '暂不建议上线 · 0 分')
+})

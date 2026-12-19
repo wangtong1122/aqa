@@ -15,7 +15,7 @@ import { request } from '@/api/client'
 import { reportsApi } from '@/api'
 import { useLatestRequest } from '@/utils/useLatestRequest'
 import { useAppStore } from '@/stores/app'
-import type { ReportTemplate, TestReportItem } from '@/types/api'
+import type { ReleaseGate, ReportTemplate, TestReportItem } from '@/types/api'
 import { GATE_DECISION_MAP, formatTime } from '@/utils/labels'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
 
@@ -37,6 +37,12 @@ const genTitle = ref('')
 const activeReport = computed(
   () => reports.value.find((r) => r.id === selectedReportId.value) || reports.value[0] || null
 )
+
+function gateSummary(gate?: ReleaseGate) {
+  const decision = gate?.decision || 'UNASSESSED'
+  const label = GATE_DECISION_MAP[decision]?.label || decision
+  return gate?.quality_score == null ? label : `${label} · ${gate.quality_score} 分`
+}
 
 const beginTemplates = useLatestRequest()
 const beginReports = useLatestRequest()
@@ -298,7 +304,7 @@ async function saveTemplate() {
                 class="status-pill"
                 :class="GATE_DECISION_MAP[rep.stats.gate.decision]?.pill || 'pill-muted'"
               >
-                {{ GATE_DECISION_MAP[rep.stats.gate.decision]?.label || rep.stats.gate.decision }} · {{ rep.stats.gate.quality_score !== null && rep.stats.gate.quality_score !== undefined ? rep.stats.gate.quality_score : '未评估' }}
+                {{ gateSummary(rep.stats.gate) }}
               </span>
               <span v-if="rep.stats?.gate?.scope_level === 'partial'" class="status-pill pill-warning">局部</span>
               <span class="num">{{ formatTime(rep.created_at) }}</span>
@@ -342,11 +348,7 @@ async function saveTemplate() {
                 class="status-pill"
                 :class="GATE_DECISION_MAP[activeReport.stats.gate?.decision || 'UNASSESSED']?.pill || 'pill-muted'"
               >
-                {{ GATE_DECISION_MAP[activeReport.stats.gate?.decision || 'UNASSESSED']?.label || '未评估' }}（{{
-                  activeReport.stats.gate?.quality_score !== null && activeReport.stats.gate?.quality_score !== undefined
-                    ? `${activeReport.stats.gate.quality_score} 分`
-                    : '未评估'
-                }}）
+                {{ gateSummary(activeReport.stats.gate) }}
               </span>
               <span
                 v-if="activeReport.stats.gate?.scope_level === 'partial'"

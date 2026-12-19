@@ -20,3 +20,4 @@
 |12|P3 测试收集 tests/test_evidence_and_scheduling.py、test_tier1_coverage_and_fix_verify.py、test_trustworthy_quality_gates.py|导入的 ORM 类以 Test 开头，pytest 误判产生 11 条警告|沿用已有测试的别名写法。低|对照收集节点、全量执行|已修复|
 |13|P2 复盘 views/EvolutionView.vue|桌面切到手机后画布仍有 454px，右侧裁切。单列网格受旧画布最小宽度限制，长图例折行压住坐标|单列允许收缩，图例可翻页，坐标留出名称空间。低|390px 与桌面来回切换，检查画布、截图与辅助名称|已修复|
 |14|P2 报告复审 views/ReportsView.vue|第一版并行加载共用成功条件，报告失败时丢失已取得模板，保存模板还会重复拉取报告正文|独立读取，项目变化刷新模板，版本变化刷新报告。低|单路失败、切换版本、统计调用次数|已修复|
+|15|P3 报告文案 views/ReportsView.vue|真实空版本生成的报告重复显示两次未评估，列表和预览各自拼接空分数|共用摘要，仅有分数时显示分值。低|空门禁、空分、零分和截图|已修复|
