@@ -14,6 +14,7 @@ import type {
   CockpitData,
   DefectEvidenceSummary,
   DefectItem,
+  DefectListItem,
   DefectObservationsResp,
   DefectSeverity,
   DefectStatus,
@@ -47,6 +48,8 @@ import type {
   SurfaceContract,
   TaskScope,
   TestCaseItem,
+  CaseListItem,
+  CaseIndexItem,
   TestReportItem,
   TestReviewRecord,
   TestRunDetail,
@@ -443,7 +446,7 @@ export const testCasesApi = {
       body: payload,
     }),
 
-  list: (
+  index: (
     projectId: string,
     versionId: string,
     params?: {
@@ -452,8 +455,20 @@ export const testCasesApi = {
       priority?: string
       dimension?: string
       in_regression?: boolean
+      limit?: number
+      offset?: number
     }
-  ) => request<TestCaseItem[]>(`/projects/${projectId}/versions/${versionId}/test-cases`, { query: params }),
+  ) => request<CaseIndexItem[]>(`/projects/${projectId}/versions/${versionId}/test-cases`, {
+    query: { ...params, index_only: true },
+  }),
+  page: (projectId: string, versionId: string, ids: string[]) => {
+    if (!ids.length) return Promise.resolve([])
+    const params = new URLSearchParams({ summary: 'true', limit: String(ids.length) })
+    ids.forEach(id => params.append('ids', id))
+    return request<CaseListItem[]>(`/projects/${projectId}/versions/${versionId}/test-cases?${params}`)
+  },
+  detail: (projectId: string, versionId: string, caseId: string) =>
+    request<TestCaseItem>(`/projects/${projectId}/versions/${versionId}/test-cases/${caseId}`),
   create: (projectId: string, versionId: string, payload: TestCasePayload) =>
     request<TestCaseItem>(`/projects/${projectId}/versions/${versionId}/test-cases`, { method: 'POST', body: payload }),
   update: (projectId: string, versionId: string, caseId: string, payload: TestCasePayload) =>
@@ -537,9 +552,9 @@ export const testCasesApi = {
   baselineRegression: (projectId: string) =>
     request<{
       baseline_version: { id: string; name: string }
-      items: TestCaseItem[]
-      candidates: TestCaseItem[]
-    }>(`/projects/${projectId}/baseline-regression`),
+      items: CaseListItem[]
+      candidates: CaseListItem[]
+    }>(`/projects/${projectId}/baseline-regression`, { query: { summary: true } }),
 
   toggleBaselineRegression: (projectId: string, caseId: string, enabled: boolean) =>
     request<TestCaseItem>(`/projects/${projectId}/baseline-regression/${caseId}`, {
@@ -652,11 +667,13 @@ export const defectsApi = {
   list: (
     projectId: string,
     versionId: string,
-    params?: { severity?: string; defect_type?: string; status?: string }
+    params?: { severity?: string; defect_type?: string; status?: string; limit?: number; offset?: number }
   ) =>
-    request<{ items: DefectItem[]; defect_types: string[] }>(`/projects/${projectId}/versions/${versionId}/defects`, {
-      query: params,
+    request<{ items: DefectListItem[]; defect_types: string[] }>(`/projects/${projectId}/versions/${versionId}/defects`, {
+      query: { ...params, summary: true },
     }),
+  detail: (projectId: string, versionId: string, defectId: string) =>
+    request<DefectItem>(`/projects/${projectId}/versions/${versionId}/defects/${defectId}`),
   create: (
     projectId: string,
     versionId: string,

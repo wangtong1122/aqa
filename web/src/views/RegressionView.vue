@@ -16,7 +16,7 @@ import {
 } from '@element-plus/icons-vue'
 import { runsApi, testCasesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
-import type { DiffSelectResp, TestCaseItem, TestRunDetail, TestRunSummary } from '@/types/api'
+import type { DiffSelectResp, CaseListItem, TestRunDetail, TestRunSummary } from '@/types/api'
 import { CASE_STATUS_MAP, DIAGNOSIS_LABELS, DIMENSION_LABELS, SCRIPT_VERIFICATION_MAP, VERSION_STATUS_MAP, formatTime } from '@/utils/labels'
 import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
@@ -32,10 +32,10 @@ const baselineVersionId = computed(() => baselineVersion.value?.id || '')
 const subVersions = computed(() => store.versions.filter((v) => !v.is_baseline))
 
 const loading = ref(false)
-const cases = ref<TestCaseItem[]>([])
-const candidates = ref<TestCaseItem[]>([])
+const cases = ref<CaseListItem[]>([])
+const candidates = ref<CaseListItem[]>([])
 const runs = ref<TestRunSummary[]>([])
-const selectedCases = ref<TestCaseItem[]>([])
+const selectedCases = ref<CaseListItem[]>([])
 
 // 可加入基线回归的 P0 候选
 const candidateDialog = ref(false)
@@ -119,7 +119,7 @@ async function runDiffMatchedCases() {
   }
 }
 
-async function removeFromRegression(row: TestCaseItem) {
+async function removeFromRegression(row: CaseListItem) {
   if (!store.activeProjectId) return
   try {
     await ElMessageBox.confirm(
@@ -427,7 +427,7 @@ function compactRef(refStr: string): string {
         <div class="page-desc">生成脚本与执行范围 · {{ selectedCases.length ? '已选 ' + selectedCases.length : '全部 ' + cases.length }} 条用例</div>
       </div>
       <div class="panel-body" style="padding: 0">
-        <el-table :data="cases" stripe row-key="id" @selection-change="(rows: TestCaseItem[]) => (selectedCases = rows)">
+        <el-table :data="cases" stripe row-key="id" @selection-change="(rows: CaseListItem[]) => (selectedCases = rows)">
           <el-table-column type="selection" width="44" />
           <el-table-column v-if="!compactTable" prop="code" label="用例编号" width="130">
             <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
@@ -656,7 +656,7 @@ function compactRef(refStr: string): string {
         size="small"
         border
         max-height="420"
-        @selection-change="(rows: TestCaseItem[]) => (selectedCandidateIds = rows.map((r) => r.id))"
+        @selection-change="(rows: CaseListItem[]) => (selectedCandidateIds = rows.map((r) => r.id))"
       >
         <el-table-column type="selection" width="44" />
         <el-table-column prop="code" label="用例编号" width="130">

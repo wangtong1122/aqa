@@ -23,6 +23,8 @@ from sqlalchemy.orm import Session
 from aqa.config import ProjectConfig, load_models
 from aqa.context import ProjectContextHub
 from aqa.context.code_map_collector import collect_repo_code_map
+from aqa.db.repositories.cases import approved_cases as approved_query
+from aqa.db.repositories.cases import review_candidates, version_cases
 from aqa.db.session import session_scope
 from aqa.db.tables import (
     AgentTaskRow,
@@ -49,10 +51,8 @@ from aqa.db.utils import (
 )
 from aqa.exploration import PERSONA_PROMPTS
 from aqa.quality_gates import (
-    compute_expected_hash,
     compute_script_hash,
     create_run_manifest,
-    effective_expected_hash,
     finalize_manifest,
     refresh_manifest_summary,
     register_manifest_item,
@@ -68,6 +68,7 @@ from aqa.workflows import exploration as _wf_exploration
 from aqa.workflows import review as _wf_review
 from aqa.workflows import rules as _wf_rules
 from aqa.workflows import scripting as _wf_scripting
+from aqa.workflows.case_lock import lock_reviewed_cases
 from aqa.workflows.defects import (
     _DEFECT_SOURCE_FILE_EXTS,
     _DEFECT_STATIC_ASSET_EXTS,
@@ -79,7 +80,6 @@ from aqa.workflows.exploration import _get_persona_prompt_text
 from aqa.workflows.runtime_bridge import (
     _SUPPRESSED_STDOUT_TASK_IDS,
     _build_web_ui_e2e_design_mandate,
-    _case_to_test_point,
     _collect_active_web_ui_surfaces,
     _finish_task,
     _load_project_coverage_ledger,
@@ -87,7 +87,6 @@ from aqa.workflows.runtime_bridge import (
     db_to_project_config,
     emit_task_event,
     event_bus,
-    expectation_hash,
 )
 
 _AUTOPILOT_STAGE_DEFS: list[tuple[str, str]] = [
@@ -1833,6 +1832,96 @@ def _collect_autopilot_counts(project_id: str, version_id: str, exploration_sess
     }
 
 
+def _resolve_target_version(db: Session, project_id: str, candidate_vid: str) -> VersionRow:
+    """优先指定版本，再尝试活跃子版本、最近子版本，最后初始化首版。"""
+    ver_row = db.get(VersionRow, candidate_vid) if candidate_vid else None
+    if not ver_row or ver_row.project_id != project_id:
+        ver_row = db.scalar(
+            select(VersionRow)
+            .where(
+                VersionRow.project_id == project_id,
+                VersionRow.status == "active",
+                VersionRow.is_baseline.is_(False),
+            )
+            .order_by(VersionRow.created_at.desc())
+        )
+        if not ver_row:
+            ver_row = db.scalar(
+                select(VersionRow)
+                .where(VersionRow.project_id == project_id, VersionRow.is_baseline.is_(False))
+                .order_by(VersionRow.created_at.desc())
+            )
+        if not ver_row:
+            ver_row = VersionRow(
+                project_id=project_id,
+                name="v1.0.0",
+                description="全自动 AI 测试初始版本",
+                status="active",
+            )
+            db.add(ver_row)
+            db.flush()
+    return ver_row
+
+
+def _initial_cases(db: Session, project_id: str, version_id: str, requirements: list[str], include_regression: bool):
+    """保留按优先级排列的需求范围，另外标记回归池补入的用例。"""
+    stmt = version_cases(project_id, version_id).where(TestCaseRow.status.notin_(("rejected", "deprecated")))
+    if requirements:
+        stmt = stmt.where(TestCaseRow.requirement_id.in_(requirements))
+    order = (TestCaseRow.priority, TestCaseRow.code)
+    cases = list(db.scalars(stmt.order_by(*order)))
+    origins = {case.id: "scope" for case in cases}
+    if requirements and include_regression:
+        extra = approved_query(project_id, version_id).where(TestCaseRow.in_regression.is_(True))
+        for case in db.scalars(extra.order_by(*order)):
+            if case.id not in origins:
+                cases.append(case)
+                origins[case.id] = "regression"
+    return cases, origins
+
+
+def _save_pipeline_report(
+    db: Session, project_id: str, resolved_version_id: str, manifest_id: str | None,
+    build_id: str, environment: str, created_by: str,
+) -> tuple[str | None, float | None, str]:
+    """报告正文与质量结论取自同一次渲染。"""
+    proj = db.get(ProjectRow, project_id)
+    ver = db.get(VersionRow, resolved_version_id)
+    if proj and ver:
+        tpl = db.scalar(
+            select(ReportTemplateRow)
+            .where((ReportTemplateRow.project_id == project_id) | (ReportTemplateRow.project_id.is_(None)))
+            .order_by(ReportTemplateRow.project_id.desc(), ReportTemplateRow.is_default.desc())
+        )
+        md_text, html_text, stats = render_version_report(
+            db,
+            proj,
+            ver,
+            tpl.template_md if tpl else None,
+            manifest_id=manifest_id,
+            build_id=build_id or None,
+            environment=environment or None,
+        )
+        rep = TestReportRow(
+            project_id=project_id,
+            version_id=resolved_version_id,
+            template_id=tpl.id if tpl else None,
+            title=f"{proj.name} · {ver.name} 全自动 AI 测试报告",
+            content_md=md_text,
+            content_html=html_text,
+            stats=stats,
+            created_by=created_by,
+        )
+        db.add(rep)
+        db.flush()
+        report_id = rep.id
+        gate_info = (stats or {}).get("gate") or {}
+        report_quality_score = gate_info.get("quality_score")
+        report_gate_decision = str(gate_info.get("decision") or "")
+        return report_id, report_quality_score, report_gate_decision
+    return None, None, ""
+
+
 async def run_full_auto_pipeline(
     task_id: str,
     project_id: str,
@@ -2024,32 +2113,7 @@ async def run_full_auto_pipeline(
                 or str(options.get("created_by") or "autopilot")
             )
             candidate_vid = (version_id or str(options.get("version_id") or "")).strip()
-            ver_row = db.get(VersionRow, candidate_vid) if candidate_vid else None
-            if not ver_row or ver_row.project_id != project_id:
-                ver_row = db.scalar(
-                    select(VersionRow)
-                    .where(
-                        VersionRow.project_id == project_id,
-                        VersionRow.status == "active",
-                        VersionRow.is_baseline.is_(False),
-                    )
-                    .order_by(VersionRow.created_at.desc())
-                )
-                if not ver_row:
-                    ver_row = db.scalar(
-                        select(VersionRow)
-                        .where(VersionRow.project_id == project_id, VersionRow.is_baseline.is_(False))
-                        .order_by(VersionRow.created_at.desc())
-                    )
-                if not ver_row:
-                    ver_row = VersionRow(
-                        project_id=project_id,
-                        name="v1.0.0",
-                        description="全自动 AI 测试初始版本",
-                        status="active",
-                    )
-                    db.add(ver_row)
-                    db.flush()
+            ver_row = _resolve_target_version(db, project_id, candidate_vid)
             resolved_version_id = ver_row.id
             version_name = ver_row.name
             if master_row and not master_row.version_id:
@@ -2081,33 +2145,11 @@ async def run_full_auto_pipeline(
 
             # 冻结本次运行的不可变 scope / 必测清单（AQA-01 / AQA-02）
             if not scope_error:
-                init_stmt = select(TestCaseRow).where(
-                    TestCaseRow.project_id == project_id,
-                    TestCaseRow.version_id == resolved_version_id,
-                    TestCaseRow.status.notin_(("rejected", "deprecated")),
+                initial_manifest_cases, origin_map = _initial_cases(
+                    db, project_id, resolved_version_id, req_filter, include_regression
                 )
-                if req_filter:
-                    init_stmt = init_stmt.where(TestCaseRow.requirement_id.in_(req_filter))
-                initial_scope_cases = list(db.scalars(init_stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all())
-                scope_case_ids = {c.id for c in initial_scope_cases}
-                origin_map: dict[str, str] = {c.id: "scope" for c in initial_scope_cases}
-                initial_manifest_cases = list(initial_scope_cases)
-                if req_filter and include_regression:
-                    reg_rows = db.scalars(
-                        select(TestCaseRow)
-                        .where(
-                            TestCaseRow.project_id == project_id,
-                            TestCaseRow.version_id == resolved_version_id,
-                            TestCaseRow.status == "approved",
-                            TestCaseRow.in_regression.is_(True),
-                        )
-                        .order_by(TestCaseRow.priority, TestCaseRow.code)
-                    ).all()
-                    for rc in reg_rows:
-                        if rc.id not in origin_map:
-                            origin_map[rc.id] = "regression"
-                            initial_manifest_cases.append(rc)
-                            regression_extra_ids.append(rc.id)
+                scope_case_ids = {cid for cid, origin in origin_map.items() if origin == "scope"}
+                regression_extra_ids = [cid for cid, origin in origin_map.items() if origin == "regression"]
                 scope_type = "requirement" if req_filter else "version"
                 scope_level = "partial" if req_filter else "full"
                 if start == 7:
@@ -2240,14 +2282,8 @@ async def run_full_auto_pipeline(
         ):
             smoke_t0 = time.monotonic()
             with session_scope() as db_sm:
-                sm_stmt = select(TestCaseRow).where(
-                    TestCaseRow.project_id == project_id,
-                    TestCaseRow.version_id == resolved_version_id,
-                    TestCaseRow.status == "approved",
-                )
-                if scope_case_ids:
-                    sm_stmt = sm_stmt.where(TestCaseRow.id.in_(list(scope_case_ids)))
-                elif req_filter:
+                sm_stmt = approved_query(project_id, resolved_version_id, scope_case_ids or None)
+                if not scope_case_ids and req_filter:
                     sm_stmt = sm_stmt.where(TestCaseRow.requirement_id.in_(req_filter))
                 sm_cases = list(db_sm.scalars(sm_stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all())
                 sel_sm = select_executable_scripts(db_sm, sm_cases) if sm_cases else None
@@ -2655,27 +2691,13 @@ async def run_full_auto_pipeline(
         # ---- Stage 4: 范围内综合评审修订与受控自动锁定
         _update_stage(3, "running", "正在评审和修改所选范围内的用例，通过后将锁定预期结果…")
         with session_scope() as db:
-            if scope_case_ids:
-                candidate_cases = db.scalars(
-                    select(TestCaseRow).where(
-                        TestCaseRow.project_id == project_id,
-                        TestCaseRow.version_id == resolved_version_id,
-                        TestCaseRow.id.in_(list(scope_case_ids)),
-                        TestCaseRow.status.in_(["in_review", "draft", "rule_changed"]),
-                    )
-                ).all()
-            elif not req_filter:
-                candidate_cases = db.scalars(
-                    select(TestCaseRow).where(
-                        TestCaseRow.project_id == project_id,
-                        TestCaseRow.version_id == resolved_version_id,
-                        TestCaseRow.status.in_(["in_review", "draft", "rule_changed"]),
-                    )
-                ).all()
-                scope_case_ids.update(c.id for c in candidate_cases)
-            else:
-                candidate_cases = []
-            candidate_ids = [c.id for c in candidate_cases] if start <= 4 else []
+            ids = scope_case_ids if scope_case_ids or req_filter else None
+            candidates = review_candidates(project_id, resolved_version_id, ids)
+            candidate_ids = list(db.scalars(candidates.with_only_columns(TestCaseRow.id)))
+            if ids is None:
+                scope_case_ids.update(candidate_ids)
+            if start > 4:
+                candidate_ids = []
 
         review_child_id: str | None = None
         review_warning = ""
@@ -2743,118 +2765,27 @@ async def run_full_auto_pipeline(
 
         # AQA-02: 仅当评审开启、子任务 completed，且条目显式 pass 或 needs_revision+revised 生效、预期有效且哈希一致时才自动锁定
         review_completed = review_enabled and rv_status == "completed"
-        supplemented_set = {str(x) for x in (rv_res.get("supplemented_case_ids") or []) if str(x)}
-        eligible_ids: set[str] = set()
-        reviewed_hashes: dict[str, str] = {}
-        if review_completed:
-            eligible_ids = (
-                {str(x) for x in (rv_res.get("passed_case_ids") or []) if str(x)}
-                | {str(x) for x in (rv_res.get("revised_case_ids") or []) if str(x)}
-            ) - supplemented_set
-            reviewed_hashes = {str(k): str(v) for k, v in (rv_res.get("reviewed_hashes") or {}).items() if v}
-        elif not review_enabled and candidate_ids:
+        if not review_enabled and candidate_ids:
             review_warning = "已关闭 AI 评审。用例将保持待评审状态，不会自动锁定"
 
-        now = datetime.now(UTC)
-        newly_approved_ids: list[str] = []
-        unapproved_case_ids: list[str] = []
-        regression_added_ids: list[str] = []
-        lock_skip_warns: list[tuple[str, dict[str, Any]]] = []
         scope_exec_ids = scope_case_ids | set(regression_extra_ids)
         with session_scope() as db:
-            to_lock = (
-                db.scalars(
-                    select(TestCaseRow).where(
-                        TestCaseRow.project_id == project_id,
-                        TestCaseRow.version_id == resolved_version_id,
-                        TestCaseRow.id.in_(candidate_ids),
-                        TestCaseRow.status.in_(["in_review", "draft", "rule_changed"]),
-                    )
-                ).all()
-                if candidate_ids
-                else []
+            locked = lock_reviewed_cases(
+                db, project_id, resolved_version_id, manifest_id, candidate_ids,
+                rv_res if review_completed else {}, created_by,
             )
-            m_items_by_case: dict[str, list[RunManifestItemRow]] = defaultdict(list)
-            if manifest_id and candidate_ids:
-                for mit in db.scalars(
-                    select(RunManifestItemRow).where(
-                        RunManifestItemRow.manifest_id == manifest_id,
-                        RunManifestItemRow.test_case_id.in_(candidate_ids),
-                    )
-                ).all():
-                    m_items_by_case[mit.test_case_id].append(mit)
-
-            for tc in to_lock:
-                if tc.id not in eligible_ids:
-                    if tc.status == "draft":
-                        tc.status = "in_review"
-                    unapproved_case_ids.append(tc.id)
-                    continue
-                try:
-                    tp_lock = _case_to_test_point(tc)
-                    norm_exps_lock = [e.model_dump(mode="json") for e in tp_lock.expectations]
-                except Exception as exc:  # noqa: BLE001
-                    lock_skip_warns.append(
-                        (
-                            f"无法锁定，已跳过用例 {getattr(tc, 'code', '') or getattr(tc, 'id', '')}：{type(exc).__name__}: {exc}",
-                            {"case_id": getattr(tc, "id", None), "case_code": getattr(tc, "code", ""), "error": f"{type(exc).__name__}: {exc}"},
-                        )
-                    )
-                    if tc.status == "draft":
-                        tc.status = "in_review"
-                    unapproved_case_ids.append(tc.id)
-                    continue
-                if not norm_exps_lock:
-                    if tc.status == "draft":
-                        tc.status = "in_review"
-                    unapproved_case_ids.append(tc.id)
-                    continue
-                if tc.id in reviewed_hashes:
-                    rv_h = reviewed_hashes[tc.id]
-                    if rv_h not in (
-                        compute_expected_hash(norm_exps_lock),
-                        compute_expected_hash(tc.expectations),
-                        expectation_hash(norm_exps_lock),
-                    ):
-                        lock_skip_warns.append(
-                            (
-                                f"用例 {tc.code} 预期内容在评审后发生变化，已阻止自动锁定",
-                                {"case_id": tc.id, "case_code": tc.code},
-                            )
-                        )
-                        if tc.status == "draft":
-                            tc.status = "in_review"
-                        unapproved_case_ids.append(tc.id)
-                        continue
-                tc.expectations = norm_exps_lock
-                tc.status = "approved"
-                tc.locked_hash = expectation_hash(norm_exps_lock)
-                tc.reviewed_by = created_by
-                tc.reviewed_at = now
-                if tc.priority in ("P0", "P1"):
-                    tc.in_regression = True
-                    regression_added_ids.append(tc.id)
-                newly_approved_ids.append(tc.id)
-                for mit in m_items_by_case.get(tc.id) or []:
-                    mit.case_status = "approved"
-                    mit.expected_hash = effective_expected_hash(tc)
-                    mit.test_case_version = int(tc.version or 1)
             db.flush()
-            app_stmt = select(TestCaseRow).where(
-                TestCaseRow.project_id == project_id,
-                TestCaseRow.version_id == resolved_version_id,
-                TestCaseRow.status == "approved",
-            )
-            if scope_exec_ids or req_filter:
-                app_stmt = app_stmt.where(TestCaseRow.id.in_(list(scope_exec_ids) or ["__none__"]))
-            approved_all = db.scalars(app_stmt).all()
+            ids = scope_exec_ids if scope_exec_ids or req_filter else None
+            app_stmt = approved_query(project_id, resolved_version_id, ids)
+            approved_all = db.execute(app_stmt.with_only_columns(TestCaseRow.id, TestCaseRow.in_regression)).all()
             if not req_filter:
                 scope_case_ids.update(c.id for c in approved_all)
                 scope_exec_ids = scope_case_ids | set(regression_extra_ids)
             total_approved = len(approved_all)
             total_regression = sum(1 for c in approved_all if c.in_regression)
 
-        for warn_msg, warn_data in lock_skip_warns:
+        unapproved_case_ids = locked.unapproved
+        for warn_msg, warn_data in locked.warnings:
             emit_task_event(task_id, "case_conversion_warning", warn_msg, warn_data)
 
         review_metrics["unapproved_case_ids"] = unapproved_case_ids
@@ -2899,7 +2830,7 @@ async def run_full_auto_pipeline(
 
         stage4_status = "warning" if (review_warning or unapproved_case_ids) else "completed"
         stage4_summary = (
-            f"已自动审核锁定 {len(newly_approved_ids)} 条用例（范围内生效 {total_approved} 条，P0/P1 回归用例 {total_regression} 条"
+            f"已自动审核锁定 {locked.approved} 条用例（范围内生效 {total_approved} 条，P0/P1 回归用例 {total_regression} 条"
             + (f"，未通过/待人工复核 {len(unapproved_case_ids)} 条" if unapproved_case_ids else "")
             + "）"
             + (f"；评审告警：{review_warning[:120]}" if review_warning else "")
@@ -2911,7 +2842,7 @@ async def run_full_auto_pipeline(
             child_task_id=review_child_id,
             metrics={
                 **review_metrics,
-                "newly_approved": len(newly_approved_ids),
+                "newly_approved": locked.approved,
                 "total_approved": total_approved,
                 "regression_total": total_regression,
             },
@@ -2925,13 +2856,8 @@ async def run_full_auto_pipeline(
             _update_stage(4, "skipped", "已达时间预算上限，跳过自动化脚本生成", metrics={"budget_exhausted": True})
         elif run_stage_5:
             with session_scope() as db:
-                s5_stmt = select(TestCaseRow).where(
-                    TestCaseRow.project_id == project_id,
-                    TestCaseRow.version_id == resolved_version_id,
-                    TestCaseRow.status == "approved",
-                )
-                if scope_exec_ids or req_filter:
-                    s5_stmt = s5_stmt.where(TestCaseRow.id.in_(list(scope_exec_ids) or ["__none__"]))
+                ids = scope_exec_ids if scope_exec_ids or req_filter else None
+                s5_stmt = approved_query(project_id, resolved_version_id, ids)
                 approved_cases = list(db.scalars(s5_stmt.order_by(TestCaseRow.code)).all())
                 approved_ids = [c.id for c in approved_cases]
                 sel5 = select_executable_scripts(db, approved_cases, preferred_kind=preferred_script_kind)
@@ -3002,13 +2928,8 @@ async def run_full_auto_pipeline(
             _update_stage(5, "skipped", "已达时间预算上限，跳过沙箱测试执行", metrics={"budget_exhausted": True})
         elif run_stage_6:
             with session_scope() as db:
-                s6_stmt = select(TestCaseRow).where(
-                    TestCaseRow.project_id == project_id,
-                    TestCaseRow.version_id == resolved_version_id,
-                    TestCaseRow.status == "approved",
-                )
-                if scope_exec_ids or req_filter:
-                    s6_stmt = s6_stmt.where(TestCaseRow.id.in_(list(scope_exec_ids) or ["__none__"]))
+                ids = scope_exec_ids if scope_exec_ids or req_filter else None
+                s6_stmt = approved_query(project_id, resolved_version_id, ids)
                 approved_cases = list(db.scalars(s6_stmt.order_by(TestCaseRow.code)).all())
                 sel6 = select_executable_scripts(db, approved_cases)
                 exec_case_ids = [c.id for c in approved_cases if c.id in sel6.runnable]
@@ -3435,39 +3356,9 @@ async def run_full_auto_pipeline(
         report_note = ""
         if options.get("generate_report", True):
             with session_scope() as db:
-                proj = db.get(ProjectRow, project_id)
-                ver = db.get(VersionRow, resolved_version_id)
-                if proj and ver:
-                    tpl = db.scalar(
-                        select(ReportTemplateRow)
-                        .where((ReportTemplateRow.project_id == project_id) | (ReportTemplateRow.project_id.is_(None)))
-                        .order_by(ReportTemplateRow.project_id.desc(), ReportTemplateRow.is_default.desc())
-                    )
-                    md_text, html_text, stats = render_version_report(
-                        db,
-                        proj,
-                        ver,
-                        tpl.template_md if tpl else None,
-                        manifest_id=manifest_id,
-                        build_id=build_id or None,
-                        environment=environment or None,
-                    )
-                    rep = TestReportRow(
-                        project_id=project_id,
-                        version_id=resolved_version_id,
-                        template_id=tpl.id if tpl else None,
-                        title=f"{proj.name} · {ver.name} 全自动 AI 测试报告",
-                        content_md=md_text,
-                        content_html=html_text,
-                        stats=stats,
-                        created_by=created_by,
-                    )
-                    db.add(rep)
-                    db.flush()
-                    report_id = rep.id
-                    gate_info = (stats or {}).get("gate") or {}
-                    report_quality_score = gate_info.get("quality_score")
-                    report_gate_decision = str(gate_info.get("decision") or "")
+                report_id, report_quality_score, report_gate_decision = _save_pipeline_report(
+                    db, project_id, resolved_version_id, manifest_id, build_id, environment, created_by
+                )
             if report_id:
                 score_display = "未评估" if report_quality_score is None else str(report_quality_score)
                 emit_task_event(

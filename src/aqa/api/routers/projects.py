@@ -22,7 +22,7 @@ from aqa.api.version_scope import BASELINE_NAME, assert_writable_version, ensure
 from aqa.common import clip_str, normalize_optional_model
 from aqa.config import ProjectCode, ProjectId
 from aqa.context import ProjectContextHub
-from aqa.coordination.queue import submit
+from aqa.coordination.queue import enqueue_many
 from aqa.db.session import get_session
 from aqa.db.sources import delete_with_snapshots
 from aqa.db.tables import (
@@ -515,7 +515,8 @@ def start_project_autopilot(
         created_by=user.username,
     )
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {
         "task_id": task.id,
         "project_id": project_id,
@@ -562,7 +563,8 @@ def resume_autopilot(
     task = AgentTaskRow(project_id=project_id, version_id=parent.version_id, workflow="full_auto",
                         model=parent.model, payload=options, created_by=user.username)
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {"task_id": task.id, "resume_from": parent.id, "from_stage": body.from_stage}
 
 

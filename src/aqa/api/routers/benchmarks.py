@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.config import load_models
-from aqa.coordination.queue import submit
+from aqa.coordination.queue import enqueue_many
 from aqa.db.session import get_session
 from aqa.db.tables import AgentTaskRow, UserRow
 from aqa.workflows.benchmark import Comparison
@@ -52,5 +52,6 @@ def start_comparison(
         created_by=user.username,
     )
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {"task_id": task.id}

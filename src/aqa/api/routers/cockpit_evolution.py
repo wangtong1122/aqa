@@ -44,7 +44,7 @@ from aqa.config import (
     workspace_root,
 )
 from aqa.coordination.events import recent_batch, recent_with_cursor, stream
-from aqa.coordination.queue import submit
+from aqa.coordination.queue import enqueue_many
 from aqa.db.auth_hash import decode_access_token
 from aqa.db.model_configs import SCOPE, encode_models, read_models
 from aqa.db.session import get_session, session_scope, storage_root
@@ -689,7 +689,8 @@ def generate_report(
             created_by=user.username,
         )
         db.add(task)
-        submit(db, task)
+        enqueue_many(db, task)
+        db.commit()
         return {"task_id": task.id, "status": task.status}
     rep = build_report(db, proj, ver, body, user.username)
     db.add(rep)
@@ -1084,7 +1085,8 @@ def webhook_trigger_run(
                     **v_details,
                 }
             )
-        submit(db, *verification_tasks)
+        enqueue_many(db, *verification_tasks)
+        db.commit()
         if not body.changed_files:
             return {
                 "version_id": ver.id,
@@ -1179,7 +1181,8 @@ def webhook_trigger_run(
         created_by=body.triggered_by,
     )
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {
         "run_id": run.id,
         "task_id": task.id,

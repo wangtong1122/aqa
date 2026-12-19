@@ -453,6 +453,16 @@ export interface TestCaseItem {
   created_at: string
 }
 
+export type CaseIndexItem = Pick<TestCaseItem, 'id' | 'code' | 'title' | 'module' | 'requirement_id'>
+
+export type CaseListItem = Pick<TestCaseItem,
+  'id' | 'code' | 'project_id' | 'version_id' | 'requirement_id' | 'title' | 'module' |
+  'dimension' | 'priority' | 'trace' | 'status' | 'in_regression' | 'baseline_regression' |
+  'regression_kind' | 'version'
+> & {
+  latest_script: Pick<TestScriptSummary, 'id' | 'version' | 'verification_status' | 'verification_note'> | null
+}
+
 export interface ChecklistItemDef {
   id: string
   title: string
@@ -856,6 +866,11 @@ export interface DefectItem {
   created_at: string
   updated_at: string | null
 }
+
+export type DefectListItem = Pick<DefectItem,
+  'id' | 'code' | 'project_id' | 'version_id' | 'test_case_id' | 'test_case_code' | 'test_case_title' |
+  'title' | 'severity' | 'defect_type' | 'status' | 'root_cause' | 'verification_status' | 'updated_at'
+>
 
 // ---- 驾驶舱、进化中心、报告、模型与任务
 

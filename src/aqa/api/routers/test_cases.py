@@ -9,17 +9,18 @@ import subprocess
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
-from aqa.coordination.queue import submit
+from aqa.coordination.queue import enqueue_many
+from aqa.db.repositories.lists import CASE_COLUMNS, latest_scripts, scoped_rows
 from aqa.db.session import get_session, storage_root
 from aqa.db.sources import source_changes
 from aqa.db.tables import (
@@ -196,32 +197,40 @@ class SelectByDiffReq(BaseModel):
 
 
 def _case_view(db: Session, c: TestCaseRow) -> dict[str, Any]:
-    latest_script = db.scalars(
-        select(TestScriptRow).where(TestScriptRow.test_case_id == c.id).order_by(TestScriptRow.version.desc())
-    ).first()
-    return {
+    return _render_case(c, latest_scripts(db, [c.id]).get(c.id))
+
+
+def _render_case(c: TestCaseRow, script: TestScriptRow | None, *, summary: bool = False) -> dict[str, Any]:
+    latest = None
+    if script:
+        latest = {
+            "id": script.id, "version": script.version,
+            "verification_status": script.verification_status or "passed",
+            "verification_note": script.verification_note or "",
+        }
+        if not summary:
+            latest.update(kind=script.kind, filename=script.filename, source_code=script.source_code,
+                          assertions=script.assertions or [], change_reason=script.change_reason)
+    view = {
         "id": c.id, "code": c.code, "project_id": c.project_id, "version_id": c.version_id,
         "requirement_id": c.requirement_id, "title": c.title, "module": c.module, "dimension": c.dimension,
-        "priority": c.priority, "kinds": c.kinds or [], "surfaces": c.surfaces or [], "actor": c.actor,
+        "priority": c.priority, "trace": c.trace or {}, "status": c.status, "in_regression": c.in_regression,
+        "baseline_regression": bool(c.baseline_regression), "regression_kind": c.regression_kind,
+        "version": c.version, "latest_script": latest,
+    }
+    if summary:
+        return view
+    return {
+        **view, "kinds": c.kinds or [], "surfaces": c.surfaces or [], "actor": c.actor,
         "actors": c.actors or [], "preconditions": c.preconditions or [], "setup_steps": c.setup_steps or [],
         "steps": c.steps or [], "teardown_steps": c.teardown_steps or [], "expectations": c.expectations or [],
-        "rule_ids": c.rule_ids or [], "trace": c.trace or {}, "rationale": c.rationale, "status": c.status,
-        "in_regression": c.in_regression, "baseline_regression": bool(getattr(c, "baseline_regression", False)),
-        "regression_kind": c.regression_kind, "version": c.version,
+        "rule_ids": c.rule_ids or [], "rationale": c.rationale,
         "locked_hash": c.locked_hash, "review_feedback": c.review_feedback,
         "reviewed_by": c.reviewed_by, "reviewed_at": c.reviewed_at.isoformat() if c.reviewed_at else None,
-        "latest_script": {
-            "id": latest_script.id, "version": latest_script.version, "kind": latest_script.kind,
-            "filename": latest_script.filename, "source_code": latest_script.source_code,
-            "assertions": latest_script.assertions or [], "change_reason": latest_script.change_reason,
-            "verification_status": latest_script.verification_status or "passed",
-            "verification_note": latest_script.verification_note or "",
-        } if latest_script else None,
         "created_at": c.created_at.isoformat(),
     }
 
 
-# ---- 自定义评审规则与检查清单
 @router.get("/checklists")
 def list_checklists(project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> list[dict]:
     assert_project_access(db, user, project_id)
@@ -265,12 +274,16 @@ def list_test_cases(
     status: str | None = None, priority: str | None = None, dimension: str | None = None,
     in_regression: bool | None = None,
     user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+    limit: Annotated[int | None, Query(ge=1, le=500)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0, summary: bool = False,
+    index_only: bool = False, ids: Annotated[list[str] | None, Query(max_length=100)] = None,
 ) -> list[dict]:
+    """默认返回原完整列表。轻量列表仅取展示字段，详情按 ID 获取。"""
     assert_project_access(db, user, project_id)
     _, scope = version_scope(db, project_id, version_id)
-    stmt = select(TestCaseRow).where(TestCaseRow.project_id == project_id)
-    if scope is not None:
-        stmt = stmt.where(TestCaseRow.version_id.in_(scope))
+    stmt = scoped_rows(TestCaseRow, project_id, scope)
+    if ids is not None:
+        stmt = stmt.where(TestCaseRow.id.in_(ids))
     if requirement_id:
         stmt = stmt.where(TestCaseRow.requirement_id == requirement_id)
     if status:
@@ -281,8 +294,18 @@ def list_test_cases(
         stmt = stmt.where(TestCaseRow.dimension == dimension)
     if in_regression is not None:
         stmt = stmt.where(TestCaseRow.in_regression.is_(in_regression))
-    rows = db.scalars(stmt.order_by(TestCaseRow.code)).all()
-    return [_case_view(db, c) for c in rows]
+    stmt = stmt.order_by(TestCaseRow.code, TestCaseRow.id).offset(offset).limit(limit)
+    if index_only:
+        # 供跨页选择、前端关键词筛选、导出和需求计数复用，不读取脚本或 JSON。
+        index = stmt.with_only_columns(
+            TestCaseRow.id, TestCaseRow.code, TestCaseRow.title, TestCaseRow.module, TestCaseRow.requirement_id
+        )
+        return [dict(r) for r in db.execute(index).mappings()]
+    if summary:
+        stmt = stmt.options(load_only(*CASE_COLUMNS, raiseload=True))
+    rows = db.scalars(stmt).all()
+    scripts = latest_scripts(db, (c.id for c in rows), summary=summary)
+    return [_render_case(c, scripts.get(c.id), summary=summary) for c in rows]
 
 
 @router.get("/versions/{version_id}/test-cases/export-options")
@@ -303,9 +326,7 @@ def export_test_cases_xlsx(
     """按选中项/筛选条件导出测试用例 xlsx（默认使用标准测试用例模板列）。"""
     assert_project_access(db, user, project_id)
     ver, scope = version_scope(db, project_id, version_id)
-    stmt = select(TestCaseRow).where(TestCaseRow.project_id == project_id)
-    if scope is not None:
-        stmt = stmt.where(TestCaseRow.version_id.in_(scope))
+    stmt = scoped_rows(TestCaseRow, project_id, scope)
     ids = [x for x in dict.fromkeys(str(i).strip() for i in body.case_ids) if x]
     if ids:
         stmt = stmt.where(TestCaseRow.id.in_(ids))
@@ -390,6 +411,19 @@ def export_test_cases_xlsx(
     )
 
 
+@router.get("/versions/{version_id}/test-cases/{case_id}")
+def get_test_case(
+    project_id: str, version_id: str, case_id: str,
+    user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+) -> dict:
+    assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
+    row = db.scalar(scoped_rows(TestCaseRow, project_id, scope).where(TestCaseRow.id == case_id))
+    if row is None:
+        raise HTTPException(404, "测试用例不存在")
+    return _case_view(db, row)
+
+
 @router.post("/versions/{version_id}/test-cases")
 def create_test_case(
     project_id: str, version_id: str, body: TestCaseIn,
@@ -461,7 +495,8 @@ def trigger_generate(
         model=body.model or "", payload=payload, created_by=user.username,
     )
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {"task_id": task.id, "status": task.status}
 
 
@@ -748,7 +783,8 @@ def trigger_import_generate(
         created_by=user.username,
     )
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {
         "task_id": task.id,
         "status": task.status,
@@ -778,7 +814,8 @@ def trigger_review(
         model=body.model or "", payload=payload, created_by=user.username,
     )
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {"task_id": task.id, "status": task.status}
 
 
@@ -847,6 +884,7 @@ def inherit_regression_cases(
             TestCaseRow.project_id == project_id, TestCaseRow.version_id == body.from_version_id, TestCaseRow.in_regression.is_(True)
         )
     ).all()
+    scripts = latest_scripts(db, (c.id for c in prev_cases if c.code not in existing_codes))
     copied: list[str] = []
     for old in prev_cases:
         if old.code in existing_codes:
@@ -864,9 +902,7 @@ def inherit_regression_cases(
         )
         db.add(new_tc)
         db.flush()
-        prev_script = db.scalars(
-            select(TestScriptRow).where(TestScriptRow.test_case_id == old.id).order_by(TestScriptRow.version.desc())
-        ).first()
+        prev_script = scripts.get(old.id)
         if prev_script:
             db.add(
                 TestScriptRow(
@@ -1090,12 +1126,16 @@ def list_baseline_regression(
     project_id: str,
     user: UserRow = Depends(get_current_user),
     db: Session = Depends(get_session),
+    summary: bool = False,
 ) -> dict[str, Any]:
     """基线核心回归池：跨子版本汇总手动加入的 P0 用例，并给出可加入的候选 P0。"""
     assert_project_access(db, user, project_id)
     baseline = _baseline_version_for_project(db, project_id)
+    stmt = select(TestCaseRow)
+    if summary:
+        stmt = stmt.options(load_only(*CASE_COLUMNS, raiseload=True))
     items = db.scalars(
-        select(TestCaseRow)
+        stmt
         .where(
             TestCaseRow.project_id == project_id,
             TestCaseRow.baseline_regression.is_(True),
@@ -1103,7 +1143,7 @@ def list_baseline_regression(
         .order_by(TestCaseRow.code)
     ).all()
     candidates = db.scalars(
-        select(TestCaseRow)
+        stmt
         .where(
             TestCaseRow.project_id == project_id,
             TestCaseRow.priority == "P0",
@@ -1113,10 +1153,11 @@ def list_baseline_regression(
         .order_by(TestCaseRow.created_at.desc())
         .limit(300)
     ).all()
+    scripts = latest_scripts(db, (row.id for row in (*items, *candidates)), summary=summary)
     return {
         "baseline_version": {"id": baseline.id, "name": baseline.name},
-        "items": [_case_view(db, c) for c in items],
-        "candidates": [_case_view(db, c) for c in candidates],
+        "items": [_render_case(c, scripts.get(c.id), summary=summary) for c in items],
+        "candidates": [_render_case(c, scripts.get(c.id), summary=summary) for c in candidates],
     }
 
 
@@ -1207,7 +1248,8 @@ def generate_baseline_regression_cases(
         created_by=user.username,
     )
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {
         "task_id": task.id,
         "status": task.status,
@@ -1306,7 +1348,8 @@ def run_baseline_regression(
         created_by=user.username,
     )
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {
         "run_id": run.id,
         "task_id": task.id,
@@ -1348,7 +1391,8 @@ def trigger_script_gen(
         model=body.model or "", payload=body.model_dump(), created_by=user.username,
     )
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {"task_id": task.id, "status": task.status}
 
 
@@ -1365,7 +1409,10 @@ def save_manual_script(
     analysis = analyze_script(body.source_code, _case_to_test_point(tc))
     if not analysis.ok:
         raise HTTPException(status_code=422, detail={"message": "脚本未通过预期结果检查", "errors": analysis.errors})
-    prev = db.scalars(select(TestScriptRow.version).where(TestScriptRow.test_case_id == tc.id).order_by(TestScriptRow.version.desc())).first()
+    prev = db.scalar(
+        select(TestScriptRow.version).where(TestScriptRow.test_case_id == tc.id)
+        .order_by(TestScriptRow.version.desc()).limit(1)
+    )
     row = TestScriptRow(
         test_case_id=tc.id, test_case_version=tc.version,
         expected_hash=effective_expected_hash(tc),

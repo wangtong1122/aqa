@@ -43,6 +43,8 @@ import type {
   RequirementItem,
   ReviewChecklist,
   TaskEventItem,
+  CaseListItem,
+  CaseIndexItem,
   TestCaseItem,
   TestReviewRecord,
   TestRunDetail,
@@ -76,7 +78,7 @@ function onTaskProgress(event: TaskEventItem) {
 }
 
 const loading = ref(false)
-const cases = ref<TestCaseItem[]>([])
+const cases = ref<CaseIndexItem[]>([])
 const requirements = ref<RequirementItem[]>([])
 const checklists = ref<ReviewChecklist[]>([])
 const reviews = ref<TestReviewRecord[]>([])
@@ -91,7 +93,7 @@ const filterDimension = ref('')
 const filterPriority = ref('')
 const filterStatus = ref('')
 const filterKeyword = ref('')
-const selectedCases = ref<TestCaseItem[]>([])
+const selectedCases = ref<CaseIndexItem[]>([])
 const caseTableRef = ref<TableInstance | null>(null)
 
 // ---- 自定义批量导出（xlsx）
@@ -104,7 +106,7 @@ const exportColumns = ref<string[]>([])
 const exportScope = ref<'selected' | 'filtered' | 'all'>('filtered')
 const exportFilename = ref('')
 
-const exportTargetCases = computed<TestCaseItem[]>(() => {
+const exportTargetCases = computed<CaseIndexItem[]>(() => {
   if (exportScope.value === 'selected') return selectedCases.value
   if (exportScope.value === 'filtered') return filteredCases.value
   return cases.value
@@ -209,9 +211,25 @@ const casePage = ref(1)
 const pageSize = ref(10)
 const moreFilters = ref(false)
 const showTechnical = ref(false)
-const pageCases = computed(() => {
-  const start = (casePage.value - 1) * pageSize.value
-  return filteredCases.value.slice(start, start + pageSize.value)
+const pageCases = ref<CaseListItem[]>([])
+const pageLoading = ref(false)
+// 按当前页 ID 读取，刷新期间插入的新行不会导致偏移错位。
+watch([filteredCases, casePage, pageSize], async ([rows, page, size], _, onCleanup) => {
+  let current = true
+  onCleanup(() => { current = false })
+  const start = (page - 1) * size
+  const ids = rows.slice(start, start + size).map(row => row.id)
+  pageLoading.value = ids.length > 0
+  try {
+    const items = await testCasesApi.page(store.activeProjectId, store.activeVersionId, ids)
+    if (current) pageCases.value = items
+  } catch (err) {
+    if (!current) return
+    pageCases.value = []
+    ElMessage.error(err instanceof Error ? err.message : '加载当前页失败')
+  } finally {
+    if (current) pageLoading.value = false
+  }
 })
 
 watch([filterReq, filterDimension, filterPriority, filterStatus, filterKeyword, () => store.activeVersionId, () => store.activeProjectId], () => {
@@ -265,6 +283,7 @@ async function loadMeta() {
 }
 
 let latestList = 0
+let detailRequest = 0
 async function loadCases(background = false) {
   if (background && loading.value) return
   const requestId = ++latestList
@@ -275,7 +294,7 @@ async function loadCases(background = false) {
   }
   loading.value = !background
   try {
-    const items = await testCasesApi.list(store.activeProjectId, store.activeVersionId, {
+    const items = await testCasesApi.index(store.activeProjectId, store.activeVersionId, {
       requirement_id: filterReq.value || undefined,
       dimension: filterDimension.value || undefined,
       priority: filterPriority.value || undefined,
@@ -323,6 +342,9 @@ watch(
 
 watch([() => store.activeProjectId, () => store.activeVersionId], (_, previous) => {
   if (previous.length) {
+    detailRequest++
+    caseDrawerOpen.value = false
+    drawerCase.value = null
     filterReq.value = ''
     cases.value = []
     requirements.value = []
@@ -877,7 +899,7 @@ const runAutoDiagnose = ref(true)
 const runDrawerOpen = ref(false)
 const activeRunId = ref('')
 
-const approvedForRun = ref<TestCaseItem[] | null>(null)
+const approvedForRun = ref<CaseIndexItem[] | null>(null)
 const runCountError = ref(false)
 const runCount = computed(() => {
   if (runMode.value === 'selected') return selectedCases.value.length
@@ -891,7 +913,7 @@ watch([runDialog, runMode], async ([open, mode], _, onCleanup) => {
   approvedForRun.value = null
   runCountError.value = false
   try {
-    const items = await testCasesApi.list(store.activeProjectId, store.activeVersionId, { status: 'approved' })
+    const items = await testCasesApi.index(store.activeProjectId, store.activeVersionId, { status: 'approved' })
     if (current) approvedForRun.value = items
   } catch {
     if (current) runCountError.value = true
@@ -980,6 +1002,7 @@ const caseRunHistory = ref<Array<{ run_id: string; started_at: string; result: T
 const loadingCaseRuns = ref(false)
 
 function openNewCaseDrawer() {
+  detailRequest++
   isNewCase.value = true
   drawerCase.value = null
   caseDrawerTab.value = 'edit'
@@ -1003,7 +1026,18 @@ function openNewCaseDrawer() {
   caseDrawerOpen.value = true
 }
 
-async function openCaseDrawer(row: TestCaseItem) {
+async function openCaseDrawer(item: CaseIndexItem) {
+  const token = ++detailRequest
+  const { activeProjectId, activeVersionId } = store
+  if (!activeProjectId || !activeVersionId) return
+  let row: TestCaseItem
+  try {
+    row = await testCasesApi.detail(activeProjectId, activeVersionId, item.id)
+  } catch (err) {
+    if (token === detailRequest) ElMessage.error(err instanceof Error ? err.message : '加载用例详情失败')
+    return
+  }
+  if (token !== detailRequest || activeProjectId !== store.activeProjectId || activeVersionId !== store.activeVersionId) return
   isNewCase.value = false
   drawerCase.value = row
   caseDrawerTab.value = 'edit'
@@ -1161,7 +1195,8 @@ async function saveScript() {
   savingScript.value = true
   guardErrors.value = []
   try {
-    const res = await testCasesApi.saveScript(store.activeProjectId, store.activeVersionId, drawerCase.value.id, {
+    const current = drawerCase.value
+    const res = await testCasesApi.saveScript(store.activeProjectId, store.activeVersionId, current.id, {
       filename: scriptForm.filename.trim() || 'test_case.py',
       source_code: scriptForm.source_code,
       kind: scriptForm.kind,
@@ -1169,8 +1204,14 @@ async function saveScript() {
     })
     ElMessage.success(`脚本通过防篡改检查，已保存为 v${res.version}`)
     await loadCases()
-    const fresh = cases.value.find((c) => c.id === drawerCase.value?.id)
-    if (fresh) drawerCase.value = fresh
+    if (drawerCase.value === current) {
+      try {
+        const fresh = await testCasesApi.detail(store.activeProjectId, store.activeVersionId, current.id)
+        if (drawerCase.value === current) drawerCase.value = fresh
+      } catch {
+        ElMessage.warning('脚本已保存，请重新打开详情查看最新版本')
+      }
+    }
   } catch (err) {
     if (err instanceof ApiError && err.guardErrors.length) {
       guardErrors.value = err.guardErrors
@@ -1183,7 +1224,7 @@ async function saveScript() {
   }
 }
 
-async function toggleRegression(row: TestCaseItem) {
+async function toggleRegression(row: CaseListItem) {
   if (!store.activeProjectId) return
   if (row.status !== 'approved' || row.priority !== 'P0') {
     ElMessage.warning('只有已评审通过的 P0 用例才能加入核心回归列表')
@@ -1199,7 +1240,7 @@ async function toggleRegression(row: TestCaseItem) {
   }
 }
 
-async function deleteCase(row: TestCaseItem) {
+async function deleteCase(row: CaseListItem) {
   if (!store.activeProjectId || !store.activeVersionId) return
   try {
     await ElMessageBox.confirm(`确认删除测试用例「${row.code} ${row.title}」？`, '删除确认', { type: 'warning' })
@@ -1349,12 +1390,12 @@ function compactRef(refStr: string): string {
         </div>
         <el-table
           ref="caseTableRef"
-          v-loading="loading"
+          v-loading="loading || pageLoading"
           class="clickable-table"
           :data="pageCases"
           row-key="id"
-          @selection-change="(rows: TestCaseItem[]) => (selectedCases = rows)"
-          @row-click="(row: TestCaseItem) => openCaseDrawer(row)"
+          @selection-change="(rows: CaseListItem[]) => (selectedCases = rows)"
+          @row-click="(row: CaseListItem) => openCaseDrawer(row)"
         >
           <template #empty>
             <div v-if="!loading" class="case-empty" role="status">

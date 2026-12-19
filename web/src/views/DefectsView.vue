@@ -4,7 +4,7 @@ import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import DetailPane from '@/components/DetailPane.vue'
 import { useMedia } from '@/utils/useMedia'
 import { Bug, ChevronRight, CircleCheck, TriangleAlert, Ellipsis, ListFilter } from '@lucide/vue'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -24,13 +24,14 @@ import { useAppStore } from '@/stores/app'
 import type {
   DefectArtifactItem,
   DefectEvidenceSummary,
+  DefectListItem,
   DefectItem,
   DefectObservationItem,
   DefectSeverity,
   DefectStatus,
   DefectVerificationItem,
   RequirementItem,
-  TestCaseItem,
+  CaseIndexItem,
   TraceInfoResp,
 } from '@/types/api'
 import {
@@ -48,7 +49,8 @@ const router = useRouter()
 const store = useAppStore()
 
 const loading = ref(false)
-const defects = ref<DefectItem[]>([])
+const defects = ref<DefectListItem[]>([])
+const defectTable = ref<{ clearSelection: () => void }>()
 const defectTypes = ref<string[]>([
   '参数校验未生效',
   '接口直抛500',
@@ -61,8 +63,8 @@ const defectTypes = ref<string[]>([
   '其他',
 ])
 const requirements = ref<RequirementItem[]>([])
-const cases = ref<TestCaseItem[]>([])
-const selectedDefects = ref<DefectItem[]>([])
+const cases = ref<CaseIndexItem[]>([])
+const selectedDefects = ref<DefectListItem[]>([])
 
 // ---- 自定义批量导出（xlsx）
 const exportDialog = ref(false)
@@ -74,7 +76,7 @@ const exportColumns = ref<string[]>([])
 const exportScope = ref<'selected' | 'filtered' | 'all'>('filtered')
 const exportFilename = ref('')
 
-const exportTargetRows = computed<DefectItem[]>(() => {
+const exportTargetRows = computed<DefectListItem[]>(() => {
   if (exportScope.value === 'selected') return selectedDefects.value
   if (exportScope.value === 'filtered') return filteredDefects.value
   return defects.value
@@ -170,6 +172,21 @@ const filteredDefects = computed(() => {
   })
 })
 
+const defectPage = ref(1)
+const pageSize = ref(20)
+const pageDefects = computed(() => {
+  const start = (defectPage.value - 1) * pageSize.value
+  return filteredDefects.value.slice(start, start + pageSize.value)
+})
+watch([filterSeverity, filterType, filterStatus, filterKeyword, () => store.activeProjectId, () => store.activeVersionId], () => {
+  defectPage.value = 1
+  defectTable.value?.clearSelection()
+  selectedDefects.value = []
+})
+watch(() => filteredDefects.value.length, count => {
+  defectPage.value = Math.min(defectPage.value, Math.max(1, Math.ceil(count / pageSize.value)))
+})
+
 const statusCounts = computed(() => {
   const counts = { pending_confirm: 0, open: 0, closed: 0, rejected_fp: 0 }
   for (const d of defects.value) {
@@ -195,6 +212,8 @@ async function loadDefects() {
       defect_type: filterType.value || undefined,
     })
     if (requestId !== latestList) return
+    defectTable.value?.clearSelection()
+    selectedDefects.value = []
     defects.value = res.items || []
     if (res.defect_types?.length) {
       defectTypes.value = res.defect_types
@@ -215,7 +234,7 @@ async function loadMeta() {
   try {
     const [reqs, tcs] = await Promise.all([
       requirementsApi.list(store.activeProjectId, store.activeVersionId),
-      testCasesApi.list(store.activeProjectId, store.activeVersionId),
+      testCasesApi.index(store.activeProjectId, store.activeVersionId),
     ])
     if (request !== metaRequest) return
     requirements.value = reqs
@@ -252,7 +271,7 @@ watch([filterSeverity, filterType], () => {
 const patchingId = ref('')
 
 async function transitionDefect(
-  row: DefectItem,
+  row: DefectListItem,
   status: DefectStatus,
   recordPattern = false,
   reviewNote = '',
@@ -464,12 +483,24 @@ async function loadObservations(defectId: string) {
   }
 }
 
-function defectRowClass({ row }: { row: DefectItem }) {
+function defectRowClass({ row }: { row: DefectListItem }) {
   return detailDrawer.value && activeDefect.value?.id === row.id ? 'selected' : ''
 }
 
-function openDetail(row: DefectItem) {
+let detailRequest = 0
+async function openDetail(item: DefectListItem, refresh = false) {
+  const token = ++detailRequest
+  if (!store.activeProjectId || !store.activeVersionId) return
+  let row: DefectItem
+  try {
+    row = await defectsApi.detail(store.activeProjectId, store.activeVersionId, item.id)
+  } catch (err) {
+    if (token === detailRequest) ElMessage.error(err instanceof Error ? err.message : '加载缺陷详情失败')
+    return
+  }
+  if (token !== detailRequest) return
   activeDefect.value = row
+  if (refresh) return
   if (!narrow.value && detailPane.value?.$el instanceof HTMLElement) detailPane.value.$el.scrollTop = 0
   observations.value = []
   linkedCases.value = []
@@ -485,6 +516,7 @@ function openDetail(row: DefectItem) {
 }
 
 watch([() => store.activeProjectId, () => store.activeVersionId], () => {
+  detailRequest++
   activeDefect.value = null
   detailDrawer.value = false
   verifyDialog.value = false
@@ -493,22 +525,28 @@ watch([() => store.activeProjectId, () => store.activeVersionId], () => {
   defects.value = []
 })
 
-watch(filteredDefects, rows => {
+watch(pageDefects, rows => {
   const current = rows.find(row => row.id === activeDefect.value?.id)
   if (current) {
-    activeDefect.value = current
+    if (current.updated_at !== activeDefect.value?.updated_at) void openDetail(current, true)
   } else if (rows.length && !narrow.value) {
     openDetail(rows[0])
   } else {
+    detailRequest++
     activeDefect.value = null
     detailDrawer.value = false
   }
 })
 
-function openRelatedDefect(relatedId: string) {
+async function openRelatedDefect(relatedId: string) {
   const found = defects.value.find((d) => d.id === relatedId)
   if (found) {
-    openDetail(found)
+    const index = filteredDefects.value.findIndex(row => row.id === relatedId)
+    if (index >= 0) {
+      defectPage.value = Math.floor(index / pageSize.value) + 1
+      await nextTick()
+    }
+    if (defects.value.includes(found)) void openDetail(found)
   } else {
     ElMessage.info('该相关缺陷不在当前筛选列表中，请重置筛选后查看')
   }
@@ -726,13 +764,14 @@ async function submitCreate() {
       <el-table
         v-loading="loading"
         class="clickable-table"
-        :data="filteredDefects"
+        ref="defectTable"
+        :data="pageDefects"
         :row-class-name="defectRowClass"
         row-key="id"
-        @selection-change="(rows: DefectItem[]) => (selectedDefects = rows)"
-        @row-click="openDetail"
+        @selection-change="(rows: DefectListItem[]) => (selectedDefects = rows)"
+        @row-click="(row: DefectListItem) => openDetail(row)"
       >
-        <el-table-column type="selection" width="44" />
+        <el-table-column type="selection" :reserve-selection="true" width="44" />
         <template #empty>
           <el-empty
             :description="hasActiveFilters ? '当前筛选条件下没有匹配的缺陷记录' : '当前版本暂无缺陷记录'"
@@ -773,6 +812,9 @@ async function submitCreate() {
           </template>
         </el-table-column>
       </el-table>
+      <el-pagination v-if="filteredDefects.length > 10" v-model:current-page="defectPage" v-model:page-size="pageSize"
+        :total="filteredDefects.length" :pager-count="narrow ? 5 : 7" :page-sizes="[10, 20, 50, 100]"
+        :layout="narrow ? 'prev, pager, next, total' : 'total, sizes, ->, prev, pager, next'" />
     </section>
 
     <DetailPane ref="detailPane" v-model="detailDrawer" :narrow="narrow" title="缺陷详情与原因分析">

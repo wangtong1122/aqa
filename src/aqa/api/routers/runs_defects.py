@@ -5,18 +5,19 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.orm import Session, load_only
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, validate_manifest, version_scope
 from aqa.config import workspace_root
-from aqa.coordination.queue import submit
+from aqa.coordination.queue import enqueue_many
+from aqa.db.repositories.lists import DEFECT_COLUMNS, DefectRelations, defect_relations, scoped_rows
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -153,39 +154,35 @@ class DefectUnmergeReq(BaseModel):
 
 
 def _defect_view(db: Session, d: DefectRow) -> dict[str, Any]:
-    tc = db.get(TestCaseRow, d.test_case_id) if d.test_case_id else None
-    link_rows = db.scalars(
-        select(DefectCaseLinkRow).where(DefectCaseLinkRow.defect_id == d.id).order_by(DefectCaseLinkRow.created_at)
-    ).all()
-    linked_case_ids = list(dict.fromkeys([lk.test_case_id for lk in link_rows] + ([d.test_case_id] if d.test_case_id else [])))
-    obs_count = int(
-        db.scalar(
-            select(func.count()).select_from(DefectObservationRow).where(DefectObservationRow.defect_id == d.id)
-        )
-        or 0
-    )
-    rel_ids = [str(x) for x in (d.related_defect_ids or []) if str(x)]
-    related_briefs: list[dict[str, Any]] = []
-    if rel_ids:
-        for rd in db.scalars(select(DefectRow).where(DefectRow.id.in_(rel_ids))).all():
-            related_briefs.append({"id": rd.id, "code": rd.code, "title": rd.title, "status": rd.status, "severity": rd.severity})
-    return {
+    return _render_defect(d, defect_relations(db, [d]))
+
+
+def _render_defect(d: DefectRow, refs: DefectRelations, *, summary: bool = False) -> dict[str, Any]:
+    code, title = refs.cases.get(d.test_case_id, ("", ""))
+    view = {
         "id": d.id, "code": d.code, "project_id": d.project_id, "version_id": d.version_id,
-        "requirement_id": d.requirement_id, "test_case_id": d.test_case_id,
-        "test_case_code": tc.code if tc else "", "test_case_title": tc.title if tc else "",
-        "linked_case_ids": linked_case_ids, "observation_count": obs_count,
+        "test_case_id": d.test_case_id, "test_case_code": code, "test_case_title": title,
+        "title": d.title, "severity": d.severity, "defect_type": d.defect_type, "status": d.status,
+        "root_cause": d.root_cause, "verification_status": d.verification_status or "",
+        "updated_at": d.updated_at.isoformat() if d.updated_at else None,
+    }
+    if summary:
+        return view
+    rel_ids = [str(x) for x in (d.related_defect_ids or []) if str(x)]
+    linked = refs.links.get(d.id, []) + ([d.test_case_id] if d.test_case_id else [])
+    return {
+        **view, "requirement_id": d.requirement_id,
+        "linked_case_ids": list(dict.fromkeys(linked)), "observation_count": refs.counts.get(d.id, 0),
         "fingerprint": d.fingerprint or "", "build_id": d.build_id or "",
         "fix_build_id": d.fix_build_id or "", "verified_build_id": d.verified_build_id or "",
-        "verification_status": d.verification_status or "",
         "close_reason": d.close_reason or "", "reopen_count": int(d.reopen_count or 0),
-        "related_defect_ids": rel_ids, "related_defects": related_briefs,
-        "source_run_id": d.source_run_id, "title": d.title, "severity": d.severity,
-        "defect_type": d.defect_type, "status": d.status, "steps": d.steps or [],
-        "expected": d.expected, "actual": d.actual, "root_cause": d.root_cause,
+        "related_defect_ids": rel_ids,
+        "related_defects": [refs.related[rid] for rid in dict.fromkeys(rel_ids) if rid in refs.related],
+        "source_run_id": d.source_run_id, "steps": d.steps or [],
+        "expected": d.expected, "actual": d.actual,
         "evidence": d.evidence or [], "repro_count": d.repro_count, "repro_total": d.repro_total,
         "source_kind": d.source_kind, "confirmed_by": d.confirmed_by, "closed_by": d.closed_by,
         "review_note": d.review_note, "created_at": d.created_at.isoformat(),
-        "updated_at": d.updated_at.isoformat() if d.updated_at else None,
     }
 
 
@@ -374,7 +371,8 @@ def trigger_run(
         created_by=user.username,
     )
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {
         "run_id": run.id,
         "task_id": task.id,
@@ -436,9 +434,7 @@ def export_defects_xlsx(
     """按选中项/筛选条件导出缺陷 xlsx（默认使用标准 BUG 列表模板列）。"""
     assert_project_access(db, user, project_id)
     ver, scope = version_scope(db, project_id, version_id)
-    stmt = select(DefectRow).where(DefectRow.project_id == project_id)
-    if scope is not None:
-        stmt = stmt.where(DefectRow.version_id.in_(scope))
+    stmt = scoped_rows(DefectRow, project_id, scope)
     ids = [x for x in dict.fromkeys(str(i).strip() for i in body.defect_ids) if x]
     if ids:
         stmt = stmt.where(DefectRow.id.in_(ids))
@@ -506,20 +502,37 @@ def export_defects_xlsx(
 def list_defects(
     project_id: str, version_id: str, severity: str | None = None, defect_type: str | None = None,
     status: str | None = None, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+    limit: Annotated[int | None, Query(ge=1, le=500)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0, summary: bool = False,
 ) -> dict:
     assert_project_access(db, user, project_id)
     _, scope = version_scope(db, project_id, version_id)
-    stmt = select(DefectRow).where(DefectRow.project_id == project_id)
-    if scope is not None:
-        stmt = stmt.where(DefectRow.version_id.in_(scope))
+    stmt = scoped_rows(DefectRow, project_id, scope)
+    if summary:
+        stmt = stmt.options(load_only(*DEFECT_COLUMNS, raiseload=True))
     if severity:
         stmt = stmt.where(DefectRow.severity == severity)
     if defect_type:
         stmt = stmt.where(DefectRow.defect_type == defect_type)
     if status:
         stmt = stmt.where(DefectRow.status == status)
-    rows = db.scalars(stmt.order_by(DefectRow.created_at.desc())).all()
-    return {"items": [_defect_view(db, d) for d in rows], "defect_types": DEFECT_TYPES}
+    stmt = stmt.order_by(DefectRow.created_at.desc(), DefectRow.id.desc()).offset(offset).limit(limit)
+    rows = db.scalars(stmt).all()
+    refs = defect_relations(db, rows, summary=summary)
+    return {"items": [_render_defect(d, refs, summary=summary) for d in rows], "defect_types": DEFECT_TYPES}
+
+
+@router.get("/defects/{defect_id}")
+def get_defect(
+    project_id: str, version_id: str, defect_id: str,
+    user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+) -> dict:
+    assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
+    row = db.scalar(scoped_rows(DefectRow, project_id, scope).where(DefectRow.id == defect_id))
+    if row is None:
+        raise HTTPException(404, "缺陷不存在")
+    return _defect_view(db, row)
 
 
 @router.post("/defects")
@@ -685,7 +698,8 @@ def split_defect_endpoint(
     db.commit()
     db.refresh(d)
     db.refresh(new_def)
-    return {"source_defect": _defect_view(db, d), "new_defect": _defect_view(db, new_def)}
+    refs = defect_relations(db, [d, new_def])
+    return {"source_defect": _render_defect(d, refs), "new_defect": _render_defect(new_def, refs)}
 
 
 @router.post("/defects/{defect_id}/unmerge")
@@ -716,12 +730,15 @@ def unmerge_defect_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.commit()
-    db.refresh(d)
-    for rd in restored:
-        db.refresh(rd)
+    rows = [d, *restored]
+    db.scalars(
+        select(DefectRow).where(DefectRow.id.in_([row.id for row in rows]))
+        .execution_options(populate_existing=True)
+    ).all()
+    refs = defect_relations(db, rows)
     return {
-        "source_defect": _defect_view(db, d),
-        "restored_defects": [_defect_view(db, rd) for rd in restored],
+        "source_defect": _render_defect(d, refs),
+        "restored_defects": [_render_defect(rd, refs) for rd in restored],
     }
 
 
@@ -749,7 +766,8 @@ def verify_defect_fix(
         triggered_by=user.username,
         model=body.model,
     )
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {
         "verification": defect_verification_to_view(ver),
         "defect": _defect_view(db, d),
@@ -1318,7 +1336,8 @@ def reproduce_defect_endpoint(
         created_by=user.username,
     )
     db.add(task)
-    submit(db, task)
+    enqueue_many(db, task)
+    db.commit()
     return {
         "defect_id": d.id,
         "run_id": run.id,

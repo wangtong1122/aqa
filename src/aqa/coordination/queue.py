@@ -9,17 +9,24 @@ from aqa.db.session import session_scope
 from aqa.db.tables import AgentTaskRow, AttemptRow, OutboxRow, QuotaRow
 
 
-def enqueue(db, task):
-    task.status = "queued"
+def enqueue_many(db, *tasks):
+    """一次刷新业务记录以获得主键，入队和业务变更由调用者在同一事务提交。"""
+    rows = [task for task in tasks if task is not None]
+    if not rows:
+        return
+    for task in rows:
+        task.status = "queued"
     db.flush()
-    db.add(OutboxRow(task_id=task.id))
+    db.add_all(OutboxRow(task_id=task.id) for task in rows)
+
+
+def enqueue(db, task):
+    enqueue_many(db, task)
 
 
 def submit(db, *tasks):
-    """顶层任务与业务记录一起提交，等待 Worker 领取。"""
-    for task in tasks:
-        if task is not None:
-            enqueue(db, task)
+    """兼容需要立即提交的旧调用方。新业务使用 enqueue_many 并显式提交。"""
+    enqueue_many(db, *tasks)
     db.commit()
 
 
