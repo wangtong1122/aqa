@@ -14,4 +14,4 @@
 
 - uv run --locked ruff check src tests 通过。uv run --locked pytest -q 收集 238 项，运行到第 57 项时长时间等待，另做超时栈定位。最终状态见 REPORT.md。
 - 在 web 与 services/provider-proxy 分别运行 npm run test、npm run typecheck、npm run build。Web 10 项通过，代理 55 项通过，未配置测试 Redis 时跳过 1 项。两端类型检查和构建无报错。图表块 1037.93 kB，gzip 343.58 kB。
-- 隔离 AQA_HOME，显式指定临时 SQLite，用 tests.helpers.seed_demo_projects 填充样例，回环地址提供构建产物及真实 API。登录空表单可聚焦，登录后按导航遍历全部工作页。1440×900 和 390×844 下主内容无横向溢出，首次巡检无控制台错误、警告或 API 4xx/5xx。未操作现有数据库或部署。
+- 隔离 AQA_HOME，显式指定临时 SQLite，用 tests.helpers.seed_demo_projects 填充样例，回环地址提供构建产物及真实 API。登录空表单可聚焦，登录后按导航遍历全部工作页。1440×900 桌面窗口下主内容无横向溢出，首次巡检无控制台错误、警告或 API 4xx/5xx。未操作现有数据库或部署。
