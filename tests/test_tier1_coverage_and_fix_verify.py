@@ -19,11 +19,19 @@ from aqa.db.tables import (
     ExplorationSessionRow,
     ProjectRow,
     RequirementRow,
-    TestCaseRow,
-    TestResultRow,
-    TestRunRow,
-    TestScriptRow,
     VersionRow,
+)
+from aqa.db.tables import (
+    TestCaseRow as CaseRow,
+)
+from aqa.db.tables import (
+    TestResultRow as ResultRow,
+)
+from aqa.db.tables import (
+    TestRunRow as RunRow,
+)
+from aqa.db.tables import (
+    TestScriptRow as ScriptRow,
 )
 from aqa.quality_gates import compute_script_hash, effective_expected_hash
 from aqa.reports import collect_layered_coverage, render_version_report
@@ -60,9 +68,9 @@ def _make_case(
     in_regression: bool = False,
     api_endpoints: list[str] | None = None,
     version: int = 1,
-) -> TestCaseRow:
+) -> CaseRow:
     exps = [{"id": "E1", "check": "status", "text": "返回 200"}]
-    tc = TestCaseRow(
+    tc = CaseRow(
         project_id=project_id,
         version_id=version_id,
         requirement_id=requirement_id,
@@ -88,9 +96,9 @@ def _make_case(
     return tc
 
 
-def _attach_script(db, tc: TestCaseRow, *, stale: bool = False, verification_status: str = "passed") -> TestScriptRow:
+def _attach_script(db, tc: CaseRow, *, stale: bool = False, verification_status: str = "passed") -> ScriptRow:
     src = f"TEST_POINT_ID = {tc.code!r}\ndef test_ok():\n    assert True\n"
-    sc = TestScriptRow(
+    sc = ScriptRow(
         test_case_id=tc.id,
         version=1,
         test_case_version=(tc.version - 1) if stale else tc.version,
@@ -140,7 +148,7 @@ def test_layered_coverage_4_tiers_and_unbounded_scope(tmp_path: Path, monkeypatc
         # v2 用例不应混入 v1
         _make_case(db, project_id="covproj", version_id=v2_id, code="TP-COV-0004", title="跨版本报表", api_endpoints=["GET /api/reports"])
 
-        run = TestRunRow(
+        run = RunRow(
             project_id="covproj",
             version_id=v1_id,
             build_id="b1",
@@ -176,7 +184,7 @@ def test_layered_coverage_4_tiers_and_unbounded_scope(tmp_path: Path, monkeypatc
         # 结果：c_pass 有效通过；c_fail 有效失败；c_stale 属于旧版本 v1（当前 v2）应被排除
         db.add_all(
             [
-                TestResultRow(
+                ResultRow(
                     run_id=run.id,
                     test_case_id=c_pass.id,
                     test_case_code=c_pass.code,
@@ -187,7 +195,7 @@ def test_layered_coverage_4_tiers_and_unbounded_scope(tmp_path: Path, monkeypatc
                     expectation_results=[{"id": "E1", "passed": True}],
                     evidence=["run:RUN-COV-1"],
                 ),
-                TestResultRow(
+                ResultRow(
                     run_id=run.id,
                     test_case_id=c_fail.id,
                     test_case_code=c_fail.code,
@@ -197,7 +205,7 @@ def test_layered_coverage_4_tiers_and_unbounded_scope(tmp_path: Path, monkeypatc
                     is_valid_for_gate=True,
                     expectation_results=[{"id": "E1", "passed": False}],
                 ),
-                TestResultRow(
+                ResultRow(
                     run_id=run.id,
                     test_case_id=c_stale.id,
                     test_case_code=c_stale.code,
@@ -316,7 +324,7 @@ def test_fix_verification_loop_blocked_reopen_healed_pass_and_manual_close(
 
     # 挂上主用例脚本
     with session_scope() as db:
-        tc_m = db.get(TestCaseRow, main_id)
+        tc_m = db.get(CaseRow, main_id)
         assert tc_m is not None
         _attach_script(db, tc_m)
 
@@ -327,7 +335,7 @@ def test_fix_verification_loop_blocked_reopen_healed_pass_and_manual_close(
         ver1, run1, _t1, _ = start_defect_verification(db, d_row, fix_build_id="build-fix-2", triggered_by="qa")
         assert run1 is not None and ver1.status == "running"
         db.add(
-            TestResultRow(
+            ResultRow(
                 run_id=run1.id,
                 test_case_id=main_id,
                 test_case_code="TP-FV-0001",
@@ -353,7 +361,7 @@ def test_fix_verification_loop_blocked_reopen_healed_pass_and_manual_close(
         _ver2, run2, _t2, _ = start_defect_verification(db, d_row, fix_build_id="build-fix-3", triggered_by="qa")
         assert run2 is not None
         db.add(
-            TestResultRow(
+            ResultRow(
                 run_id=run2.id,
                 test_case_id=main_id,
                 test_case_code="TP-FV-0001",
@@ -375,8 +383,8 @@ def test_fix_verification_loop_blocked_reopen_healed_pass_and_manual_close(
         assert run3 is not None
         db.add_all(
             [
-                TestResultRow(run_id=run3.id, test_case_id=main_id, test_case_code="TP-FV-0001", outcome="passed", is_valid_for_gate=True),
-                TestResultRow(run_id=run3.id, test_case_id=reg_id, test_case_code="TP-FV-0002", outcome="passed", is_valid_for_gate=True),
+                ResultRow(run_id=run3.id, test_case_id=main_id, test_case_code="TP-FV-0001", outcome="passed", is_valid_for_gate=True),
+                ResultRow(run_id=run3.id, test_case_id=reg_id, test_case_code="TP-FV-0002", outcome="passed", is_valid_for_gate=True),
             ]
         )
         db.flush()
@@ -386,7 +394,7 @@ def test_fix_verification_loop_blocked_reopen_healed_pass_and_manual_close(
         assert d_row.closed_by == "auto_verify_fix"
         assert d_row.verification_status == "verified"
         assert d_row.verified_build_id == "build-fix-4"
-        tc_m = db.get(TestCaseRow, main_id)
+        tc_m = db.get(CaseRow, main_id)
         assert tc_m is not None and tc_m.in_regression is True
 
     # 6. 复测历史查询 & Webhook verify_defect_ids & 例外关闭

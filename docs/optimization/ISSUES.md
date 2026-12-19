@@ -17,3 +17,4 @@
 |09|P2 图表 components/EChartBox.vue|驾驶舱、复盘、设置共用整个 ECharts 包，实际只用三类图|按需注册。中，保留图例、提示、ARIA、雷达坐标|前后构建与浏览器图表|已确认|
 |10|P2 模型代理 proxy.ts|读取上游错误体抛错跳过清理定时器，突发断流会保留计时器至截止时间|在 finally 释放。低，保留原始 HTTP 状态|中断流及代理测试|已确认|
 |11|P2 报告模板 views/ReportsView.vue|项目页面可修改所有项目共享的模板|按用户确认保留权限，编辑区提示影响范围。低|检查全局、项目、新建三种状态|已修复|
+|12|P3 测试收集 tests/test_evidence_and_scheduling.py、test_tier1_coverage_and_fix_verify.py、test_trustworthy_quality_gates.py|导入的 ORM 类以 Test 开头，pytest 误判产生 11 条警告|沿用已有测试的别名写法。低|对照收集节点、全量执行|已修复|

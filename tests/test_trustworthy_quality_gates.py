@@ -22,11 +22,19 @@ from aqa.db.tables import (
     ProjectRow,
     RequirementRow,
     RunManifestItemRow,
-    TestCaseRow,
-    TestResultRow,
-    TestRunRow,
-    TestScriptRow,
     VersionRow,
+)
+from aqa.db.tables import (
+    TestCaseRow as CaseRow,
+)
+from aqa.db.tables import (
+    TestResultRow as ResultRow,
+)
+from aqa.db.tables import (
+    TestRunRow as RunRow,
+)
+from aqa.db.tables import (
+    TestScriptRow as ScriptRow,
 )
 from aqa.models import TestOutcome
 from aqa.quality_gates import (
@@ -109,12 +117,12 @@ def _make_case(
     baseline_regression: bool = False,
     version: int = 1,
     expectations: list[dict[str, Any]] | None = None,
-) -> TestCaseRow:
+) -> CaseRow:
     global _CASE_SEQ
     _CASE_SEQ += 1
     norm_code = code if code.startswith("TP-") else f"TP-TQG-{_CASE_SEQ:04d}"
     exps = expectations if expectations is not None else [{"id": "E1", "check": "api", "text": "返回 200"}]
-    tc = TestCaseRow(
+    tc = CaseRow(
         code=norm_code,
         project_id="tqg",
         version_id=version_id,
@@ -140,7 +148,7 @@ def _make_case(
 
 def _make_script(
     db: Any,
-    tc: TestCaseRow,
+    tc: CaseRow,
     *,
     version: int = 1,
     tc_version: int | None = None,
@@ -148,10 +156,10 @@ def _make_script(
     kind: str = "executable",
     verification_status: str = "passed",
     source_code: str | None = None,
-) -> TestScriptRow:
+) -> ScriptRow:
     # 仅在参数未提供时补默认值。空源码和空摘要都是需要单独覆盖的历史数据形态。
     src = source_code if source_code is not None else f"def test_{tc.code.lower().replace('-', '_')}():\n    assert True\n"
-    sc = TestScriptRow(
+    sc = ScriptRow(
         test_case_id=tc.id,
         test_case_version=tc.version if tc_version is None else tc_version,
         expected_hash=effective_expected_hash(tc) if expected_hash is None else expected_hash,
@@ -176,8 +184,8 @@ def _make_run(
     build_id: str = "",
     environment: str = "default",
     kind: str = "requirement",
-) -> TestRunRow:
-    run = TestRunRow(
+) -> RunRow:
+    run = RunRow(
         project_id="tqg",
         version_id=version_id,
         manifest_id=manifest_id,
@@ -224,7 +232,7 @@ def test_aqa01_gate_empty_partial_stale_and_multiparam(tmp_path: Path, monkeypat
         # 10 条 P0 只跑 1 条且通过 -> BLOCK + score None，执行覆盖 1/10 与通过率 100.0% (1/1) 分开
         r1 = _make_run(db, v1.id, build_id="b1")
         db.add(
-            TestResultRow(
+            ResultRow(
                 run_id=r1.id,
                 test_case_id=p0_cases[0].id,
                 test_case_code=p0_cases[0].code,
@@ -246,7 +254,7 @@ def test_aqa01_gate_empty_partial_stale_and_multiparam(tmp_path: Path, monkeypat
         # 补跑其余 9 条全部通过 -> ALLOW + 100.0
         for tc in p0_cases[1:]:
             db.add(
-                TestResultRow(
+                ResultRow(
                     run_id=r1.id,
                     test_case_id=tc.id,
                     test_case_code=tc.code,
@@ -275,7 +283,7 @@ def test_aqa01_gate_empty_partial_stale_and_multiparam(tmp_path: Path, monkeypat
         # 多参数保留：param_a 失败，param_b 晚 10 秒通过 -> 绝不覆盖失败
         t0 = datetime.now(UTC)
         db.add(
-            TestResultRow(
+            ResultRow(
                 run_id=r1.id,
                 test_case_id=p0_cases[0].id,
                 test_case_code=p0_cases[0].code,
@@ -290,7 +298,7 @@ def test_aqa01_gate_empty_partial_stale_and_multiparam(tmp_path: Path, monkeypat
             )
         )
         db.add(
-            TestResultRow(
+            ResultRow(
                 run_id=r1.id,
                 test_case_id=p0_cases[0].id,
                 test_case_code=p0_cases[0].code,
@@ -326,7 +334,7 @@ def test_aqa01_gate_empty_partial_stale_and_multiparam(tmp_path: Path, monkeypat
         )
         r2 = _make_run(db, v1.id, manifest_id=manifest.id, build_id="b2")
         db.add(
-            TestResultRow(
+            ResultRow(
                 run_id=r2.id,
                 test_case_id=p0_cases[1].id,
                 test_case_code=p0_cases[1].code,
@@ -459,7 +467,7 @@ def test_aqa02_submit_review_ignores_out_of_scope_and_tracks_verdicts(tmp_path: 
     assert saved["needs_revision_case_ids"] == [ids[2]]
     assert saved["ignored_out_of_scope"] == [ids[3]]
     with session_scope() as db:
-        out_row = db.get(TestCaseRow, ids[3])
+        out_row = db.get(CaseRow, ids[3])
         assert out_row is not None and out_row.status == "draft"
 
 
@@ -517,7 +525,7 @@ def test_aqa02_autopilot_isolation_and_controlled_lock(tmp_path: Path, monkeypat
         recorded["script_case_ids"] = set(case_ids)
         with session_scope() as db:
             for cid in case_ids:
-                tc = db.get(TestCaseRow, cid)
+                tc = db.get(CaseRow, cid)
                 assert tc is not None
                 _make_script(db, tc)
         wf_autopilot._finish_task(child_id, "completed", {"scripts": [{"script_version": 1, "verification_status": "passed"} for _ in case_ids]})
@@ -559,12 +567,12 @@ def test_aqa02_autopilot_isolation_and_controlled_lock(tmp_path: Path, monkeypat
         assert t is not None and t.status == "completed"
         assert t.result["scope_level"] == "partial"
         assert t.result["manifest_id"]
-        assert db.get(TestCaseRow, cids["pass"]).status == "approved"  # type: ignore[union-attr]
-        assert db.get(TestCaseRow, cids["rev"]).status == "approved"  # type: ignore[union-attr]
-        assert db.get(TestCaseRow, cids["nr"]).status == "in_review"  # type: ignore[union-attr]
-        assert db.get(TestCaseRow, cids["omit"]).status == "in_review"  # type: ignore[union-attr]
-        assert db.get(TestCaseRow, recorded["supp_id"]).status == "in_review"  # type: ignore[union-attr]
-        assert db.get(TestCaseRow, cids["b_draft"]).status == "draft"  # type: ignore[union-attr]
+        assert db.get(CaseRow, cids["pass"]).status == "approved"  # type: ignore[union-attr]
+        assert db.get(CaseRow, cids["rev"]).status == "approved"  # type: ignore[union-attr]
+        assert db.get(CaseRow, cids["nr"]).status == "in_review"  # type: ignore[union-attr]
+        assert db.get(CaseRow, cids["omit"]).status == "in_review"  # type: ignore[union-attr]
+        assert db.get(CaseRow, recorded["supp_id"]).status == "in_review"  # type: ignore[union-attr]
+        assert db.get(CaseRow, cids["b_draft"]).status == "draft"  # type: ignore[union-attr]
         # 补漏用例已登记在 manifest
         supp_item = db.scalar(
             select(RunManifestItemRow).where(
@@ -614,7 +622,7 @@ def test_aqa02_autopilot_review_disabled_or_failed_never_approves(tmp_path: Path
             )
         )
         with session_scope() as db:
-            assert db.get(TestCaseRow, tc_id).status == "in_review"  # type: ignore[union-attr]
+            assert db.get(CaseRow, tc_id).status == "in_review"  # type: ignore[union-attr]
             assert db.get(AgentTaskRow, tid).status == "failed"  # type: ignore[union-attr]
 
 
@@ -717,7 +725,7 @@ def test_aqa03_script_selection_and_all_entrypoints(tmp_path: Path, monkeypatch:
     asyncio.run(wf_execution.run_test_execution(tid, "tqg", vid, rid, [sv_id], "requirement", False, None))
     assert called["pytest"] is False
     with session_scope() as db:
-        assert db.get(TestRunRow, rid).status == "failed"  # type: ignore[union-attr]
+        assert db.get(RunRow, rid).status == "failed"  # type: ignore[union-attr]
         assert db.get(AgentTaskRow, tid).status == "failed"  # type: ignore[union-attr]
 
     # run_test_execution 未收集阻断 + 多参数 + 缺断言标记 is_valid_for_gate=False
@@ -758,11 +766,11 @@ def test_aqa03_script_selection_and_all_entrypoints(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(wf_execution, "_run_pytest_with_project_cfg", lambda *a, **k: fake_rec)
     asyncio.run(wf_execution.run_test_execution(tid2, "tqg", vid, rid2, [ready_id, nc_id], "requirement", False, None))
     with session_scope() as db:
-        res_rows = db.scalars(select(TestResultRow).where(TestResultRow.run_id == rid2)).all()
+        res_rows = db.scalars(select(ResultRow).where(ResultRow.run_id == rid2)).all()
         by_pk = {r.param_key: r for r in res_rows}
         assert by_pk["a"].is_valid_for_gate is True
         assert by_pk["b"].is_valid_for_gate is False
-        rr = db.get(TestRunRow, rid2)
+        rr = db.get(RunRow, rid2)
         assert rr is not None and rr.summary["not_collected"]
         m_nc = db.scalar(
             select(RunManifestItemRow).where(
@@ -1062,7 +1070,7 @@ def test_aqa_extra_edges_fastpath_hash_mismatch_and_invalid_req_pipeline(
         )
     )
     with session_scope() as db:
-        assert db.get(TestCaseRow, tamper_id).status == "in_review"  # type: ignore[union-attr]
+        assert db.get(CaseRow, tamper_id).status == "in_review"  # type: ignore[union-attr]
 
     # 3. execution 快通道不虚构 max(2, ...) 且 unverified 试跑不计入门禁
     fake_rec = SimpleNamespace(
@@ -1100,7 +1108,7 @@ def test_aqa_extra_edges_fastpath_hash_mismatch_and_invalid_req_pipeline(
         assert defs[0].repro_count == 1
         assert defs[0].status == "pending_confirm"
         res_unv = db.scalar(
-            select(TestResultRow).where(TestResultRow.run_id == r_fp_id, TestResultRow.test_case_id == unv_id)
+            select(ResultRow).where(ResultRow.run_id == r_fp_id, ResultRow.test_case_id == unv_id)
         )
         assert res_unv is not None and res_unv.is_valid_for_gate is False
 
@@ -1120,7 +1128,7 @@ def test_aqa_extra_edges_fastpath_hash_mismatch_and_invalid_req_pipeline(
     )
     assert save_resp.status_code == 200, save_resp.text
     with session_scope() as db:
-        saved_sc = db.get(TestScriptRow, save_resp.json()["id"])
+        saved_sc = db.get(ScriptRow, save_resp.json()["id"])
         assert saved_sc is not None and len(saved_sc.expected_hash) == 64 and len(saved_sc.script_hash) == 64
 
 

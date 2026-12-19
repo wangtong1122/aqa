@@ -22,10 +22,16 @@ from aqa.db.tables import (
     DefectRow,
     ProjectRow,
     RequirementRow,
-    TestCaseRow,
-    TestRunRow,
-    TestScriptRow,
     VersionRow,
+)
+from aqa.db.tables import (
+    TestCaseRow as CaseRow,
+)
+from aqa.db.tables import (
+    TestRunRow as RunRow,
+)
+from aqa.db.tables import (
+    TestScriptRow as ScriptRow,
 )
 from aqa.exploration import BrowserExplorerSession
 from aqa.quality_gates import compute_script_hash, effective_expected_hash
@@ -113,7 +119,7 @@ def test_artifacts_path_traversal_trace_info_evidence_summary_and_reproduce(
         db.add(v)
         db.flush()
         vid = v.id
-        tc = TestCaseRow(
+        tc = CaseRow(
             project_id="artp",
             version_id=vid,
             code="TP-ART-0001",
@@ -134,7 +140,7 @@ def test_artifacts_path_traversal_trace_info_evidence_summary_and_reproduce(
         db.flush()
         src = "TEST_POINT_ID = 'TP-ART-0001'\ndef test_x():\n    assert False\n"
         db.add(
-            TestScriptRow(
+            ScriptRow(
                 test_case_id=tc.id,
                 version=1,
                 test_case_version=1,
@@ -146,7 +152,7 @@ def test_artifacts_path_traversal_trace_info_evidence_summary_and_reproduce(
                 verification_status="product_defect",
             )
         )
-        run = TestRunRow(
+        run = RunRow(
             project_id="artp",
             version_id=vid,
             build_id="b-1",
@@ -262,7 +268,7 @@ def test_scheduling_cache_reuse_parallel_budget_smoke_and_critic_status(
         r2 = RequirementRow(project_id="schp", version_id=vid, code="R2", title="需求2", status="active")
         r3 = RequirementRow(project_id="schp", version_id=vid, code="R3", title="需求3", status="active")
         db.add_all([r1, r2, r3])
-        tc = TestCaseRow(
+        tc = CaseRow(
             project_id="schp",
             version_id=vid,
             code="TP-SCH-0001",
@@ -283,7 +289,7 @@ def test_scheduling_cache_reuse_parallel_budget_smoke_and_critic_status(
         db.flush()
         src = "TEST_POINT_ID = 'TP-SCH-0001'\ndef test_s():\n    assert True\n"
         db.add(
-            TestScriptRow(
+            ScriptRow(
                 test_case_id=tc.id,
                 version=1,
                 test_case_version=1,
