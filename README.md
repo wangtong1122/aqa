@@ -69,7 +69,9 @@ docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
 
 ### 手动启动
 
-在仓库根目录启动 MySQL。Docker Compose 默认只启动 MySQL，监听 `127.0.0.1:3311`。修改端口时同步更新 `.env` 中的 `AQA_MYSQL_PORT` 和 `AQA_DATABASE_URL`。
+在仓库根目录启动 MySQL。Docker Compose 默认只启动 MySQL，监听 `127.0.0.1:3311`。本地库 `aqa_platform` 使用固定账号 `aqa` 和密码 `aqa_local_2026`。宿主机服务默认使用同一连接，只有修改库名、端口或连接外部数据库时才需要在 `.env` 中设置 `AQA_DATABASE_URL`。
+
+固定密码仅供本地开发。已有 MySQL 数据卷会保留原密码，升级时需先在原库同步修改账号密码。
 
 ```bash
 docker compose up -d --wait
