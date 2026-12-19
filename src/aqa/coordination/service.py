@@ -187,7 +187,8 @@ def run(tid, gen):
             from aqa.workflows import finish_task
 
             state = await asyncio.to_thread(index_snapshot, task.payload["snapshot_id"])
-            finish_task(tid, "completed" if state in {"partial", "ready"} else "failed", {"history": state})
+            status = "completed" if state in {"partial", "ready"} else "failed"
+            finish_task(tid, status, {"history": state}, generation=gen)
             return
         await dispatch_task(tid, generation=gen)
 

@@ -441,3 +441,35 @@ def test_bad_schedule_does_not_block_other_plans(client):
     path = "/api/v1/projects/orders/schedules/broken"
     assert client.patch(path, params={"enabled": False}).status_code == 200
     assert client.patch(path, params={"enabled": True}).status_code == 422
+
+
+def test_source_index_requires_current_lease(client, monkeypatch):
+    from aqa.coordination.queue import claim, submit
+    from aqa.coordination.service import run
+    from aqa.db.tables import OutboxRow
+
+    with session_scope() as db:
+        task = AgentTaskRow(id="index", project_id="orders", workflow="source_index", payload={"snapshot_id": "s"})
+        db.add(task)
+        submit(db, task)
+    assert claim("index", 1)
+
+    def requeue(_snapshot_id):
+        with session_scope() as db:
+            item = db.get(OutboxRow, "index")
+            item.generation += 1
+            item.state = "pending"
+            db.get(AgentTaskRow, "index").status = "queued"
+        return "ready"
+
+    monkeypatch.setattr("aqa.ingest.history.index_snapshot", requeue)
+    run("index", 1)
+    with session_scope() as db:
+        assert db.get(AgentTaskRow, "index").status == "queued"
+        db.get(OutboxRow, "index").ready_at = db.get(AgentTaskRow, "index").started_at
+    assert claim("index", 2)
+    monkeypatch.setattr("aqa.ingest.history.index_snapshot", lambda _: "partial")
+    run("index", 2)
+    with session_scope() as db:
+        assert db.get(AgentTaskRow, "index").result == {"history": "partial"}
+        assert db.get(OutboxRow, "index").state == "done"

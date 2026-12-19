@@ -32,6 +32,7 @@ from aqa.db.session import session_scope, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
     AppSurfaceRow,
+    OutboxRow,
     TestCaseRow,
 )
 from aqa.db.utils import (
@@ -978,8 +979,15 @@ def _load_project_coverage_ledger(
     return build_coverage_ledger(apis, routes, hints, tc_dicts, visited_urls=visited_urls)
 
 
-def _finish_task(task_id: str, status: str, result: dict[str, Any], error: str = "") -> None:
+def _finish_task(
+    task_id: str, status: str, result: dict[str, Any], error: str = "", *, generation: int | None = None
+) -> None:
     with session_scope() as db:
+        if generation is not None:
+            # 与领取、取消、恢复保持相同锁序。耗时索引返回时，任务可能已被重新领取。
+            lease = db.get(OutboxRow, task_id, with_for_update=True)
+            if not lease or lease.state != "leased" or lease.generation != generation:
+                return
         # 任务结束和取消可能同时到达。加锁后再判断终态，避免迟到的结果覆盖取消或重复生成通知。
         row = db.get(AgentTaskRow, task_id, with_for_update=True)
         if row:
