@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from aqa.api.routers import projects
+from aqa.coordination.queue import claim
 from aqa.db.session import session_scope
 from aqa.db.tables import AgentTaskRow, ProjectRow
 from aqa.workflows import autopilot
@@ -15,10 +15,6 @@ pytest_plugins = ["tests.test_release_evidence"]
 def previous(release, monkeypatch):
     client, version, manifest, result = release
 
-    async def dispatch(task_id):
-        pass
-
-    monkeypatch.setattr(projects, "dispatch_task", dispatch)
     monkeypatch.setattr(autopilot, "load_models", lambda: SimpleNamespace(model_for=lambda *args: "mock"))
     with session_scope() as db:
         row = AgentTaskRow(
@@ -51,6 +47,7 @@ async def test_report_only_resume(previous):
     assert api.post(url, json={"from_stage": 7, "report_only": True}).status_code == 409
     with session_scope() as db:
         task = db.get(AgentTaskRow, tid)
+    assert claim(tid, 1)
     await autopilot.run_full_auto_pipeline(tid, "tqg", task.version_id, task.payload, None)
     with session_scope() as db:
         new = db.get(AgentTaskRow, tid)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AQA v2 本地开发环境一键启停脚本（Provider Proxy :8790 + Platform API :4810 + Console Web :4811）
+# AQA v2 本地开发环境一键启停脚本（Provider Proxy :8790 + Platform API :4810 + Worker + Scheduler + Console Web :4811）
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -72,10 +72,13 @@ case "${1:-status}" in
     fi
     start_one proxy "${NODE_BIN:-node}" "$ROOT_DIR/services/provider-proxy/dist/server.js"
     if { [ "${AQA_OFFLINE:-0}" = "1" ] || ! command -v uv >/dev/null 2>&1; } && [ -x "$ROOT_DIR/.venv/bin/python" ]; then
-      start_one api env PYTHONPATH="$ROOT_DIR/src" "$ROOT_DIR/.venv/bin/python" -m aqa.cli serve --host 127.0.0.1 --port 4810
+      python_cmd=(env PYTHONPATH="$ROOT_DIR/src" "$ROOT_DIR/.venv/bin/python")
     else
-      start_one api uv --directory "$ROOT_DIR" run aqa serve --host 127.0.0.1 --port 4810
+      python_cmd=(uv --directory "$ROOT_DIR" run python)
     fi
+    start_one api "${python_cmd[@]}" -m aqa.cli serve --host 127.0.0.1 --port 4810
+    start_one worker "${python_cmd[@]}" -m aqa.coordination.service worker
+    start_one scheduler "${python_cmd[@]}" -m aqa.coordination.service scheduler
     if [ "${AQA_ENABLE_WEB_DEV:-1}" = "1" ] && [ -d "$ROOT_DIR/web/node_modules" ]; then
       start_one web "${NPM_BIN:-npm}" --prefix "$ROOT_DIR/web" run dev -- --host 127.0.0.1 --port 4811
     fi
@@ -91,6 +94,8 @@ case "${1:-status}" in
   stop)
     stop_one web
     stop_one api
+    stop_one scheduler
+    stop_one worker
     stop_one proxy
     ;;
   restart)
@@ -98,7 +103,7 @@ case "${1:-status}" in
     "$SELF" start
     ;;
   status)
-    for svc in proxy api web; do
+    for svc in proxy api worker scheduler web; do
       if is_running "$svc"; then
         echo "  $svc : UP (pid=$(cat "$PID_DIR/$svc.pid"))"
       elif [ "$svc" = "web" ] && [ -f "$ROOT_DIR/web/dist/index.html" ]; then

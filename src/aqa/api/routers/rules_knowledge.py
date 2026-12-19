@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -18,7 +18,6 @@ from aqa.db.session import get_session, storage_root
 from aqa.db.tables import AgentTaskRow, BusinessRuleRow, KnowledgeDocRow, TestCaseRow, UserRow
 from aqa.db.utils import next_seq_code
 from aqa.ingest.parser import parse_file
-from aqa.sandbox_driver import dispatch_task
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["Rules & Knowledge"])
 
@@ -201,7 +200,7 @@ async def import_history_files(
 
 @router.post("/knowledge/cold-start")
 def trigger_cold_start(
-    project_id: str, body: ColdStartReq, bg: BackgroundTasks,
+    project_id: str, body: ColdStartReq,
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     """触发业务规则提炼：扫描项目多仓代码 + 结合已导入历史资产沉淀知识库与业务规则。"""
@@ -210,9 +209,9 @@ def trigger_cold_start(
         assert_writable_version(db, project_id, body.version_id)
     task = AgentTaskRow(
         version_id=body.version_id,
-        project_id=project_id, workflow="rule_extraction", status="running", model=body.model or "",
+        project_id=project_id, workflow="rule_extraction", model=body.model or "",
         payload=body.model_dump(), created_by=user.username,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
-    return {"task_id": task.id, "status": task.status if task else "running"}
+    submit(db, task)
+    return {"task_id": task.id, "status": task.status}

@@ -86,9 +86,8 @@ def test_non_regression_failure_is_never_green(release, outcome, expected):
         assert collect_version_stats(db, "tqg", version.id)["gate"]["decision"] == expected
 
 
-def test_wrong_version_or_build_never_falls_back_to_other_evidence(release, monkeypatch):
+def test_wrong_version_or_build_never_falls_back_to_other_evidence(release):
     client, version, manifest, result = release
-    monkeypatch.setenv("AQA_QUEUE", "mysql")
     with session_scope() as db:
         other = _make_version(db, "v2")
     base = f"{PROJECT}/versions/{other.id}"

@@ -25,10 +25,9 @@ def test_project_role_and_audit(client):
     assert [task["project_id"] for task in client.get("/api/v1/tasks").json()] == ["orders"]
 
 
-def test_durable_events(client, monkeypatch):
+def test_durable_events(client):
     from aqa.workflows import emit_task_event, finish_task
 
-    monkeypatch.setenv("AQA_EVENT_STORE", "sql")
     with session_scope() as db:
         db.add(AgentTaskRow(id="one", project_id="orders", workflow="case_design", status="running"))
     emit_task_event("one", "started", "first")
@@ -40,18 +39,17 @@ def test_durable_events(client, monkeypatch):
     assert "first" not in text and "second" in text and "done" in text
 
 
-def test_dispatch_claim_recovery_and_capacity(client, monkeypatch):
+def test_dispatch_claim_recovery_and_capacity(client):
     from datetime import UTC, datetime
 
     from aqa.coordination.queue import claim, heartbeat, submit
     from aqa.coordination.service import recover
     from aqa.db.tables import OutboxRow
 
-    monkeypatch.setenv("AQA_QUEUE", "mysql")
     with session_scope() as db:
         tasks = [AgentTaskRow(id=str(i), project_id="orders", workflow="case_design") for i in range(3)]
         db.add_all(tasks)
-        submit(db, None, None, *tasks)
+        submit(db, *tasks)
     assert claim("0", 1)
     assert not claim("0", 1)
     assert claim("1", 1)
@@ -65,35 +63,37 @@ def test_dispatch_claim_recovery_and_capacity(client, monkeypatch):
     assert not claim("2", 2)
 
 
-def test_outbox_failure_and_redelivery(client, monkeypatch):
-    from aqa.coordination import broker
-    from aqa.coordination.queue import claim, enqueue, publish
+def test_worker_polls_only_due_tasks_once(client):
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import Mock
+
+    from aqa.coordination.queue import submit
+    from aqa.coordination.service import poll_tasks, run
     from aqa.db.tables import OutboxRow
 
-    monkeypatch.setenv("AQA_PREFIX", "test")
     with session_scope() as db:
-        t = AgentTaskRow(id="retry", project_id="orders", workflow="case_design")
-        db.add(t)
-        enqueue(db, t)
-
-    def fail(*args):
-        raise TimeoutError("not delivered")
-
-    monkeypatch.setattr(broker, "send", fail)
-    publish(None, "retry", 1)
+        tasks = [AgentTaskRow(id=k, project_id="orders", workflow="case_design") for k in ("now", "later")]
+        db.add_all(tasks)
+        submit(db, *tasks)
+        db.get(OutboxRow, "later").ready_at = datetime.now(UTC) + timedelta(minutes=1)
+    ops = client.get("/api/v1/projects/orders/operations").json()
+    assert ops["mode"] == "mysql"
+    assert {t["status"] for t in ops["tasks"]} == {"queued"}
+    pool = Mock()
+    poll_tasks(pool)
+    poll_tasks(pool)
+    pool.submit.assert_called_once_with(run, "now", 1)
     with session_scope() as db:
-        assert db.get(OutboxRow, "retry").failures == 1
-    assert claim("retry", 1)
-    assert not claim("retry", 1)
+        assert db.get(AgentTaskRow, "now").status == "running"
+        assert db.get(AgentTaskRow, "later").status == "queued"
 
 
-def test_schedule_does_not_overlap(client, monkeypatch):
+def test_schedule_does_not_overlap(client):
     from datetime import UTC, datetime
 
     from aqa.coordination.service import schedule
     from aqa.db.tables import ScheduleRow, VersionRow
 
-    monkeypatch.setenv("AQA_QUEUE", "mysql")
     with session_scope() as db:
         db.add(VersionRow(id="v", project_id="orders", name="v1"))
     project = "/api/v1/projects/orders"
@@ -112,6 +112,8 @@ def test_archive_with_git(client, tmp_path, monkeypatch):
     from io import BytesIO
     from zipfile import ZipFile
 
+    from aqa.coordination.queue import claim, due
+    from aqa.coordination.service import run
     from aqa.db.sources import snapshot_root
     from aqa.db.tables import VersionRow
 
@@ -147,6 +149,10 @@ def test_archive_with_git(client, tmp_path, monkeypatch):
         resp = client.post(url, data={"name": "orders"}, files={"file": ("orders.zip", data.getvalue())})
         resp.raise_for_status()
         sid = resp.json()["id"]
+        assert client.get(f"{url}/{sid}/history").json()["state"] == "pending"
+        (job,) = due("pending")
+        assert claim(*job)
+        run(*job)
         result = client.get(f"{url}/{sid}/history").json()
         assert result["state"] == "ready", result
         repo = result["repos"][0]
@@ -180,12 +186,11 @@ def test_approval_matrix_and_history(client):
     assert client.get(project + "/skills/history").json()[0]["skills"] == []
 
 
-def test_async_report_once(client, monkeypatch):
+def test_async_report_once(client):
     from aqa.coordination.queue import claim
     from aqa.coordination.service import render_report
     from aqa.db.tables import VersionRow
 
-    monkeypatch.setenv("AQA_QUEUE", "mysql")
     with session_scope() as db:
         db.add(VersionRow(project_id="orders", id="v", name="v1"))
     path = "/api/v1/projects/orders/versions/v/reports"
@@ -228,21 +233,6 @@ def test_message_isolation_and_fixed_sample(client):
         resp = client.post(url + "/evaluations/r", json={"evaluated": scope, "findings": []})
         assert resp.status_code == code
     assert client.get(url + "/evaluations").json()["rows"][0]["metrics"]["precision"] is None
-
-
-def test_batch_ack_isolates_bad_message_and_skips_duplicate(monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import Mock, call
-
-    from aqa.coordination import service
-
-    client, pool = Mock(), Mock()
-    valid = SimpleNamespace(body=b'{"task_id":"report","generation":2}')
-    broken = SimpleNamespace(body=b"{}")
-    monkeypatch.setattr(service, "claim", Mock(side_effect=[True, False]))
-    service.handle_batch(client, pool, [broken, valid, valid])
-    pool.submit.assert_called_once_with(service.run, "report", 2)
-    assert client.ack.call_args_list == [call(valid), call(valid)]
 
 
 def test_cancel_pipeline_closes_only_live_children_and_preserves_progress(client):
@@ -301,7 +291,6 @@ def test_cancel_source_index_or_resume_after_worker_exit(client, tmp_path, monke
     from aqa.ingest.history import index_snapshot
 
     monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
-    monkeypatch.setenv("AQA_QUEUE", "mysql")
     with session_scope() as db:
         db.add(VersionRow(id="v", project_id="orders", name="v"))
     url = "/api/v1/projects/orders/versions/v/sources"

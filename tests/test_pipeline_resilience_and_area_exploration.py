@@ -24,6 +24,7 @@ from aqa.config import (
     RuntimeSettings,
     load_models,
 )
+from aqa.coordination.events import recent
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import (
     AgentTaskRow,
@@ -380,7 +381,7 @@ async def test_per_case_fault_isolation_across_review_script_gen_and_execution(
         with session_scope() as db:
             rv_row = db.get(AgentTaskRow, rv_tid)
             assert rv_row is not None and rv_row.status == "completed"
-            assert any(ev.get("type") == "case_conversion_warning" for ev in (rv_row.events or []))
+            assert any(ev.get("type") == "case_conversion_warning" for ev in recent(db, rv_row.id))
 
         # 2) script_generation 单条容错 + 内存 Expectation ID 归一化
         await workflows.run_script_generation(sg_tid, "isoproj", all_cids, "executable", None)
@@ -390,7 +391,7 @@ async def test_per_case_fault_isolation_across_review_script_gen_and_execution(
         with session_scope() as db:
             sg_row = db.get(AgentTaskRow, sg_tid)
             assert sg_row is not None and sg_row.status == "completed", sg_row.error if sg_row else ""
-            assert any(ev.get("type") == "case_conversion_warning" for ev in (sg_row.events or []))
+            assert any(ev.get("type") == "case_conversion_warning" for ev in recent(db, sg_row.id))
             scripts_out = sg_row.result["scripts"]
             assert len(scripts_out) == 3
             by_code = {s["test_case_code"]: s for s in scripts_out}
@@ -407,7 +408,7 @@ async def test_per_case_fault_isolation_across_review_script_gen_and_execution(
         with session_scope() as db:
             ex_row = db.get(AgentTaskRow, ex_tid)
             assert ex_row is not None and ex_row.status == "completed", ex_row.error if ex_row else ""
-            assert any(ev.get("type") == "case_conversion_warning" for ev in (ex_row.events or []))
+            assert any(ev.get("type") == "case_conversion_warning" for ev in recent(db, ex_row.id))
             fin_run = db.get(RunRow, run_id)
             assert fin_run is not None and fin_run.status == "completed"
             assert fin_run.summary.get("passed") == 2
@@ -937,7 +938,7 @@ async def test_autopilot_stage4_lock_fault_isolation_and_stage7_area_sessions(
         with session_scope() as db:
             m_row = db.get(AgentTaskRow, master_id)
             assert m_row is not None and m_row.status == "completed", m_row.error if m_row else ""
-            assert any(ev.get("type") == "case_conversion_warning" for ev in (m_row.events or []))
+            assert any(ev.get("type") == "case_conversion_warning" for ev in recent(db, m_row.id))
 
             locked_cases = db.scalars(
                 select(CaseRow).where(CaseRow.project_id == "areaproj", CaseRow.status == "approved")

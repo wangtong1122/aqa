@@ -84,59 +84,23 @@ def prepare(args: argparse.Namespace) -> None:
                         env["value"] = f"{args.registry}/aqa-v2-sandbox:{args.tag}"
                 if args.pull_secret:
                     container["env"].append({"name": "AQA_K8S_PULL_SECRET", "value": args.pull_secret})
-    if args.queue != "local":
-        api = next(
-            doc for doc in deployments if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "aqa-api"
-        )
-        api["spec"]["replicas"] = 2
-        container = api["spec"]["template"]["spec"]["containers"][0]
-        container["env"].append({"name": "AQA_QUEUE", "value": args.queue})
-        if args.queue == "rocketmq":
-            connection = {"secretRef": {"name": "aqa-coordination"}}
-            container["envFrom"].append(connection)
-            proxy = next(
-                doc
-                for doc in deployments
-                if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "aqa-provider-proxy"
-            )
-            proxy_env = proxy["spec"]["template"]["spec"]["containers"][0]["env"]
-            for field in ("AQA_REDIS_URL", "AQA_PREFIX", "AQA_MODEL_LIMITS"):
-                proxy_env.append(
-                    {"name": field, "valueFrom": {"secretKeyRef": {"name": "aqa-coordination", "key": field}}}
-                )
-            write_yaml(
-                output / "03-coordination.example.yaml",
-                [
-                    {
-                        "apiVersion": "v1",
-                        "kind": "Secret",
-                        "type": "Opaque",
-                        "metadata": {"name": "aqa-coordination", "namespace": "aqa-control"},
-                        "stringData": {
-                            "AQA_PREFIX": "AQA_TEST",
-                            "AQA_MODEL_LIMITS": '{"*":8}',
-                            "AQA_REDIS_URL": "redis://REPLACE_HOST:6379/0",
-                            "AQA_MQ_ENDPOINT": "REPLACE_PROXY:8081",
-                            "AQA_MQ_AK": "",
-                            "AQA_MQ_SK": "",
-                            "AQA_MQ_TLS": "0",
-                        },
-                    }
-                ],
-            )
-        for role, replicas in [("worker", 2), ("scheduler", 1)]:
-            doc = deepcopy(api)
-            spec = doc["spec"]
-            name = "aqa-" + role
-            doc["metadata"].update(name=name, labels={"app": name})
-            spec["selector"]["matchLabels"] = {"app": name}
-            spec["template"]["metadata"]["labels"] = {"app": name}
-            spec["replicas"] = replicas
-            worker = spec["template"]["spec"]["containers"][0]
-            for field in ("ports", "livenessProbe", "readinessProbe"):
-                worker.pop(field, None)
-            worker.update(name=role, command=["python", "-m", "aqa.coordination.service", role])
-            deployments.append(doc)
+    api = next(
+        doc for doc in deployments if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "aqa-api"
+    )
+    api["spec"]["replicas"] = 2
+    for role, replicas in [("worker", 2), ("scheduler", 1)]:
+        doc = deepcopy(api)
+        spec = doc["spec"]
+        name = "aqa-" + role
+        doc["metadata"].update(name=name, labels={"app": name})
+        spec["selector"]["matchLabels"] = {"app": name}
+        spec["template"]["metadata"]["labels"] = {"app": name}
+        spec["replicas"] = replicas
+        worker = spec["template"]["spec"]["containers"][0]
+        for field in ("ports", "livenessProbe", "readinessProbe"):
+            worker.pop(field, None)
+        worker.update(name=role, command=["python", "-m", "aqa.coordination.service", role])
+        deployments.append(doc)
     write_yaml(output / "04-deployments.yaml", deployments)
 
     # 生成按起始版本互斥的 SQL。使用固定 MySQL 方言，避免引用开发机上的数据库。
@@ -165,7 +129,6 @@ if __name__ == "__main__":
     parser.add_argument("--nfs-path", required=True)
     parser.add_argument("--cidr", type=ipaddress.ip_network, required=True, action="append", help="可重复")
     parser.add_argument("--pull-secret")
-    parser.add_argument("--queue", choices=["local", "mysql", "rocketmq"], default="local")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.tag == "latest" or not re.fullmatch(r"[\w][\w.-]{0,127}", args.tag, re.ASCII):

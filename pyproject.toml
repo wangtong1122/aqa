@@ -35,7 +35,6 @@ dependencies = [
     "pyyaml>=6.0",
     "redis>=5",
     "rich>=13.7",
-    "rocketmq-python-client>=5",
     "sqlalchemy>=2.0",
     "sqlglot>=25",
     "sse-starlette>=2.2",

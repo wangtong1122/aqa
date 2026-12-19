@@ -365,6 +365,7 @@ def test_runtime_status_and_task_cancel_api(tmp_path: Path, monkeypatch: pytest.
 
 
 async def test_dispatch_configuration_failure_ends_task(tmp_path, monkeypatch):
+    from aqa.coordination.queue import claim, enqueue
     from aqa.sandbox_driver import dispatcher
 
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'dispatch.db'}")
@@ -374,8 +375,14 @@ async def test_dispatch_configuration_failure_ends_task(tmp_path, monkeypatch):
         init_db()
         with session_scope() as db:
             seed_demo_projects(db)
-            db.add(AgentTaskRow(id="check", project_id="finops", status="running", workflow="case_design"))
-        await dispatcher.dispatch_task("check")
+            task = AgentTaskRow(id="check", project_id="finops", workflow="case_design")
+            db.add(task)
+            enqueue(db, task)
+        assert claim("check", 1)
+        await dispatcher.dispatch_task("check", generation=2)
+        with session_scope() as db:
+            assert db.get(AgentTaskRow, "check").status == "running"
+        await dispatcher.dispatch_task("check", generation=1)
         with session_scope() as db:
             task = db.get(AgentTaskRow, "check")
             assert task.status == "failed"

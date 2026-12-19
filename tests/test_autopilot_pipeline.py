@@ -15,7 +15,6 @@ import yaml
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-import aqa.api.routers.projects as projects_router
 from aqa import workflows
 from aqa.agent import runner as runner_mod
 from aqa.agent.runner import AgentResult, AgentTask
@@ -42,7 +41,7 @@ from aqa.sandbox_driver import DockerSandboxDriver, SandboxConfig, TaskLaunchSpe
 from aqa.sandbox_driver.dispatcher import execute_task_in_process
 from aqa.secrets import encrypt_value, generate_master_key
 from aqa.store import Store
-from tests.helpers import seed_demo_projects
+from tests.helpers import pending_tasks, seed_demo_projects
 
 # ---------------------------------------------------------------- Helpers
 
@@ -160,13 +159,6 @@ def test_autopilot_api_preflight_version_resolution_concurrency_and_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _setup_env(tmp_path, monkeypatch, seed_demo=True)
-    dispatched: list[str] = []
-
-    async def _fake_dispatch(task_id: str) -> None:
-        dispatched.append(task_id)
-
-    monkeypatch.setattr(projects_router, "dispatch_task", _fake_dispatch)
-
     try:
         repo_dir = tmp_path / "order-svc"
         _init_sample_fastapi_repo(repo_dir)
@@ -199,7 +191,7 @@ def test_autopilot_api_preflight_version_resolution_concurrency_and_scope(
         assert r_empty.status_code == 400, r_empty.text
         detail_msg = r_empty.json().get("detail", "")
         assert "项目信息不足" in detail_msg and "请至少配置" in detail_msg
-        assert dispatched == []
+        assert not pending_tasks()
 
         # 2) 指定不存在的 version_id -> HTTP 404
         r_bad_ver = client.post(
@@ -213,7 +205,7 @@ def test_autopilot_api_preflight_version_resolution_concurrency_and_scope(
         r_no_sub = client.post("/api/v1/projects/noverproj/autopilot", headers=headers, json={})
         assert r_no_sub.status_code == 400, r_no_sub.text
         assert "子版本" in r_no_sub.json().get("detail", "")
-        assert dispatched == []
+        assert not pending_tasks()
 
         # 3b) 创建子版本 v1.0.0 后，留空 version_id 自动选用该活跃子版本并启动 full_auto 任务
         r_ver = client.post("/api/v1/projects/noverproj/versions", headers=headers, json={"name": "v1.0.0"})
@@ -223,8 +215,8 @@ def test_autopilot_api_preflight_version_resolution_concurrency_and_scope(
         body1 = r_ok.json()
         assert body1["project_id"] == "noverproj"
         assert body1["version_name"] == "v1.0.0"
-        assert body1["status"] == "running"
-        assert len(dispatched) == 1 and dispatched[0] == body1["task_id"]
+        assert body1["status"] == "queued"
+        assert pending_tasks() == {body1["task_id"]}
 
         with session_scope() as db:
             vers = db.scalars(
@@ -233,9 +225,9 @@ def test_autopilot_api_preflight_version_resolution_concurrency_and_scope(
             assert len(vers) == 1
             assert vers[0].id == body1["version_id"] and vers[0].name == "v1.0.0"
             t1 = db.get(AgentTaskRow, body1["task_id"])
-            assert t1 is not None and t1.workflow == "full_auto" and t1.status == "running"
+            assert t1 is not None and t1.workflow == "full_auto" and t1.status == "queued"
 
-        # 4) 并发保护：存在 running 的 full_auto 任务时，force=False 返回 409，force=True 成功启动
+        # 4) 并发保护：存在 queued 的 full_auto 任务时，force=False 返回 409，force=True 成功启动
         r_dup = client.post(
             "/api/v1/projects/noverproj/autopilot", headers=headers, json={"force": False}
         )
@@ -249,7 +241,7 @@ def test_autopilot_api_preflight_version_resolution_concurrency_and_scope(
         body2 = r_force.json()
         assert body2["task_id"] != body1["task_id"]
         assert body2["version_id"] == body1["version_id"]
-        assert len(dispatched) == 2
+        assert pending_tasks() == {body1["task_id"], body2["task_id"]}
 
         # 5) scope=autopilot 过滤与版本可选行为 & 清理接口
         with session_scope() as db:

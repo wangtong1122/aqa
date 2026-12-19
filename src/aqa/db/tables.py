@@ -871,7 +871,7 @@ class TaskEventRow(Base):
 
 class OutboxRow(Base):
     __tablename__ = "task_outbox"
-    __table_args__ = _table_args(comment="任务与消息同事务入库，领取时校验投递轮次")
+    __table_args__ = _table_args(comment="MySQL 任务队列，领取时校验状态与轮次")
 
     task_id: Mapped[str] = mapped_column(ForeignKey("agent_tasks.id", ondelete="CASCADE"), primary_key=True)
     state: Mapped[str] = mapped_column(String(16), default="pending", index=True)

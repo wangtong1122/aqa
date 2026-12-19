@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -43,7 +43,6 @@ from aqa.quality_gates import (
     resolve_scope_requirements,
     select_executable_scripts,
 )
-from aqa.sandbox_driver import dispatch_task
 from aqa.workflows.defects import (
     defect_verification_to_view,
     split_defect,
@@ -205,7 +204,7 @@ def list_runs(project_id: str, version_id: str, kind: str | None = None,
 
 @router.post("/runs")
 def trigger_run(
-    project_id: str, version_id: str, body: RunTriggerReq, bg: BackgroundTasks,
+    project_id: str, version_id: str, body: RunTriggerReq,
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     """触发单需求/多需求可执行用例运行，或版本全量 P0/P1 回归用例运行。"""
@@ -363,7 +362,7 @@ def trigger_run(
     db.add(run)
     db.flush()
     task = AgentTaskRow(
-        project_id=project_id, version_id=version_id, workflow="test_execution", status="running",
+        project_id=project_id, version_id=version_id, workflow="test_execution",
         model=body.model or "",
         payload={
             "run_id": run.id,
@@ -375,7 +374,7 @@ def trigger_run(
         created_by=user.username,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
+    submit(db, task)
     return {
         "run_id": run.id,
         "task_id": task.id,
@@ -386,7 +385,7 @@ def trigger_run(
         "skipped_count": len(blocked_ids),
         "missing_scripts": missing_dicts,
         "stale_scripts": stale_dicts,
-        "status": task.status if task else "running",
+        "status": task.status,
     }
 
 
@@ -732,7 +731,6 @@ def verify_defect_fix(
     version_id: str,
     defect_id: str,
     body: DefectVerifyFixReq,
-    bg: BackgroundTasks,
     user: UserRow = Depends(require_qa),
     db: Session = Depends(get_session),
 ) -> dict[str, Any]:
@@ -751,7 +749,7 @@ def verify_defect_fix(
         triggered_by=user.username,
         model=body.model,
     )
-    submit(db, bg, dispatch_task, task)
+    submit(db, task)
     return {
         "verification": defect_verification_to_view(ver),
         "defect": _defect_view(db, d),
@@ -1240,7 +1238,6 @@ def reproduce_defect_endpoint(
     project_id: str,
     version_id: str,
     defect_id: str,
-    bg: BackgroundTasks,
     body: DefectReproduceReq | None = None,
     user: UserRow = Depends(require_qa),
     db: Session = Depends(get_session),
@@ -1309,7 +1306,6 @@ def reproduce_defect_endpoint(
         project_id=project_id,
         version_id=d.version_id,
         workflow="test_execution",
-        status="running",
         model=(req.model or "")[:64],
         payload={
             "run_id": run.id,
@@ -1322,7 +1318,7 @@ def reproduce_defect_endpoint(
         created_by=user.username,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
+    submit(db, task)
     return {
         "defect_id": d.id,
         "run_id": run.id,
@@ -1331,5 +1327,5 @@ def reproduce_defect_endpoint(
         "case_ids": runnable_ids,
         "missing_scripts": missing_dicts,
         "stale_scripts": stale_dicts,
-        "status": task.status if task else "running",
+        "status": task.status,
     }

@@ -2,7 +2,7 @@
 
 [半天上手指南](docs/half-day-guide.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
 
-企业部署可选 RocketMQ 5 Proxy、Redis 与独立 Worker，详见[中间件申请和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0012`。新增「任务与权限」「质量协作」分别用于调度、审计、模型评测和发布签核。
+任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，Scheduler 负责定时计划和异常恢复。Redis 可选，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0012`。新增「任务与权限」「质量协作」分别用于调度、审计、模型评测和发布签核。
 
 从「项目管理 → 版本目录 → 源码包 / ZIP」上传不同子版本的同名仓库，即可查看文件增删改并进入全自动测试。上传只提供分析材料，点击测试需另配已部署的测试入口。
 
@@ -37,6 +37,8 @@
 | :--- | :--- | :--- |
 | **Web 控制台（开发模式）** | `http://127.0.0.1:4811` | Vue 3 + Element Plus + ECharts（自动代理 `/api` 到 `:4810`） |
 | **Platform API（含生产静态托管）** | `http://127.0.0.1:4810` | FastAPI + SSE（Swagger 文档：`/api/v1/docs`；构建 `web/dist` 后可直接访问页面） |
+| **Worker** | 无监听端口 | 每 0.5 秒轮询 MySQL，领取任务并执行，支持多副本 |
+| **Scheduler** | 无监听端口 | 触发定时测试、恢复过期租约并清理过期回调 |
 | **模型连接服务（Provider Proxy）** | `http://127.0.0.1:8790` | Node 协议转换代理（复用 `data-agent`，Anthropic ⇄ OpenAI + 苍穹签名 + 用量统计） |
 | **MySQL 8.0（平台主库）** | `127.0.0.1:3309` | 平台唯一主数据库（`InnoDB` + `utf8mb4` + `Alembic` 迁移，Docker Compose 一键拉起；单元测试可显式传入 SQLite URL） |
 
@@ -63,7 +65,7 @@ docker compose up -d mysql
 uv run aqa db sql > init.sql   # 离线导出完整 MySQL 8.0 DDL SQL 后手动执行
 docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .   # 构建本地 Docker 沙箱镜像
 
-# 3. 一键启动模型连接服务 (:8790) + 平台后端 (:4810) + Web 控制台 (:4811)
+# 3. 一键启动模型连接服务 (:8790) + 平台后端 (:4810) + Worker + Scheduler + Web 控制台 (:4811)
 ./scripts/platform-ctl.sh start
 ```
 
@@ -74,6 +76,8 @@ docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .   # 构建本地 D
 生产环境设置 `AQA_PROFILE=production`，首次启动前设置独立的 `AQA_ADMIN_PASSWORD`。生产模式不会创建演示账号，也不会重置已有账号。
 
 登录后在左侧 **「项目管理」** 新建你的测试项目即可开始使用。
+
+从旧版本升级时先暂停定时计划并排空任务。调度无需设置模式，已有的 `AQA_QUEUE` 可以删除。API、Worker 和 Scheduler 使用相同的 `AQA_DATABASE_URL` 和工作目录。若任务一直显示排队，请检查 Worker 状态和 `.aqa/logs/worker.log`。
 
 停止或查看状态：`./scripts/platform-ctl.sh stop` / `./scripts/platform-ctl.sh status`。
 
@@ -90,7 +94,7 @@ docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
 # 2. 本地/单机保持 AQA_EXECUTION_MODE=docker 并启动平台 API
 # （生产集群设为 AQA_EXECUTION_MODE=kubernetes，详见 deploy/k8s/README.md）
 
-# 仅预览控制台时可用以下命令。Compose API 未接入宿主 Docker，完整测试请用第 3 节。
+# 仅预览控制台时可用以下命令。Compose 预览不启动 Worker 和 Scheduler，完整测试请用第 3 节。
 docker compose up -d --build
 ```
 

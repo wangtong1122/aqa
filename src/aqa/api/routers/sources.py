@@ -3,13 +3,14 @@
 import shutil
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, get_version
 from aqa.common import safe_upload_filename
+from aqa.coordination.queue import enqueue
 from aqa.db.session import get_session
 from aqa.db.sources import snapshot_root, version_sources, write_manifest
 from aqa.db.tables import AgentTaskRow, SourceSnapshotRow, UserRow
@@ -46,7 +47,6 @@ def list_sources(
 def upload_source(
     project_id: str,
     version_id: str,
-    bg: BackgroundTasks,
     file: UploadFile,
     name: str = Form(pattern=r"^[a-zA-Z0-9一-龥][a-zA-Z0-9一-龥_.-]{0,63}$"),
     user: UserRow = Depends(require_qa),
@@ -78,22 +78,16 @@ def upload_source(
         )
         db.add(row)
         if (folder / "roots.json").exists():
-            from aqa.coordination.queue import enqueue, mode
-            from aqa.ingest.history import index_snapshot
-
             row.comparison = {**comparison, "history": "pending"}
-            if mode() == "local":
-                bg.add_task(index_snapshot, snapshot_id)
-            else:
-                task = AgentTaskRow(
-                    project_id=project_id,
-                    version_id=version_id,
-                    workflow="source_index",
-                    payload={"snapshot_id": snapshot_id},
-                    created_by=user.username,
-                )
-                db.add(task)
-                enqueue(db, task)
+            task = AgentTaskRow(
+                project_id=project_id,
+                version_id=version_id,
+                workflow="source_index",
+                payload={"snapshot_id": snapshot_id},
+                created_by=user.username,
+            )
+            db.add(task)
+            enqueue(db, task)
         elif (folder / "history_failed").exists():
             row.comparison = {**comparison, "history": "failed"}
         db.commit()

@@ -40,9 +40,6 @@ from aqa.db.session import get_engine, session_scope
 async def _lifespan(_app: FastAPI):
     """应用启停生命周期：加载 `.env`、初始化连接池并幂等写入默认账号与基线（不自动执行 DDL 迁移）。"""
     load_dotenv(aqa_home() / ".env", override=False)
-    from aqa.coordination.queue import mode
-    if mode() == "rocketmq" and not all(os.environ.get(k) for k in ("AQA_PREFIX","AQA_MQ_ENDPOINT","AQA_REDIS_URL")):
-        raise RuntimeError("RocketMQ 模式缺少环境前缀、Proxy 地址或 Redis URL")
     get_engine()
     with session_scope() as db:
         # 多个 API 副本首次启动时，在同一把事务锁内初始化管理员与默认模板。
@@ -92,6 +89,8 @@ def create_app() -> FastAPI:
                 conn.execute(text("SELECT id FROM ai_evaluations LIMIT 0"))
                 conn.execute(text("SELECT id FROM case_materials LIMIT 0"))
                 conn.execute(text("SELECT id FROM callback_tickets LIMIT 0"))
+                conn.execute(text("SELECT task_id FROM task_outbox LIMIT 0"))
+                conn.execute(text("SELECT id FROM task_events LIMIT 0"))
         except SQLAlchemyError as exc:
             raise HTTPException(503, "平台数据库未就绪，请核查连接和数据库迁移") from exc
         return {"ok": True}

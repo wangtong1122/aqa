@@ -9,6 +9,7 @@ import docx
 import pytest
 from fastapi.testclient import TestClient
 
+from aqa.coordination.events import recent
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.sandbox_driver import reset_sandbox_driver
 from tests.helpers import seed_demo_projects
@@ -482,8 +483,8 @@ def test_w0_scan_multiple_repos_no_sqlite_lock(tmp_path: Path, monkeypatch: pyte
         assert t.status == "completed", f"任务异常: {t.error}"
         docs = db.query(KnowledgeDocRow).filter(KnowledgeDocRow.project_id == "locktest").all()
         assert len(docs) == 2
-        assert any("已扫描代码库 后端" in (e.get("message") or "") for e in (t.events or []))
-        assert any("已扫描代码库 前端" in (e.get("message") or "") for e in (t.events or []))
+        assert any("已扫描代码库 后端" in (e.get("message") or "") for e in recent(db, t.id))
+        assert any("已扫描代码库 前端" in (e.get("message") or "") for e in recent(db, t.id))
 
 
 def test_generate_and_review_without_requirement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -498,14 +499,6 @@ def test_generate_and_review_without_requirement(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv("AQA_SECRET_KEY", generate_master_key())
     reset_engine()
     init_db()
-
-    # 拦截后台异步调度，只验证 API 校验、入库参数与 TestReviewRow 可空外键
-    async def _noop_dispatch(_task_id: str) -> None:
-        return None
-
-    import aqa.api.routers.test_cases as tc_router
-
-    monkeypatch.setattr(tc_router, "dispatch_task", _noop_dispatch)
 
     from aqa.api.app import create_app
 

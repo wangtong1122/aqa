@@ -53,8 +53,8 @@ flowchart TB
     A -->|SSE 进度| W
     A --> D[(MySQL 业务记录)]
     A --> F[(共享存储)]
-    D --> S[调度器与事务消息表]
-    S --> MQ[RocketMQ] --> WK[Worker]
+    S[Scheduler] -->|定时入队与租约恢复| D
+    D -->|轮询领取| WK[Worker]
     WK -->|每任务容器或 Job| P[七阶段工作流]
     P --> D
     P --> F
@@ -172,7 +172,7 @@ sequenceDiagram
     S-->>T: 校验冻结字段，交给脚本核对单号
 ```
 
-- 收到通知时即使脚本还在等待下单响应，也会暂存。相同编号和相同字节的重送会去重，同编号不同正文返回 409。超时或关闭返回 410。执行中断时调度器定期清理过期密文，单机模式还需定期运行清理或启动调度器。
+- 收到通知时即使脚本还在等待下单响应，也会暂存。相同编号和相同字节的重送会去重，同编号不同正文返回 409。超时或关闭返回 410。执行中断时调度器定期清理过期密文。
 - 在用例详情刷新「最近 30 次回调」。已取件仅表示正文已交给校验流程，最终判断要看执行断言。漏调等待、超时、状态错误或单号不符均不能通过。
 - 无法传通知地址时，用 `aqa.callback_id()` 获取本次编号传给业务系统，由固定入口接收。若外部系统既不能原样透传编号又不能签名，需接一层适配，按业务主键与本次编号做可靠关联。不要按「最近一笔订单」猜测归属。具体签名见[部署操作单](../deploy/k8s/README.md)。
 
@@ -224,7 +224,7 @@ erDiagram
 这张图只展示项目测试主线。完整字段、空值、唯一组合和外键见[数据库字典](database.md)。在 MySQL 中可以先从以下四处入手。
 
 1. **材料**　用 `projects.id → versions.id → source_snapshots.version_id` 找到这次的仓库包。表里有元数据和变更数量。共享盘 `storage/_sources/<快照 ID>/` 下有 `repo/<仓库名>/`、`hashes.json` 和 `changes.json`。
-2. **任务**　`agent_tasks` 保存任务输入、工作流、错误与产出。企业队列模式的事件正文保存在 `task_events`。全自动任务包含分阶段子任务。进入出问题的子任务看模型、提示和工具记录。`exploration_sessions.step_logs` 保存探索步骤，`artifacts_meta` 描述文件证据。
+2. **任务**　`agent_tasks` 保存任务输入、工作流、错误与产出。任务事件正文保存在 `task_events`。全自动任务包含分阶段子任务。进入出问题的子任务看模型、提示和工具记录。`exploration_sessions.step_logs` 保存探索步骤，`artifacts_meta` 描述文件证据。
 3. **执行**　`run_manifests` 是一次计划，`run_manifest_items` 逐用例和参数登记应测范围。`test_runs` 是执行批次，`test_results` 是实际结果。旧数据可能没有清单关联。直接从结果表计数会漏掉没有脚本的条目。
 4. **结论**　`defects` 代表问题，`defect_observations` 保存每次观察，`defect_verifications` 保存修复验证。`release_decisions` 记录判定与清单，`test_reports` 负责呈现版本结论。
 
@@ -341,9 +341,9 @@ flowchart TB
         PVC2[执行面 PVC]
     end
     GW -->|静态页面 API SSE 视频| API
-    DB --> SCH[Scheduler] --> MQ[RocketMQ]
-    MQ --> W[Worker] -->|创建与跟踪| JOB
-    W --> R[(Redis)] --> API
+    SCH[Scheduler] -->|定时入队与租约恢复| DB
+    DB -->|轮询领取| W[Worker] -->|创建与跟踪| JOB
+    W --> R[(可选 Redis)] --> API
     PROXY --> R
     API --> DB[(平台 MySQL)]
     JOB --> DB
@@ -356,9 +356,9 @@ flowchart TB
     JOB --> ENV[授权测试环境]
 ```
 
-沿用工作号项目的 Deployment、ClusterIP、探针和资源配置方式，参考招采卫士相关工程的独立配置与共享文件部署。API 托管 Web 静态文件，网关只需暴露一个站点。图为 RocketMQ 模式，任务状态和事件以 MySQL 为准，Redis 负责跨实例唤醒、模型限流与小型源码索引缓存。两个命名空间各有 PVC，底层必须指到同一目录。平台 MySQL 存管理和测试记录，被测业务数据库另配只读访问。
+沿用工作号项目的 Deployment、ClusterIP、探针和资源配置方式，参考招采卫士相关工程的独立配置与共享文件部署。API 托管 Web 静态文件，网关只需暴露一个站点。任务统一通过 MySQL 排队，任务状态和事件保存在 MySQL，可选的 Redis 负责跨实例唤醒、模型限流与小型源码索引缓存。两个命名空间各有 PVC，底层必须指到同一目录。平台 MySQL 存管理和测试记录，被测业务数据库另配只读访问。
 
-- **本地开发**　按[根目录启动步骤](../README.md)启动 MySQL、在宿主机运行 API、模型代理和 Web，由宿主 Docker 调度任务。完整 Compose 适合预览控制台，其 API 容器没有连接宿主 Docker，无法直接启动测试容器。
+- **本地开发**　按[根目录启动步骤](../README.md)启动 MySQL、在宿主机运行 API、Worker、Scheduler、模型代理和 Web，由 Worker 调用宿主 Docker 启动沙箱。完整 Compose 适合预览控制台，其 API 容器没有连接宿主 Docker，无法直接启动测试容器。
 - **公司测试环境**　按[部署操作单](../deploy/k8s/README.md)准备三份固定版本镜像、共享盘、模型配置及密钥，生成发布目录。空库用 `init.sql`，旧库按当前修订号选择 `upgrade-from-0004.sql` 、`upgrade-from-0005.sql` 或 `upgrade-from-0006.sql`。只执行其中一份。脚本由 [prepare_release.py](../scripts/prepare_release.py) 生成。
 - **发布验收**　先核对健康和就绪接口，再测模型连通。建两个测试版本，上传带一个变化的包，跑一条有明确业务断言的用例和一次探索。确认任务容器退出后仍能看视频、截图、清单和报告。最后验证已知失败不会变成绿色成功。
 

@@ -1,6 +1,6 @@
 """统一任务派发器（docker | kubernetes）与沙箱内 worker 执行入口。
 
-控制面所有工作流统一调用 `dispatch_task(task_id)`，通过对应 `SandboxDriver`
+Worker 领取沙箱任务后调用 `dispatch_task(task_id, generation=...)`，通过对应 `SandboxDriver`
 为该任务拉起一个**独立一次性容器 / Job Pod**，容器内执行 `aqa worker-exec --task-id <task_id>`，跑完自动销毁。
 """
 
@@ -16,7 +16,14 @@ from sqlalchemy import select
 from aqa.config import RuntimeSettings, normalize_workflow
 from aqa.context.contracts import contract_scope
 from aqa.db.session import session_scope
-from aqa.db.tables import AgentTaskRow, ExplorationSessionRow, ProjectDatabaseRow, ProjectRow, TestRunRow
+from aqa.db.tables import (
+    AgentTaskRow,
+    ExplorationSessionRow,
+    OutboxRow,
+    ProjectDatabaseRow,
+    ProjectRow,
+    TestRunRow,
+)
 from aqa.db.utils import build_database_dsn, collect_project_repos, db_env_key
 from aqa.sandbox_driver.base import SUPPORTED_EXECUTION_MODES, SandboxConfig, SandboxDriver, TaskLaunchSpec
 from aqa.sandbox_driver.docker_driver import DockerSandboxDriver
@@ -52,15 +59,16 @@ def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
             raise KeyError(f"任务不存在: {task_id}")
         if row.workflow == "benchmark":
             # 盲测只使用内置本地业务样本，无需挂载项目仓库、业务凭据和只读库。
-            env = {key: os.environ[key] for key in ("AQA_TASK_TOKEN_SECRET", "AQA_EVENT_STORE") if key in os.environ}
+            env = {}
+            if os.environ.get("AQA_TASK_TOKEN_SECRET"):
+                env["AQA_TASK_TOKEN_SECRET"] = os.environ["AQA_TASK_TOKEN_SECRET"]
             return TaskLaunchSpec(task_id=task_id, project_id=row.project_id, workflow=row.workflow,
                                   repo_paths=[], secret_env=env, proxy_url=settings.proxy_url)
         proj = db.get(ProjectRow, row.project_id)
         dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == row.project_id)).all()
 
         repo_paths = [Path(r["local_path"]) for r in collect_project_repos(db, row.project_id) if r["local_path"]]
-        from aqa.coordination.events import durable
-        secret_env: dict[str, str] = {"AQA_EVENT_STORE":"sql"} if durable() else {}
+        secret_env: dict[str, str] = {}
         for k in ("AQA_TASK_TOKEN_SECRET", "AQA_SECRET_KEY", "AQA_DISABLE_VIDEO", "AQA_KEEP_PASSED_VIDEO", "AQA_CALLBACK_BASE_URL"):
             if os.environ.get(k):
                 secret_env[k] = os.environ[k]
@@ -81,8 +89,8 @@ def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
         )
 
 
-async def dispatch_task(task_id: str, *, generation: int | None = None) -> None:
-    """控制面统一调度入口：按 AQA_EXECUTION_MODE 派发到 docker / kubernetes。"""
+async def dispatch_task(task_id: str, *, generation: int) -> None:
+    """核验 Worker 的 MySQL 租约后，按 AQA_EXECUTION_MODE 启动沙箱。"""
     from aqa.workflows import finish_task as _finish_task
 
     try:
@@ -90,25 +98,21 @@ async def dispatch_task(task_id: str, *, generation: int | None = None) -> None:
         drv = get_sandbox_driver()
         spec = _build_launch_spec(task_id)
         with session_scope() as db:
-            if generation is not None:
-                from aqa.db.tables import OutboxRow
-
-                lease = db.get(OutboxRow, task_id, with_for_update=True)
-                if not lease or lease.state != "leased" or lease.generation != generation:
-                    return
-            row = db.get(AgentTaskRow, task_id, with_for_update=True)
-            if not row or row.status in {"cancelled", "completed", "failed"}:
+            lease = db.get(OutboxRow, task_id, with_for_update=True)
+            if not lease or lease.state != "leased" or lease.generation != generation:
                 return
-            if row:
-                row.execution_mode = drv.mode
-                if drv.mode == "docker":
-                    from aqa.sandbox_driver.docker_driver import _container_name
+            row = db.get(AgentTaskRow, task_id, with_for_update=True)
+            if not row or row.status != "running":
+                return
+            row.execution_mode = drv.mode
+            if drv.mode == "docker":
+                from aqa.sandbox_driver.docker_driver import _container_name
 
-                    row.container_ref = _container_name(task_id)
-                elif drv.mode == "kubernetes":
-                    from aqa.sandbox_driver.k8s_driver import _job_name
+                row.container_ref = _container_name(task_id)
+            elif drv.mode == "kubernetes":
+                from aqa.sandbox_driver.k8s_driver import _job_name
 
-                    row.container_ref = f"{SandboxConfig().k8s_namespace}/{_job_name(task_id)}"
+                row.container_ref = f"{SandboxConfig().k8s_namespace}/{_job_name(task_id)}"
 
         ref = await drv.run_task(spec)
         with session_scope() as db:
@@ -118,7 +122,7 @@ async def dispatch_task(task_id: str, *, generation: int | None = None) -> None:
     except asyncio.CancelledError:
         _finish_task(task_id, "cancelled", {}, error="任务已手动取消")
     except Exception as exc:  # noqa: BLE001
-        _fail_dispatch(task_id, f"{type(exc).__name__}: {exc}")
+        _fail_dispatch(task_id, generation, f"{type(exc).__name__}: {exc}")
 
 
 def interrupt(db, task, status, reason):
@@ -183,10 +187,13 @@ def interrupt(db, task, status, reason):
     return True
 
 
-def _fail_dispatch(task_id: str, error: str) -> None:
+def _fail_dispatch(task_id: str, generation: int, error: str) -> None:
     from aqa.workflows import event_bus
 
     with session_scope() as db:
+        lease = db.get(OutboxRow, task_id, with_for_update=True)
+        if not lease or lease.state != "leased" or lease.generation != generation:
+            return
         task = db.get(AgentTaskRow, task_id, with_for_update=True)
         if not task or not interrupt(db, task, "failed", error):
             return
@@ -194,8 +201,7 @@ def _fail_dispatch(task_id: str, error: str) -> None:
 
 
 async def cancel_dispatched_task(task_id: str) -> bool:
-    """先撤销领取资格，避免尚未消费的消息在取消后创建容器。"""
-    from aqa.db.tables import OutboxRow
+    """先撤销领取资格，避免 Worker 在任务取消后创建容器。"""
     from aqa.workflows import event_bus
 
     error = "任务已被用户手动终止"
@@ -251,7 +257,7 @@ async def _execute_workflow(task_id: str) -> None:
         row = db.get(AgentTaskRow, task_id)
         if not row:
             raise KeyError(f"任务不存在: {task_id}")
-        if row.status not in ("queued", "running"):
+        if row.status != "running":
             return
         wf = normalize_workflow(row.workflow)
         pid = row.project_id

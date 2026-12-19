@@ -26,7 +26,6 @@ from PIL import Image
 from sqlalchemy import select
 
 import aqa.agent.runner as runner_mod
-import aqa.api.routers.explorations as explorations_router
 import aqa.api.routers.rules_knowledge as rules_knowledge_router
 from aqa import workflows
 from aqa.agent.runner import DISABLED_TOOLS, AgentResult, AgentTask, run_agent
@@ -75,7 +74,7 @@ from aqa.sandbox_driver import DockerSandboxDriver, SandboxConfig, TaskLaunchSpe
 from aqa.secrets import encrypt_value, generate_master_key
 from aqa.store import Store
 from aqa.workflows import defects as wf_defects
-from tests.helpers import seed_demo_projects
+from tests.helpers import pending_tasks, seed_demo_projects
 
 # ---------------------------------------------------------------- Helpers
 
@@ -1817,14 +1816,6 @@ def test_apis_select_by_diff_models_vision_context_and_explorations(
             )
         )
 
-    # 阻止后台探索任务真正拉起 Agent
-    dispatched: list[str] = []
-
-    async def _noop_dispatch(tid: str) -> None:
-        dispatched.append(tid)
-
-    monkeypatch.setattr(explorations_router, "dispatch_task", _noop_dispatch)
-
     from aqa.api.app import create_app
 
     client = TestClient(create_app())
@@ -1956,7 +1947,7 @@ def test_apis_select_by_diff_models_vision_context_and_explorations(
         },
     )
     assert exp_ok.status_code == 200, exp_ok.text
-    assert len(dispatched) == 1
+    assert pending_tasks() == {exp_ok.json()["task_id"]}
 
     exp_over = client.post(
         f"/api/v1/projects/finops/versions/{vid}/explorations",

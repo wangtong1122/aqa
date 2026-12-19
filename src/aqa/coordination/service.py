@@ -1,13 +1,11 @@
-"""独立调度与消费进程。消息只负责唤醒，执行资格由数据库租约确定。"""
+"""Scheduler 处理定时计划和过期租约，Worker 从 MySQL 领取到期任务。"""
 
 import asyncio
-import json
 import logging
-import os
 import subprocess
 import sys
 import time
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -16,8 +14,8 @@ from croniter import croniter
 from dotenv import load_dotenv
 from sqlalchemy import func, select
 
-from aqa.coordination import broker
-from aqa.coordination.queue import claim, due, enqueue, heartbeat, mode, publish
+from aqa.config import aqa_home
+from aqa.coordination.queue import claim, due, enqueue, heartbeat
 from aqa.db.session import session_scope
 from aqa.db.tables import (
     AgentTaskRow,
@@ -182,7 +180,11 @@ def run(tid, gen):
             state = await asyncio.to_thread(index_snapshot, task.payload["snapshot_id"])
             finish_task(tid, "completed" if state in {"partial", "ready"} else "failed", {"history": state})
             return
-        work = asyncio.create_task(dispatch_task(tid, generation=gen))
+        await dispatch_task(tid, generation=gen)
+
+    async def run_with_heartbeat():
+        # 报告和源码索引也可能超过租约时长，与沙箱任务使用相同的续租机制。
+        work = asyncio.create_task(execute())
         while not work.done():
             await asyncio.wait([work], timeout=15)
             if not work.done():
@@ -191,89 +193,50 @@ def run(tid, gen):
                 try:
                     await asyncio.to_thread(heartbeat, tid, gen)
                 except SQLAlchemyError:
-                    log.warning("暂时无法续租，保留运行中的沙箱 %s", tid)
+                    log.warning("暂时无法续租，保留运行中的任务 %s", tid)
         await work
 
     try:
-        asyncio.run(execute())
+        asyncio.run(run_with_heartbeat())
     except Exception as exc:
         log.exception("执行中断 %s", tid)
-        _fail_dispatch(tid, type(exc).__name__)
+        _fail_dispatch(tid, gen, type(exc).__name__)
     heartbeat(tid, gen)
 
 
-def handle_batch(client, pool, messages):
-    """单条异常只影响该消息，其余任务仍可领取和确认。"""
-    for msg in messages:
-        try:
-            body = json.loads(msg.body)
-            tid, gen = body["task_id"], body["generation"]
-            if claim(tid, gen):
-                pool.submit(run, tid, gen)
-            # 已领取的任务由租约恢复。重复、已取消或等待额度的消息也已由数据库处理。
-            client.ack(msg)
-        except Exception:
-            log.exception("消费失败，未确认消息将重新投递")
-
-
-def consume(client, pool):
-    """SDK 每次 receive 只轮询一个主题。并行等待一轮主题，业务线程池只执行已领取的任务。"""
-    with ThreadPoolExecutor(max_workers=len(broker.TOPICS), thread_name_prefix="long-poll") as polls:
-        pending = {polls.submit(client.receive, 8, 30) for _ in broker.TOPICS}
-        while True:
-            ready, pending = wait(pending, return_when=FIRST_COMPLETED)
-            for future in ready:
-                try:
-                    handle_batch(client, pool, future.result())
-                except Exception:
-                    log.exception("拉取消息失败，稍后重试")
-                    time.sleep(1)
-                pending.add(polls.submit(client.receive, 8, 30))
+def poll_tasks(pool):
+    for tid, gen in due("pending"):
+        if claim(tid, gen):
+            pool.submit(run, tid, gen)
 
 
 def main(role):
-    load_dotenv()
-    if role not in ("worker", "scheduler") or mode() == "local":
-        raise SystemExit("设置 AQA_QUEUE=mysql 或 rocketmq，并选择 worker / scheduler")
-    scheduler = role == "scheduler"
-    if mode() == "rocketmq" and not (os.getenv("AQA_REDIS_URL") and os.getenv("AQA_PREFIX")):
-        raise SystemExit("需要 Redis 和独立的 AQA_PREFIX")
-    client = broker.connect(scheduler) if mode() == "rocketmq" else None
-    try:
-        with ThreadPoolExecutor(max_workers=32) as pool:
-            if client and not scheduler:
-                consume(client, pool)
-                return
-            last_cleanup = 0.0
-            while True:
-                try:
-                    if scheduler:
-                        if time.monotonic() - last_cleanup > 60:
-                            from aqa.callbacks import expire_tickets
+    load_dotenv(aqa_home() / ".env")
+    if role not in ("worker", "scheduler"):
+        raise SystemExit("请选择 worker 或 scheduler")
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        last_cleanup = 0.0
+        while True:
+            try:
+                if role == "worker":
+                    poll_tasks(pool)
+                    time.sleep(0.5)
+                    continue
+                if time.monotonic() - last_cleanup > 60:
+                    from aqa.callbacks import expire_tickets
 
-                            expire_tickets()
-                            last_cleanup = time.monotonic()
-                        schedule()
-                        for pair in due(["leased"]):
-                            try:
-                                recover(*pair)
-                            except (httpx.HTTPError, subprocess.SubprocessError, OSError):
-                                log.exception("暂时无法查询沙箱 %s，保留原租约", pair[0])
-                        if client:
-                            for pair in due(["pending", "sent", "sending"]):
-                                publish(client, *pair)
-                        time.sleep(1)
-                    else:
-                        for tid, gen in due(["pending"]):
-                            if claim(tid, gen):
-                                pool.submit(run, tid, gen)
-                        time.sleep(0.5)
-                except Exception:
-                    log.exception("调度暂时失败，稍后重试")
-                    time.sleep(3)
-    finally:
-        if client:
-            client.shutdown()
+                    expire_tickets()
+                    last_cleanup = time.monotonic()
+                schedule()
+                for pair in due("leased"):
+                    try:
+                        recover(*pair)
+                    except (httpx.HTTPError, subprocess.SubprocessError, OSError):
+                        log.exception("暂时无法查询沙箱 %s，保留原租约", pair[0])
+                time.sleep(1)
+            except Exception:
+                log.exception("调度暂时失败，稍后重试")
+                time.sleep(3)
 
 
 if __name__ == "__main__":

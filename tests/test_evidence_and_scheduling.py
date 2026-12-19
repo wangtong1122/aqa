@@ -106,11 +106,6 @@ def test_artifacts_path_traversal_trace_info_evidence_summary_and_reproduce(
     """AQA-08/20: 路径穿越拦截 400、query token 访问、离线 trace.zip 解析、证据摘要与一键复现。"""
     client, headers, tok = _boot(tmp_path, monkeypatch)
 
-    async def _noop(*_a: Any, **_k: Any) -> None:
-        return None
-
-    monkeypatch.setattr("aqa.api.routers.runs_defects.dispatch_task", _noop)
-
     with session_scope() as db:
         db.add(ProjectRow(id="artp", code="ART", name="产物测试"))
         v = VersionRow(project_id="artp", name="v1", status="active", is_baseline=False)
@@ -229,7 +224,9 @@ def test_artifacts_path_traversal_trace_info_evidence_summary_and_reproduce(
         json={"build_id": "b-1", "auto_diagnose": False},
     )
     assert r_rep.status_code == 200
-    assert r_rep.json()["status"] == "running"
+    assert r_rep.json()["status"] == "queued"
+    with session_scope() as db:
+        assert db.get(AgentTaskRow, r_rep.json()["task_id"]).status == "queued"
     assert r_rep.json()["run_id"]
 
     # 7. 项目 record_video_on_failure 开关读写

@@ -1,6 +1,6 @@
 # AQA 架构与功能设计
 
-> 本文在初始 grill-me 访谈（32 项决策）基础上，整合了补充产品需求、**AI 自主探索**、**每任务独立一次性容器隔离（local / docker / kubernetes）**与**全站通俗化交互改造**，并同步标注了当前实现进度。
+> 本文在初始 grill-me 访谈（32 项决策）基础上，整合了补充产品需求、**AI 自主探索**、**每任务独立一次性容器隔离（docker / kubernetes）**与**全站通俗化交互改造**，并同步标注了当前实现进度。
 > 代码位于本仓库（`github.com/wangtong1122/aqa`，`v2` 分支）。
 
 ---
@@ -64,7 +64,7 @@ flowchart TB
     subgraph Core["2. 平台核心（Python）"]
         API["aqa-api（FastAPI + SSE）<br/>项目/版本/需求/用例/探索/缺陷/报告/账号权限/规范管理"]
         Ingest["aqa-ingest（多格式解析管道）<br/>docx/xlsx/csv/pdf/md/html + 原型图(VL 识图)"]
-        Orch["aqa-sandbox-driver<br/>三模式调度：local / Docker 一次性容器 / K8s Job"]
+        Orch["aqa-sandbox-driver<br/>Docker 一次性容器 / K8s Job"]
         MCP["aqa-agent MCP 工具<br/>后台 Agent 共用平台工具与只读库"]
         Guard["aqa-guard<br/>预期锁 / 断言防削弱 / SQL 只读 / 白名单"]
     end
@@ -82,7 +82,7 @@ flowchart TB
     subgraph Store["5. 存储与事件"]
         DB["MySQL 8.0（InnoDB + utf8mb4 + Alembic）<br/>26 张表覆盖全生命周期测试资产"]
         OBJ["文件存储（本地目录 / K8s PVC；后续可扩展 MinIO/S3）<br/>上传文档与原型图 / 探索截图 / 证据 / 导出报告"]
-        Q["内存事件总线 + 沙箱 stdout 实时转发 SSE<br/>（多副本集群可扩展 Redis Pub/Sub）"]
+        Q["MySQL task_events + SSE 断线续传<br/>可选 Redis Stream 唤醒"]
     end
 
     SUT["被测系统（多端测试环境）<br/>企管端 / 员工端 / Web / H5 / 网关 API / 只读 DB"]
@@ -92,7 +92,8 @@ flowchart TB
     Hook --> API
     CC --> MCP
     API --> Ingest --> OBJ
-    API --> Orch
+    Scheduler -->|定时入队与租约恢复| DB
+    DB -->|轮询领取| Worker --> Orch
     Orch -->|"创建 Job"| Sandbox
     SDK --> MCP
     MCP --> Guard --> DB
@@ -101,8 +102,8 @@ flowchart TB
     Tools -.->|"出口白名单"| SUT
     Sandbox -->|"多仓只读挂载"| Repos
     Tools --> OBJ
-    API --> DB
-    API --> Q
+    API -->|提交任务| DB
+    DB --> Q --> API
 ```
 
 ### 3.1 模块划分（共 10 个核心包，保持克制）
@@ -113,7 +114,7 @@ flowchart TB
 | `aqa-web` | Vue 3 + Element Plus + ECharts 控制台（11 页完整工作台，全站通俗化中文表达，见 §7） |
 | `aqa-provider-proxy` | 模型协议转换代理（Node，复用 `data-agent`）：Anthropic ⇄ OpenAI、苍穹签名、`enc:v1:` 加密 API Key 解密、配置文件热重载、用量与脱敏 trace |
 | `aqa-ingest` | 多格式文档与原型图解析（`doc/docx/xlsx/md/csv/pdf/png/jpg/webp/html`），支持附件重新解析 |
-| `aqa-sandbox-driver` | 三模式统一任务调度（`local` / `docker` / `kubernetes`）、`aqa worker-exec` 容器内执行入口、`@@AQA_EVENT@@` 日志转发 SSE 与任务强制终止销毁容器 |
+| `aqa-sandbox-driver` | Worker 领取 MySQL 任务后启动沙箱（`docker` / `kubernetes`）、`aqa worker-exec` 容器内执行入口、`@@AQA_EVENT@@` 日志转发 SSE 与任务强制终止销毁容器 |
 | `aqa-agent` | Claude Agent SDK 封装：按工作流配置 Prompt、5 套 Skills、工具白名单、Hooks；全过程事件落盘并写入任务遥测（供页面任务工作台展示推理/工具轨迹、提示词与 Token 统计） |
 | `aqa-exploration` | AI 自主探索浏览器会话引擎（Playwright 无头控制、去重、防误删护栏、JS/HTTP 500 捕获、步进截图与发现沉淀） |
 | `aqa-guard` | 确定性硬守卫：预期哈希锁、断言防削弱 AST 检查、SQL 只读 AST 检查、出口域名白名单 |
@@ -193,7 +194,7 @@ flowchart LR
    - 记录跨端业务流：`业务场景 → 发起端 → 共享契约（后端 API / 核心库表与状态字段 / MQ 主题）→ 接收端`。
    - 业务规则提炼阶段扫描多仓库时由 AI 自动识别前后端路由与公共接口并生成初稿，QA/研发可在控制台增删改。
 3. **分析与执行双打通**：
-   - **分析期（用例设计 / 失败诊断）**：项目关联的所有代码仓库对 Agent 只读开放——`local` 模式通过 `add_dirs` 加入可读目录，`docker` 模式按宿主机**同路径** `:ro` 只读挂载进容器；Agent 先看端间契约，再同时检索企管端仓库、后端仓库、员工端仓库，把跨端状态变更写进同一条集成测试用例。
+   - **分析期（用例设计 / 失败诊断）**：项目关联的所有代码仓库对 Agent 只读开放，`docker` 模式按宿主机**同路径** `:ro` 只读挂载进容器；Agent 先看端间契约，再同时检索企管端仓库、后端仓库、员工端仓库，把跨端状态变更写进同一条集成测试用例。
    - **执行期（`aqa-runtime`）**：同一测试函数内可同时持有多个隔离的端上下文，例如：
      ```python
      admin_page = page_as("admin_a", base="admin_web")   # 企管端 PC 视口 + 账号 A 会话
@@ -334,7 +335,7 @@ erDiagram
 | :--- | :---: | :--- |
 | **M0 PoC 底座与安全守卫** | **已完成** | Provider Proxy、3 道确定性守卫、`ai_auto` + 4 种手动认证策略已沉淀为平台核心底座（历史 PoC 文件模式 CLI 与离线盲评代码已随平台化清理） |
 | **M1 全栈平台 MVP** | **已完成并验收通过** | 26 表数据库模型、全套 FastAPI 路由、11 页 Vue 3 控制台（全站通俗文案）、多格式文档解析与重新解析、规则提炼→用例设计→评审→脚本→执行诊断闭环、LIFO 数据清理、缺陷中心、质量驾驶舱、Word/PDF/HTML/MD 版本报告、账号与项目权限、Python 单测 + 11 页无头浏览器实测 0 报错 |
-| **M2 核心能力交付** | **已完成** | 已落地：AI 自主探索、历史避坑一键转规则/评审清单、按 Git Diff 圈选回归、每任务独立一次性容器调度（`local`/`docker`/`kubernetes` + 一键销毁）、AI 测试规范在线编辑、CI 提测 Webhook、多代码库与多 MySQL 只读库配置、模型 API Key 加密存储与 Proxy 热加载、分环节独立模型路由与单次任务临时换模型、页面内 AI 任务工作台与智能体遥测、原生上下文挂载（`.aqa-context/`）、脚本双跑幂等门禁、MySQL 8.0 统一存储与 Alembic 迁移、以及 `src/aqa/workflows/` 模块化拆解。<br/>**后续按需扩展**：① 本机 Claude Code CLI 独立 `aqa mcp-serve` 插件；② 多副本集群 S3/MinIO 对象存储与 Redis 事件总线切换 |
+| **M2 核心能力交付** | **已完成** | 已落地：AI 自主探索、历史避坑一键转规则/评审清单、按 Git Diff 圈选回归、每任务独立一次性容器调度（`docker`/`kubernetes` + 一键销毁）、AI 测试规范在线编辑、CI 提测 Webhook、多代码库与多 MySQL 只读库配置、模型 API Key 加密存储与 Proxy 热加载、分环节独立模型路由与单次任务临时换模型、页面内 AI 任务工作台与智能体遥测、原生上下文挂载（`.aqa-context/`）、脚本双跑幂等门禁、MySQL 8.0 统一存储与 Alembic 迁移、以及 `src/aqa/workflows/` 模块化拆解。<br/>**后续按需扩展**：① 本机 Claude Code CLI 独立 `aqa mcp-serve` 插件；② 多副本集群 S3/MinIO 对象存储与 Redis 事件总线切换 |
 
 ---
 
@@ -374,7 +375,7 @@ erDiagram
 | **镜像加固** | `deploy/coding-runtime/Dockerfile` | 非 root `10000:10000`、`readOnlyRootFilesystem`、`capabilities.drop: [ALL]`、移除 `curl`/`wget`、锁定 CLI 版本 |
 | **双命名空间 + 最小 RBAC + 默认拒绝网络策略** | `deploy/k8s/prod/runtime-manager-rbac.yaml`、`lui-api-network-policy.yaml` | 控制面与沙箱分命名空间；沙箱默认拒绝全部出入站，仅放通 DNS、Proxy/MCP、对象存储及项目被测环境网段 |
 | **配额与默认限制** | `deploy/k8s/prod/runtime-storage-policy.yaml` | 沙箱命名空间配 `ResourceQuota` + `LimitRange`（带浏览器 Pod 建议 2 CPU / 2 GiB） |
-| **三模式独立容器驱动 + 实时事件转发** | `runtime/*-runtime.driver.ts`、`sse-protocol.ts` | 已实现 `src/aqa/sandbox_driver/`（`local` / `docker` / `kubernetes`），沙箱内执行 `aqa worker-exec --task-id <id>`，通过 stdout `@@AQA_EVENT@@` 转发控制台 SSE 实时进度，支持任务取消即刻销毁容器与临时 Secret |
+| **独立容器驱动 + 实时事件转发** | `runtime/*-runtime.driver.ts`、`sse-protocol.ts` | 已实现 `src/aqa/sandbox_driver/`（`docker` / `kubernetes`），沙箱内执行 `aqa worker-exec --task-id <id>`，通过 stdout `@@AQA_EVENT@@` 转发控制台 SSE 实时进度，支持任务取消即刻销毁容器与临时 Secret |
 | **模型请求追踪** | Provider trace JSONL | Proxy 支持按日输出脱敏 JSONL，M0 排障与模型对比必开 |
 
 ---

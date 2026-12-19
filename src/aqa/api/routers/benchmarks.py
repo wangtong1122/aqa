@@ -1,6 +1,6 @@
 """固定样本对照评测走普通智能体队列，计入项目并发额度与模型用量。"""
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -9,7 +9,6 @@ from aqa.config import load_models
 from aqa.coordination.queue import submit
 from aqa.db.session import get_session
 from aqa.db.tables import AgentTaskRow, UserRow
-from aqa.sandbox_driver import dispatch_task
 from aqa.workflows.benchmark import Comparison
 
 router = APIRouter(prefix="/projects/{project_id}/benchmarks", tags=["评测"])
@@ -39,7 +38,6 @@ def comparisons(
 def start_comparison(
     project_id: str,
     body: Comparison,
-    bg: BackgroundTasks,
     db: Session = Depends(get_session),
     user: UserRow = Depends(require_qa),
 ):
@@ -49,10 +47,9 @@ def start_comparison(
     task = AgentTaskRow(
         project_id=project_id,
         workflow="benchmark",
-        status="running",
         payload=body.model_dump(),
         created_by=user.username,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
+    submit(db, task)
     return {"task_id": task.id}

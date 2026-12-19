@@ -1,7 +1,6 @@
 """跨项目运维入口。所有查询先限定项目，再分页。"""
 
 import re
-from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -10,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_admin, require_qa
 from aqa.api.version_scope import assert_writable_version
-from aqa.coordination.queue import limit, mode
+from aqa.coordination.queue import limit
 from aqa.coordination.service import next_run
 from aqa.db.session import get_session, session_scope
 from aqa.db.tables import (
@@ -116,7 +115,7 @@ def overview(project_id: str, user: UserRow = Depends(get_current_user), db: Ses
     ).all()
     return {
         "role": role if user.role != "viewer" else "viewer",
-        "mode": mode(),
+        "mode": "mysql",
         "global": limit(db, "global", 4),
         "capacity": limit(db, "project:" + project_id, 2),
         "schedules": schedules,
@@ -160,8 +159,8 @@ def add_schedule(
 ):
     owner(db, user, project_id)
     version = assert_writable_version(db, project_id, version_id)
-    if mode() == "local" or version.status != "active":
-        raise HTTPException(409, "需要独立调度器和进行中的版本")
+    if version.status != "active":
+        raise HTTPException(409, "只能为进行中的版本创建计划")
     try:
         if len(cron) > 100:
             raise ValueError()
@@ -195,30 +194,3 @@ def toggle(
     row.next_run = next_run(row.cron)
     db.commit()
     return row
-
-
-@router.post("/projects/{project_id}/redeliver/{task_id}")
-def redeliver(
-    project_id: str, task_id: str, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)
-):
-    owner(db, user, project_id)
-    row = db.scalar(
-        select(OutboxRow)
-        .join(AgentTaskRow)
-        .where(
-            AgentTaskRow.project_id == project_id,
-            OutboxRow.task_id == task_id,
-            AgentTaskRow.status == "queued",
-            OutboxRow.state == "dead",
-        )
-        .with_for_update()
-    )
-    if not row:
-        raise HTTPException(409, "仅可重投未执行的投递失败任务")
-    row.state = "pending"
-    row.failures = 0
-    row.generation += 1
-    row.ready_at = datetime.now(UTC)
-    row.error = ""
-    db.commit()
-    return {"status": "queued"}

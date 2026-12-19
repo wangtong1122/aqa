@@ -8,7 +8,7 @@ MySQL 共 46 张业务表、534 个字段。另有迁移表 `alembic_version`，
 
 |业务问题|表|用途|字段数|
 |---|---|---|---:|
-|如何调度与恢复|[task_outbox](#task_outbox)|任务与消息同事务入库，领取时校验投递轮次|6|
+|如何调度与恢复|[task_outbox](#task_outbox)|MySQL 任务队列，领取时校验状态与轮次|6|
 |如何调度与恢复|[task_attempts](#task_attempts)|任务执行租约和恢复记录|6|
 |如何调度与恢复|[task_events](#task_events)|按任务追加的执行事件与断线续传游标|4|
 |如何调度与恢复|[task_schedules](#task_schedules)|按上海时区执行的定时测试计划|8|
@@ -57,15 +57,15 @@ MySQL 共 46 张业务表、534 个字段。另有迁移表 `alembic_version`，
 
 ## task_outbox
 
-任务与消息同事务入库，领取时校验投递轮次
+MySQL 任务队列，领取时校验状态与轮次
 
 |字段|MySQL 类型|允许空值|键|含义|
 |---|---|---|---|---|
 |`task_id`|`VARCHAR(36)`|否|PK → `agent_tasks.id`|任务标识|
-|`state`|`VARCHAR(16)`|否||投递状态|
-|`generation`|`INTEGER`|否||消息轮次，过期消息不允许再次启动|
-|`failures`|`INTEGER`|否||连续投递失败次数|
-|`ready_at`|`DATETIME(6)`|否||下次投递或检查租约的时间|
+|`state`|`VARCHAR(16)`|否||队列状态（pending、leased、done）|
+|`generation`|`INTEGER`|否||领取轮次，旧租约不得再次启动任务|
+|`failures`|`INTEGER`|否||旧版投递失败次数，保留用于兼容历史记录|
+|`ready_at`|`DATETIME(6)`|否||下次领取或检查租约的时间|
 |`error`|`VARCHAR(200)`|否||错误|
 
 ## task_attempts
@@ -75,8 +75,8 @@ MySQL 共 46 张业务表、534 个字段。另有迁移表 `alembic_version`，
 |字段|MySQL 类型|允许空值|键|含义|
 |---|---|---|---|---|
 |`task_id`|`VARCHAR(36)`|否|PK → `agent_tasks.id`|任务标识|
-|`generation`|`INTEGER`|否|PK|消息轮次，过期消息不允许再次启动|
-|`worker`|`VARCHAR(128)`|否||消费任务的实例|
+|`generation`|`INTEGER`|否|PK|领取轮次，旧租约不得再次启动任务|
+|`worker`|`VARCHAR(128)`|否||领取任务的实例|
 |`started_at`|`DATETIME(6)`|否||开始时间|
 |`heartbeat`|`DATETIME(6)`|否||最近心跳时间|
 |`note`|`VARCHAR(255)`|否||最近处理说明|

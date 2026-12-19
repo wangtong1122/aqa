@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -43,7 +43,6 @@ from aqa.db.tables import (
 from aqa.db.utils import collect_project_repos, normalize_local_path
 from aqa.quality_gates import preview_execution_scope, resolve_scope_requirements
 from aqa.runtime.db import ReadonlyDB
-from aqa.sandbox_driver import dispatch_task
 from aqa.workflows import db_to_project_config
 
 router = APIRouter(prefix="/projects", tags=["Projects"])
@@ -435,7 +434,6 @@ def preview_project_autopilot(
 @router.post("/{project_id}/autopilot")
 def start_project_autopilot(
     project_id: str,
-    bg: BackgroundTasks,
     body: AutopilotTriggerReq | None = None,
     user: UserRow = Depends(require_qa),
     db: Session = Depends(get_session),
@@ -512,19 +510,18 @@ def start_project_autopilot(
         project_id=project_id,
         version_id=ver.id,
         workflow="full_auto",
-        status="running",
         model=norm_model or "",
         payload={**req.model_dump(), "model": norm_model, "version_id": ver.id, "created_by": user.username},
         created_by=user.username,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
+    submit(db, task)
     return {
         "task_id": task.id,
         "project_id": project_id,
         "version_id": ver.id,
         "version_name": ver.name,
-        "status": task.status if task else "running",
+        "status": task.status,
     }
 
 
@@ -536,7 +533,7 @@ class ResumeRequest(BaseModel):
 
 @router.post("/{project_id}/autopilot/{task_id}/resume")
 def resume_autopilot(
-    project_id: str, task_id: str, body: ResumeRequest, bg: BackgroundTasks,
+    project_id: str, task_id: str, body: ResumeRequest,
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     """新任务只继承服务端保存的参数，不能在续跑时替换构建、环境或测试范围。"""
@@ -563,9 +560,9 @@ def resume_autopilot(
     options.update(version_id=parent.version_id, force=False, created_by=user.username,
                    resume_from=parent.id, from_stage=body.from_stage, report_only=body.report_only)
     task = AgentTaskRow(project_id=project_id, version_id=parent.version_id, workflow="full_auto",
-                        status="running", model=parent.model, payload=options, created_by=user.username)
+                        model=parent.model, payload=options, created_by=user.username)
     db.add(task)
-    submit(db, bg, dispatch_task, task)
+    submit(db, task)
     return {"task_id": task.id, "resume_from": parent.id, "from_stage": body.from_stage}
 
 

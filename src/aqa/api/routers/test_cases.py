@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -60,7 +60,6 @@ from aqa.quality_gates import (
     refresh_manifest_summary,
     select_executable_scripts,
 )
-from aqa.sandbox_driver import dispatch_task
 from aqa.workflows import expectation_hash, match_case_trace
 from aqa.workflows.runtime_bridge import _case_to_test_point
 
@@ -444,7 +443,7 @@ def delete_test_case(project_id: str, version_id: str, case_id: str, user: UserR
 # ---- AI 用例设计、AI 用例评审与人工关卡 ① 落库锁定（P0/P1 自动入回归）
 @router.post("/versions/{version_id}/test-cases/generate")
 def trigger_generate(
-    project_id: str, version_id: str, body: GenerateReq, bg: BackgroundTasks,
+    project_id: str, version_id: str, body: GenerateReq,
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     assert_project_access(db, user, project_id)
@@ -458,12 +457,12 @@ def trigger_generate(
     payload["requirement_id"] = req_id
     payload["custom_prompt"] = (body.custom_prompt or "").strip()
     task = AgentTaskRow(
-        project_id=project_id, version_id=version_id, workflow="case_design", status="running",
+        project_id=project_id, version_id=version_id, workflow="case_design",
         model=body.model or "", payload=payload, created_by=user.username,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
-    return {"task_id": task.id, "status": task.status if task else "running"}
+    submit(db, task)
+    return {"task_id": task.id, "status": task.status}
 
 
 _SAFE_BATCH_ID_RE = re.compile(r"^[a-f0-9]{12,36}$")
@@ -579,7 +578,6 @@ def trigger_import_generate(
     project_id: str,
     version_id: str,
     body: ImportGenerateReq,
-    bg: BackgroundTasks,
     user: UserRow = Depends(require_qa),
     db: Session = Depends(get_session),
 ) -> dict[str, Any]:
@@ -742,16 +740,15 @@ def trigger_import_generate(
         project_id=project_id,
         version_id=version_id,
         workflow="case_import",
-        status="running",
         model=body.model or "",
         payload=task_payload,
         created_by=user.username,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
+    submit(db, task)
     return {
         "task_id": task.id,
-        "status": task.status if task else "running",
+        "status": task.status,
         "batch_id": batch_id,
         "imported_count": n_cases,
         "target": resolved_target,
@@ -761,7 +758,7 @@ def trigger_import_generate(
 
 @router.post("/versions/{version_id}/test-cases/review")
 def trigger_review(
-    project_id: str, version_id: str, body: ReviewTriggerReq, bg: BackgroundTasks,
+    project_id: str, version_id: str, body: ReviewTriggerReq,
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     assert_project_access(db, user, project_id)
@@ -774,12 +771,12 @@ def trigger_review(
     payload = body.model_dump()
     payload["requirement_id"] = req_id
     task = AgentTaskRow(
-        project_id=project_id, version_id=version_id, workflow="case_review", status="running",
+        project_id=project_id, version_id=version_id, workflow="case_review",
         model=body.model or "", payload=payload, created_by=user.username,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
-    return {"task_id": task.id, "status": task.status if task else "running"}
+    submit(db, task)
+    return {"task_id": task.id, "status": task.status}
 
 
 @router.get("/versions/{version_id}/reviews")
@@ -1146,7 +1143,6 @@ def toggle_baseline_regression(
 def generate_baseline_regression_cases(
     project_id: str,
     body: BaselineRegressionGenerateReq,
-    bg: BackgroundTasks,
     user: UserRow = Depends(require_qa),
     db: Session = Depends(get_session),
 ) -> dict[str, Any]:
@@ -1198,7 +1194,6 @@ def generate_baseline_regression_cases(
         project_id=project_id,
         version_id=target.id,
         workflow="case_design",
-        status="running",
         model=(body.model or "").strip(),
         payload={
             "requirement_id": req_id,
@@ -1209,10 +1204,10 @@ def generate_baseline_regression_cases(
         created_by=user.username,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
+    submit(db, task)
     return {
         "task_id": task.id,
-        "status": task.status if task else "running",
+        "status": task.status,
         "version_id": target.id,
         "version_name": target.name,
         "baseline_version_id": _baseline_version_for_project(db, project_id).id,
@@ -1223,7 +1218,6 @@ def generate_baseline_regression_cases(
 def run_baseline_regression(
     project_id: str,
     body: BaselineRegressionRunReq,
-    bg: BackgroundTasks,
     user: UserRow = Depends(require_qa),
     db: Session = Depends(get_session),
 ) -> dict[str, Any]:
@@ -1298,7 +1292,6 @@ def run_baseline_regression(
         project_id=project_id,
         version_id=baseline.id,
         workflow="test_execution",
-        status="running",
         model=(body.model or "").strip(),
         payload={
             "run_id": run.id,
@@ -1310,7 +1303,7 @@ def run_baseline_regression(
         created_by=user.username,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
+    submit(db, task)
     return {
         "run_id": run.id,
         "task_id": task.id,
@@ -1322,14 +1315,14 @@ def run_baseline_regression(
         "missing_scripts": missing_dicts,
         "stale_scripts": stale_dicts,
         "baseline_version_id": baseline.id,
-        "status": task.status if task else "running",
+        "status": task.status,
     }
 
 
 # ---- 自动化脚本生成与手动编辑（均走断言守卫）
 @router.post("/versions/{version_id}/scripts/generate")
 def trigger_script_gen(
-    project_id: str, version_id: str, body: ScriptGenReq, bg: BackgroundTasks,
+    project_id: str, version_id: str, body: ScriptGenReq,
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
     assert_project_access(db, user, project_id)
@@ -1348,12 +1341,12 @@ def trigger_script_gen(
     elif any(c.version_id != ver.id for c in cases):
         raise HTTPException(status_code=400, detail="测试用例不属于当前子版本")
     task = AgentTaskRow(
-        project_id=project_id, version_id=version_id, workflow="script_generation", status="running",
+        project_id=project_id, version_id=version_id, workflow="script_generation",
         model=body.model or "", payload=body.model_dump(), created_by=user.username,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
-    return {"task_id": task.id, "status": task.status if task else "running"}
+    submit(db, task)
+    return {"task_id": task.id, "status": task.status}
 
 
 @router.put("/versions/{version_id}/test-cases/{case_id}/script")

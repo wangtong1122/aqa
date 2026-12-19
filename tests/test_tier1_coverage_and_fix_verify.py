@@ -263,10 +263,6 @@ def test_fix_verification_loop_blocked_reopen_healed_pass_and_manual_close(
 ) -> None:
     """AQA-07: 缺脚本阻塞不关单、失败自动重开、自愈阻塞不关单、通过自动关单入回归、手动例外关闭必填原因。"""
     client, headers = _boot(tmp_path, monkeypatch)
-    # 屏蔽真实后台执行
-    monkeypatch.setattr("aqa.api.routers.runs_defects.dispatch_task", lambda *_a, **_k: _noop())
-    monkeypatch.setattr("aqa.api.routers.cockpit_evolution.dispatch_task", lambda *_a, **_k: _noop())
-
     with session_scope() as db:
         p = ProjectRow(id="fvproj", code="FV", name="复测项目")
         db.add(p)
@@ -430,7 +426,3 @@ def test_fix_verification_loop_blocked_reopen_healed_pass_and_manual_close(
 
     with session_scope() as db:
         assert db.query(DefectVerificationRow).filter_by(defect_id=d2_id).count() == 1
-
-
-async def _noop() -> None:
-    return None

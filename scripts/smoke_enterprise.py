@@ -1,4 +1,4 @@
-"""由 smoke_enterprise.sh 在隔离的 API 容器中执行，验证源码与报告两个主题。"""
+"""由 smoke_enterprise.sh 在隔离的 API 容器中执行，验证源码索引和异步报告的 MySQL 调度。"""
 
 import io
 import os
@@ -95,3 +95,12 @@ if __name__ == "__main__":
         path = versions + "/" + created["id"]
         check_history(api, path)
         check_reports(api, path)
+        for _ in range(10):
+            ops = api.get("projects/orders/operations").raise_for_status().json()
+            assert ops["mode"] == "mysql" and len(ops["tasks"]) == 31
+            if all(t["status"] == "completed" and t["state"] == "done" for t in ops["tasks"]):
+                print("31 个任务全部完成，MySQL 租约已释放")
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError("仍有任务未正常结束")

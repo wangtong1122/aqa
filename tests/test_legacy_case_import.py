@@ -34,7 +34,7 @@ from aqa.ingest.legacy_cases import (
 from aqa.ingest.parser import parse_file
 from aqa.sandbox_driver import reset_sandbox_driver
 from aqa.secrets import generate_master_key
-from tests.helpers import seed_demo_projects
+from tests.helpers import pending_tasks, seed_demo_projects
 
 # ---------------------------------------------------------------- 夹具与样本构造
 
@@ -440,16 +440,7 @@ def test_import_preview_and_generate_api_validation_and_requirement_sync(
     )
     assert bad_batch.status_code == 400
 
-    # 4) Mock dispatch_task 验证触发接口：选中子集 [1, 3, 5]、自动同步需求并归档知识库
-    dispatched: list[str] = []
-
-    async def _fake_dispatch(task_id: str) -> None:
-        dispatched.append(task_id)
-
-    import aqa.api.routers.test_cases as tc_router
-
-    monkeypatch.setattr(tc_router, "dispatch_task", _fake_dispatch)
-
+    # 4) 触发后检查任务入队、需求同步与知识库归档
     gen_resp = client.post(
         f"/api/v1/projects/worknumber/versions/{vid}/test-cases/import-generate",
         headers=headers,
@@ -466,7 +457,7 @@ def test_import_preview_and_generate_api_validation_and_requirement_sync(
     assert gen_resp.status_code == 200, gen_resp.text
     gdata = gen_resp.json()
     assert gdata["imported_count"] == 3
-    assert gdata["task_id"] in dispatched
+    assert gdata["task_id"] in pending_tasks()
     assert len(gdata["synced_requirements"]) == 2
     assert all(r["created"] is True for r in gdata["synced_requirements"])
     synced_codes = {r["code"] for r in gdata["synced_requirements"]}
@@ -533,15 +524,6 @@ async def test_run_imported_case_design_workflow_end_to_end_with_mock_agent(
         files=[("files", ("codearts_e2e.xlsx", io.BytesIO(xlsx_path.read_bytes()), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))],
     ).json()
     batch_id = prev["batch_id"]
-
-    import aqa.api.routers.test_cases as tc_router
-
-    captured_tasks: list[str] = []
-
-    async def _noop_dispatch(task_id: str) -> None:
-        captured_tasks.append(task_id)
-
-    monkeypatch.setattr(tc_router, "dispatch_task", _noop_dispatch)
 
     # ---- 场景 A：transform_and_enhance（自动匹配需求 + 分批保存 + 覆盖追踪 + 阶段二红蓝对抗修订与补漏）
     g_enh = client.post(
@@ -835,8 +817,6 @@ def test_resolve_primary_requirement_comma_separated() -> None:
 
 @pytest.mark.asyncio
 async def test_run_imported_case_design_auto_sharding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import aqa.api.routers.test_cases as tc_router
-
     client = _setup_env(tmp_path, monkeypatch)
     login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "Admin@123456"})
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
@@ -865,11 +845,6 @@ async def test_run_imported_case_design_auto_sharding(tmp_path: Path, monkeypatc
     ).json()
     assert prev["total_cases"] == 32
     batch_id = prev["batch_id"]
-
-    async def _noop_dispatch(_task_id: str) -> None:
-        return None
-
-    monkeypatch.setattr(tc_router, "dispatch_task", _noop_dispatch)
 
     gen = client.post(
         f"/api/v1/projects/worknumber/versions/{vid}/test-cases/import-generate",

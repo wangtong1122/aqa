@@ -33,6 +33,14 @@ from aqa.db.tables import (
 )
 
 
+def pending_tasks() -> set[str]:
+    from aqa.db.session import session_scope
+    from aqa.db.tables import OutboxRow
+
+    with session_scope() as db:
+        return set(db.scalars(select(OutboxRow.task_id).filter_by(state="pending")))
+
+
 def _exp_hash(exps: list[dict]) -> str:
     raw = json.dumps(sorted(exps, key=lambda e: e["id"]), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
@@ -27,7 +27,6 @@ from aqa.db.tables import (
     TestCaseRow,
     UserRow,
 )
-from aqa.sandbox_driver import dispatch_task
 
 router = APIRouter(prefix="/projects/{project_id}/versions/{version_id}/explorations", tags=["AI Exploration"])
 
@@ -188,14 +187,14 @@ def suggest_charters(
 
 @router.post("")
 def start_exploration(
-    project_id: str, version_id: str, body: ExplorationCreateReq, bg: BackgroundTasks,
+    project_id: str, version_id: str, body: ExplorationCreateReq,
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict[str, Any]:
     assert_project_access(db, user, project_id)
     assert_writable_version(db, project_id, version_id)
 
     task = AgentTaskRow(
-        project_id=project_id, version_id=version_id, workflow="exploration", status="running",
+        project_id=project_id, version_id=version_id, workflow="exploration",
         model=body.model or "", payload=body.model_dump(), created_by=user.username,
     )
     db.add(task)
@@ -211,8 +210,8 @@ def start_exploration(
     db.add(session)
     db.flush()
     task.payload = {**body.model_dump(), "session_id": session.id}
-    submit(db, bg, dispatch_task, task)
-    return {"session_id": session.id, "task_id": task.id, "status": task.status if task else "running"}
+    submit(db, task)
+    return {"session_id": session.id, "task_id": task.id, "status": task.status}
 
 
 @router.get("/{session_id}")

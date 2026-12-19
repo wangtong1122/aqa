@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -28,7 +29,6 @@ def test_run_comparison_in_dispatcher(client, monkeypatch):
     skills = client.get("/api/v1/projects/orders/skills").json()
     client.put("/api/v1/projects/orders/skills", json={**skills, "skills": [SKILL]}).raise_for_status()
     monkeypatch.setattr(benchmarks, "load_models", lambda: SimpleNamespace(models={"demo": {}}))
-    monkeypatch.setattr(benchmarks, "dispatch_task", _execute_workflow)
     prompts = []
 
     async def model(task):
@@ -43,7 +43,11 @@ def test_run_comparison_in_dispatcher(client, monkeypatch):
 
     monkeypatch.setattr(runner, "run_agent", model)
     payload = {"arms": [{"model": "demo"}, {"model": "demo", "project_skills": True, "prompt": "严格核实"}]}
-    client.post(path, json=payload).raise_for_status()
+    from aqa.coordination.queue import claim
+
+    tid = client.post(path, json=payload).raise_for_status().json()["task_id"]
+    assert claim(tid, 1)
+    asyncio.run(_execute_workflow(tid))
     row = client.get(path).json()["runs"][0]
     assert len(prompts) == 2 and prompts[0] == prompts[1]
     a, b = row["result"]["arms"]

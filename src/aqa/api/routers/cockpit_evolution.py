@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hmac
 import json
 import os
@@ -15,7 +14,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 import yaml
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -47,6 +46,7 @@ from aqa.config import (
     normalize_workflow,
     workspace_root,
 )
+from aqa.coordination.events import recent, recent_batch, stream
 from aqa.coordination.queue import submit
 from aqa.db.auth_hash import decode_access_token
 from aqa.db.session import get_session, session_scope, storage_root
@@ -82,9 +82,9 @@ from aqa.reports import (
     render_version_report,
 )
 from aqa.runtime.trace_dissector import dissect_trace_zip
-from aqa.sandbox_driver import cancel_dispatched_task, dispatch_task, get_sandbox_driver
+from aqa.sandbox_driver import cancel_dispatched_task, get_sandbox_driver
 from aqa.secrets import decrypt_value
-from aqa.workflows import event_bus, match_case_trace
+from aqa.workflows import match_case_trace
 from aqa.workflows.defects import defect_verification_to_view, start_defect_verification
 
 router = APIRouter(tags=["Cockpit, Evolution, Reports & Models"])
@@ -678,10 +678,9 @@ def generate_report(
     ver = db.get(VersionRow, version_id)
     if not ver or ver.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
-    from aqa.coordination.queue import enqueue, mode
 
     validate_manifest(db, project_id, version_id, body.manifest_id, body.build_id, body.environment)
-    if background and mode() != "local":
+    if background:
         task = AgentTaskRow(
             project_id=project_id,
             version_id=version_id,
@@ -690,9 +689,8 @@ def generate_report(
             created_by=user.username,
         )
         db.add(task)
-        enqueue(db, task)
-        db.commit()
-        return {"task_id": task.id, "status": "queued"}
+        submit(db, task)
+        return {"task_id": task.id, "status": task.status}
     rep = build_report(db, proj, ver, body, user.username)
     db.add(rep)
     db.commit()
@@ -1046,7 +1044,6 @@ class WebhookTriggerReq(BaseModel):
 @router.post("/webhooks/trigger")
 def webhook_trigger_run(
     body: WebhookTriggerReq,
-    bg: BackgroundTasks,
     x_aqa_webhook_token: str | None = Header(default=None),
     db: Session = Depends(get_session),
 ) -> dict[str, Any]:
@@ -1079,7 +1076,7 @@ def webhook_trigger_run(
         if not fix_build:
             raise HTTPException(status_code=400, detail="触发缺陷修复复测（verify_defect_ids）时必须提供 build_id")
         env_name = (body.environment or "default").strip() or "default"
-        dispatched_ver_tasks: list[str] = []
+        verification_tasks: list[AgentTaskRow] = []
         for did in dict.fromkeys(str(x).strip() for x in body.verify_defect_ids if str(x).strip()):
             d_row = db.get(DefectRow, did)
             if not d_row or d_row.project_id != body.project_id or d_row.status == "rejected_fp":
@@ -1094,7 +1091,7 @@ def webhook_trigger_run(
                 triggered_by=body.triggered_by,
             )
             if v_task is not None:
-                dispatched_ver_tasks.append(v_task.id)
+                verification_tasks.append(v_task)
             ver_results.append(
                 {
                     "defect_id": d_row.id,
@@ -1106,7 +1103,7 @@ def webhook_trigger_run(
                     **v_details,
                 }
             )
-        submit(db, bg, dispatch_task, *(db.get(AgentTaskRow, tid) for tid in dispatched_ver_tasks))
+        submit(db, *verification_tasks)
         if not body.changed_files:
             return {
                 "version_id": ver.id,
@@ -1190,7 +1187,7 @@ def webhook_trigger_run(
     db.add(run)
     db.flush()
     task = AgentTaskRow(
-        project_id=body.project_id, version_id=ver.id, workflow="test_execution", status="running", model="",
+        project_id=body.project_id, version_id=ver.id, workflow="test_execution", model="",
         payload={
             "run_id": run.id,
             "case_ids": runnable_ids,
@@ -1201,7 +1198,7 @@ def webhook_trigger_run(
         created_by=body.triggered_by,
     )
     db.add(task)
-    submit(db, bg, dispatch_task, task)
+    submit(db, task)
     return {
         "run_id": run.id,
         "task_id": task.id,
@@ -1214,13 +1211,13 @@ def webhook_trigger_run(
         "skipped_count": len(blocked_ids),
         "missing_scripts": missing_dicts,
         "stale_scripts": stale_dicts,
-        "status": "running",
+        "status": task.status,
     }
 
 
 @router.get("/runtime/status")
 def get_runtime_status(_: UserRow = Depends(get_current_user)) -> dict[str, Any]:
-    """查询当前沙箱调度驱动状态（local / docker / kubernetes 每任务独立一次性容器）。"""
+    """查询当前沙箱调度驱动状态（docker / kubernetes 每任务独立一次性容器）。"""
     return get_sandbox_driver().health()
 
 
@@ -1312,8 +1309,7 @@ def list_tasks(
             stmt = stmt.where(AgentTaskRow.workflow.in_(wfs))
     rows = db.scalars(stmt).all()
     matched = [t for t in rows if _task_matches_scope(t, scope)][:capped_limit]
-    from aqa.coordination.events import durable, recent_batch
-    histories = recent_batch(db, [t.id for t in matched]) if durable() else {}
+    histories = recent_batch(db, [t.id for t in matched])
     return [_serialize_task(t, histories.get(t.id)) for t in matched]
 
 
@@ -1323,8 +1319,7 @@ def get_task(task_id: str, user: UserRow = Depends(get_current_user), db: Sessio
     if not t:
         raise HTTPException(status_code=404, detail="任务不存在")
     assert_project_access(db, user, t.project_id)
-    from aqa.coordination.events import durable, recent
-    return _serialize_task(t, recent(db, t.id) if durable() else None)
+    return _serialize_task(t, recent(db, t.id))
 
 
 @router.post("/tasks/{task_id}/cancel")
@@ -1383,7 +1378,7 @@ def cleanup_tasks(
 async def stream_task_events(task_id: str, request: Request):
     """通过 SSE（`sse-starlette`）实时推送任务进度事件。
 
-    在短事务内完成鉴权与历史事件快照后立即归还数据库连接，避免长连接 SSE 耗尽 MySQL 连接池。
+    在短事务内完成鉴权后立即归还数据库连接，避免长连接 SSE 耗尽 MySQL 连接池。
     """
     with session_scope() as db:
         user = resolve_user_from_request(request, db)
@@ -1391,31 +1386,5 @@ async def stream_task_events(task_id: str, request: Request):
         if not t:
             raise HTTPException(status_code=404, detail="任务不存在")
         assert_project_access(db, user, t.project_id)
-        from aqa.coordination.events import durable, stream
-        if durable():
-            return EventSourceResponse(stream(request, task_id), ping=20, headers={"Cache-Control":"no-cache"})
-        initial_events = list(t.events or [])
-        initial_status = t.status
 
-    async def gen():
-        for ev in initial_events:
-            yield {"data": json.dumps(ev, ensure_ascii=False)}
-        if initial_status in ("completed", "failed", "cancelled"):
-            yield {"data": json.dumps({"type": "done", "status": initial_status}, ensure_ascii=False)}
-            return
-        q = event_bus.subscribe(f"task:{task_id}")
-        try:
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    ev = await asyncio.wait_for(q.get(), timeout=20.0)
-                except TimeoutError:
-                    continue
-                yield {"data": json.dumps(ev, ensure_ascii=False)}
-                if ev.get("type") == "done":
-                    break
-        finally:
-            event_bus.unsubscribe(f"task:{task_id}", q)
-
-    return EventSourceResponse(gen(), ping=20, headers={"Cache-Control": "no-cache"})
+    return EventSourceResponse(stream(request, task_id), ping=20, headers={"Cache-Control": "no-cache"})

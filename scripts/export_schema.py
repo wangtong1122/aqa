@@ -33,12 +33,12 @@ replaced_by 替换该版本的账号
 last_task 上次发起的任务 ID
 cost_usd SDK 估算费用（美元），无报价时为空
 action 操作名称
-worker 消费任务的实例
-ready_at 下次投递或检查租约的时间
+worker 领取任务的实例
+ready_at 下次领取或检查租约的时间
 message 通知内容
 heartbeat 最近心跳时间
-failures 连续投递失败次数
-generation 消息轮次，过期消息不允许再次启动
+failures 旧版投递失败次数，保留用于兼容历史记录
+generation 领取轮次，旧租约不得再次启动任务
 approved 负责人是否通过签核
 next_run 下次触发时间
 author 记录作者
@@ -50,7 +50,7 @@ cron 上海时区五段调度表达式
 tokens 会话消耗的 Token
 comment 处理意见
 target 目标对象标识
-state 投递状态
+state 队列状态（pending、leased、done）
 reviewer 签核账号
 note 最近处理说明
 enabled 是否启用

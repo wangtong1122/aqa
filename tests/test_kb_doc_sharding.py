@@ -14,6 +14,7 @@ from aqa import workflows
 from aqa.agent import runner as agent_runner
 from aqa.agent.runner import AgentResult, AgentTask
 from aqa.config import RuntimeSettings, load_models
+from aqa.coordination.events import recent
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import (
     AgentTaskRow,
@@ -157,6 +158,7 @@ def test_kb_doc_sharding_coverage_dedupe_and_gap_fill(defer_review: bool, tmp_pa
 
     with session_scope() as db:
         task_row = db.get(AgentTaskRow, tid)
+        events = recent(db, tid)
         rows = db.scalars(select(CaseRow).where(CaseRow.project_id == "kbproj", CaseRow.version_id == vid)).all()
     assert task_row is not None
     assert task_row.status == "completed", task_row.error
@@ -175,7 +177,7 @@ def test_kb_doc_sharding_coverage_dedupe_and_gap_fill(defer_review: bool, tmp_pa
     assert res["coverage_before_gap_fill"]["docs_covered"] == 11
     assert res["coverage_before_gap_fill"]["rules_covered"] == 1
     assert len(rows) == 12
-    ev_types = {e.get("type") for e in (task_row.events or [])}
+    ev_types = {e.get("type") for e in events}
     assert {"kb_sharding_started", "kb_gap_fill_round_completed", "kb_coverage_completed"} <= ev_types
     assert any(c.startswith("知识库分片") for c in calls)
     assert any(c.startswith("覆盖率补漏") for c in calls)
@@ -247,6 +249,7 @@ def test_kb_doc_sharding_rule_extraction_coverage_and_gap_fill(tmp_path: Path, m
 
     with session_scope() as db:
         task_row = db.get(AgentTaskRow, tid)
+        events = recent(db, tid)
         rules = db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == "rulekb")).all()
     assert task_row is not None
     assert task_row.status == "completed", task_row.error
@@ -263,7 +266,7 @@ def test_kb_doc_sharding_rule_extraction_coverage_and_gap_fill(tmp_path: Path, m
     assert res["coverage_before_gap_fill"]["docs_covered"] == 11
     dup_rule = next(r for r in rules if r.title == "跨分片重复规则")
     assert len((dup_rule.trace or {}).get("doc_refs") or []) >= 2
-    ev_types = {e.get("type") for e in (task_row.events or [])}
+    ev_types = {e.get("type") for e in events}
     assert {"kb_sharding_started", "kb_gap_fill_round_completed", "kb_coverage_completed"} <= ev_types
     assert any(c.startswith("业务规则分片") for c in calls)
     assert any(c.startswith("规则补漏") for c in calls)

@@ -36,7 +36,7 @@
 
 ### 2.1 模块与触发入口汇总表
 
-> 所有异步任务均经 13 个同步 `def` HTTP 路由（共 14 处 `bg.add_task(asyncio.run, dispatch_task(...))` 调用）派发至 `execute_task_in_process` 对应的 **8 个** `agent_tasks.workflow`。下表省略统一前缀 `/api/v1`。
+> 顶层异步任务统一写入 MySQL，Worker 领取后执行。下表省略统一前缀 `/api/v1`。
 
 | 模块 | 核心定位 | `workflow` | 触发 HTTP API（主要入口） | 执行形态 | 模型 Route Key（回退链） | 启用技能 | 关键并发 / 超时 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -106,7 +106,7 @@ flowchart LR
 
 ### 3.2 沙箱派发与 `aqa worker-exec`
 
-控制面 13 个同步 `def` 路由写入 `AgentTaskRow(status="running")` 后，通过 `BackgroundTasks` 调用 `asyncio.run(dispatch_task(task.id))`（`src/aqa/sandbox_driver/dispatcher.py:77-110`）。`_build_launch_spec`（`dispatcher.py:46-74`）收集 `repo_paths`、`proxy_url` 与 `secret_env`（`AQA_TASK_TOKEN_SECRET`、`AQA_SECRET_KEY`、`*_DSN` 及 `default_auth.options` 中 `*_env` 指向的变量），写入 `execution_mode` 与 `container_ref` 后启动一次性容器执行 `aqa worker-exec --task-id <id>`，容器内调用 `execute_task_in_process`（`dispatcher.py:133-197`）分发到 8 个工作流。
+API 在业务事务中写入 `agent_tasks` 和 `task_outbox`。Worker 通过 `coordination.queue.claim` 领取任务并将状态从 `queued` 更新为 `running`。源码索引和异步报告由 Worker 执行，沙箱任务交给 `dispatch_task(task_id, generation=gen)`。`_build_launch_spec`（`dispatcher.py:46-74`）收集 `repo_paths`、`proxy_url` 与 `secret_env`（`AQA_TASK_TOKEN_SECRET`、`AQA_SECRET_KEY`、`*_DSN` 及 `default_auth.options` 中 `*_env` 指向的变量），写入 `execution_mode` 与 `container_ref` 后启动一次性容器执行 `aqa worker-exec --task-id <id>`，容器内调用 `execute_task_in_process`（`dispatcher.py:133-197`）分发到 8 个工作流。
 
 | 维度 | `DockerSandboxDriver`（`docker_driver.py`） | `KubernetesSandboxDriver`（`k8s_driver.py`） |
 | --- | --- | --- |
@@ -186,8 +186,8 @@ flowchart LR
 
 ### 3.6 `EventBus`、SSE 事件回传与遥测聚合
 
-- **三路广播**（`src/aqa/workflows/runtime_bridge.py:147-197`）：`emit_task_event` 同时写入 ① 内存 `EventBus`（`asyncio.Queue(maxsize=200)`，满时静默丢弃）、② 当 `AQA_WORKER_STDOUT_EVENTS=="1"` 且未在 `_SUPPRESSED_STDOUT_TASK_IDS` 中时输出 `@@AQA_EVENT@@<json>` 到 stdout（`autopilot` 用抑制集合防子任务 `done` 提前关闭前端 SSE）、③ MySQL `agent_tasks.events` JSON 列（仅保留最近 **500** 条）。
-- **SSE 端点**：`GET /api/v1/events/tasks/{task_id}`（`cockpit_evolution.py:1296-1332`）先短事务回放历史快照（已终态直接补发 `done`），否则订阅 `event_bus` 流式推送（`ping=20s`）。
+- **事件持久化**　`emit_task_event` 将事件追加到 MySQL 的 `task_events`，同时通知进程内的 `EventBus`。沙箱按配置将事件输出到 stdout。任务详情最多返回最近 500 条事件。
+- **SSE 端点**　`GET /api/v1/events/tasks/{task_id}` 按 `Last-Event-ID` 从数据库续读，终态补发 `done`。可选的 Redis Stream 用于唤醒订阅者。
 - **7 类运行事件**（`runner.py:509-731`）：`agent_init`、`llm_thinking`、`tool_call`、`tool_result`、`llm_text`、`guard_denied`、`agent_summary`（字段经 `_compact_value` 裁剪）。
 - **遥测聚合**（`_build_agent_telemetry`，`runtime_bridge.py:209-292`）：累加多轮/多子任务 `total_turns`、`duration_ms`、`duration_api_ms`、`total_cost_usd`、4 类 Token（`input/output/cache_read/cache_creation`）、`tool_calls`、`guard_denials_count` 与 `sub_agents` 明细。
 
@@ -618,8 +618,8 @@ flowchart TD
 2. **`GuardPolicy` 拦截 `Read` 访问 `.claude/skills/`**：`src/aqa/guard/hooks.py:25` 正则会拦截 `Read` 与绝对路径 Bash 访问 `.claude/`，而提示词要求先读 `.claude/skills/<name>/SKILL.md`；SDK `Skill` 工具及相对路径 `Bash cat .claude/...`（`hooks.py:540` 仅检 `/` 或 `~` 开头 token）不受此拦截。另 `_check_git_segment`（`hooks.py:398-408`）跳过 `-c` 键值（实际隔离依赖无 `curl/wget`、非 root、只读根容器沙箱）。
 3. **Docker vs Kubernetes 驱动差异**：`full_auto` 提升 `7200s` 仅在 `src/aqa/sandbox_driver/docker_driver.py:132-134` 生效，`k8s_driver.py:116,188` 仍为 `1800s`；K8s **不挂载** `skills/`、`src/` 与 `repo_paths`（`k8s_driver.py:83-99`），`workspace` 为 `emptyDir(2Gi)`（`context_cache` 与 `_latest` 跨 Job 不持久化），每 `1.5s` 全量拉取 Pod 日志；默认时区 Docker `Asia/Shanghai`、K8s `UTC`。
 4. **在线编辑 Skills 的生效边界**：`PUT /api/v1/skills/{id}`（`src/aqa/api/routers/cockpit_evolution.py:936-947`）直接写 API 本地磁盘，仅宿主机 API + Docker 只读挂载时对**新容器**生效；在 `docker-compose.yml:76-78`（未挂 `skills/`/`config/`/`docker.sock`）与 K8s 下不会同步到沙箱且重建丢失，也不支持编辑 `references/` 或增删技能。
-5. **跨事件循环 SSE 推送与异常终态**：13 个同步 `def` 路由在线程池通过 `asyncio.run(dispatch_task(...))` 调用非线程安全的 `EventBus.publish`（`q.put_nowait`，`src/aqa/workflows/runtime_bridge.py:155`），可能延迟唤醒主事件循环 SSE（最多 20s 心跳）；`dispatch_task` 捕获非取消异常仅改 DB 为 `failed`，未发 `done` 事件（`src/aqa/sandbox_driver/dispatcher.py:104-110`）。
-6. **模型路由与配置细节**：`resolve_model_metadata`（`runner.py:101-106`）命中 `_ROUTE_FALLBACKS` 时仍标 `route_source` 为默认路由（实际 `alias` 正确）；`PUT /api/v1/models`（`cockpit_evolution.py:807`）固定写 `config/models.yaml`（忽略 `AQA_MODELS_CONFIG`）；Python 侧无 `models.yaml` 总是回退示例且带 `lru_cache`，Proxy 生产模式拒绝回退；`GET /api/v1/runtime/status` docstring（`cockpit_evolution.py:1144`）仍残留已删除的 `local` 字样。
+5. **多进程事件延迟**　未配置 Redis 时，每个 SSE 连接在等待事件期间每隔 0.5 秒读取一次 MySQL，需关注高并发时的数据库负载。
+6. **模型路由与配置细节**：`resolve_model_metadata`（`runner.py:101-106`）命中 `_ROUTE_FALLBACKS` 时仍标 `route_source` 为默认路由（实际 `alias` 正确）；`PUT /api/v1/models`（`cockpit_evolution.py:807`）固定写 `config/models.yaml`（忽略 `AQA_MODELS_CONFIG`）；Python 侧无 `models.yaml` 总是回退示例且带 `lru_cache`，Proxy 生产模式拒绝回退。
 7. **`CLAUDE.md` 知识库计数恒为 0**：`src/aqa/agent/runner.py:395` 读 `counts.get('knowledge', 0)`，而 `src/aqa/context/hub.py:1750` 写入键名为 `knowledge_docs`。
 8. **`code_map/_latest` 依赖刷新触发**：`src/aqa/reports.py:314` 读取 `context_cache/<pid>/code_map/_latest/backend_apis.json`，该目录由 `refresh_project_context`（`src/aqa/context/hub.py:1994`）写入；未执行 `context-refresh` 或 Autopilot Stage 1 时覆盖率分母仅退化为用例 `trace.api_endpoints`。另 `code_map_collector.py:1169` 的 OpenAPI 探测对 `allowed_hosts` 做精确匹配（未复用 `localhost`/`127.0.0.1` 互认）。
 

@@ -12,10 +12,6 @@ from aqa.db.session import session_scope
 from aqa.db.tables import AgentTaskRow, TaskEventRow
 
 
-def durable():
-    return os.getenv("AQA_EVENT_STORE") == "sql" or os.getenv("AQA_QUEUE") in {"mysql", "rocketmq"}
-
-
 def key(suffix):
     return os.getenv("AQA_PREFIX", "aqa_dev") + ":" + suffix
 

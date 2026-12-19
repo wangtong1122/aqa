@@ -50,7 +50,7 @@ const versions=computed(()=>props.project.versions.filter(v=>v.status==='active'
 const version=ref(versions.value[0]?.id||'')
 const owner=computed(()=>ops.value?.role==='owner')
 const roles:Record<string,string>={owner:'负责人',qa:'测试',viewer:'只读',admin:'管理员'}
-const states:Record<string,string>={dead:'投递异常',pending:'等待调度',sent:'等待领取',leased:'已领取',sending:'投递中',done:'已结束'}
+const states:Record<string,string>={pending:'等待领取',leased:'已领取',done:'已结束'}
 async function load(){
   loading.value=true
   error.value=''
@@ -88,15 +88,12 @@ onMounted(load)
     </div>
     <el-tabs>
       <el-tab-pane label="调度队列">
-        <p v-if="ops.mode==='local'">本地模式下任务直接执行。启用独立 Worker 后，可在此查看排队与投递情况。</p>
         <el-table :data="ops.tasks" max-height="420" empty-text="暂无调度记录">
           <el-table-column label="工作流" prop="name" min-width="143"/>
           <el-table-column label="发起人" prop="owner"/>
           <el-table-column label="状态" min-width="115"><template #default="{row}">{{ row.status==='queued'?states[row.state]:row.status }}</template></el-table-column>
           <el-table-column label="时间" width="162"><template #default="{row}">{{ formatTime(row.timestamp) }}</template></el-table-column>
-          <el-table-column label="说明" min-width="135"><template #default="{row}">{{ row.note }}
-            <el-button v-if="owner && row.state==='dead' && row.status==='queued'" link type="primary" @click="change(base+'/redeliver/'+row.id,'POST',{},'重新投递该任务？')">重新投递</el-button>
-          </template></el-table-column>
+          <el-table-column label="说明" prop="note" min-width="135"/>
         </el-table>
       </el-tab-pane>
       <el-tab-pane :label="'我的消息 · '+unread.length">
@@ -109,7 +106,7 @@ onMounted(load)
         <div v-if="owner" class="controls">
           <el-select v-model="version" placeholder="进行中的版本" style="width:180px"><el-option v-for="v in versions" :key="v.id" :value="v.id" :label="v.name"/></el-select>
           <el-input v-model="cron" aria-label="Cron" style="width:180px"/>
-          <el-button type="primary" :disabled="!version||ops.mode==='local'" @click="change(base+'/schedules','POST',{version_id:version,cron},'启用定时全自动测试？每次执行将使用模型和沙箱资源。')">添加计划</el-button>
+          <el-button type="primary" :disabled="!version" @click="change(base+'/schedules','POST',{version_id:version,cron},'启用定时全自动测试？每次执行将使用模型和沙箱资源。')">添加计划</el-button>
         </div>
         <el-table :data="ops.schedules">
           <el-table-column label="版本"><template #default="{row}">{{ project.versions.find(v=>v.id===row.version_id)?.name }}</template></el-table-column>

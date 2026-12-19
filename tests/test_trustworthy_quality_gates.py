@@ -625,18 +625,6 @@ def test_aqa02_autopilot_review_disabled_or_failed_never_approves(tmp_path: Path
 def test_aqa03_script_selection_and_all_entrypoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client, headers = _setup_env(tmp_path, monkeypatch)
 
-    # 阻止 BackgroundTasks 真的跑 pytest
-    async def _noop_dispatch(_tid: str) -> None:
-        return None
-
-    import aqa.api.routers.cockpit_evolution as r_ce
-    import aqa.api.routers.runs_defects as r_rd
-    import aqa.api.routers.test_cases as r_tc
-
-    monkeypatch.setattr(r_rd, "dispatch_task", _noop_dispatch)
-    monkeypatch.setattr(r_tc, "dispatch_task", _noop_dispatch)
-    monkeypatch.setattr(r_ce, "dispatch_task", _noop_dispatch)
-
     with session_scope() as db:
         _make_version(db, "基线", is_baseline=True)
         v1 = _make_version(db, "v1.0.0")
