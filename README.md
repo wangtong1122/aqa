@@ -66,6 +66,8 @@ cp -n .env.example .env
 docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
 ```
 
+本地 Docker 任务会挂载当前仓库的 `src/`，Python 依赖则来自沙箱镜像。拉取代码后，如果 `pyproject.toml` 或 `uv.lock` 有变化，请重新执行第 3 步，镜像标签需与 `.env` 中的 `AQA_SANDBOX_IMAGE` 一致。宿主机上的 `uv sync` 不会更新镜像。若任务因 `ModuleNotFoundError`（如缺少 `redis`）失败，重建后重新提交任务。
+
 ### 手动启动
 
 在仓库根目录启动 MySQL。Docker Compose 默认只启动 MySQL，监听 `127.0.0.1:3311`。本地库 `aqa_platform` 使用固定账号 `aqa` 和密码 `aqa_local_2026`。宿主机服务默认使用同一连接，只有修改库名、端口或连接外部数据库时才需要在 `.env` 中设置 `AQA_DATABASE_URL`。
