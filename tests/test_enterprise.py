@@ -400,3 +400,23 @@ def test_user_projects_validate_before_writing(client):
     unchanged = client.patch(url, json={}).json()
     assert unchanged["display_name"] == "Tester" and unchanged["project_ids"] == ["orders"]
     assert client.patch(url, json={"project_ids": []}).json()["project_ids"] == []
+
+
+def test_invalid_report_template_is_rejected_before_enqueue(client):
+    from sqlalchemy import select
+
+    from aqa.db.tables import OutboxRow, VersionRow
+
+    with session_scope() as db:
+        db.add(VersionRow(project_id="orders", id="v", name="v1"))
+    foreign = client.post("/api/v1/projects/other/report-templates", json={
+        "name": "Other", "template_md": "Other project template",
+    }).json()["id"]
+    path = "/api/v1/projects/orders/versions/v/reports/generate"
+    for template in ("missing", foreign):
+        for background in (False, True):
+            response = client.post(path, params={"background": background}, json={"template_id": template})
+            assert response.status_code == 404
+    with session_scope() as db:
+        assert db.scalar(select(OutboxRow)) is None
+        assert db.scalar(select(AgentTaskRow)) is None

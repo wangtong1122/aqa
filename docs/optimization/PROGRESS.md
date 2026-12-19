@@ -5,3 +5,5 @@
 3. 计划已确定，按问题编号逐项验证与提交。
 
 - 01 原用例复现外键 IntegrityError。修复后 user_projects、project_role 两项及 Ruff 通过。
+
+- 02 原异步请求返回 200，改后同步和异步均返回 404，未创建任务。报告两项及 Ruff 通过。

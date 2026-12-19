@@ -680,8 +680,10 @@ def generate_report(
     if not ver or ver.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
 
-    validate_manifest(db, project_id, version_id, body.manifest_id, body.build_id, body.environment)
     if background:
+        validate_manifest(db, project_id, version_id, body.manifest_id, body.build_id, body.environment)
+        if body.template_id:
+            _report_template(db, project_id, body.template_id)
         task = AgentTaskRow(
             project_id=project_id,
             version_id=version_id,
@@ -705,20 +707,23 @@ def generate_report(
     }
 
 
+def _report_template(db: Session, project_id: str, template_id: str | None) -> ReportTemplateRow | None:
+    if template_id:
+        template = db.get(ReportTemplateRow, template_id)
+        if not template or template.project_id not in (None, project_id):
+            raise HTTPException(404, "模板不存在")
+        return template
+    return db.scalar(
+        select(ReportTemplateRow)
+        .where((ReportTemplateRow.project_id == project_id) | (ReportTemplateRow.project_id.is_(None)))
+        .order_by(ReportTemplateRow.project_id.desc(), ReportTemplateRow.is_default.desc())
+    )
+
+
 def build_report(db, proj, ver, body, actor):
     project_id, version_id = proj.id, ver.id
     validate_manifest(db, project_id, version_id, body.manifest_id, body.build_id, body.environment)
-    tpl = (
-        db.get(ReportTemplateRow, body.template_id)
-        if body.template_id
-        else db.scalar(
-            select(ReportTemplateRow)
-            .where((ReportTemplateRow.project_id == project_id) | (ReportTemplateRow.project_id.is_(None)))
-            .order_by(ReportTemplateRow.project_id.desc(), ReportTemplateRow.is_default.desc())
-        )
-    )
-    if body.template_id and (not tpl or tpl.project_id not in (None, proj.id)):
-        raise HTTPException(404, "模板不存在")
+    tpl = _report_template(db, project_id, body.template_id)
     md_text, html_text, stats = render_version_report(
         db,
         proj,
