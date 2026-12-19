@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { useLatestRequest } from '@/utils/useLatestRequest'
 import { CircleCheck, CircleClose, Refresh } from '@element-plus/icons-vue'
 import RecordingPlayer from './RecordingPlayer.vue'
 import { runsApi } from '@/api'
@@ -21,24 +21,29 @@ const emit = defineEmits<{
 const loading = ref(false)
 const detail = ref<TestRunDetail | null>(null)
 
+const error = ref('')
+const beginDetail = useLatestRequest()
+
 async function loadDetail() {
-  if (!props.modelValue || !props.projectId || !props.versionId || !props.runId) return
-  loading.value = true
+  const current = beginDetail()
+  const { modelValue, projectId, versionId, runId } = props
+  detail.value = null
+  error.value = ''
+  loading.value = Boolean(modelValue && projectId && versionId && runId)
+  if (!loading.value) return
   try {
-    detail.value = await runsApi.detail(props.projectId, props.versionId, props.runId)
+    const result = await runsApi.detail(projectId, versionId, runId)
+    if (current()) detail.value = result
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加载执行详情失败')
+    if (current()) error.value = err instanceof Error ? err.message : '加载执行详情失败'
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
 
-// 同一抽屉既能重开原批次，也能在打开时切换批次，两种情况都需要重新读取结果。
 watch(
-  () => [props.modelValue, props.runId],
-  () => {
-    void loadDetail()
-  },
+  () => [props.modelValue, props.projectId, props.versionId, props.runId],
+  loadDetail,
   { immediate: true }
 )
 
@@ -199,6 +204,9 @@ function outcomeLabel(outcome: string): string {
           </el-table-column>
         </el-table>
       </template>
+      <el-alert v-else-if="error" type="error" :title="error" :closable="false">
+        <el-button link type="primary" @click="loadDetail">重新加载</el-button>
+      </el-alert>
       <el-empty v-else-if="!loading" description="未找到执行记录" />
     </div>
   </el-drawer>

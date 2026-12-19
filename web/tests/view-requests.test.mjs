@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ElMessage } from 'element-plus'
 import { createPinia } from 'pinia'
-import { createSSRApp, effectScope, ssrContextKey } from 'vue'
+import { createSSRApp, effectScope, reactive, ssrContextKey } from 'vue'
 import { routeLocationKey, routerKey } from 'vue-router'
 import { loadModule } from './app-environment.mjs'
 
@@ -120,4 +120,36 @@ test('rules, surfaces and selected documents belong to the current project and f
   assert.equal(view.rules.value[0].id, 'filtered')
   assert.equal(view.docs.value[0].id, 'current')
   assert.equal(view.surfaces.value[0].id, 'new')
+})
+
+test('execution drawer discards old batches, closed responses and failed detail', async t => {
+  const calls = defer(t, api.runsApi, 'detail')
+  const props = reactive({ projectId: 'a', versionId: 'v', runId: '1', modelValue: true })
+  const view = await setup(t, 'components/RunDetailDrawer', props)
+  props.runId = '2'
+  await tick()
+  calls[1].resolve({ id: '2' })
+  await tick()
+  calls[0].resolve({ id: '1' })
+  await tick()
+  assert.equal(view.detail.value.id, '2')
+  props.runId = '3'
+  await tick()
+  assert.equal(view.detail.value, null)
+  props.modelValue = false
+  await tick()
+  calls[2].resolve({ id: '3' })
+  await tick()
+  assert.equal(view.detail.value, null)
+  props.modelValue = true
+  await tick()
+  calls[3].reject(new Error('读取失败'))
+  await tick()
+  assert.equal(view.loading.value, false)
+  assert.equal(view.error.value, '读取失败')
+  const retry = view.loadDetail()
+  calls[4].resolve({ id: '3' })
+  await retry
+  assert.equal(view.error.value, '')
+  assert.equal(view.detail.value.id, '3')
 })
