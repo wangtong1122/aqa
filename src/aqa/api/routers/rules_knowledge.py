@@ -96,6 +96,7 @@ def update_rule(project_id: str, rule_id: str, body: RuleIn, user: UserRow = Dep
     row = db.get(BusinessRuleRow, rule_id)
     if not row or row.project_id != project_id:
         raise HTTPException(status_code=404, detail="业务规则不存在")
+    # 每次编辑都递增规则版本，只有正文或状态变化才会触发关联用例复审。
     content_changed = row.content != body.content or row.status != body.status
     for k, v in body.model_dump().items():
         setattr(row, k, v)

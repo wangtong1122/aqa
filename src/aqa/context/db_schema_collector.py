@@ -522,6 +522,7 @@ def collect_database_schema(
         try:
             cached_meta = json.loads(cache_meta_path.read_text(encoding="utf-8"))
             collected_ts = float(cached_meta.get("collected_ts") or 0)
+            # 采集失败的记录仅供排查。即使仍在有效期内也允许重试，以便连接恢复后及时补齐画像。
             if not cached_meta.get("error") and (time.time() - collected_ts) < ttl:
                 _sync_dir(cache_dir, target_out)
                 return {**cached_meta, "cache_hit": True, "out_dir": str(target_out)}

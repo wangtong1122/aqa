@@ -107,6 +107,7 @@ def score_benchmark_run(
     for fl, var in expected_all:
         key = (fl, var)
         is_clean = var == "clean"
+        # 只统计实际评测过的变体，未运行的变体不能算作模型漏检。
         if key not in eval_set:
             if not is_clean:
                 excluded_mutants.append({"flow": fl, "variant": var, "reason": "not_evaluated"})
@@ -151,6 +152,7 @@ def score_benchmark_run(
             else:
                 v_invalid += 1
         invalid_hits += v_invalid
+        # 同一变体被多条发现命中时，总召回只计一次。脚本和探索各自记功，两个分项可能重叠。
         killed = bool(matched)
         if killed:
             killed_mutants += 1

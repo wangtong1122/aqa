@@ -1625,6 +1625,7 @@ class PassivePageObserver:
                 "signature": sig,
                 "route": norm_route,
             }
+            # 当前步骤的事件会在读取后清空，单独保留历史供会话结束时核对遗漏的异常。
             self._append(self.dom_anomalies, enriched)
             self._append(self.anomaly_history, enriched)
             fresh.append(enriched)
@@ -1885,6 +1886,7 @@ def check_responsive_layout(
         if isinstance(raw_res, list):
             anomalies = [{**item, "tier": classify_anomaly_tier(item)} for item in raw_res if isinstance(item, dict)]
     finally:
+        # 先恢复视口再恢复滚动位置，避免按临时窄屏的文档高度裁剪原坐标。
         set_vp(restore_vp)
         if saved_scroll is not None:
             with suppress(Exception):

@@ -45,6 +45,7 @@ def schedule():
             .with_for_update(skip_locked=True)
         ).all()
         for plan in plans:
+            # 先推进触发时间。若项目已有流水线，本次直接跳过，避免下一轮扫描反复补发。
             plan.next_run = next_run(plan.cron)
             version = db.get(VersionRow, plan.version_id)
             user = db.scalar(select(UserRow).filter_by(username=plan.created_by, is_active=True))
@@ -106,6 +107,7 @@ def is_active(task):
 
 
 def recover(tid, gen):
+    # 容器状态查询可能较慢，放在加锁之前。随后重新核对轮次和到期时间，避免回收刚续租的任务。
     with session_scope() as db:
         task = db.get(AgentTaskRow, tid)
     alive = task and task.status == "running" and task.container_ref and is_active(task)
@@ -118,6 +120,7 @@ def recover(tid, gen):
         attempt = db.get(AttemptRow, (tid, gen))
         if task.status != "running":
             item.state = "done"
+        # 租约过期只说明心跳中断。原沙箱仍在执行时继续观察，重复派发可能重复写入被测系统。
         elif alive:
             item.ready_at = now + timedelta(seconds=30)
             attempt.note = "已接管监控，等待原沙箱结束"

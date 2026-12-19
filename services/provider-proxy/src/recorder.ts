@@ -15,6 +15,7 @@ export class JsonlAppender {
 
   append(filePath: string, record: unknown) {
     const line = `${JSON.stringify(record)}\n`;
+    // 同一写入器按入队顺序追加整行。单次写入失败在链内处理，避免后续记录也被跳过。
     this.chain = this.chain.then(async () => {
       try {
         const dir = dirname(filePath);

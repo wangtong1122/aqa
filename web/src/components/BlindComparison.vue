@@ -48,6 +48,7 @@ async function load() {
   window.clearTimeout(timer)
   try {
     const data = await request<{ models: string[]; runs: Run[] }>(path)
+    // 提交新评测会重新加载列表，旧轮询即使稍后返回也不能覆盖新结果或再启动一个定时器。
     if (disposed || current !== revision) return
     message.value = ''
     models.value = data.models

@@ -86,6 +86,7 @@ async function runDiffSelect() {
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean)
+    // 匹配范围是跨版本的基线回归池，source_version_id 只指定从哪个子版本读取代码变更。
     diffResult.value = await testCasesApi.selectRegressionByDiff(store.activeProjectId, baselineVersionId.value, {
       source_version_id: diffForm.source_version_id || undefined,
       strategy: diffForm.strategy,
@@ -102,6 +103,7 @@ async function runDiffSelect() {
 }
 
 async function runDiffMatchedCases() {
+  // 基线执行接口把空列表解释为全量执行。没有命中时必须在这里停止，避免意外跑完整个回归池。
   if (!store.activeProjectId || !baselineVersionId.value || !diffResult.value?.matched_case_ids.length) return
   runningRegression.value = true
   try {
@@ -225,6 +227,7 @@ async function loadData() {
     cases.value = reg.items
     candidates.value = reg.candidates
     runs.value = regRuns
+    // 列表刷新后原批次可能已补齐结果，清空详情缓存，只预取最新批次，其他批次展开时再加载。
     runDetailsCache.value = {}
     if (regRuns.length) {
       void ensureRunDetail(regRuns[0].id)
@@ -296,6 +299,7 @@ async function handleRunRegression() {
   }
   runningRegression.value = true
   try {
+    // 手动执行允许不勾选用例，此时传空数组表示执行整个核心回归池。
     const res = await runsApi.triggerBaselineRegression(store.activeProjectId, {
       case_ids: selectedCases.value.length ? selectedCases.value.map((c) => c.id) : [],
       auto_diagnose: true,

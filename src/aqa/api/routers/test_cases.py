@@ -674,6 +674,7 @@ def trigger_import_generate(
     synced_requirements: list[dict[str, Any]] = []
 
     if not req_id and body.auto_match_requirements and filtered.cases:
+        # 同一版本的并发导入可能同时生成需求编号，先锁版本再建立匹配表，空版本也能串行分配。
         lock_requirement_version(db, version_id)
         existing_reqs = db.scalars(
             select(RequirementRow).where(
@@ -889,6 +890,7 @@ def inherit_regression_cases(
     for old in prev_cases:
         if old.code in existing_codes:
             continue
+        # 继承用例保留编号和评审快照，需求归属留空，避免在新版本中引用旧版本的需求。
         new_tc = TestCaseRow(
             code=old.code, project_id=project_id, version_id=version_id, requirement_id=None,
             title=old.title, module=old.module, dimension=old.dimension, priority=old.priority,
@@ -902,6 +904,7 @@ def inherit_regression_cases(
         )
         db.add(new_tc)
         db.flush()
+        # 复制后的脚本从版本 1 开始，但仍绑定原脚本对应的用例版本和预期，便于识别继承前已过期的脚本。
         prev_script = scripts.get(old.id)
         if prev_script:
             db.add(
@@ -1269,6 +1272,7 @@ def run_baseline_regression(
     """执行基线核心回归池：run 记录挂在基线版本，用例可来自不同子版本。"""
     assert_project_access(db, user, project_id)
     baseline = _baseline_version_for_project(db, project_id)
+    # 基线是跨版本的回归池。用例仍归属各自的子版本，本次执行清单则归入基线。
     stmt = select(TestCaseRow).where(
         TestCaseRow.project_id == project_id,
         TestCaseRow.baseline_regression.is_(True),

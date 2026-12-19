@@ -74,6 +74,7 @@ def _run_with_connection(connection) -> None:  # type: ignore[no-untyped-def]
 
 def run_migrations_online() -> None:
     """在线模式：在已有连接（含 MySQL 咨询锁）或新建连接上执行迁移。"""
+    # 应用启动时复用持锁连接，连接与事务由调用方管理。独立运行 Alembic 时才在这里创建连接。
     external_conn = config.attributes.get("connection")
     if external_conn is not None:
         _run_with_connection(external_conn)

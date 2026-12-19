@@ -274,6 +274,7 @@ def trigger_run(
         )
         scope_type, scope_level = "version", "full"
 
+    # 先保留用户指定的范围。额外补入的回归用例单独标记来源，重叠用例只登记一次。
     origin_map: dict[str, str] = {c.id: "scope" for c in cases}
     if body.include_regression and (req_filter or body.case_ids):
         for rc in db.scalars(
@@ -333,6 +334,7 @@ def trigger_run(
         )
     else:
         m_items = list(db.scalars(select(RunManifestItemRow).where(RunManifestItemRow.manifest_id == manifest.id)).all())
+        # 参数化用例可能占多行。复用清单时按用例集合比较，逐参数对账留给执行阶段。
         if {c.id for c in cases} != {item.test_case_id for item in m_items}:
             raise HTTPException(409, "执行范围与原清单不一致，请新建清单")
         build_id, environment = manifest.build_id, manifest.environment
@@ -341,6 +343,7 @@ def trigger_run(
             mit.execution_status = "blocked"
     refresh_manifest_summary(db, manifest, items=m_items)
 
+    # 清单保留全部必测项，实际派发只带可运行的用例，缺失或过期脚本仍会体现在门禁里。
     case_ids = [c.id for c in cases if c.id in sel.runnable]
     run = TestRunRow(
         project_id=project_id, version_id=version_id, manifest_id=manifest.id,
@@ -558,6 +561,7 @@ def update_defect(
     d = db.get(DefectRow, defect_id)
     if not d or d.project_id != project_id or not scope_contains(scope, d.version_id):
         raise HTTPException(status_code=404, detail="缺陷不存在")
+    # 手动关闭和复测通过分别记录，避免把有理由的例外当成修复证据。
     if body.status == "closed" and (d.verification_status or "") != "verified":
         reason = (body.close_reason or body.review_note or "").strip()
         if not reason:
@@ -920,6 +924,7 @@ def get_defect_evidence_summary(
             if ref not in all_ev_refs:
                 all_ev_refs.append(ref)
 
+    # 平台批次 ID 用于关联数据库记录，证据目录按 pytest 的 exec_run_id 查找。
     exec_run_ids: list[str] = []
     for r in runs:
         sc = r.scope if isinstance(r.scope, dict) else {}

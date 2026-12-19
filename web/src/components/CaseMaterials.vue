@@ -34,6 +34,7 @@ const busy = ref(false)
 const history = ref(false)
 const note = ref('')
 const input = ref<HTMLInputElement>()
+// 接口同时返回历史修订。判断同名替换和是否启用回调时，只看当前生效的文件。
 const active = computed(() => files.value.filter(f => !f.retired_at))
 const callback = computed(() => active.value.find(f => f.filename === 'callback.json'))
 const statuses: Record<string, string> = { waiting: '等待中', received: '已收到', consumed: '脚本已读取', closed: '已关闭', expired: '已超时' }
@@ -95,6 +96,7 @@ function edit(name: string) {
 }
 
 function saveConfig() {
+  // 在线编辑的配置也按物料上传，沿用文件替换、历史修订和执行快照机制。
   const file = new File([content.value], editor.value)
   perform(() => save(file, editor.value === 'data.json' ? '独立测试数据' : '必须核对外部通知'))
 }

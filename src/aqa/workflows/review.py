@@ -212,6 +212,7 @@ def _make_submit_review_tool(
                     )
                 if not tc or tc.project_id != project_id:
                     continue
+                # 模型既能返回 ID 也能返回编号，解析成项目内的真实用例后再检查本次评审范围。
                 if allowed_set is not None and tc.id not in allowed_set:
                     if tc.id not in ignored_out_of_scope:
                         ignored_out_of_scope.append(tc.id)
@@ -226,6 +227,7 @@ def _make_submit_review_tool(
                 }
 
                 changed_any = False
+                # 已批准用例可记录评审意见，但自动修订不能改动已锁定内容或将其驳回。
                 if auto_fix and tc.status != "approved":
                     if verdict == "reject":
                         tc.status = "rejected"
@@ -263,6 +265,7 @@ def _make_submit_review_tool(
 
                 if tc.id not in reviewed_case_ids:
                     reviewed_case_ids.append(tc.id)
+                # 锁定阶段会用这里的摘要核对预期。仅提出修改建议、没有实际修订的用例仍需复审。
                 if verdict == "pass":
                     if tc.id not in passed_case_ids:
                         passed_case_ids.append(tc.id)

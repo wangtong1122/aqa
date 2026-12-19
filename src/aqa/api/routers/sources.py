@@ -77,6 +77,7 @@ def upload_source(
             comparison=comparison,
         )
         db.add(row)
+        # 源码快照可以先供阅读。Git 历史另行排队索引，任务与快照同事务提交，避免读到未提交的目录记录。
         if (folder / "roots.json").exists():
             row.comparison = {**comparison, "history": "pending"}
             task = AgentTaskRow(

@@ -29,6 +29,7 @@ const picker = ref<HTMLInputElement>()
 const duplicate = computed(() => sources.value.some(s => s.name.toLowerCase() === name.value.toLowerCase()))
 
 watch(endpoint, async (path, _, onCleanup) => {
+  // 切换版本会让上一次加载失效。旧请求的成功、异常和收尾都不能改动新版本的列表状态。
   let active = true
   onCleanup(() => { active = false })
   loading.value = true

@@ -25,6 +25,7 @@ def validate_file(name: str, data: bytes) -> None:
         raise ValueError("允许的文件类型为 " + "、".join(sorted(EXTENSIONS)))
     if not data or len(data) > MAX_FILE:
         raise ValueError("单个文件须非空且不超过 8 MiB")
+    # 这两个保留文件名会被运行时当作配置读取，普通 JSON 附件无需遵守配置结构。
     if name.casefold() not in {"data.json", "callback.json"}:
         return
     if name != name.lower() or len(data) > 65536:
@@ -85,6 +86,7 @@ def prepare_files(root: Path, spec: dict) -> dict:
         for code, group in spec.items():
             mapping[code] = {}
             for meta in group["files"]:
+                # 按冻结的修订 ID 读取，即便排队期间已被替换，仍应使用原文件。先核对归属与元数据，再校验内容。
                 row = db.get(CaseMaterialRow, meta["id"])
                 if not row or row.test_case_id != group["case_id"] or describe(row) != meta:
                     raise ValueError("物料修订与执行快照不一致")

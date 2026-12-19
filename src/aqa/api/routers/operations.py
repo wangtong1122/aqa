@@ -60,6 +60,7 @@ def owner(db, user, project_id):
 
 def _personal_notices(user: UserRow):
     scope = NotificationRow.recipient == user.username
+    # 消息保留原始收件人，项目可见性按当前成员关系判断，移出项目后不再展示旧通知。
     if user.role != "admin":
         projects = select(ProjectMemberRow.project_id).filter_by(user_id=user.id)
         scope &= NotificationRow.project_id.in_(projects)
@@ -75,6 +76,7 @@ def personal_inbox(
     db: Session = Depends(get_session),
 ):
     scope = _personal_notices(user)
+    # 顶栏角标统计所有可见项目。项目筛选只影响分页列表与 total，limit=0 时只取角标。
     unread = db.scalar(select(func.count()).where(scope, NotificationRow.seen.is_(False)))
     if not limit:
         return {"unread": unread}

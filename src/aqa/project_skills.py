@@ -22,6 +22,7 @@ class ProjectSkill(BaseModel):
 
     @property
     def slug(self) -> str:
+        # 目录标识只由名称派生，编辑正文不会改变挂载路径，名称中的特殊字符也不会进入文件路径。
         return "project-" + hashlib.sha256(self.name.encode()).hexdigest()[:16]
 
     def markdown(self) -> str:
@@ -42,6 +43,7 @@ class SkillSet(BaseModel):
             names.add(key)
             if len(set(skill.workflows)) != len(skill.workflows):
                 raise ValueError("技能挂载环节不能重复")
+            # 禁用的技能仍占用名称，但不占提示词额度。多环节技能分别计入各自的字数上限。
             if skill.enabled:
                 for workflow in skill.workflows:
                     totals[workflow] = totals.get(workflow, 0) + len(skill.content)

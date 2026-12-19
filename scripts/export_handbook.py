@@ -45,6 +45,7 @@ config:
     width = re.search(r'viewBox="[^ ]+ [^ ]+ ([\d.]+) ', markup)
     if width:
         markup = markup.replace('width="100%"', f'width="{width.group(1)}"', 1)
+    # 导出后临时目录会被删除，将 SVG 嵌入页面，保证离线打开手册仍能查看图表。
     encoded = base64.b64encode(markup.encode()).decode("ascii")
     return (
         '<button class="diagram" type="button" title="放大查看">'

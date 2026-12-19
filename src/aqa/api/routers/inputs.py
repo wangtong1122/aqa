@@ -66,6 +66,7 @@ def upload(
     user: UserRow = Depends(require_qa),
 ):
     name = file.filename or ""
+    # 多读一个字节，区分刚好达到上限与被截断的超限文件。
     data = file.file.read(MAX_FILE + 1)
     try:
         validate_file(name, data)
@@ -78,11 +79,13 @@ def upload(
         .with_for_update()
     ).all()
     digest = sha256(data).hexdigest()
+    # 同名替换保留旧修订供历史执行读取。完全相同的重试复用原记录，不消耗新的修订 ID。
     for old in rows:
         if old.filename.casefold() == name.casefold():
             if old.filename == name and old.digest == digest and old.note == note:
                 return describe(old)
             old.retired_at = datetime.now(UTC)
+    # 先排除被替换的旧修订再计算配额，允许已满额的用例等量替换文件。
     active = [row for row in rows if not row.retired_at]
     if len(active) >= 16 or sum(row.size for row in active) + len(data) > 32 * 1024 * 1024:
         raise HTTPException(413, "每条用例最多 16 份生效物料，合计 32 MiB")
@@ -163,6 +166,7 @@ def callbacks(
         .order_by(CallbackTicketRow.created_at.desc())
         .limit(30)
     )
+    # 状态在查询时推算，等待中的记录即使还没被清理，也要及时向页面显示过期。
     return {
         "enabled": bool(
             os.getenv("AQA_CALLBACK_BASE_URL")

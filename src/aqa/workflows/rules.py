@@ -187,6 +187,7 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
                         req_code = str(item.get("code") or "").strip()
                         mod = clip_str(item.get("module"), 128)
                         title = clip_str(item["title"], 200)
+                        # 优先沿用明确的规则编号。模型漏填或给出未知编号时，再按模块和标题识别重复提炼。
                         existing = by_code.get(req_code) if req_code else None
                         if existing is None:
                             existing = by_mod_title.get((mod.lower(), title.lower()))
@@ -369,6 +370,7 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
             )
             emit_task_event(task_id, "agent_running", f"调用模型 {alias} 深度提炼业务规则与多端契约…")
             res = await _agent_runner.run_agent(task, settings)
+            # 工具调用已经独立写库。轮次耗尽时只要有落库成果，就保留这些成果并通过提示说明提前结束。
             partial_ok = res.status == "max_turns" and (len(rules_created) > 0 or len(rules_updated) > 0 or len(contracts_saved) > 0)
             final_status = "completed" if (res.status == "completed" or partial_ok) else "failed"
             note = (

@@ -19,6 +19,7 @@ async function load(){
     const data=await request<{state:string;repos:History[]}>(props.endpoint)
     repos.value=data.repos
     state.value=data.state
+    // 索引在上传后异步生成，只有 pending 需要继续查询。组件卸载后返回的请求也不能重启轮询。
     if(!closed && state.value==='pending') timer=window.setTimeout(load,3000)
   } catch { state.value='failed' }
 }

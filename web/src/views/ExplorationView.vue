@@ -38,6 +38,7 @@ const requirements = ref<RequirementItem[]>([])
 const activeSession = ref<ExplorationSessionItem | null>(null)
 const detailLoading = ref(false)
 const recording = ref<InstanceType<typeof RecordingPlayer> | null>(null)
+// 录像元数据也包括录制失败的片段，只有已保存且有相对路径的片段才能播放。
 const savedClips = computed(() => new Set(
   activeSession.value?.artifacts_meta?.videos
     ?.filter(v => v.status === 'available' && v.rel_path)
@@ -168,6 +169,7 @@ async function selectSession(sessionId: string, background = false) {
         const blob = await response.blob()
         if (!signal.aborted) screenshotBlobs.value[filename] = URL.createObjectURL(blob)
       }).catch(() => {
+        // 占位键代表下载中。失败后删除占位，下一次进度刷新才能重新尝试加载这张截图。
         if (!signal.aborted) delete screenshotBlobs.value[filename]
       })
     }

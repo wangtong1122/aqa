@@ -55,6 +55,7 @@ def approval_issue(decision: ReleaseDecisionRow, current: dict | None) -> str:
         return "已有新的测试计划，请根据最新计划重新检查。"
     if current["approval_issue"]:
         return current["approval_issue"]
+    # checklist 包含归档时的证据摘要。即使分数和结论相同，更换执行批次也需要重新归档。
     if (
         decision.checklist != current["checklist"]
         or decision.decision != current["decision"]
@@ -73,6 +74,7 @@ def sign(
     db: Session = Depends(get_session),
 ):
     owner(db, user, project_id)
+    # 同一份发布检查只允许签核一次，先锁定检查记录，再判断是否已有审批。
     row = db.scalar(
         select(ReleaseDecisionRow).filter_by(project_id=project_id, id=decision_id).with_for_update()
     )
@@ -80,6 +82,7 @@ def sign(
         raise HTTPException(404, "未找到发布检查")
     if db.get(ApprovalRow, row.id):
         raise HTTPException(409, "本次检查已审批")
+    # 退回可以保留对历史检查的意见，批准则必须按签核时的最新证据重新判断。
     if body.approved:
         gate = release_gate(db, get_version(db, project_id, row.version_id))
         issue = approval_issue(row, gate)
@@ -147,6 +150,7 @@ def matrix(
     cases = select(TestCaseRow).filter_by(**scope)
     ids = select(TestCaseRow.id).filter_by(**scope)
     scripts = set(db.scalars(select(TestScriptRow.test_case_id).where(TestScriptRow.test_case_id.in_(ids))))
+    # tested 表示本版本存在可用于门禁的结果，失败也算已测，不能据此判断发布是否通过。
     results = set(
         db.scalars(
             select(TestResultRow.test_case_id)

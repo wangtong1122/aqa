@@ -227,6 +227,7 @@ LABELS = dict(line.split(" ", 1) for line in GLOSSARY.strip().splitlines())
 def render() -> str:
     tables = Base.metadata.tables
     names = [name for group in GROUPS.values() for name in group.split()]
+    # 集合比较检查遗漏和多余项，长度比较还能发现同一张表被分到多个组的情况。
     if set(names) != set(tables) or len(names) != len(tables):
         raise ValueError("请将新增表加入业务分组，并检查是否有重复或已经移除的表")
     lines = [

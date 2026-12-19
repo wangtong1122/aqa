@@ -66,6 +66,7 @@ def unpack_sources(stream: BinaryIO, target: Path, history_dir: Path | None = No
                 total += entry.file_size
                 if total > MAX_CONTENT:
                     raise ValueError("解压后源码超过 300 MiB")
+                # 统一按大小写不敏感的路径判重，避免同一份包在不同文件系统上产生不同的源码树。
                 key = path.as_posix().casefold()
                 if key in seen:
                     raise ValueError(f"源码文件名重复：{path}")
@@ -78,6 +79,7 @@ def unpack_sources(stream: BinaryIO, target: Path, history_dir: Path | None = No
                 with dest.open("xb") as out:
                     out.write(data)
                 hashes[path.as_posix()] = hashlib.sha256(data).hexdigest()
+            # Git 历史属于可选信息。暂存失败时清理未完成的对象并标记失败，仍保留已解析的源码。
             if history_dir:
                 from aqa.ingest.history import stage
                 try:

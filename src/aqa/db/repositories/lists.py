@@ -18,6 +18,7 @@ from aqa.db.tables import (
 
 def scoped_rows(model, project_id: str, scope: list[str] | None):
     stmt = select(model).where(model.project_id == project_id)
+    # None 表示项目内跨版本查询；空列表表示没有匹配版本，不能用真假值合并两种情况。
     if scope is not None:
         stmt = stmt.where(model.version_id.in_(scope))
     return stmt
@@ -117,6 +118,7 @@ def defect_relations(db: Session, rows: Sequence[DefectRow], *, summary: bool = 
             TestCaseRow.project_id == project_id, TestCaseRow.id.in_(ids)
         )
         result.cases.update((cid, (code, title)) for cid, code, title in db.execute(cases))
+    # 摘要只需主用例信息，完整响应还要批量加载关联用例、观察次数和相关缺陷。
     if summary:
         return result
 

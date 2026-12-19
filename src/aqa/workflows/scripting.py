@@ -307,6 +307,7 @@ async def run_script_generation(
                     )
                     return _text({"accepted": False, "errors": analysis.errors}, is_error=True)
 
+                # 模型可能在试跑后再次编辑脚本，只有最终提交的源码与试跑版本一致时才能复用结果。
                 src_digest = _src_hash(src)
 
                 if verdict == "passed":
@@ -337,6 +338,7 @@ async def run_script_generation(
                             is_error=True,
                         )
 
+                    # 缓存最多抵扣首轮，后续各轮都要重新执行才能发现残留数据等幂等性问题。
                     for trial_idx in range(2, required_runs + 1):
                         run_n, ev_dir_n = await _exec_fn(src, "script_trial")
                         errs_n = verify_runtime_execution(_tp, run_n)
@@ -392,6 +394,7 @@ async def run_script_generation(
                     if run1 is None:
                         run1, _ = await _exec_fn(src, "script_trial")
                         _cache[src_digest] = run1
+                    # 先核对实跑结果中的失败记录，排除没有断言失败的纯环境或收集异常。
                     ok_fail, fail_reason = _is_assertion_failure_run(run1)
                     if not ok_fail:
                         emit_task_event(

@@ -28,6 +28,7 @@ for ((n=0; n<80; n++)); do
     if docker exec "$db" sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql --protocol tcp -h127.0.0.1 -uaqa aqa -e "select 1"' >/dev/null 2>&1; then break; fi
     sleep 1
 done
+# 先导入待发布的建库 SQL，再单独初始化账号，确保验证的是发布包提供的表结构。
 docker exec -i "$db" sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -uaqa aqa' < "$sql"
 common=(--network "$network" --read-only --tmpfs "/data:uid=10000,gid=10000" --tmpfs /tmp
     -e AQA_TASK_TOKEN_SECRET -e AQA_SECRET_KEY)

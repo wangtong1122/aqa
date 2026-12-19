@@ -648,6 +648,7 @@ export interface TestResultDetail {
   script_hash?: string
   param_key?: string
   manifest_item_id?: string | null
+  // 表示该结果可作为门禁证据，实际成败仍需读取 outcome。
   is_valid_for_gate?: boolean
   outcome: 'passed' | 'failed' | 'error' | 'skipped' | string
   duration_s: number
@@ -918,11 +919,13 @@ export interface ReleaseGate {
   build_id?: string
   environment?: string
   approval_issue?: string
+  // 归档时原样回传预览摘要，让服务端检测预览之后发生的证据变动。
   evidence_hash?: string
   decision: GateDecision
   decision_cn?: string
   scope_level?: 'full' | 'partial'
   manifest_id?: string | null
+  // 证据不足时为 null，图表和趋势计算需与真实的零分区分。
   quality_score: number | null
   evidence_sufficient?: boolean
   checklist: GateChecklistItem[]
@@ -1278,6 +1281,7 @@ export interface AgentTelemetry {
 }
 
 export interface AgentTaskItem {
+  // 详情响应携带的最后一条持久化事件 ID，作为 SSE 续传起点。列表摘要可能没有游标。
   event_cursor?: string
   id: string
   project_id: string

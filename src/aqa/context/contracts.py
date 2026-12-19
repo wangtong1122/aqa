@@ -52,6 +52,7 @@ class ContractReader:
                 started, result = self.cache[base]
                 if not result.done():
                     return result
+                # 失败结果只短暂复用，既能合并密集的重复请求，也给后续阶段留下重新获取文档的机会。
                 ttl = 120 if result.result().data else 15
                 if time.monotonic() - started < ttl:
                     return result

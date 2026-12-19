@@ -297,6 +297,7 @@ def race_burst(
             return idx, None, exc
 
     try:
+        # 线程池要能同时容纳全部参与者，否则排队中的任务无法到达栅栏，已启动的线程只能等到超时。
         with ThreadPoolExecutor(max_workers=n) as pool:
             futures = [pool.submit(_worker, i) for i in range(n)]
             raw_results = [f.result() for f in futures]
@@ -305,6 +306,7 @@ def race_burst(
             with suppress(Exception):
                 client.close()
 
+    # 结果按请求编号对齐，异常也占据原位置，调用方才能定位哪一项请求失败。
     raw_results.sort(key=lambda item: item[0])
 
     http_2xx_count = 0
@@ -423,6 +425,7 @@ def _build_dict_tasks(
             if k in spec and spec[k] is not None:
                 req_kwargs[k] = spec[k]
 
+        # 用默认参数固定当前轮的请求配置，避免线程启动时所有闭包都引用最后一条请求。
         def _make_task(
             _client: httpx.Client = client,
             _method: str = method,

@@ -330,6 +330,7 @@ def _select_columns(
         return default
     out: list[tuple[str, str, float]] = []
     seen: set[str] = set()
+    # 按用户选列顺序输出且每列只出现一次。旧配置里的列全部失效时回退到默认列。
     for key in columns:
         k = str(key or "").strip()
         if k in by_key and k not in seen:
@@ -342,6 +343,7 @@ def _cell_value(v: Any) -> Any:
     if v is None:
         return ""
     if isinstance(v, datetime):
+        # Excel 日期单元格不保存时区，先转为本地时间再移除时区信息，保留可排序的日期类型。
         return v.astimezone().replace(tzinfo=None) if v.tzinfo else v
     if isinstance(v, (list, dict)):
         try:
@@ -349,6 +351,7 @@ def _cell_value(v: Any) -> Any:
         except Exception:  # noqa: BLE001
             v = str(v)
     if isinstance(v, str):
+        # Excel 单元格最多容纳 32767 个字符，长步骤和结构化证据只在导出副本中截断。
         return v[:32767]
     return v
 

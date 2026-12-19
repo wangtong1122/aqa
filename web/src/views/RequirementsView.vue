@@ -86,6 +86,7 @@ async function submitImport() {
       files: rawFiles,
     })
     importDialog.value = false
+    // 文件解析期间用户可能已切换版本，不能在新版本里弹出旧需求的详情。
     if (created.version_id !== store.activeVersionId) return
     showDetail(created)
     reportParsing(created.files || [], `已创建需求「${created.title}」`)
@@ -181,6 +182,7 @@ function needsAttention(file: RequirementFile) {
 }
 
 function reportParsing(files: RequirementFile[], message: string) {
+  // 需求创建与附件解析分别判定。保留已创建的需求，并提示用户检查未完整解析的文件。
   const incomplete = files.filter(needsAttention).length
   if (incomplete) ElMessage.warning(`${message}，${incomplete} 个文件未完整解析，请查看附件详情。`)
   else ElMessage.success(message)

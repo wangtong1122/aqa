@@ -104,6 +104,7 @@ async def dispatch_task(task_id: str, *, generation: int) -> None:
             row = db.get(AgentTaskRow, task_id, with_for_update=True)
             if not row or row.status != "running":
                 return
+            # 启动前先提交可预测的容器引用。Worker 中途退出时，调度器据此查找原沙箱，避免重复执行。
             row.execution_mode = drv.mode
             if drv.mode == "docker":
                 from aqa.sandbox_driver.docker_driver import _container_name
@@ -140,6 +141,7 @@ def interrupt(db, task, status, reason):
 
         from aqa.db.tables import CallbackTicketRow
 
+        # 中断后不再有脚本消费回调，关闭未消费的票据并清空已收到的正文。
         db.execute(update(CallbackTicketRow).where(
             CallbackTicketRow.task_id == task.id,
             CallbackTicketRow.status.in_(("waiting", "received")),
@@ -224,6 +226,7 @@ async def cancel_dispatched_task(task_id: str) -> bool:
         from aqa.ingest.history import discard_objects
 
         await asyncio.to_thread(discard_objects, row.payload["snapshot_id"])
+    # 先提交业务取消状态再请求销毁容器，避免等待驱动时持有行锁。停止是否成功单独记录。
     if ref and mode in SUPPORTED_EXECUTION_MODES:
         stopped = await get_sandbox_driver(SandboxConfig(mode=mode)).cancel_task(task_id, ref)
         with session_scope() as db:

@@ -210,6 +210,7 @@ class KubernetesSandboxDriver(SandboxDriver):
                             pod_name = items[0]["metadata"]["name"]
                             log_resp = await client.get(f"/api/v1/namespaces/{ns}/pods/{pod_name}/log")
                             if log_resp.status_code == 200:
+                                # Pod 日志接口每轮返回已有内容，跳过上轮读过的行，防止向订阅者重复转发进度。
                                 lines = log_resp.text.splitlines()
                                 for line in lines[seen_lines:]:
                                     ev = parse_event_line(line)

@@ -121,6 +121,7 @@ def _save_embedded_image(raw: bytes, assets_dir: Path, base_name: str) -> tuple[
             width, height = img.size
             fmt = (img.format or "PNG").upper()
             assets_dir.mkdir(parents=True, exist_ok=True)
+            # 常用格式直接保留原始字节，避免再次压缩。其余格式统一转为 PNG 供后续查看。
             if fmt in ("JPEG", "JPG"):
                 out_path = assets_dir / f"{base_name}.jpg"
                 out_path.write_bytes(raw)
@@ -334,6 +335,7 @@ def _trim_unused_trailing_columns(rows: list[list[str]], keep_min_cols: int = 12
     if max_cols <= keep_min_cols:
         return rows
     last_used = 0
+    # 表头往往预定义了大量空步骤列，只用数据行确定右边界，保留中间的空列以免字段错位。
     for r in rows[1:]:
         for idx in range(len(r) - 1, -1, -1):
             if r[idx]:
@@ -393,6 +395,7 @@ def _parse_pdf(
 
     target_assets_dir = assets_dir or (path.parent / f"{path.stem}_assets")
     extracted: list[tuple[Path, str, int, int]] = []
+    # 多页可能重复使用同一张插图。跨页共享去重集合，避免重复保存和调用视觉模型。
     seen_hashes: set[str] = set()
     img_seq = 0
 
@@ -435,6 +438,7 @@ def _parse_pdf(
         "vision_analyzed": vision_count,
     }
 
+    # 扫描件可能只成功导出了图片，不能仅凭存在附件就认定已解析出需求正文。
     if not has_text and vision_count == 0:
         note = (
             "> 该 PDF 未抽取到可选中文字；已提取内嵌图片至 `_assets` 目录，建议配置视觉模型或由智能体调用 `inspect_image` 查阅。"

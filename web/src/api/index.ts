@@ -446,6 +446,7 @@ export const testCasesApi = {
       body: payload,
     }),
 
+  // 用例索引用于筛选与跨页选择。当前页按 ID 取摘要，打开抽屉才加载完整步骤和脚本。
   index: (
     projectId: string,
     versionId: string,
@@ -462,6 +463,7 @@ export const testCasesApi = {
     query: { ...params, index_only: true },
   }),
   page: (projectId: string, versionId: string, ids: string[]) => {
+    // 空页直接返回。若省略 ids 发出请求，后端会按普通列表查询，反而返回其他用例。
     if (!ids.length) return Promise.resolve([])
     const params = new URLSearchParams({ summary: 'true', limit: String(ids.length) })
     ids.forEach(id => params.append('ids', id))

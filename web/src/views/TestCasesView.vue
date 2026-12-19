@@ -74,6 +74,7 @@ function onTaskDone() {
 }
 
 function onTaskProgress(event: TaskEventItem) {
+  // 只响应保存用例、提交评审和保存脚本的进度事件，避免每条模型输出都触发查询。
   if (['cases_saved', 'review_submitted', 'script_saved'].includes(event.type)) void loadCases(true)
 }
 
@@ -285,6 +286,7 @@ async function loadMeta() {
 let latestList = 0
 let detailRequest = 0
 async function loadCases(background = false) {
+  // 前台查询可能正在切换筛选条件，后台任务进度刷新不能抢占它的请求序号。
   if (background && loading.value) return
   const requestId = ++latestList
   if (!store.activeProjectId || !store.activeVersionId) {
@@ -583,6 +585,7 @@ async function runImportPreview() {
     resetImportPreviewState()
     return
   }
+  // 文件增删会连续触发预览，只有最后一次解析结果才能决定导入批次和默认勾选项。
   const seq = ++importPreviewSeq
   importPreviewLoading.value = true
   importPreviewError.value = ''
@@ -645,6 +648,7 @@ async function submitImportGenerate() {
   }
   importSubmitting.value = true
   try {
+    // 全选时交给服务端处理整批。部分选择传原始条目编号，不能用筛选后的表格行号。
     const allSelected =
       hasStructured && selectedLegacyCases.value.length === importPreviewData.value.cases_preview.length
     const res = await testCasesApi.importGenerate(store.activeProjectId, store.activeVersionId, {
@@ -903,6 +907,7 @@ const approvedForRun = ref<CaseIndexItem[] | null>(null)
 const runCountError = ref(false)
 const runCount = computed(() => {
   if (runMode.value === 'selected') return selectedCases.value.length
+  // 未拿到已批准用例清单时数量未知，返回 0 会让用户误以为当前需求没有可执行用例。
   if (!approvedForRun.value) return null
   return approvedForRun.value.filter(c => !runReqIds.value.length || runReqIds.value.includes(c.requirement_id || '')).length
 })
@@ -913,6 +918,7 @@ watch([runDialog, runMode], async ([open, mode], _, onCleanup) => {
   approvedForRun.value = null
   runCountError.value = false
   try {
+    // 按需求执行的范围独立于表格筛选，需要查询整个版本的已批准用例再按需求计数。
     const items = await testCasesApi.index(store.activeProjectId, store.activeVersionId, { status: 'approved' })
     if (current) approvedForRun.value = items
   } catch {
@@ -1129,6 +1135,7 @@ async function saveCase() {
     ElMessage.warning('请填写用例标题和至少一条操作步骤')
     return
   }
+  // 脚本断言按预期 ID 关联。编辑或重排时保留已有 ID，只为未编号的预期补号。
   const expectations: CaseExpectation[] = caseForm.expectations
     .filter((e) => e.text.trim())
     .map((e, i) => ({

@@ -112,6 +112,7 @@ def update_user(
         u.is_active = body.is_active
     if body.password:
         u.password_hash = hash_password(body.password)
+    # 省略项目列表时不调整成员关系，显式传空列表则清空。保留已有成员行，避免重置单独授予的项目角色。
     if body.project_ids is not None:
         old = db.scalars(select(ProjectMemberRow).where(ProjectMemberRow.user_id == u.id)).all()
         for m in old:

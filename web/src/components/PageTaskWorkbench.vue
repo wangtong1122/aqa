@@ -174,6 +174,7 @@ const DEFAULT_AUTOPILOT_STAGES: AutopilotStageItem[] = [
 ]
 
 function stopStream() {
+  // 关闭流不会取消已经发出的详情请求。推进序号，让旧请求和排队中的回调同时失效。
   selectionSeq++
   stopSse?.()
   stopSse = null
@@ -286,6 +287,7 @@ async function selectAndWatchTask(taskId: string, notifyIfFinished = false): Pro
     const task = await tasksApi.get(taskId)
     if (seq !== selectionSeq) return
     showDetail(task)
+    // 浏览历史任务时无需再次通知业务页面。刚提交的任务可能在首次查询前就已完成，需要补发通知。
     if (!pending(task.status)) {
       loadingDetail.value = false
       if (notifyIfFinished) finishTask(task)
@@ -296,6 +298,7 @@ async function selectAndWatchTask(taskId: string, notifyIfFinished = false): Pro
       cursor: task.event_cursor,
       onEvent: (ev) => {
         if (seq !== selectionSeq) return
+        // 排队转运行属于状态同步，只更新列表和详情，避免把临时状态当成持久化的业务事件。
         if (ev.type === 'task_status' && ev.status) {
           if (activeTask.value) activeTask.value.status = ev.status
           const item = tasks.value.find(t => t.id === taskId)
@@ -339,6 +342,7 @@ async function loadScopedTasks(autoSelect = true): Promise<void> {
     const running = list.find(t => pending(t.status))
     if (running) expanded.value = true
     if (!autoSelect) return
+    // 刷新列表时优先保留当前选择，避免新任务到来时打断用户查看历史记录。
     const target = list.find(t => t.id === activeTaskId.value) || running || list[0]
     if (!target) clearSelection()
     else if (target.id !== activeTaskId.value || tracking.value === 'idle') {
@@ -415,6 +419,7 @@ const autopilotStages = computed<AutopilotStageItem[]>(() => {
       ? (activeTask.value.result.stages as AutopilotStageItem[])
       : null
 
+  // 运行中以最新阶段事件为准。结束后优先展示持久化结果，避免有限的事件窗口遗漏最后一次更新。
   if (!pending(activeTask.value?.status) && resStages) {
     return resStages
   }
@@ -454,6 +459,7 @@ const autopilotProgress = computed(() => {
   if (activeTask.value?.status === 'completed') {
     percent = 100
   } else {
+    // 运行中的阶段只折算为部分进度，百分比是阶段估算值，不能用来判断任务是否已结束。
     const progressUnits = doneCount + failedCount + (runningStage ? 0.45 : 0)
     percent = Math.min(100, Math.round((progressUnits / Math.max(1, total)) * 100))
   }
@@ -779,6 +785,7 @@ const liveMetrics = computed(() => {
       if (d.agent_label) currentAgentLabel = String(d.agent_label)
       const u = d.usage as Record<string, unknown> | undefined
       if (u && t > 0) {
+        // 同轮的文本和工具事件可能重复携带用量。按智能体和轮次覆盖写入，避免重复累计。
         const key = `${String(d.agent_label || 'main')}|${t}`
         turnUsageMap.set(key, {
           input: Number(u.input_tokens || 0),
@@ -812,6 +819,7 @@ const liveMetrics = computed(() => {
   let outputTokens = 0
   let cacheTokens = 0
   let totalTokens = 0
+  // 任务汇总、会话汇总和逐轮事件描述同一批消耗，优先取最完整的一层，三者不能相加。
   if (tel && (tel.total_tokens > 0 || tel.input_tokens > 0 || tel.output_tokens > 0)) {
     inputTokens = tel.input_tokens || 0
     outputTokens = tel.output_tokens || 0

@@ -69,6 +69,7 @@ def run_pytest(
     store = Store(project_id)
     run = RunRecord(id=new_id("RUN"), project=project_id, kind=kind, files=[str(f) for f in files], task_id=task_id)  # type: ignore[arg-type]
     run_dir = store.run_dir(run.id)
+    # 为这次运行单独指定 pytest 配置和根目录，避免加载宿主项目的测试参数或复用上轮缓存。
     ini = run_dir / "pytest.ini"
     ini.write_text("[pytest]\naddopts = -p no:cacheprovider\n", encoding="utf-8")
 
@@ -95,6 +96,7 @@ def run_pytest(
     (run_dir / "stdout.txt").write_text(stdout or "", encoding="utf-8")
     (run_dir / "stderr.txt").write_text(stderr or "", encoding="utf-8")
 
+    # 逐用例结果以插件写出的结构化记录为准。进程退出码单独保留，供运行期门禁一并校验。
     outcomes_file = run_dir / "outcomes.json"
     if outcomes_file.exists():
         for raw in json.loads(outcomes_file.read_text(encoding="utf-8")):

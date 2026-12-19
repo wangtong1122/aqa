@@ -33,6 +33,7 @@ async function load(){
   try{
     const matrix=await request<Matrix>(base+'/versions/'+version.value+'/quality')
     const users=await request<Member[]>(base+'/members')
+    // 矩阵与可指派成员要一起展示。两次请求期间可能已经切换版本，提交到界面前再核对序号。
     if(seq===id){data.value=matrix;members.value=users}
   }catch(e){if(seq===id) error.value=(e as Error).message}
 }

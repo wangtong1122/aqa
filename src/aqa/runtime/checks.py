@@ -69,6 +69,7 @@ def check(exp_id: str, actual: Any, op: str, expected: Any = None, note: str = "
     except Exception as exc:  # noqa: BLE001
         passed, error = False, f"{type(exc).__name__}: {exc}"
     ctx = RunContext.get()
+    # 先记录再抛错，保证中断测试的那条断言也有实际值和预期值可供诊断。
     ctx.record_expectation(
         {"expectation_id": exp_id, "kind": "check", "op": op, "expected": _short(expected),
          "actual": _short(actual), "passed": passed, "note": note, "error": error}
@@ -106,6 +107,7 @@ def check_ui(exp_id: str, locator: Any, state: str, expected: Any = None, timeou
             e.to_have_value(expected, timeout=timeout_ms)
         elif state == "url_contains":
             # locator 传 page
+            # url_contains 按字面子串匹配，转义查询参数中的问号、点号等正则特殊字符。
             expect(locator).to_have_url(re.compile(re.escape(str(expected))), timeout=timeout_ms)
         else:
             raise ValueError(f"不支持的页面状态 {state}")

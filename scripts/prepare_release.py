@@ -75,6 +75,7 @@ def prepare(args: argparse.Namespace) -> None:
         pod = doc["spec"]["template"]["spec"]
         if args.pull_secret:
             pod["imagePullSecrets"] = [{"name": args.pull_secret}]
+        # 初始化容器也要随主容器一起切换版本，沙箱镜像则由运行时读取环境变量后创建。
         for container in pod.get("initContainers", []) + pod["containers"]:
             image = container["image"].split(":")[0]
             container["image"] = f"{args.registry}/{image}:{args.tag}"
@@ -88,6 +89,7 @@ def prepare(args: argparse.Namespace) -> None:
         doc for doc in deployments if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "aqa-api"
     )
     api["spec"]["replicas"] = 2
+    # 复用 API 的镜像与挂载配置。每个角色需要独立的选择器，且后台进程没有 API 的 HTTP 探针。
     for role, replicas in [("worker", 2), ("scheduler", 1)]:
         doc = deepcopy(api)
         spec = doc["spec"]

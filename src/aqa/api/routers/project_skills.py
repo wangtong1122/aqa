@@ -34,6 +34,7 @@ def save_skills(
     project_id: str, body: SkillEdit, user: UserRow = Depends(require_qa), db: Session = Depends(get_session)
 ) -> dict:
     assert_project_access(db, user, project_id)
+    # 权限检查已经加载过项目。加锁后强制刷新会话中的对象，才能用最新修订号检测并发编辑。
     project = db.scalars(
         select(ProjectRow)
         .where(ProjectRow.id == project_id)
@@ -42,6 +43,7 @@ def save_skills(
     ).one()
     if _view(project)["revision"] != body.revision:
         raise HTTPException(409, "其他人已更新项目技能，请保留当前草稿，重新加载后合并")
+    # 归档的是即将被替换的整组技能，恢复历史版本时也沿用同一保存流程。
     db.add(
         SkillRevisionRow(project_id=project_id, skills=project.agent_skills or [], replaced_by=user.username)
     )

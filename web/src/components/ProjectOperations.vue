@@ -36,6 +36,7 @@ const states: Record<string, string> = {
   running: '运行中', completed: '已完成', failed: '失败', cancelled: '已取消',
 }
 
+// 定时任务只绑定可执行的子版本。列表刷新时尽量保留用户在表单中选定的版本。
 watch(available, list => {
   if (!list.some(v => v.id === version.value)) {
     version.value = list.find(v => v.id === store.activeVersionId)?.id || list[0]?.id || ''

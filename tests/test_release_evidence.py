@@ -60,11 +60,13 @@ def test_full_manifest_needs_current_proof(release, change):
             db.flush()
             return collect_version_stats(db, "tqg", version.id, manifest_id=manifest.id)["gate"]
 
+        # 先证明原始证据能够放行，再逐项改变一个条件，确保阻断确实由这次变化触发。
         assert gate()["decision"] == "ALLOW"
         row = db.get(Result, result.id)
         if change == "case":
             db.get(Case, row.test_case_id).version += 1
         elif change == "assertion":
+            # 故意使用非空字符串，防止把字符串的真值当成布尔类型的断言结果。
             row.expectation_results = [{"id": "E1", "passed": "false"}]
         elif change == "outcome":
             row.outcome = "unknown"

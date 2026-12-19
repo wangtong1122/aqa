@@ -144,6 +144,7 @@ def unified_context_tools(
         roots.extend(r.path for r in project.repos if r.path)
         if allowed_read_roots:
             roots.extend(allowed_read_roots)
+        # 工具可能早于上下文挂载完成就已创建。调用时再读取清单，才能包含本次生成的附件目录。
         manifest_path = workdir / ".aqa-context" / "MANIFEST.json"
         if manifest_path.exists():
             with contextlib.suppress(Exception):
@@ -771,6 +772,7 @@ def unified_context_tools(
                 # 默认跳过 repos/ 软链目录（源码检索请直接用 Grep），除非显式指定 scope=repos
                 if dp == ctx_root and scope != "repos":
                     dirnames[:] = [d for d in dirnames if d != "repos"]
+                # 命中上限就会提前返回，固定遍历顺序才能让相同查询稳定返回同一批片段。
                 dirnames.sort()
                 for fname in sorted(filenames):
                     fp = dp / fname

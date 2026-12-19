@@ -33,6 +33,7 @@ async function load() {
   error.value = ''
   try {
     evaluations.value = await request<Evaluation>(base + '/evaluations')
+    // 只有可提交评分的成员需要选择模型运行记录，只读成员可直接查看已有评分。
     if (evaluations.value.writable) {
       runs.value = (await request<ProjectModelUsage>(base + '/agent-usage')).runs
       if (!runs.value.some(run => run.id === selected.value)) selected.value = ''

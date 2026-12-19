@@ -66,6 +66,7 @@ class Mailbox:
         if self.tickets.get(ticket) != code:
             return {"error": "回调编号不属于本次用例"}
         with session_scope() as db:
+            # 轮询可能重复到达，锁住票据直到消费和清空正文一起提交，避免同一回调被读取两次。
             row = db.get(CallbackTicketRow, ticket, with_for_update=True)
             if not row or row.status not in ("waiting", "received"):
                 return {"error": "回调已关闭或已消费"}
@@ -136,6 +137,7 @@ def callback_bridge(configs, task_id, env):
             self.end_headers()
             self.wfile.write(body)
 
+    # 桥接服务仅在本轮 pytest 运行期间存在。由系统分配端口，允许多个执行批次同时启动。
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         env["AQA_CALLBACK_BRIDGE"] = f"http://127.0.0.1:{server.server_port}/{token}"
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)

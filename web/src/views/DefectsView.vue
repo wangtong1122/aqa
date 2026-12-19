@@ -278,6 +278,7 @@ async function transitionDefect(
   closeReason = ''
 ) {
   if (!store.activeProjectId || !store.activeVersionId) return
+  // 未通过复测只能例外关闭，已有评审说明可作为原因，避免重复要求用户填写。
   let effectiveCloseReason = (closeReason || reviewNote || '').trim()
   if (status === 'closed' && row.verification_status !== 'verified' && !effectiveCloseReason) {
     try {
@@ -500,6 +501,7 @@ async function openDetail(item: DefectListItem, refresh = false) {
   }
   if (token !== detailRequest) return
   activeDefect.value = row
+  // 列表同步只更新缺陷本身，保留正在填写的评审意见、证据页签和阅读位置。
   if (refresh) return
   if (!narrow.value && detailPane.value?.$el instanceof HTMLElement) detailPane.value.$el.scrollTop = 0
   observations.value = []
@@ -541,6 +543,7 @@ watch(pageDefects, rows => {
 async function openRelatedDefect(relatedId: string) {
   const found = defects.value.find((d) => d.id === relatedId)
   if (found) {
+    // 相关缺陷可能位于其他分页，按筛选后的顺序定位，等表格换页完成再打开详情。
     const index = filteredDefects.value.findIndex(row => row.id === relatedId)
     if (index >= 0) {
       defectPage.value = Math.floor(index / pageSize.value) + 1

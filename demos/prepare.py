@@ -18,6 +18,7 @@ def prepare(name: str) -> str:
             raise RuntimeError(f"{repo} 已存在且不是独立 Git 仓库，未修改")
         return str(repo)
 
+    # 在同一文件系统的临时目录内建好两个带标签的提交，再整体移入目标路径，避免下次误用半成品。
     with TemporaryDirectory(dir=ROOT) as temp:
         work = Path(temp) / name
         work.mkdir()

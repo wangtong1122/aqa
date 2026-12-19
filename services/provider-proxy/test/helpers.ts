@@ -138,6 +138,7 @@ export async function startProxy(
   envExtra: Env = {},
   overrides: { upstreamTimeoutMs?: number; maxBodyBytes?: number } = {}
 ): Promise<RunningProxy> {
+  // 每个代理实例独占临时目录，避免并行测试读取对方的用量记录和追踪文件。
   const home = mkdtempSync(join(tmpdir(), "aqa-proxy-test-"));
   const env: Env = {
     NODE_ENV: "test",
@@ -158,6 +159,7 @@ export async function startProxy(
     usagePath: loaded.usageLogPath,
     traceDir: loaded.trace.dir,
     async close() {
+      // 客户端收到响应时，异步追加可能还没结束。等待写入完成再删除临时目录。
       await app.idle();
       await new Promise<void>((resolve) => {
         app.server.closeAllConnections();

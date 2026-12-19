@@ -253,6 +253,7 @@ class _Visitor(ast.NodeVisitor):
                 if not reraises:
                     swallowing = True
         self._control_depth += 1
+        # 只在受保护的 try 主体内标记断言可能被吞掉。异常处理和收尾代码不受这组 except 保护。
         if swallowing:
             self.try_depth.append(node)
             for stmt in node.body:
@@ -442,6 +443,7 @@ def verify_runtime_execution(tp: TestPoint, run: Any) -> list[str]:
     if exit_code not in (None, 0):
         errors.append(f"pytest 退出码非 0（exit_code={exit_code}），脚本未干净通过")
 
+    # 同一预期可能在循环里执行多次。分别计数才能区分从未执行、全部通过和部分失败。
     hit_counts: Counter[str] = Counter()
     pass_counts: Counter[str] = Counter()
     fail_counts: Counter[str] = Counter()

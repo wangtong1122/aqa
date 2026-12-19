@@ -27,6 +27,7 @@ def commit_range(revisions: list[dict], base: str) -> dict:
     prefix = repo["root"].strip("/")
     files = set()
     path = []
+    # 每个提交记录相对第一父提交的变化。走到基准时停止，不能把基准自身的改动也算进去。
     while current != start:
         item = commits.get(current)
         if (
@@ -40,6 +41,7 @@ def commit_range(revisions: list[dict], base: str) -> dict:
         path.append(current)
         files.update(item["files"])
         current = item["parents"][0]
+    # 上传包可能包含尚未提交的文件变动，单靠提交历史会漏掉这部分待测代码。
     for changes in repo["workspace"].values():
         files.update(changes)
     return {

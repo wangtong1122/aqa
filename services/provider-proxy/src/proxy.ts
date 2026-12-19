@@ -104,6 +104,7 @@ export function createProxyApp(ctx: ProxyContext): ProxyApp {
     server,
     handler,
     async idle() {
+      // 请求收尾时仍可能追加用量和追踪记录，先等处理函数全部退出，再等待两个写入队列清空。
       while (inflight.size) {
         await Promise.allSettled([...inflight]);
       }
@@ -420,6 +421,7 @@ async function forward(ctx: ProxyContext, p: ForwardParams) {
   const abortController = new AbortController();
   let abortReason: AbortReason | undefined;
   const abort = (reason: AbortReason) => {
+    // 超时和客户端断开可能先后触发，只保留最早的中止原因，供下方区分失败与取消。
     if (abortController.signal.aborted) return;
     abortReason = reason;
     abortController.abort(
@@ -436,6 +438,7 @@ async function forward(ctx: ProxyContext, p: ForwardParams) {
   let release: (()=>Promise<void>) | null = null;
 
   try {
+    // 额度服务不可用时返回 503。明确达到并发上限才返回 429，并告知客户端何时重试。
     try {
       release = await reserveModel(ctx.env, resolved.alias, ctx.upstreamTimeoutMs);
     } catch {
@@ -468,6 +471,7 @@ async function forward(ctx: ProxyContext, p: ForwardParams) {
     });
     state.upstreamStatus = upstream.status;
     state.upstreamHeaders = headersToRecord(upstream.headers);
+    // 供应商可能对流式请求返回普通 JSON，解析方式以实际响应类型为准。
     const isSse = (upstream.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream");
 
     if (upstream.ok) {
@@ -513,6 +517,7 @@ async function forward(ctx: ProxyContext, p: ForwardParams) {
   } finally {
     clearTimeout(timer);
     res.off("close", onClose);
+    // 配额覆盖完整的响应读取过程，不能在收到上游响应头时就释放长连接占用的名额。
     if (release) await release();
     finalizeForward(ctx, p, state, {
       startedAt,
@@ -595,6 +600,7 @@ async function pipeTranslatedResponse(
       await writeFrames(transformer.push(text));
       if (transformer.observedCompletion()) state.completionObserved = true;
     }
+    // 先排空 UTF-8 解码器，再结束用量解析和协议转换，避免遗漏跨网络分片的尾部字符。
     const trailing = decoder.decode();
     if (trailing) {
       state.usage?.push(trailing);
@@ -633,6 +639,7 @@ async function pipePassthroughResponse(
       if (done) break;
       const chunk = Buffer.from(value);
       capturePreview(state, chunk);
+      // 透传时解码仅供用量统计，发给客户端的仍是原始字节，避免重新编码改变正文。
       state.usage?.push(decoder.decode(chunk, { stream: true }));
       if (isSse) state.sseStarted = true;
       await writeWithBackpressure(res, chunk, signal);
@@ -758,6 +765,7 @@ function finalizeForward(
   const status = rc.res.statusCode;
   const ts = new Date().toISOString();
 
+  // 流开始后 HTTP 状态码已固定。即使状态码为 200，也要单独记录流是否完整结束。
   ctx.usage.record({
     ts,
     request_id: rc.requestId,

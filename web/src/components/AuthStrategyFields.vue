@@ -85,6 +85,7 @@ function optStr(key: string, fallback = ''): string {
 
 function setOpt(key: string, value: string): void {
   const nextOptions = { ...(props.modelValue.options || {}) }
+  // 空值通常表示恢复默认配置。scheme 允许显式留空，表示请求头中不加认证前缀。
   if (value === '' && key !== 'scheme') {
     delete nextOptions[key]
   } else {

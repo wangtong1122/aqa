@@ -150,6 +150,7 @@ class RunContext:
             if "data" in reply:
                 data = reply["data"]
                 for name, expected in (match or {}).items():
+                    # 按 JSON 表示比较，忽略对象键顺序，同时区分 Python 中相等的 True 和 1。
                     if name not in data or json.dumps(data[name], sort_keys=True) != json.dumps(expected, sort_keys=True):
                         raise AssertionError(f"回调字段 {name} 不匹配")
                 self.current.callback_matched = True
@@ -176,6 +177,7 @@ class RunContext:
             return []
         results: list[dict[str, Any]] = []
         while True:
+            # 锁内只取出待清理项。回调可能发起网络请求或写证据，放在锁外执行，单项失败也要继续回收其余数据。
             with self._io_lock:
                 if not self.current._cleanups:
                     break

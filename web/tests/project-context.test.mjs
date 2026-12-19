@@ -43,6 +43,7 @@ test('rapid A → B → A switches ignore the first A response', async t => {
   const first = store.selectProject('A')
   const second = store.selectProject('B')
   const last = store.selectProject('A')
+  // 故意让第一次 A 最后返回。只比项目 ID 无法识别这份过期结果，还需要区分请求顺序。
   calls[2]([{ id: 'new' }])
   await last
   calls[1]([{ id: 'other' }])

@@ -97,6 +97,7 @@ def collect():
     for (flow, variant), spec in specs.items():
         for label in (variant, "clean"):
             rule, value, actual = observed[flow, label][spec.expected_assertion_id]
+            # 先核验采样服务确实产生了成对的正常与异常观测，避免把样本构造失败算成模型误判。
             if actual != (label != "clean"):
                 raise ValueError("样本观测与内置标准不一致，已停止评测")
             key = hashlib.sha256((spec.expected_assertion_id + label).encode()).hexdigest()[:10]
@@ -119,6 +120,7 @@ def score(samples, answer):
             raise ValueError("样本编号重复")
         return dict(pairs)
 
+    # 普通 JSON 解码会用最后一个值覆盖重复键，需在转换为字典前检测同一编号的多次作答。
     labels = json.loads(answer, object_pairs_hook=unique)
     if (
         not isinstance(labels, dict)

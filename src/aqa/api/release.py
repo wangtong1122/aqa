@@ -55,6 +55,7 @@ def _approval_issue(db, version, manifest, latest, stats) -> str:
         .limit(1)
     ):
         return "当前版本仍有执行任务，请在任务结束后复核"
+    # 比较基准是清单冻结时间。执行过程中新增的源码或修改的需求也可能尚未被本轮覆盖。
     if db.scalar(
         select(SourceSnapshotRow.id)
         .where(
@@ -87,6 +88,7 @@ def release_gate(
     environment: str | None = None,
 ) -> dict:
     latest = latest_manifest(db, version)
+    # 只有完全未指定范围时才默认使用最新清单，避免将历史构建或环境与新清单混用。
     if not (manifest_id or build_id or environment) and latest:
         manifest_id = latest.id
     manifest = validate_manifest(db, version.project_id, version.id, manifest_id, build_id, environment)
@@ -115,6 +117,7 @@ def release_gate(
         "decision": gate["decision"],
         "issue": issue,
     }
+    # 先计算摘要再追加携带摘要的检查项，避免把签核证据本身纳入待计算内容。
     digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
     gate["checklist"].append(
         {

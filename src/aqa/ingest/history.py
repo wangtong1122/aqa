@@ -89,10 +89,12 @@ def read_repo(folder, prefix, index, source, base):
                 break
             c = entry.commit
             files = []
+            # 浅克隆可能缺少父提交。此时无法计算差异，不能像根提交一样把所有文件当成新增。
             if c.parents and c.parents[0] not in repo:
                 partial = True
             else:
                 old = repo[c.parents[0]].tree if c.parents else None
+                # 多读一项用于判断是否截断。选测依赖完整变更清单，不能把展示上限当成真实改动数。
                 for change in islice(tree_changes(repo.object_store, old, c.tree), 101):
                     files.append(text((change.new or change.old).path)[:300])
             commits.append(
@@ -107,6 +109,7 @@ def read_repo(folder, prefix, index, source, base):
                     "missing_parent": bool(c.parents and c.parents[0] not in repo),
                 }
             )
+    # 工作区文件要按 Git blob 的格式计算对象 ID，才能与提交树中的对象逐项比对。
     manifest = {}
     for path in source.rglob("*"):
         if path.is_file():
@@ -193,6 +196,7 @@ def index_snapshot(snapshot_id: str) -> str | None:
         row = db.get(SourceSnapshotRow, snapshot_id, with_for_update=True)
         if not row:
             return None
+        # 索引在子进程中运行，期间任务可能已被取消。只允许仍处于等待状态的快照接收结果。
         if row.comparison.get("history") != "pending":
             return row.comparison.get("history")
         row.comparison = {**row.comparison, "history": status}

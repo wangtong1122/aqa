@@ -71,6 +71,7 @@ def check_reports(client: httpx.Client, version: str):
         assert result.raise_for_status().json()["status"] == "queued"
         elapsed.append((time.monotonic() - sent) * 1000)
     print(f"提交耗时中位数 {statistics.median(elapsed):.2f} ms，P95 {sorted(elapsed)[28]:.2f} ms")
+    # 入队成功并不代表执行完成。核对报告数量和标题集合，避免重复生成抵消遗漏。
     for _ in range(100):
         reports = client.get(url).raise_for_status().json()
         if len(reports) >= len(titles):

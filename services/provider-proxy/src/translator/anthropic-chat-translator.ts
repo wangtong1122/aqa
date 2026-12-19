@@ -205,6 +205,7 @@ export function createOpenAiChatSseToAnthropicSseTransform(
   let outputTokens = 0;
 
   // 按 OpenAI tool_call index 跟踪已开启的 Anthropic tool_use 块。
+  // 上游工具序号只在工具调用中计数。下游的思考、文本和工具共用块序号，需要分别保存两种索引。
   const toolStates = new Map<
     number,
     {
@@ -287,6 +288,7 @@ export function createOpenAiChatSseToAnthropicSseTransform(
   };
 
   const handleChunk = (chunk: OpenAiChatChunk, out: string[]) => {
+    // 最后一帧可能只有用量且 choices 为空，必须先读取用量再判断是否有内容可转换。
     const usage = readUsageNumbers(chunk.usage);
     if (usage) {
       inputTokens = usage.inputTokens;
@@ -361,6 +363,7 @@ export function createOpenAiChatSseToAnthropicSseTransform(
               );
               state.hasArgsDelta = true;
             } else {
+              // 参数片段可能早于工具名到达。先保留原始 JSON 片段，等发出内容块起始事件后再按原序补发。
               state.pendingArgs += tc.function.arguments;
             }
           }
@@ -402,6 +405,7 @@ export function createOpenAiChatSseToAnthropicSseTransform(
       }
     }
 
+    // finish_reason 表示模型已经结束生成，后面可能还有用量帧，暂不关闭下游消息。
     if (typeof choice.finish_reason === "string" && choice.finish_reason.trim()) {
       finishReason = choice.finish_reason.trim();
       completionObserved = true;
@@ -409,6 +413,7 @@ export function createOpenAiChatSseToAnthropicSseTransform(
   };
 
   const finalize = (out: string[]) => {
+    // 上游的 [DONE] 和读取器结束都会触发收尾，下游只能收到一次 message_stop。
     if (finished) return;
     finished = true;
     ensureMessageStarted(out);
@@ -566,6 +571,7 @@ function convertAnthropicUserMessage(
     }
   }
 
+  // 先按 tool_call_id 逐条回应工具调用，再把工具返回的图片放到后续用户消息的正文之前。
   const result: OpenAiChatMessage[] = [...toolMessages];
   if (toolResultImageParts.length > 0) {
     result.push({

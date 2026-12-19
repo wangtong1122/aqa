@@ -20,6 +20,7 @@ marked.setOptions({
 
 const renderedHtml = computed(() => {
   if (!props.content || !props.content.trim()) return ''
+  // Markdown 可能包含原始 HTML，先渲染再清洗最终交给 v-html 的内容。
   const raw = marked.parse(props.content, { async: false }) as string
   return DOMPurify.sanitize(raw)
 })

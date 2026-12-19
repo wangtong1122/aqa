@@ -55,6 +55,7 @@ class TestCaseRow(Base):
     trace: Mapped[dict] = mapped_column(JSON, default=dict)
     rationale: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
     status: Mapped[str] = mapped_column(String(24), default="in_review")
+    # 子版本回归池与项目基线池独立维护。加入前者不会自动把用例加入跨版本的核心回归。
     in_regression: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     baseline_regression: Mapped[bool] = mapped_column(Boolean, default=False, index=True, comment="是否纳入项目基线核心回归池")
     regression_kind: Mapped[str] = mapped_column(String(16), default="api")
@@ -96,6 +97,7 @@ class TestScriptRow(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     test_case_id: Mapped[str] = mapped_column(String(36), ForeignKey("test_cases.id", ondelete="CASCADE"), index=True)
+    # test_case_version 标识生成时依据的用例修订。脚本自身的 version 可在用例不变时继续递增。
     test_case_version: Mapped[int] = mapped_column(Integer, default=1)
     expected_hash: Mapped[str] = mapped_column(String(128), default="", comment="生成/保存时的用例预期哈希")
     script_hash: Mapped[str] = mapped_column(String(128), default="", comment="脚本源码 SHA-256")

@@ -158,6 +158,7 @@ def is_ok_biz_code(code: Any, *, allow_redacted: bool = False) -> bool:
     """判断业务响应体中的 `code` 字段是否表示成功。"""
     if code is None:
         return True
+    # bool 是 int 的子类。先区分布尔值，避免把 False 当作成功码 0。
     if isinstance(code, bool):
         return code is True
     if isinstance(code, int):
@@ -194,6 +195,7 @@ def extract_business_error(
     """
     if not isinstance(payload, dict):
         return None
+    # 显式失败标记优先于通用状态码，有些服务会同时返回 success=false 和 code=200。
     if payload.get("success") is False:
         return {
             "code": payload.get("code"),

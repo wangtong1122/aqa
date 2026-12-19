@@ -26,6 +26,7 @@ def previous(release, monkeypatch):
             result={
                 "manifest_id": manifest.id,
                 "run_id": result.run_id,
+                # 构造前六阶段成功、最后阶段失败的任务，让只生成报告的续跑可以复用真实执行清单。
                 "stages": [
                     {"key": key, "label": label, "status": "completed" if i < 6 else "failed", "metrics": {}}
                     for i, (key, label) in enumerate(autopilot._AUTOPILOT_STAGE_DEFS)
@@ -47,6 +48,7 @@ async def test_report_only_resume(previous):
     assert api.post(url, json={"from_stage": 7, "report_only": True}).status_code == 409
     with session_scope() as db:
         task = db.get(AgentTaskRow, tid)
+    # 模拟 Worker 领取后直接调用流水线，覆盖入队和启动两次检查，无需启动外部沙箱。
     assert claim(tid, 1)
     await autopilot.run_full_auto_pipeline(tid, "tqg", task.version_id, task.payload, None)
     with session_scope() as db:

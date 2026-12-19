@@ -95,9 +95,11 @@ def assert_project_access(db: Session, user: UserRow, project_id: str) -> Projec
     )
     if not member:
         raise HTTPException(status_code=403, detail=f"无权访问项目 {project_id}")
+    # 除管理员外，平台角色和项目角色都要允许写入。项目内授权不能提升平台只读账号的权限。
     if request and request.method not in ("GET", "HEAD", "OPTIONS"):
         if member.role not in ("qa", "owner") or user.role != "qa":
             raise HTTPException(403, "当前项目只读")
+        # 项目配置权限按路由名称识别，新增或重命名相关接口时需同步检查这里的匹配规则。
         operation = request.scope["route"].name
         config = operation in {"update_project", "delete_project"} or operation.endswith(("_database", "_account", "_repo", "_surface"))
         if config and member.role != "owner":

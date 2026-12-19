@@ -58,11 +58,13 @@ function renderChart() {
     ...props.option,
     ...(baseTooltip ? { tooltip: baseTooltip } : {}),
   }
+  // 切换项目或筛选范围后系列数可能减少，整体替换配置，避免旧系列残留在新图表上。
   chart.setOption(merged, { notMerge: true })
 }
 
 onMounted(() => {
   renderChart()
+  // 侧栏折叠也会改变图表宽度，单独监听窗口 resize 无法覆盖这种布局变化。
   if (containerRef.value && typeof ResizeObserver !== 'undefined') {
     observer = new ResizeObserver(() => {
       chart?.resize()

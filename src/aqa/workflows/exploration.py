@@ -320,6 +320,7 @@ def _auto_persist_hard_sentinel_defects(
         )
         if classified is None:
             continue
+        # 同一异常可能同时出现在步骤记录和被动观测里。保留路由维度，避免误删不同页面上的同类问题。
         triple = (classified["route_key"], classified["category"], classified["token"].lower())
         if triple in seen_triples:
             continue
@@ -1625,6 +1626,7 @@ async def run_exploration(
                 if did not in defect_ids:
                     defect_ids.append(did)
 
+        # 仅有初始一步且没有产物时，耗尽轮次不足以说明完成过有效探索。
         partial_ok = res.status == "max_turns" and (len(browser_session.steps) > 1 or bool(defect_ids) or bool(case_ids))
         final_status = "completed" if (res.status == "completed" or partial_ok) else "failed"
         err_text = "" if partial_ok else "; ".join(res.errors)

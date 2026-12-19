@@ -541,6 +541,7 @@ def resume_autopilot(
     from aqa.workflows.checkpoints import checkpoint
 
     assert_project_access(db, user, project_id)
+    # 两个续跑请求可能同时发现没有活跃任务，先锁同一项目行，把检查和入队串行化。
     db.get(ProjectRow, project_id, with_for_update=True)
     parent = db.get(AgentTaskRow, task_id)
     if not parent or parent.project_id != project_id or parent.workflow != "full_auto" or not parent.version_id:
@@ -553,6 +554,7 @@ def resume_autopilot(
         AgentTaskRow.status.in_(("queued", "running"))
     ).with_for_update()):
         raise HTTPException(409, "已有进行中的全自动任务")
+    # 入队时尽早报告失效原因。排队期间输入仍可能变化，流水线启动时会再次检查。
     try:
         checkpoint(db, project_id, parent.version_id, parent.id, body.from_stage)
     except ValueError as exc:

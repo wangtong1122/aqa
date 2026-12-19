@@ -190,6 +190,7 @@ def emit_task_event(
 ) -> None:
     """将任务事件持久化，通知 SSE 订阅者并转发至沙箱 stdout。"""
     ev = {"type": kind, "message": message, "data": data or {}, "ts": datetime.now(UTC).isoformat()}
+    # 调用方传入会话时，事件与业务变更一起提交。此时唤醒信号可能先到，订阅端仍需按游标补读。
     if db is not None:
         _append_task_event(db, task_id, ev)
     else:
@@ -749,6 +750,7 @@ def _run_pytest_with_project_cfg(
         )
         safe_kind = kind if kind in ("script_trial", "regression", "repro") else "script_trial"
         env = dict(extra_env)
+        # 在父进程解析物料清单并准备文件，pytest 只在本次临时目录内读取输入。
         spec = json.loads(env.pop("AQA_INPUT_SPEC", "{}"))
         from aqa.callbacks import callback_bridge
 
@@ -978,6 +980,7 @@ def _load_project_coverage_ledger(
 
 def _finish_task(task_id: str, status: str, result: dict[str, Any], error: str = "") -> None:
     with session_scope() as db:
+        # 任务结束和取消可能同时到达。加锁后再判断终态，避免迟到的结果覆盖取消或重复生成通知。
         row = db.get(AgentTaskRow, task_id, with_for_update=True)
         if row:
             if row.status in ("cancelled", "failed", "completed"):

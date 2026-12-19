@@ -97,6 +97,7 @@ export class UsageObserver {
         continue;
       }
       if (this.format === "openai") {
+        // 用量是本次响应的累计值，重复出现时更新快照，逐帧相加会多计。
         const usage = readUsageNumbers(parsed.usage as OpenAiChatChunk["usage"]);
         if (usage) this.usage = { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens };
         const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
@@ -133,6 +134,7 @@ export class UsageObserver {
     if (!raw || typeof raw !== "object") return;
     const usage = raw as Record<string, unknown>;
     const num = (key: string) => (typeof usage[key] === "number" ? (usage[key] as number) : undefined);
+    // 起始消息建立基准，后续增量只更新实际携带的字段，保留先前收到的缓存统计。
     const next: UsageNumbers = replace ? { inputTokens: 0, outputTokens: 0 } : { ...this.usage };
     const input = num("input_tokens");
     const output = num("output_tokens");

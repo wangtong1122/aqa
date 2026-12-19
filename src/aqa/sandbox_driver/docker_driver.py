@@ -145,6 +145,7 @@ class DockerSandboxDriver(SandboxDriver):
                     if not raw:
                         break
                     line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                    # 标记过的行用于实时转发，普通输出只留尾部供异常退出时诊断，避免长期积累容器日志。
                     ev = parse_event_line(line)
                     if ev is not None:
                         event_bus.publish(f"task:{spec.task_id}", ev)

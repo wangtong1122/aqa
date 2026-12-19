@@ -21,6 +21,7 @@ from aqa.db.tables import (
 
 def inputs_digest(db, project_id, version_id):
     project = db.get(ProjectRow, project_id)
+    # JSON 的 sort_keys 只排序对象键。列表也要按稳定的 ID 排序，避免查询顺序变化使续跑失效。
     data = {
         "skills": project.agent_skills,
         "project": project.updated_at,
@@ -61,6 +62,7 @@ def checkpoint(db, project_id, version_id, parent_id, start):
         raise ValueError("仅可续跑当前项目的活跃子版本")
     if parent.status not in ("completed", "failed", "cancelled") or not 1 <= start <= 7:
         raise ValueError("请等待原任务结束并选择有效阶段")
+    # 从第一阶段重跑不继承产物，允许输入变化或原任务缺少摘要。
     if start == 1:
         return {}
     result = parent.result or {}
@@ -69,11 +71,13 @@ def checkpoint(db, project_id, version_id, parent_id, start):
     stages = result.get("stages") or []
     if len(stages) != 7:
         raise ValueError("原任务没有完整阶段记录，请从阶段 1 开始")
+    # start 从 1 开始，只校验要复用的前缀。失败阶段本身可以作为重跑起点。
     for idx, stage in enumerate(stages[: start - 1], 1):
         if stage["status"] not in ("completed", "skipped") or (stage.get("metrics") or {}).get(
             "budget_exhausted"
         ):
             raise ValueError(f"阶段 {idx} 未完成或存在告警，请从该阶段或更早开始")
+    # 直接进入报告阶段会跳过执行，必须确认旧结果确实来自这份清单对应的构建和环境。
     if start == 7:
         manifest = db.get(RunManifestRow, result["manifest_id"]) if result.get("manifest_id") else None
         run_id = result.get("run_id") or (stages[5].get("metrics") or {}).get("run_id")

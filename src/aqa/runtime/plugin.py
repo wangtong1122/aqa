@@ -423,11 +423,13 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):  # type: ignore[no-untyped-def]
     outcome = yield
     report = outcome.get_result()
+    # 配置回调后，测试函数正常返回仍需核对等待结果，防止脚本漏掉异步业务验收。
     if report.when == "call" and report.passed:
         ctx = _ctx()
         if "callback.json" in ctx.material_names() and ctx.current and not ctx.current.callback_matched:
             report.outcome = "failed"
             report.longrepr = "已要求外部回调，但脚本未成功等待并核对回调"
+    # 按参数实例累加三个阶段的耗时。测试主体失败记为 failed，准备或清理失败记为 error。
     entry = _outcomes.setdefault(item.nodeid, {"nodeid": item.nodeid, "outcome": "passed", "duration_s": 0.0, "message": ""})
     entry["duration_s"] = round(entry["duration_s"] + report.duration, 3)
     entry["test_point_id"] = getattr(getattr(item, "module", None), "TEST_POINT_ID", None)
@@ -458,6 +460,7 @@ def pytest_runtest_teardown(item: pytest.Item) -> None:
 
 
 def pytest_runtest_logfinish(nodeid: str, location: Any) -> None:
+    # 到 logfinish 时 teardown 已结束，此时才能把清理结果和失败现场一并归到该参数实例。
     ctx = _ctx()
     rec = ctx.records.get(nodeid)
     if rec and nodeid in _outcomes:

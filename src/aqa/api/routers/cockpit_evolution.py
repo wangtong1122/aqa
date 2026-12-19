@@ -572,6 +572,7 @@ def record_release_decision(project_id: str, body: ReleaseDecisionIn, user: User
     v = db.get(VersionRow, body.version_id)
     if not v or v.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
+    # 归档时重新计算门禁。若页面带回预览摘要，需确认用户看到的证据与本次归档一致。
     gate = release_gate(db, v, body.manifest_id, body.build_id, body.environment)
     if body.evidence_hash is not None and body.evidence_hash != gate["evidence_hash"]:
         raise HTTPException(409, "测试记录已变化，请刷新后重新确认。")
@@ -1304,6 +1305,7 @@ def get_task(task_id: str, user: UserRow = Depends(get_current_user), db: Sessio
     if not t:
         raise HTTPException(status_code=404, detail="任务不存在")
     assert_project_access(db, user, t.project_id)
+    # 详情快照和 SSE 从同一个游标衔接，防止加载详情到建立订阅之间产生的事件丢失。
     events, cursor = recent_with_cursor(db, t.id)
     return {**_serialize_task(t, events), "event_cursor": str(cursor)}
 

@@ -278,6 +278,7 @@ def _partition_imported_cases_into_shards(
             group_order.append(gkey)
         grouped[gkey].append(item)
 
+    # 为保留同一需求的完整分组，每片允许比目标多两条。只有单组超过这个上限才拆开。
     max_tolerant = shard_size + 2
     chunks: list[list[Any]] = []
     cur: list[Any] = []
@@ -615,6 +616,7 @@ async def run_imported_case_design(
                             )
                             code = row.code
                             target_id_bucket.append(row.id)
+                            # 一条平台用例可能合并多条历史用例。用原始引用分别累计全局进度和本片缺口，不能用新增行数代替。
                             for sc in src_codes:
                                 if sc in ref_to_title:
                                     covered_refs.add(sc)

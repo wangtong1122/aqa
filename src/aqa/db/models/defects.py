@@ -33,6 +33,7 @@ class DefectRow(Base):
     actual: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
     root_cause: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
     evidence: Mapped[list] = mapped_column(JSON, default=list)
+    # 复现统计由观察记录汇总。拆分或撤销合并后需要按新的观察归属重新计算。
     repro_count: Mapped[int] = mapped_column(Integer, default=0)
     repro_total: Mapped[int] = mapped_column(Integer, default=0)
     fingerprint: Mapped[str] = mapped_column(String(128), default="", index=True, comment="归一化故障指纹")
@@ -80,6 +81,7 @@ class DefectObservationRow(Base):
     assertion_id: Mapped[str] = mapped_column(String(64), default="")
     diff_type: Mapped[str] = mapped_column(String(64), default="")
     fingerprint: Mapped[str] = mapped_column(String(128), default="", index=True)
+    # 独立重跑和复现原故障是两个条件。执行失败但症状不同的尝试不能计入独立复现命中数。
     is_independent_repro: Mapped[bool] = mapped_column(Boolean, default=False)
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     matched_primary: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -132,6 +134,7 @@ class DefectVerificationRow(Base):
     environment: Mapped[str] = mapped_column(String(64), default="default")
     status: Mapped[str] = mapped_column(String(24), default="running", comment="running|passed|failed|blocked")
     original_assertion_id: Mapped[str] = mapped_column(String(64), default="")
+    # 原缺陷关联用例和相邻回归用例分组保存，便于区分原问题复现与修复引入的其他失败。
     retest_case_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
     regression_case_ids: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
     summary: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")

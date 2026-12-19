@@ -25,6 +25,7 @@ export function buildUpstreamUrl(baseUrl: string, requestPath: string, extraQuer
     const requestPathSuffix = `/${cleanRequestPath}`;
     const lowerBasePath = basePath.toLowerCase();
     const lowerSuffix = requestPathSuffix.toLowerCase();
+    // 配置可能已指向完整端点或指定了网关版本。保留已有版本，避免拼出重复的 /v1 或 /chat/completions。
     const chatCompletionsOverlap =
       lowerSuffix.endsWith("/chat/completions") && lowerBasePath.endsWith("/chat/completions");
     const versionPrefixedOverlap = lowerSuffix.startsWith("/v1/") && /\/v\d+$/.test(lowerBasePath);
@@ -117,6 +118,7 @@ export function buildForwardHeaders(
 }
 
 // 连接控制、Cookie、跳转与 CORS 响应头由 Proxy 自己决定，不透传上游值。
+// fetch 可能已解压响应，原始编码和长度不再适用。连接级响应头也由代理重新生成。
 const skippedResponseHeaders = new Set([
   "connection",
   "content-encoding",

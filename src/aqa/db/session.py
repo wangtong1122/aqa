@@ -213,9 +213,11 @@ def init_db(url: str | None = None, *, run_migrations: bool = True) -> Engine:
     head_rev = ScriptDirectory.from_config(cfg).get_current_head()
 
     def _apply_if_needed(connection) -> None:  # type: ignore[no-untyped-def]
+        # MySQL 下先取得迁移锁再读取当前修订，避免多个进程同时启动时重复执行迁移。
         current_rev = MigrationContext.configure(connection).get_current_revision()
         if current_rev == head_rev and head_rev is not None:
             return
+        # 将当前连接交给 Alembic，使版本检查和升级都在同一连接持有的 MySQL 锁内执行。
         cfg.attributes["connection"] = connection
         command.upgrade(cfg, "head")
 

@@ -8,6 +8,7 @@ const server = await createServer({
 })
 export const loadModule = path => server.ssrLoadModule(path)
 export const storage = new Map()
+// 保存完整属性描述符，测试结束时才能恢复不同 Node 版本原有的 localStorage 行为。
 const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
 Object.defineProperty(globalThis, 'localStorage', {
   configurable: true,

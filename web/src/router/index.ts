@@ -118,6 +118,7 @@ router.beforeEach(async (to) => {
     return { path: '/login', query: { redirect: to.fullPath } }
   }
 
+  // 项目和版本是受保护页面共享的上下文，等首次加载结束再进入页面，避免各页面重复初始化。
   if (!store.projectsReady) {
     try {
       await store.loadProjects()

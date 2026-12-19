@@ -81,6 +81,7 @@ async function handleGenerateReport() {
       template_id: genTemplateId.value || null,
       title: genTitle.value.trim(),
     }})
+    // 后台生成先返回任务编号，只有拿到报告 ID 后才能在报告列表中定位成品。
     if(!rep.id){
       ElMessage.success('报告已排队。可在项目的「调度队列」查看进度，完成后请刷新报告列表。')
       return

@@ -1340,6 +1340,7 @@ def collect_repo_code_map(
             cache_key = f"snapshot_{snapshot_id}"
         elif head_sha:
             cache_key = f"{_safe_slug(repo_name)}_{head_sha}"
+            # 未提交的变更不会改变 HEAD，额外纳入工作区指纹，避免继续使用上次扫描的路由。
             if git_info.get("dirty"):
                 cache_key += f"_dirty_{_nogit_fingerprint(_walk_repo_files(rp), rp)[:8]}"
         else:
@@ -1353,6 +1354,7 @@ def collect_repo_code_map(
         if not force_refresh and cache_file.exists():
             try:
                 loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+                # 后端和前端共用一个缓存文件，缺任一部分都重新采集，避免把不完整缓存解释为空结果。
                 if isinstance(loaded, dict) and "backend_apis" in loaded and "frontend_routes" in loaded:
                     data = loaded
                     hit = True

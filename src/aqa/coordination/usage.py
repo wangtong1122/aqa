@@ -10,6 +10,7 @@ from aqa.db.tables import ProjectRow, UsageRow
 
 def record_usage(task, result, tokens, versions):
     try:
+        # 会话结束后的用量单独提交，统计写入失败不应把已完成的业务任务改判为失败。
         with session_scope() as db:
             if db.get(ProjectRow, task.project.id):
                 db.add(

@@ -93,6 +93,7 @@ def build_database_dsn(d: ProjectDatabaseRow) -> str:
 
 def next_seq_code(db: Session, model_cls: Any, project_id: str, prefix: str, *, width: int = 4) -> str:
     """为项目下按 `<prefix>-<NNNN>` 编号的资源生成下一个递增编号。"""
+    # 手动新增与批量生成共用编号分配逻辑，避免并发写入时各自取到相同的起始编号。
     if model_cls is TestCaseRow:
         return f"{prefix}-{first_case_number(db, project_id, prefix):0{width}d}"
     codes = db.scalars(select(model_cls.code).where(model_cls.project_id == project_id)).all()
@@ -150,6 +151,7 @@ def collect_project_repos(db: Session, project_id: str, version_id: str | None =
             }
         )
 
+    # 兼容旧项目直接挂在入口上的仓库。同一路径已单独配置时保留独立仓库的分支和文档目录。
     for s in surfaces:
         lp = normalize_local_path(s.repo_path)
         gu = (s.repo_git_url or "").strip()

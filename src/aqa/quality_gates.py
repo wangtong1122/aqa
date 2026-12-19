@@ -306,6 +306,7 @@ def select_executable_scripts(
 
         target_ver = int(tc.version or 1)
         target_hashes = effective_expected_hash_variants(tc)
+        # 先限定用例版本，再核对预期。兼容未记录摘要的旧脚本，但不能放过已知的摘要冲突。
         same_ver = [s for s in candidates if int(s.test_case_version or 1) == target_ver]
         matching = [
             s
@@ -343,6 +344,7 @@ def select_executable_scripts(
             )
             continue
 
+        # 仅在兼容脚本中排序。先看脚本类型和验证状态，两者相同时才选版本号更大的脚本。
         def _sort_key(s: TestScriptRow) -> tuple[int, int, int]:
             kind_pen = 0 if (not preferred_kind or s.kind == preferred_kind) else 1
             st_pen = status_rank.get(str(s.verification_status or "passed"), 3)
@@ -941,6 +943,7 @@ def evaluate_release_gate(
                 expected_version=m_item.test_case_version if m_item else tc.version,
                 expected_hash=m_item.expected_hash if (m_item and m_item.expected_hash) else effective_expected_hash(tc),
             )
+            # 用例预期未变也可能重新生成脚本。对已绑定清单项的结果，还需核对清单中记录的脚本摘要和版本。
             if m_item and res.manifest_item_id:
                 if res.manifest_item_id != m_item.id:
                     stale, stale_msg = True, "执行证据不属于该清单条目"
@@ -1052,6 +1055,7 @@ def evaluate_release_gate(
         )
         passed = sum(1 for c in subset if case_state.get(c.id) == "passed")
         stale_c = sum(1 for c in subset if case_state.get(c.id) == "stale")
+        # 通过率以已执行用例为分母，执行率以整个子集为分母。分母为空时保留未知值，避免误报零分。
         pass_rate = (passed / ran) if ran else None
         exec_rate = (ran / total) if total else None
         return {
@@ -1196,6 +1200,7 @@ def evaluate_release_gate(
         warning_reasons.append({"code": "UNVERIFIED_SCRIPTS", "label": f"{counts['unverified']} 条结果来自待验证试跑脚本", "count": counts["unverified"]})
 
     # 单一判定源
+    # 空范围无法评估。有测试范围时，已知阻断原因优先于证据不足，避免掩盖明确风险。
     if is_empty_scope:
         decision = "UNASSESSED"
     elif blocking_reasons:
@@ -1207,6 +1212,7 @@ def evaluate_release_gate(
     else:
         decision = "ALLOW"
 
+    # 放行结论和分数分别计算。证据不全可以给出阻断结论，但不输出看似精确的分数。
     evidence_insufficient = is_empty_scope or has_no_valid_evidence or p0_incomplete or reg_incomplete
     if evidence_insufficient:
         quality_score: float | None = None

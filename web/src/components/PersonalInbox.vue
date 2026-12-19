@@ -69,6 +69,7 @@ async function load() {
   loading.value = full
   error.value = ''
   try {
+    // 收起时只更新跨项目未读数。展开后才按项目和页码读取消息正文。
     if (!full) {
       const count = await inboxRequest<{ unread: number }>('/inbox', { query: { limit: 0 } })
       if (current === revision && Number.isInteger(count.unread)) unread.value = count.unread
@@ -96,6 +97,7 @@ async function markRead(ids: string[]) {
   saving.value = true
   try {
     await inboxRequest('/inbox/read', { method: 'POST', body: ids })
+    // 角标覆盖所有可见项目，重新查询能同时计入操作期间到达的消息。
     await load()
   } catch (e) {
     ElMessage.error((e as Error).message)

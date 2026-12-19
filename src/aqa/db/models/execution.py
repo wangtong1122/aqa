@@ -60,6 +60,7 @@ class RunManifestItemRow(Base):
     script_status: Mapped[str] = mapped_column(
         String(24), default="missing", comment="ready|product_defect|unverified|missing|stale"
     )
+    # 执行前未知参数时先用 default 占位，收到 pytest 结果后按实际参数展开清单。
     param_key: Mapped[str] = mapped_column(String(128), default="default")
     origin: Mapped[str] = mapped_column(String(24), default="scope", comment="scope|regression|supplemented")
     is_mandatory: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -125,6 +126,7 @@ class TestResultRow(Base):
     error_message: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
     diagnosis_category: Mapped[str] = mapped_column(String(32), default="")
     diagnosis_reasoning: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
+    # 自愈产物单独记录，不能覆盖产生本次结果的原脚本版本，否则历史证据会指向新代码。
     healed_script_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
 

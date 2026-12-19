@@ -330,6 +330,7 @@ async function submitColdStart() {
   triggeringExtract.value = true
   try {
     const docIds = coldStartForm.use_selected_only ? selectedDocIds.value : docs.value.map((d) => d.id)
+    // 规则属于项目。基线聚合多个子版本，不能把基线 ID 当成某个具体源码快照的版本。
     const res = await knowledgeApi.coldStart(store.activeProjectId, {
       version_id: store.isBaselineActive ? null : store.activeVersionId || null,
       knowledge_doc_ids: docIds,

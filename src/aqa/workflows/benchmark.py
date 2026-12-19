@@ -44,6 +44,7 @@ async def evaluate(task_id, project_id, payload):
             )
             skills = SkillSet(skills=project.agent_skills or [])
         emit_task_event(task_id, "started", "正在采集工单、结算与副号绑定的本地业务样本")
+        # 两组共用同一次采样，避免重新采集导致业务状态差异混入模型评分。
         samples = await asyncio.to_thread(collect)
         prompt = blind_prompt(samples)
         result = {
@@ -98,6 +99,7 @@ async def evaluate(task_id, project_id, payload):
                 row = db.get(AgentTaskRow, task_id, with_for_update=True)
                 if row.status in ("running", "queued"):
                     row.result = result
+        # 只要有一组未计分，对比就不完整。保留成功组的测量值，避免把调用失败当作零分。
         failed = any("error" in item for item in result["arms"])
         _finish_task(
             task_id, "failed" if failed else "completed", result, error="存在未计分组" if failed else ""

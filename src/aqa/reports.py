@@ -265,6 +265,7 @@ def collect_layered_coverage(
         )
     exps = list(db.scalars(exp_stmt).all())
 
+    # 局部执行按清单收窄覆盖统计的分母，避免把范围外的用例也列为本次遗漏。
     if manifest is not None and manifest.scope_level == "partial":
         m_case_ids = {it.test_case_id for it in manifest_items if it.test_case_id}
         m_req_ids = set(manifest.requirement_ids or [])
@@ -472,6 +473,7 @@ def collect_version_stats(
         defect_stmt = defect_stmt.where(DefectRow.version_id == version_id)
         run_stmt = run_stmt.where(TestRunRow.version_id == version_id)
 
+    # 有清单时只汇总绑定到该清单的批次。相同构建和环境下可能存在多次独立测试计划。
     if manifest is not None:
         run_stmt = run_stmt.where(TestRunRow.manifest_id == manifest.id)
     else:
@@ -489,6 +491,7 @@ def collect_version_stats(
     ).all()
 
     case_by_id = {c.id: c for c in cases}
+    # 清单可能引用版本查询之外的用例，补齐这些记录，后续才能按实际执行范围核验结果。
     if manifest_items:
         extra_cids = [it.test_case_id for it in manifest_items if it.test_case_id and it.test_case_id not in case_by_id]
         if extra_cids:

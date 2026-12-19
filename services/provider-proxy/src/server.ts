@@ -61,6 +61,7 @@ async function main() {
       process.exit(0);
     }, 15_000);
     force.unref();
+    // 等正在处理的请求和记录写入结束后再关闭数据库，避免退出期间中断配置读取。
     void app.idle().then(async () => {
       await database?.close();
       logger.info("已退出");

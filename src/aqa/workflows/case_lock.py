@@ -80,6 +80,7 @@ def lock_reviewed_cases(
                 tc.status = "in_review"
             result.unapproved.append(tc.id)
             continue
+        # 规范化可能补齐默认字段。兼容原始和规范化两种预期的摘要，避免格式差异阻止锁定。
         if tc.id in reviewed_hashes:
             rv_h = reviewed_hashes[tc.id]
             if rv_h not in (
@@ -105,6 +106,7 @@ def lock_reviewed_cases(
         if tc.priority in ("P0", "P1"):
             tc.in_regression = True
         result.approved += 1
+        # 同一用例可对应多个参数项。全部同步到本次锁定的版本，避免执行时部分参数仍引用旧预期。
         for mit in m_items_by_case.get(tc.id) or []:
             mit.case_status = "approved"
             mit.expected_hash = effective_expected_hash(tc)

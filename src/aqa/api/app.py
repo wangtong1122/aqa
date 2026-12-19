@@ -60,6 +60,7 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def audit_mutation(request: Request, call_next):
         from starlette.concurrency import run_in_threadpool
+        # 先执行路由，审计才能读取鉴权和项目检查写入的请求上下文，以及最终响应状态码。
         response = await call_next(request)
         if request.method in {"POST", "PUT", "DELETE", "PATCH"}:
             await run_in_threadpool(operations.audit_request, request, response.status_code)
@@ -74,6 +75,7 @@ def create_app() -> FastAPI:
         """独立检查当前镜像依赖的表，数据库暂不可用时只摘流量，避免重启风暴。"""
         try:
             with get_engine().connect() as conn:
+                # LIMIT 0 仍会校验表和列是否存在，无需业务数据就能发现尚未应用的迁移。
                 conn.execute(text("SELECT scope FROM model_configs LIMIT 0"))
                 conn.execute(text("SELECT id FROM source_snapshots LIMIT 0"))
                 conn.execute(text("SELECT agent_skills FROM projects LIMIT 0"))

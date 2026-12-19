@@ -33,6 +33,7 @@ async function loadDetail() {
   }
 }
 
+// 同一抽屉既能重开原批次，也能在打开时切换批次，两种情况都需要重新读取结果。
 watch(
   () => [props.modelValue, props.runId],
   () => {

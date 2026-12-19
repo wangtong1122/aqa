@@ -981,6 +981,7 @@ def build_coverage_ledger(
 
     def _hit_in(key: tuple[str, str], exact_set: set[tuple[str, str]], any_paths: set[str]) -> bool:
         m, np_ = key
+        # 只有至少一侧显式声明 ANY 时才允许只匹配路径，不能用同一路径的读取请求证明写入接口已执行。
         return (key in exact_set) or ((m == "ANY" or ("ANY", np_) in exact_set) and np_ in any_paths)
 
     # 去重归一化后端接口并按模块分桶
@@ -993,12 +994,14 @@ def build_coverage_ledger(
         np = _normalize_cov_path(raw_path)
         key = (method, np)
         if key not in unique_apis:
+            # 旧用例可能只记录路径。一旦该路径有明确的方法记录，就按方法计算设计覆盖，避免扩大覆盖范围。
             design_mentioned = (
                 (key in covered_method_paths)
                 or (("ANY", np) in covered_method_paths)
                 or (method == "ANY" and np in covered_paths_any_method)
                 or (np in covered_paths_any_method and all(p != np for _, p in covered_method_paths))
             )
+            # 设计引用、实际请求、断言和通过分别统计。用例提到某个接口并不能证明运行时访问过它。
             rt_hit = _hit_in(key, norm_runtime, runtime_paths_any)
             as_hit = _hit_in(key, norm_asserted, asserted_paths_any)
             ps_hit = _hit_in(key, norm_passed, passed_paths_any)
@@ -1343,6 +1346,7 @@ class ProjectContextHub:
             base_slug = _safe_slug(r["name"], "repo")
             slug = base_slug
             suffix = 2
+            # 多仓名称清洗后可能重名，按大小写不敏感的文件系统规则分配独立目录。
             while slug.casefold() in used_repo_slugs:
                 slug = f"{base_slug}_{suffix}"
                 suffix += 1

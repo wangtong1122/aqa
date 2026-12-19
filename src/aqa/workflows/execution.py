@@ -275,6 +275,7 @@ async def run_test_execution(
                 is_valid = True
                 missing_a_ids: list[str] = []
                 a_reason = ""
+                # pytest 通过后仍要逐项核对锁定预期，缺失断言证据的结果不能计入有效通过数。
                 if tc is not None:
                     is_valid, missing_a_ids, a_reason = check_result_assertions_complete(
                         tc,
@@ -289,6 +290,8 @@ async def run_test_execution(
                 m_item: RunManifestItemRow | None = None
                 if m_row is not None and tc is not None:
                     m_item = m_by_pair.get((tc.id, pk))
+                    # 清单冻结时可能还不知道参数名。仅在本轮没有真正的 default 结果时，
+                    # 才允许首个参数接管尚未使用的占位项，后续参数各自登记。
                     if m_item is None and pk != "default":
                         default_item = m_by_pair.get((tc.id, "default"))
                         if (
@@ -369,6 +372,7 @@ async def run_test_execution(
                     failed_results.append((res_row, tc, sc))
 
             if m_row is not None:
+                # 从清单反查未返回结果的项，防止 pytest 中断或漏收集时仅凭已返回的样本计算通过率。
                 for (cid, pk), mit in m_by_pair.items():
                     if cid in script_map and (cid, pk) not in touched_pairs and mit.execution_status in ("planned", "ready", "unverified"):
                         mit.execution_status = "blocked"
@@ -979,6 +983,7 @@ async def _ai_diagnose_failure(
                     {"case_code": tc.code, "errors": new_analysis.errors},
                 )
                 return _text({"accepted": False, "errors": new_analysis.errors}, is_error=True)
+            # 新脚本覆盖全部预期仍可能削弱原断言，还需逐项对照修复前的断言。
             problems = compare_for_heal(old_refs, new_analysis.assertions)
             if problems:
                 emit_task_event(

@@ -76,6 +76,7 @@ export const useAppStore = defineStore('app', () => {
     token.value = ''
     setStoredToken('')
     user.value = null
+    // 退出时让两类在途请求同时失效，防止旧会话的响应重新填充已清空的项目和版本。
     projectRequest++
     versionRequest++
     projectsReady.value = false
@@ -119,6 +120,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function selectProject(projectId: string): Promise<void> {
+    // 只有首次恢复上次项目时才读取持久化版本。手动切换时先清空旧版本，避免页面短暂拼出跨项目请求。
     const restore = !activeProjectId.value && projectId === localStorage.getItem(PROJECT_KEY)
     const preferred = restore ? localStorage.getItem(VERSION_KEY) || undefined : undefined
     if (projectId !== activeProjectId.value) {
@@ -137,6 +139,7 @@ export const useAppStore = defineStore('app', () => {
     contextError.value = ''
     try {
       const list = projectId ? await projectsApi.listVersions(projectId) : []
+      // 同一项目也可能连续刷新多次，只有最新请求可以更新版本列表和当前选择。
       if (request !== versionRequest) return
       versions.value = list
       const selected = list.find(v => v.id === preferVersionId)

@@ -55,6 +55,7 @@ async function parseErrorResponse(resp: Response): Promise<ApiError> {
     if (text) {
       try {
         const parsed = JSON.parse(text) as { detail?: unknown; message?: string }
+        // FastAPI 的 detail 可能是业务对象或字段校验列表。保留原结构给调用方处理，另提取可直接展示的消息。
         detail = parsed.detail ?? parsed
         if (typeof parsed.detail === 'string') {
           message = parsed.detail
@@ -99,6 +100,7 @@ export async function request<T>(
   if (options.query) {
     const params = new URLSearchParams()
     for (const [k, v] of Object.entries(options.query)) {
+      // 只省略未填写的条件。false 和 0 都有明确含义，例如只查非回归用例或只取未读数。
       if (v !== undefined && v !== null && v !== '') {
         params.append(k, String(v))
       }
@@ -221,6 +223,7 @@ export function subscribeTaskStream(
     try {
       const resp = await fetch(url, {
         method: 'GET',
+        // 首次订阅也带上详情快照的游标，服务端只补发快照之后写入的事件。
         headers: buildAuthHeaders({
           Accept: 'text/event-stream',
           ...(callbacks.cursor ? { 'Last-Event-ID': callbacks.cursor } : {}),
@@ -237,6 +240,7 @@ export function subscribeTaskStream(
 
       while (!controller.signal.aborted) {
         const { done, value } = await reader.read()
+        // 只有收到业务事件 done 才算正常结束。传输层提前关闭时交由工作台查询任务状态。
         if (done) throw new Error('任务进度连接中断')
         // 服务端使用 CRLF，代理也可能转成 LF。保留末尾不完整的事件，等待下一段。
         buffer += decoder.decode(value, { stream: true })
@@ -258,6 +262,7 @@ export function subscribeTaskStream(
         }
       }
     } catch (err) {
+      // 主动切换任务会中止旧请求，此时不能再次触发旧任务的轮询。
       if (!controller.signal.aborted) callbacks.onError?.(err instanceof Error ? err : new Error(String(err)))
     } finally {
       controller.abort()

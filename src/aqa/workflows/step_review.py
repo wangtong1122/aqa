@@ -17,6 +17,7 @@ def review_step(current: dict, previous: dict | None, intent: dict[str, Any]) ->
         "页面": "ui_anomalies",
     }
     anomalies = [f"{label}异常 {len(current[key])} 项" for label, key in signals.items() if current.get(key)]
+    # 异常优先于页面变化。即使点击后已跳转，也不能让地址变化掩盖同一步出现的请求失败。
     if anomalies:
         observation = "、".join(anomalies)
         advice = "核对截图与请求结果，确认能否复现，再判断是否为产品缺陷"

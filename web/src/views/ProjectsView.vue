@@ -90,6 +90,7 @@ const refreshingContext = ref(false)
 const contextStatus = ref<ProjectContextStatus | null>(null)
 const contextError = ref('')
 
+// 项目详情与顶栏可能暂时指向不同项目，只在两者一致时才携带具体子版本查询上下文。
 const contextVersion = computed(() => {
   const v = store.activeVersion
   return v && !v.is_baseline && v.project_id === selectedProjectId.value ? v.id : undefined
@@ -915,6 +916,7 @@ async function submitAccount() {
     ElMessage.error('附加业务属性必须是合法 JSON')
     return
   }
+  // 编辑时只提交本次填写的凭据字段，留空项由服务端沿用已有值。
   const credentials: Record<string, string> = {}
   if (accountForm.cred_phone.trim()) credentials.phone = accountForm.cred_phone.trim()
   if (accountForm.cred_username.trim()) credentials.username = accountForm.cred_username.trim()
@@ -1328,6 +1330,7 @@ async function loadAutopilotRequirements(projectId: string, versionId: string) {
     const list = await requirementsApi.list(projectId, versionId)
     if (seq !== autopilotReqSeq) return
     autopilotRequirements.value = list
+    // 需求可能已归档。列表刷新后只保留在当前版本仍然有效的勾选项。
     const activeIds = new Set(list.filter((r) => r.status === 'active').map((r) => r.id))
     autopilotForm.requirement_ids = autopilotForm.requirement_ids.filter((id) => activeIds.has(id))
   } catch {
@@ -1450,6 +1453,7 @@ async function handlePreviewAutopilot() {
   if (!detail.value) return
   previewingAutopilot.value = true
   try {
+    // 预览与启动共用版本、需求、回归范围、构建、环境和脚本类型，调整范围字段时两处需同步。
     autopilotPreview.value = await projectsApi.previewAutopilot(detail.value.id, {
       version_id: autopilotForm.version_id || null,
       requirement_ids: [...autopilotForm.requirement_ids],
@@ -1489,6 +1493,7 @@ async function triggerAutopilotRequest(force = false) {
     script_kind: autopilotForm.script_kind,
     run_rule_extraction: autopilotForm.run_rule_extraction,
     run_case_review: autopilotForm.run_case_review,
+    // 推迟分片评审的前提是后续会统一评审。关闭综合评审时忽略表单里保留的延后选项。
     defer_review: autopilotForm.run_case_review && autopilotForm.defer_review,
     run_script_and_execute: autopilotForm.run_script_and_execute,
     run_exploration: autopilotForm.run_exploration,
@@ -1508,6 +1513,7 @@ async function triggerAutopilotRequest(force = false) {
   if (store.activeProjectId !== projectId) {
     await store.selectProject(projectId)
   }
+  // 后端可能自动选定或新建版本。先切到实际执行版本，等工作台按新范围挂载后再订阅任务。
   await store.refreshVersions(resp.version_id)
   await loadProjectDetail(projectId)
   await nextTick()

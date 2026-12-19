@@ -186,6 +186,7 @@ async def _parse_files(
     for uf in files:
         fname = safe_upload_filename(uf.filename, fallback=f"file-{uuid.uuid4().hex[:6]}.txt")
         raw = await uf.read()
+        # 原始文件名供展示，存储路径单独加前缀，避免同名附件相互覆盖或影响历史文件重解析。
         saved = dest_dir / f"{uuid.uuid4().hex[:8]}_{fname}"
         saved.write_bytes(raw)
         pr = parse_file(saved, vision_endpoint=v_url, vision_token=v_tok, vision_model=v_model)

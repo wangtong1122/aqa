@@ -1444,6 +1444,7 @@ def classify_defect_match(
     if diff_type != "other" and ex_dt != "other" and diff_type != ex_dt:
         return "none"
 
+    # 先排除症状、断言和差异类型上的显式冲突，再允许指纹命中触发合并。
     if fingerprint and (existing.fingerprint or "").strip() and (existing.fingerprint or "").strip() == fingerprint:
         return "strong"
 
@@ -1482,6 +1483,7 @@ def classify_defect_match(
             return "weak"
         return "none"
 
+    # 跨用例时，同一接口可能承载多种业务场景。仅凭接口和分类一致，只建立关联。
     if shared_ep and bucket == ex_bucket and diff_type == ex_dt:
         return "weak"
     return "none"
@@ -1629,6 +1631,7 @@ def recompute_defect_repro(db: Session, defect: DefectRow, *, auto_confirm: bool
     verified_hits = sum(1 for o in verified_obs if o.matched_primary and o.outcome == "failed")
     indep_hits = sum(1 for o in verified_obs if o.matched_primary and o.outcome == "failed" and o.is_independent_repro)
 
+    # 未核验的观察最多展示一次失败，不参与自动确认。出现已核验证据后，分母也只取已核验记录。
     if verified_obs:
         defect.repro_count = verified_hits
         defect.repro_total = len(verified_obs)
@@ -1640,6 +1643,7 @@ def recompute_defect_repro(db: Session, defect: DefectRow, *, auto_confirm: bool
         defect.repro_count = 0
         defect.repro_total = 0
 
+    # 拆分或撤销合并会移走观察记录。证据不足时仅回退系统自动确认的状态，保留人工判断。
     if auto_confirm and defect.status == "pending_confirm" and verified_hits >= 3 and indep_hits >= 2:
         defect.status = "open"
         if not defect.confirmed_by:
@@ -2730,6 +2734,7 @@ def finalize_defect_verification(
     primary_healed: list[str] = []
     primary_passed: list[str] = []
 
+    # 主用例的所有参数都要有有效结果。还需核对清单，避免漏掉完全没有返回结果的阻塞项。
     for cid in primary_ids:
         if cid in healed_set:
             primary_healed.append(cid)

@@ -20,6 +20,7 @@ def read_index(folder: Path, name: str):
             return json.loads(data)
     except (redis.RedisError, ValueError):
         pass
+    # 缓存不可用或内容损坏时以磁盘文件为准。大索引仍可读取，只跳过缓存写入。
     raw = path.read_bytes()
     result = json.loads(raw)
     if len(raw) <= 512 * 1024:

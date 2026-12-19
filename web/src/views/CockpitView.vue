@@ -71,6 +71,7 @@ const gateMeta = computed(() => {
   return GATE_DECISION_MAP[decision] || GATE_DECISION_MAP.UNASSESSED
 })
 
+// 零分也是有效评分。证据不足时后端返回 null，页面应显示“未评估”。
 const hasQualityScore = computed(() => {
   const s = data.value?.gate?.quality_score
   return typeof s === 'number' && !Number.isNaN(s)
@@ -276,6 +277,7 @@ async function submitRecordDecision() {
   if (!store.activeProjectId || !store.activeVersionId) return
   recordingDecision.value = true
   try {
+    // 驾驶舱只提交版本和人工摘要，归档分数与检查结论由服务端按当前证据重新计算。
     const res = await evolutionApi.recordReleaseCheck(store.activeProjectId, {
       version_id: store.activeVersionId,
       summary: decisionSummary.value.trim(),

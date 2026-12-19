@@ -147,6 +147,7 @@ async function submitDecision() {
   if (!store.activeProjectId || !store.activeVersionId) return
   recording.value = true
   try {
+    // 传回用户打开确认框时看到的清单和证据摘要，避免把确认期间产生的新结果误作已审阅的证据。
     const res = await evolutionApi.recordReleaseCheck(store.activeProjectId, {
       version_id: store.activeVersionId,
       summary: decisionSummary.value.trim(),

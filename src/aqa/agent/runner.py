@@ -482,6 +482,7 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
     prompt = skills.prompt(task.prompt)
 
     manifest: dict[str, Any] | None = task.context_manifest
+    # 先让工作流准备上下文，再生成会话说明和读取范围。两者需要指向同一份挂载清单。
     if task.prepare_workdir_hook is not None:
         hook_res = task.prepare_workdir_hook(work)
         if inspect.isawaitable(hook_res):
@@ -527,6 +528,7 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
         ),
     )
 
+    # 同一组工具同时用于注册 MCP 服务和构造 SDK 许可名称，避免工作流声明与可调用工具不一致。
     server = create_sdk_mcp_server(name="aqa", version="0.1.0", tools=task.mcp_tools)
     mcp_names = [f"mcp__aqa__{t.name}" for t in task.mcp_tools]
 
@@ -652,6 +654,7 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
                     if isinstance(content, list):
                         for block in content:
                             if isinstance(block, ToolResultBlock):
+                                # 同一轮可能并行调用多个工具，按调用 ID 匹配开始时间，不能假定结果按发起顺序返回。
                                 info = pending_tools.pop(block.tool_use_id, None)
                                 dur_ms = (
                                     int((time.monotonic() - info["started"]) * 1000)
@@ -688,6 +691,7 @@ async def run_agent(task: AgentTask, settings: RuntimeSettings | None = None) ->
                     result.stop_reason = str(getattr(message, "stop_reason", "") or "")
                     if message.result:
                         result.result_text = message.result
+                    # 区分轮次耗尽与普通错误，让各工作流结合已落库的产物决定是否保留部分成果。
                     terminal = getattr(message, "terminal_reason", None)
                     if message.is_error:
                         result.status = "max_turns" if (terminal == "max_turns" or message.subtype == "error_max_turns") else "error"

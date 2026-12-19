@@ -1055,6 +1055,7 @@ class BrowserExplorerSession:
             dis = " [disabled]" if e.get("disabled") else ""
             return f"[{e['idx']}] {modal_tag}<{e['tag']}{extra}> {label}{dis}"
 
+        # 把控件身份与可变状态分开比较。输入值或勾选状态变化应显示为更新，避免误判成删除再新增。
         def _elem_key(e: dict[str, Any]) -> tuple[Any, ...]:
             return (
                 str(e.get("tag") or ""),
@@ -1074,6 +1075,7 @@ class BrowserExplorerSession:
         sliced_elems = self._last_elements[offset : offset + limit]
         elem_lines = [_fmt_elem(e) for e in sliced_elems]
         cur_body_excerpt = data.get("bodyText", "")[:4500]
+        # 同一路由在不同标签页或账号下可能有不同内容，增量快照只能与各自上一次观测比较。
         state_key = (self._active_tab_index, norm_route, self._current_actor or "")
         prev_state = self._prev_snapshot_state.get(state_key)
         cur_sig_map: dict[tuple[Any, ...], tuple[tuple[Any, ...], str, dict[str, Any]]] = {}
@@ -1684,6 +1686,7 @@ class BrowserExplorerSession:
             iter(self.project.environment.base_urls.values()), "/"
         )
 
+        # 未指定账号时跟随当前页，即使当前页是辅助标签。显式指定主账号时才切回主上下文复用登录态。
         if req_actor is None or req_actor == cur_actor:
             target_ctx = self._tabs[self._active_tab_index]["context"]
             effective_actor = cur_actor

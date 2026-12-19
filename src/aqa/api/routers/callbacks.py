@@ -43,6 +43,7 @@ async def receive_callback(ticket: UUID, request: Request):
         if len(raw) + len(chunk) > 65536:
             raise HTTPException(413, "回调正文不能超过 64 KiB")
         raw.extend(chunk)
+    # 签名覆盖原始字节，必须在解析 JSON 之前校验。重新序列化可能改变空格、转义或键顺序。
     expected = hmac.new(key.encode(), f"{stamp}.{ticket.hex}.".encode() + raw, hashlib.sha256).hexdigest()
     if not signature.isascii() or not hmac.compare_digest(expected, signature):
         raise HTTPException(401, "无效签名")
@@ -65,6 +66,7 @@ def _store(ticket, raw):
         now = datetime.now(UTC)
         if row.status in ("closed", "expired") or row.expires_at <= now:
             raise HTTPException(410, "本次回调已关闭")
+        # 有效期内按原始正文判重。允许相同请求重试，拒绝用不同内容覆盖已收到的证据。
         if row.digest:
             if row.digest != digest:
                 raise HTTPException(409, "同一编号已收到不同内容")

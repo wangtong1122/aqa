@@ -307,6 +307,7 @@ async function submitModel() {
   savingModel.value = true
   try {
     const saved = editingModel.value
+    // 编辑同类型模型时保留自定义供应商标识，切换类型时再选用对应的默认供应商。
     const provider = saved && modelType(saved) === modelForm.type
       ? saved.provider
       : modelForm.type === 'cangqiong' ? 'cangqiong' : modelForm.type === 'anthropic' ? 'local-anthropic' : 'local-openai'
@@ -326,6 +327,7 @@ async function submitModel() {
     }
     // 单个模型的保存只携带已生效的分配，服务端会清除已删除的别名。
     await modelsApi.update({ routes: config.value?.routes || {}, models: nextModels })
+    // 连通性结果对应保存前的地址和配置，更新后需要重新测试。
     delete testResultMap.value[alias]
     modelDialog.value = false
     ElMessage.success(`模型「${alias}」已保存并热生效`)

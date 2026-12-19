@@ -198,6 +198,7 @@ def start_exploration(
         model=body.model or "", payload=body.model_dump(), created_by=user.username,
     )
     db.add(task)
+    # 两次 flush 分别取得任务和会话 ID，补齐双向引用后再与队列记录一起提交，保证领取时能找到会话。
     db.flush()
 
     session = ExplorationSessionRow(

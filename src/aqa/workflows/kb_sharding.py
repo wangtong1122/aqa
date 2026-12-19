@@ -171,6 +171,7 @@ def _make_rule_save_tools(
 
         created_batch: list[dict[str, str]] = []
         updated_batch: list[dict[str, str]] = []
+        # 同一任务的分片可能同时提炼出同一条规则。查重和写入共用一把锁，后到的分片可合并已有引用。
         with db_lock:
             with session_scope() as db2:
                 existing_all = db2.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id)).all()
@@ -379,6 +380,7 @@ def _compute_rule_extraction_coverage(
             )
             or 0
         )
+        # 项目活跃规则总数只作背景统计，本轮文档覆盖只看这次新增或更新的规则。
         if codes:
             rows = db.scalars(
                 select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.code.in_(codes))
@@ -778,6 +780,7 @@ async def _run_kb_sharded_rule_extraction(
         if added_now <= 0:
             break
 
+    # 同一规则可能跨分片多次更新。按编号去重后再从库中读取合并后的引用，避免重复计数。
     created_unique = list(dict.fromkeys(state["rules_created"]))
     updated_unique = list(dict.fromkeys(state["rules_updated"]))
     touched_codes = list(dict.fromkeys([*created_unique, *updated_unique]))
@@ -924,6 +927,7 @@ def _build_knowledge_doc_alias_map(docs: list[dict[str, Any]]) -> dict[str, str]
 
     def _add(tok: Any, canonical: str) -> None:
         key = _normalize_doc_ref_key(str(tok or ""))
+        # 文件名或标题重名时保留目录中首个匹配项，完整 doc_ref 才能明确指向具体文档。
         if key and key not in alias:
             alias[key] = canonical
 
@@ -993,6 +997,7 @@ def _plan_knowledge_doc_shards(docs: list[dict[str, Any]]) -> list[dict[str, Any
         shard_count = max(_KB_SHARD_MIN_COUNT, shard_count)
     shard_count = max(1, min(_KB_SHARD_MAX_COUNT, total, shard_count))
 
+    # 按类别聚拢后轮流分发，让同类文档分散到各片。片内再恢复原目录顺序，方便对照引用。
     cat_order: dict[str, int] = {}
     for d in docs:
         c = str(d.get("category") or "domain")
@@ -1338,6 +1343,7 @@ def _make_kb_case_save_tool(
             r_ids = _resolve_rule_ids_from_codes(raw.get("rule_codes"), rule_code_to_id)
             covers_scope_doc = any(r in scope_doc_set for r in canonical_refs)
             covers_scope_rule = any(rid in scope_rule_set for rid in r_ids)
+            # 首轮要求命中本片文档。补漏时缺口可能只剩规则，因此允许单独引用待补规则。
             if anchor_mode == "doc":
                 if scope_doc_set and not covers_scope_doc:
                     hint = "、".join(f"`{x}`" for x in scope_doc_refs[:4])
@@ -1399,6 +1405,7 @@ def _make_kb_case_save_tool(
                 tkey = _case_title_dedup_key(title)
                 ckey = _case_content_dedup_key(module, steps, norm_exps)
                 dup_id = dedupe_state["by_title"].get(tkey) or dedupe_state["by_content"].get(ckey)
+                # 本轮已创建的用例可以补充追溯关系，保留原步骤和预期。
                 if dup_id:
                     tc = batch.get(dup_id)
                     if tc is not None and tc.status not in ("rejected", "deprecated"):
@@ -1426,6 +1433,7 @@ def _make_kb_case_save_tool(
                         merge_state["covered_rule_ids"].update(r_ids)
                         continue
 
+                # 任务开始前就存在的用例只做去重，不能把新引用算作本轮已覆盖，也不能改写历史用例。
                 if tkey in dedupe_state["existing_title_keys"] or ckey in dedupe_state["existing_content_keys"]:
                     reason = "existing_case_title" if tkey in dedupe_state["existing_title_keys"] else "existing_case_content"
                     rec = {"title": title, "reason": reason}
@@ -2137,6 +2145,7 @@ async def _run_kb_sharded_case_design(
             for i in range(0, len(uncovered_rules_meta), _KB_GAP_RULE_BATCH_SIZE)
         ]
         batches: list[dict[str, Any]] = []
+        # 文档与规则独立分批。按较长的一侧迭代，避免较短一侧耗尽时漏掉剩余缺口。
         for i in range(max(len(doc_chunks), len(rule_chunks))):
             dchunk = doc_chunks[i] if i < len(doc_chunks) else []
             rchunk = rule_chunks[i] if i < len(rule_chunks) else []

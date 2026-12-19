@@ -42,6 +42,7 @@ def claim(task_id, generation):
         quota = db.scalars(select(QuotaRow).filter_by(scope="global").with_for_update()).one()
         item = db.get(OutboxRow, task_id, with_for_update=True)
         now = datetime.now(UTC)
+        # due 返回的是候选快照。等到拿到行锁时，任务可能已经被其他 Worker 领取或重新排队。
         if not item or item.generation != generation or item.state != "pending" or item.ready_at > now:
             return False
         task = db.get(AgentTaskRow, task_id, with_for_update=True)
@@ -60,6 +61,7 @@ def claim(task_id, generation):
             >= limit(db, "model:" + (task.model or "default"), quota.capacity)
         )
         if busy:
+            # 等待额度只推进轮次并延后可领取时间，尚未实际执行，不生成尝试记录。
             item.state = "pending"
             item.generation += 1
             item.ready_at = now + timedelta(seconds=min(10, generation))
@@ -77,6 +79,7 @@ def claim(task_id, generation):
 def heartbeat(task_id, generation):
     with session_scope() as db:
         row = db.get(OutboxRow, task_id, with_for_update=True)
+        # 旧 Worker 的迟到心跳不能延长新一轮的租约。
         if not row or row.generation != generation or row.state != "leased":
             return False
         if db.get(AgentTaskRow, task_id).status != "running":
@@ -90,6 +93,7 @@ def heartbeat(task_id, generation):
 
 def due(state):
     with session_scope() as db:
+        # ready_at 对 pending 表示最早领取时间，对 leased 表示租约到期时间。
         return db.execute(
             select(OutboxRow.task_id, OutboxRow.generation)
             .where(OutboxRow.state == state, OutboxRow.ready_at <= datetime.now(UTC))

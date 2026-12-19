@@ -76,6 +76,7 @@ async function importMarkdown() {
 
 async function save(skills: Skill[]) {
   if (!props.writable || saving.value) return
+  // 正文额度按实际挂载的工作流分别计算，同一技能在每个勾选的环节都占用额度。
   for (const stage of Object.keys(labels) as Workflow[]) {
     const chars = skills.reduce((sum, s) => sum + (s.enabled && s.workflows.includes(stage) ? s.content.length : 0), 0)
     if (chars > 8000) {
@@ -85,6 +86,7 @@ async function save(skills: Skill[]) {
   }
   saving.value = true
   try {
+    // 每次保存会替换整组技能，带上读取时的修订号，防止覆盖他人刚提交的修改。
     config.value = await request<Config>(path, { method: 'PUT', body: { skills, revision: config.value.revision } })
     dialog.value = false
     ElMessage.success('项目技能已更新，新任务将采用此配置')

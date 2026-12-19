@@ -434,6 +434,7 @@ def dissect_trace_zip(
         frame_snapshots: list[Any] = []
         screencast_frames: list[tuple[float, str]] = []
 
+        # 一次操作的开始、日志和结束事件可能与其他操作交错。按 callId 补全同一条记录，另存首次出现顺序。
         def _ensure_call(cid: str) -> dict[str, Any]:
             if cid not in calls_by_id:
                 calls_order.append(cid)

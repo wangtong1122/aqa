@@ -419,6 +419,7 @@ def _pair_single_column_steps(steps_raw: str, expected_raw: str) -> list[LegacyS
     exps = _split_multiline_items(expected_raw)
     if not steps and not exps:
         return []
+    # 源表的步骤和预期可能不等长。保留较长一侧的尾项，用空串标明另一侧缺失。
     count = max(len(steps), len(exps))
     pairs: list[LegacyStepPair] = []
     for i in range(count):
@@ -449,6 +450,7 @@ def _match_header_row(rows: list[list[str]]) -> tuple[int, dict[str, int], dict[
             raw_cell = (cell or "").strip()
             if not raw_cell:
                 continue
+            # 先识别带序号的列，按编号配对步骤和预期，避免列顺序变化或中间缺列导致错配。
             m_step = _STEP_PAIR_STEP_RE.match(raw_cell)
             if m_step:
                 num = int(m_step.group(1) or m_step.group(2))
@@ -474,6 +476,7 @@ def _match_header_row(rows: list[list[str]]) -> tuple[int, dict[str, int], dict[
         if not has_title and not (has_steps and has_exp):
             continue
 
+        # 导出表可能在正式表头前带有说明行。优先选字段最完整的一行，同分时保留更早的候选。
         score = len(field_cols) * 2 + (3 if has_title else 0) + (2 if has_steps else 0) + (2 if has_exp else 0)
         if score > best_score:
             best_score = score
@@ -538,6 +541,7 @@ def _parse_tabular_rows(
                 cases[-1].step_pairs.extend(row_pairs)
                 continue
             if depth_dots > 0 and feature_name:
+                # 进入同级或上级的新目录时，丢弃旧分支的后代，避免后续用例继承上一目录的路径。
                 dir_stack = {k: v for k, v in dir_stack.items() if k < depth_dots}
                 dir_stack[depth_dots] = feature_name
             elif feature_name and not row_pairs:
@@ -1025,6 +1029,7 @@ def filter_legacy_report(
     selected_indices: list[int] | None = None,
 ) -> LegacyCasesParseReport:
     """按用户勾选的原用例序号过滤报告（保留原 index 以便前后端与溯源对齐）。"""
+    # None 表示整批导入，空列表表示不选结构化条目。非结构化文档没有行号，两种情况下都保留。
     if selected_indices is None:
         cases = list(report.cases)
     else:

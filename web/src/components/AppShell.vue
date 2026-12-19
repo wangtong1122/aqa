@@ -173,6 +173,7 @@ async function submitCreateVersion() {
       description: versionForm.description.trim(),
       status: versionForm.status,
     })
+    // 创建已经成功。单独处理列表刷新失败，避免用户误以为需要再次创建同名版本。
     versionDialogOpen.value = false
     try {
       await store.refreshVersions(created.id)

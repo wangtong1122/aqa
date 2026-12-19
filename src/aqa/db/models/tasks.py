@@ -27,6 +27,7 @@ class AgentTaskRow(Base):
     container_ref: Mapped[str] = mapped_column(String(128), default="")
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
     result: Mapped[dict] = mapped_column(JSON, default=dict)
+    # 兼容旧任务内嵌的历史事件。新事件独立追加到 TaskEventRow，续传游标取自事件表。
     events: Mapped[list] = mapped_column(JSON, default=list)
     error: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
     created_by: Mapped[str] = mapped_column(String(64), default="")
@@ -50,8 +51,10 @@ class OutboxRow(Base):
 
     task_id: Mapped[str] = mapped_column(ForeignKey("agent_tasks.id", ondelete="CASCADE"), primary_key=True)
     state: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    # 重新排队会推进轮次，等待配额也可能消耗轮次。实际尝试次数应查 AttemptRow。
     generation: Mapped[int] = mapped_column(Integer, default=1)
     failures: Mapped[int] = mapped_column(Integer, default=0)
+    # 等待领取时表示最早可执行时间，领取后表示当前租约的截止时间。
     ready_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=_now, index=True)
     error: Mapped[str] = mapped_column(String(200), default="")
 

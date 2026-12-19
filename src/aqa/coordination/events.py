@@ -67,6 +67,7 @@ def recent_with_cursor(db, task_id):
         .order_by(TaskEventRow.id.desc())
         .limit(500)
     ).all()
+    # 倒序截取最新一页后按时间正序交付。续传要从这一页最大的事件 ID 开始。
     return [row.payload for row in reversed(rows)], rows[0].id if rows else 0
 
 
@@ -90,6 +91,7 @@ def read_page(task_id, cursor):
 
 
 async def stream(request, task_id):
+    # cursor 是客户端已收到的数据库事件 ID。offset 只跟踪 Redis 唤醒消息，不能用于恢复正文。
     raw = request.headers.get("last-event-id", "")
     cursor = int(raw) if raw.isdigit() and len(raw) < 11 else 0
     offset = "$"
@@ -101,6 +103,7 @@ async def stream(request, task_id):
             previous_status = status
         for cursor, ev in rows:
             yield {"id": str(cursor), "data": json.dumps(ev, ensure_ascii=False)}
+        # 满页时可能还有积压事件，即使任务已结束也要先读完，再发送 done。
         if len(rows) == 200:
             continue
         if status not in ("running", "queued"):

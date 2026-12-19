@@ -132,6 +132,7 @@ def _setup_env(
     monkeypatch.setenv("AQA_TASK_TOKEN_SECRET", "s" * 40)
     monkeypatch.setenv("AQA_EXECUTION_MODE", "docker")
     monkeypatch.setenv("AQA_SEED_DEMO", "0")
+    # 驱动和数据库引擎都会缓存环境配置。切到本轮临时目录后再重建，避免复用上一条测试的连接。
     reset_sandbox_driver()
     reset_engine()
     init_db()

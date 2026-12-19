@@ -38,6 +38,7 @@ export function databaseLoader(env: Env, read: () => Promise<string | undefined>
     const stored = await read();
     // 仅缺少 global 行表示尚未配置，连接异常和无效 JSON 仍然报错。
     const json = stored === undefined ? '{"providers":{},"models":{}}' : stored;
+    // 每次加载都读取当前配置，只有原始内容相同才复用解析结果。新配置校验通过后再替换缓存。
     if (previous?.json === json) return previous.loaded;
     let raw: unknown;
     try {

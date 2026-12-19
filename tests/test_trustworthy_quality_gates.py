@@ -149,6 +149,7 @@ def _make_script(
     verification_status: str = "passed",
     source_code: str | None = None,
 ) -> TestScriptRow:
+    # 仅在参数未提供时补默认值。空源码和空摘要都是需要单独覆盖的历史数据形态。
     src = source_code if source_code is not None else f"def test_{tc.code.lower().replace('-', '_')}():\n    assert True\n"
     sc = TestScriptRow(
         test_case_id=tc.id,

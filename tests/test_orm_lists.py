@@ -34,6 +34,7 @@ def queries():
         if statement.lstrip().upper().startswith("SELECT"):
             statements.append(statement)
 
+    # 只统计被测请求期间的查询。即使断言失败也要移除监听器，避免后续测试重复计数。
     event.listen(engine, "before_cursor_execute", record)
     try:
         yield statements
@@ -108,6 +109,7 @@ def test_case_list_and_baseline_are_batched(client):
         page = client.get(path, params={"limit": 3, "offset": 1, "summary": True}).json()
     assert [r["id"] for r in page] == ["c1", "c2", "c3"]
     assert "steps" not in page[0] and "source_code" not in page[0]["latest_script"]
+    # 同时检查 SQL 投影，避免接口仅在序列化时隐藏大字段，数据库仍加载完整脚本和步骤。
     assert all("test_scripts.source_code" not in s and "test_cases.steps" not in s for s in sql)
     with queries() as sql:
         index = client.get(path, params={"index_only": True}).json()
@@ -131,6 +133,7 @@ def test_defect_list_and_detail(client):
         data = client.get(path).json()
     rows = data["items"]
     assert len(rows) == 12
+    # 每种关联数据只允许一次批量读取，防止列表退化为按缺陷逐条查询。
     for table in ("defect_case_links", "defect_observations", "test_cases"):
         assert sum(f"FROM {table}" in s for s in sql) == 1
     assert sum("FROM defects" in s for s in sql) <= 2

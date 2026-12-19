@@ -266,6 +266,7 @@ export function resolveModelAlias(
     if (direct) return { ok: true, requested: name, viaTokenFallback: false, ...direct };
   }
 
+  // SDK 可能省略模型名或使用默认的 Claude 名称，此时允许沿用任务配置。其他未知别名应直接报错。
   const canFallback = !name || name.toLowerCase().startsWith("claude");
   if (canFallback && tokenModelAlias) {
     const fallback = lookup(tokenModelAlias);

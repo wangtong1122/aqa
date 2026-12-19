@@ -55,6 +55,7 @@ def _boot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, 
 
 def _make_sample_trace_zip(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    # 先记录成功点击，再让读取结果超时，用两个不同的 callId 检查失败能否定位到第二个操作。
     trace_lines = [
         json.dumps({"type": "before", "callId": "c1", "apiName": "page.click", "params": {"selector": "#submit"}, "startTime": 100}),
         json.dumps({"type": "after", "callId": "c1", "endTime": 145}),

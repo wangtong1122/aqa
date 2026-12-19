@@ -187,6 +187,7 @@ async def run_case_design(
             raw_list = list(args.get("test_cases") or [])
             valid_db_tables: set[str] = ctx_state1.get("valid_db_tables") or set()
             trace_errs: list[str] = []
+            # 先汇总整批无效引用再返回，防止模型修正后重交整批时重复创建前半批用例。
             for idx, raw in enumerate(raw_list):
                 errs = _validate_trace_if_needed(
                     raw.get("trace"),
@@ -442,6 +443,7 @@ async def run_case_design(
             if final_manifest is None:
                 final_manifest = ctx_state2["manifest"]
 
+        # 补漏用例也要交给后续阶段，但需单独保留来源，避免把新场景当成本轮已评审通过的用例。
         supplemented_ids = list(critic_review_saved.get("supplemented_case_ids") or [])
         all_created_ids = list(created_ids) + [cid for cid in supplemented_ids if cid not in set(created_ids)]
         partial_ok = res1.status == "max_turns" and len(all_created_ids) > 0

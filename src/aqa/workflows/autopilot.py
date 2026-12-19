@@ -1552,6 +1552,7 @@ async def _run_child_stage(
     version_id: str | None = None,
 ) -> tuple[str, dict[str, Any], str]:
     """执行子阶段工作流协程，实时将子任务非 done 事件转发至主全自动任务，并同步里程碑进度至 live_progress。"""
+    # 先订阅再启动协程，避免漏掉最早的进度。由父任务统一写入标准输出，防止同一事件输出两次。
     q = event_bus.subscribe(f"task:{child_task_id}")
     _SUPPRESSED_STDOUT_TASK_IDS.add(child_task_id)
 
@@ -1599,6 +1600,7 @@ async def _run_child_stage(
     async def _pump() -> None:
         while True:
             ev = await q.get()
+            # 子任务的 done 只结束本次转发。父任务还有后续阶段，不能让前端提前关闭事件流。
             if ev.get("type") == "done":
                 break
             _forward_event(ev)
@@ -1992,6 +1994,7 @@ async def run_full_auto_pipeline(
         child_task_id: str | None = None,
         metrics: dict[str, Any] | None = None,
     ) -> None:
+        # 续跑仍会经过部分阶段的跳过分支，保留从原任务继承的状态、指标和子任务 ID。
         if idx + 1 < start:
             return
         st = stages[idx]
@@ -2123,6 +2126,7 @@ async def run_full_auto_pipeline(
 
             if resume_from:
                 previous = checkpoint(db, project_id, resolved_version_id, resume_from, start)
+                # 阶段序号相同也可能发生过重排，按业务键核对后再继承旧结果。
                 for idx, saved in enumerate(previous.get("stages", [])[:start - 1]):
                     if stages[idx]["key"] != saved["key"]:
                         raise ValueError("阶段定义已更新，请从第 1 阶段重新运行")
@@ -2928,6 +2932,7 @@ async def run_full_auto_pipeline(
             _update_stage(5, "skipped", "已达时间预算上限，跳过沙箱测试执行", metrics={"budget_exhausted": True})
         elif run_stage_6:
             with session_scope() as db:
+                # 指定需求但未选中用例时必须保留空列表。传 None 会放宽到整个版本。
                 ids = scope_exec_ids if scope_exec_ids or req_filter else None
                 s6_stmt = approved_query(project_id, resolved_version_id, ids)
                 approved_cases = list(db.scalars(s6_stmt.order_by(TestCaseRow.code)).all())
@@ -2935,6 +2940,7 @@ async def run_full_auto_pipeline(
                 exec_case_ids = [c.id for c in approved_cases if c.id in sel6.runnable]
                 missing_s6 = [i.to_dict() for i in sel6.missing]
                 stale_s6 = [i.to_dict() for i in sel6.stale]
+                # 执行队列只放可运行脚本，清单还要保留缺失和过期项，供发布门禁解释未执行原因。
                 if manifest_id:
                     m_row = db.get(RunManifestRow, manifest_id)
                     if m_row:
