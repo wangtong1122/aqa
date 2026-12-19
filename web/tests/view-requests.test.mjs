@@ -153,3 +153,17 @@ test('execution drawer discards old batches, closed responses and failed detail'
   assert.equal(view.error.value, '')
   assert.equal(view.detail.value.id, '3')
 })
+
+test('the shared template warning only applies while editing a global template', async t => {
+  const view = await setup(t, 'views/ReportsView')
+  const shared = { id: 'global', project_id: null }
+  const local = { id: 'local', project_id: 'orders' }
+  view.templates.value = [shared, local]
+  view.pickTemplate(shared)
+  assert.equal(view.editingGlobal.value, true)
+  view.pickTemplate(local)
+  assert.equal(view.editingGlobal.value, false)
+  view.pickTemplate(shared)
+  view.startNewTemplate()
+  assert.equal(view.editingGlobal.value, false)
+})

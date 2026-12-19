@@ -134,6 +134,9 @@ async function handlePrintPdf() {
 const tplDrawerOpen = ref(false)
 const savingTpl = ref(false)
 const editingTplId = ref('')
+const editingGlobal = computed(() =>
+  templates.value.some(t => t.id === editingTplId.value && t.project_id === null)
+)
 const tplForm = reactive({
   name: '',
   description: '',
@@ -382,6 +385,14 @@ async function saveTemplate() {
           <el-button size="small" :icon="Plus" @click="startNewTemplate">新建项目模板</el-button>
         </div>
 
+        <el-alert
+          v-if="editingGlobal"
+          type="warning"
+          show-icon
+          :closable="false"
+          title="正在编辑全局模板"
+          description="保存后，所有使用此模板的项目都会应用更改。若只想用于当前项目，请选择「新建项目模板」。"
+        />
         <div class="callout-box callout-info template-variables">
           可用模板变量：<span class="mono">project.name</span>、<span class="mono">version.name</span>、<span class="mono">generated_at</span>、
           <span class="mono">gate (decision / quality_score / summary / checklist)</span>、
@@ -394,7 +405,7 @@ async function saveTemplate() {
             <el-form-item label="模板名称" required>
               <el-input v-model="tplForm.name" placeholder="例如 项目标准发版测试报告模板" />
             </el-form-item>
-            <el-form-item label="设为项目默认模板">
+            <el-form-item :label="editingGlobal ? '设为全局默认模板' : '设为项目默认模板'">
               <el-switch v-model="tplForm.is_default" />
             </el-form-item>
           </div>
@@ -405,7 +416,9 @@ async function saveTemplate() {
             <el-input v-model="tplForm.template_md" type="textarea" :rows="18" class="code-editor-textarea" />
           </el-form-item>
           <div style="display: flex; justify-content: flex-end">
-            <el-button type="primary" :icon="Check" :loading="savingTpl" @click="saveTemplate">保存模板</el-button>
+            <el-button type="primary" :icon="Check" :loading="savingTpl" @click="saveTemplate">
+              {{ editingGlobal ? '保存全局模板' : '保存模板' }}
+            </el-button>
           </div>
         </el-form>
       </div>
