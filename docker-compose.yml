@@ -17,17 +17,18 @@ services:
       MYSQL_DATABASE: ${AQA_MYSQL_DB:-aqa_platform}
       TZ: UTC
     ports:
-      - "${AQA_MYSQL_PORT:-3309}:3306"
+      - "127.0.0.1:${AQA_MYSQL_PORT:-3311}:3306"
     volumes:
       - aqa-mysql-data:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql --protocol=TCP -h127.0.0.1 -u$$MYSQL_USER $$MYSQL_DATABASE -e 'SELECT 1' >/dev/null"]
       interval: 10s
       timeout: 5s
       retries: 12
       start_period: 20s
 
   provider-proxy:
+    profiles: ["preview"]
     build:
       context: ./services/provider-proxy
       dockerfile: Dockerfile
@@ -58,6 +59,7 @@ services:
       retries: 3
 
   platform-api:
+    profiles: ["preview"]
     build:
       context: .
       dockerfile: deploy/Dockerfile.api

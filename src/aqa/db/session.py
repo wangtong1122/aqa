@@ -25,7 +25,7 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from aqa.config import aqa_home, workspace_root
 
-DEFAULT_MYSQL_URL = "mysql+pymysql://aqa:aqa_local_2026@127.0.0.1:3309/aqa_platform?charset=utf8mb4"
+DEFAULT_MYSQL_URL = "mysql+pymysql://aqa:aqa_local_2026@127.0.0.1:3311/aqa_platform?charset=utf8mb4"
 _MYSQL_MIGRATION_LOCK = "aqa_schema_migration"
 
 

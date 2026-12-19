@@ -40,7 +40,7 @@
 | **Worker** | 无监听端口 | 每 0.5 秒轮询 MySQL，领取任务并执行，支持多副本 |
 | **Scheduler** | 无监听端口 | 触发定时测试、恢复过期租约并清理过期回调 |
 | **模型连接服务（Provider Proxy）** | `http://127.0.0.1:8790` | Node 协议转换代理（复用 `data-agent`，Anthropic ⇄ OpenAI + 苍穹签名 + 用量统计） |
-| **MySQL 8.0（平台主库）** | `127.0.0.1:3309` | 平台唯一主数据库（`InnoDB` + `utf8mb4` + `Alembic` 迁移，Docker Compose 一键拉起；单元测试可显式传入 SQLite URL） |
+| **MySQL 8.0（平台主库）** | `127.0.0.1:3311` | 平台唯一主数据库（`InnoDB` + `utf8mb4` + `Alembic` 迁移，Docker Compose 一键拉起；单元测试可显式传入 SQLite URL） |
 
 ---
 
@@ -57,12 +57,12 @@ uv run playwright install chromium
 (cd services/provider-proxy && npm ci && npm run build)
 (cd web && npm ci && npm run build)
 
-# 2. 复制并配置 .env 与 config/models.yaml（密钥可用 openssl rand -base64 32 生成），启动 MySQL 8.0 并由运维/手动执行迁移 SQL
+# 2. 复制并配置 .env 与 config/models.yaml（密钥可用 openssl rand -base64 32 生成），启动 MySQL 8.0 并迁移本地数据库
 cp -n .env.example .env
 cp -n config/models.example.yaml config/models.yaml
 # 编辑以上两份配置，替换占位符。已有本地配置请确认 AQA_EXECUTION_MODE=docker
-docker compose up -d mysql
-uv run aqa db sql > init.sql   # 离线导出完整 MySQL 8.0 DDL SQL 后手动执行
+docker compose up -d --wait   # 默认只启动 MySQL，监听 127.0.0.1:3311
+uv run alembic upgrade head   # 首次建库或升级前确认 .env 指向本地 AQA 库
 docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .   # 构建本地 Docker 沙箱镜像
 
 # 3. 一键启动模型连接服务 (:8790) + 平台后端 (:4810) + Worker + Scheduler + Web 控制台 (:4811)
@@ -79,7 +79,7 @@ docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .   # 构建本地 D
 
 从旧版本升级时先暂停定时计划并排空任务。调度无需设置模式，已有的 `AQA_QUEUE` 可以删除。API、Worker 和 Scheduler 使用相同的 `AQA_DATABASE_URL` 和工作目录。若任务一直显示排队，请检查 Worker 状态和 `.aqa/logs/worker.log`。
 
-停止或查看状态：`./scripts/platform-ctl.sh stop` / `./scripts/platform-ctl.sh status`。
+用 `./scripts/platform-ctl.sh status` 查看宿主机服务状态，`docker compose ps` 查看 MySQL 状态。停机时先执行 `./scripts/platform-ctl.sh stop`，再执行 `docker compose stop mysql`。修改端口时同步更新 `.env` 中的 `AQA_MYSQL_PORT` 和 `AQA_DATABASE_URL`。
 
 ---
 
@@ -95,7 +95,7 @@ docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
 # （生产集群设为 AQA_EXECUTION_MODE=kubernetes，详见 deploy/k8s/README.md）
 
 # 仅预览控制台时可用以下命令。Compose 预览不启动 Worker 和 Scheduler，完整测试请用第 3 节。
-docker compose up -d --build
+docker compose --profile preview up -d --build
 ```
 
 Kubernetes 双命名空间生产部署清单与说明见 [deploy/k8s/README.md](deploy/k8s/README.md)。

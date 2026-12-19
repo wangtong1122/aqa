@@ -358,7 +358,7 @@ flowchart TB
 
 沿用工作号项目的 Deployment、ClusterIP、探针和资源配置方式，参考招采卫士相关工程的独立配置与共享文件部署。API 托管 Web 静态文件，网关只需暴露一个站点。任务统一通过 MySQL 排队，任务状态和事件保存在 MySQL，可选的 Redis 负责跨实例唤醒、模型限流与小型源码索引缓存。两个命名空间各有 PVC，底层必须指到同一目录。平台 MySQL 存管理和测试记录，被测业务数据库另配只读访问。
 
-- **本地开发**　按[根目录启动步骤](../README.md)启动 MySQL、在宿主机运行 API、Worker、Scheduler、模型代理和 Web，由 Worker 调用宿主 Docker 启动沙箱。完整 Compose 适合预览控制台，其 API 容器没有连接宿主 Docker，无法直接启动测试容器。
+- **本地开发**　按[根目录启动步骤](../README.md)启动 MySQL、在宿主机运行 API、Worker、Scheduler、模型代理和 Web，由 Worker 调用宿主 Docker 启动沙箱。Compose 默认只启动 MySQL，`preview` 配置可额外启动 API 和模型代理来预览控制台，其 API 容器没有连接宿主 Docker，无法直接启动测试容器。
 - **公司测试环境**　按[部署操作单](../deploy/k8s/README.md)准备三份固定版本镜像、共享盘、模型配置及密钥，生成发布目录。空库用 `init.sql`，旧库按当前修订号选择 `upgrade-from-0004.sql` 、`upgrade-from-0005.sql` 或 `upgrade-from-0006.sql`。只执行其中一份。脚本由 [prepare_release.py](../scripts/prepare_release.py) 生成。
 - **发布验收**　先核对健康和就绪接口，再测模型连通。建两个测试版本，上传带一个变化的包，跑一条有明确业务断言的用例和一次探索。确认任务容器退出后仍能看视频、截图、清单和报告。最后验证已知失败不会变成绿色成功。
 
