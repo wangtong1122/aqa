@@ -32,7 +32,7 @@ log = logging.getLogger(__name__)
 
 
 def next_run(expr):
-    if len(expr.split()) != 5:
+    if len(expr) > 100 or len(expr.split()) != 5:
         raise ValueError("需要五段 Cron 表达式")
     return croniter(expr, datetime.now(ZoneInfo("Asia/Shanghai"))).get_next(datetime).astimezone(UTC)
 
@@ -46,7 +46,13 @@ def schedule():
         ).all()
         for plan in plans:
             # 先推进触发时间。若项目已有流水线，本次直接跳过，避免下一轮扫描反复补发。
-            plan.next_run = next_run(plan.cron)
+            try:
+                plan.next_run = next_run(plan.cron)
+            except (ValueError, KeyError, OverflowError):
+                # 存量计划可能无法再解析，避免整批事务回滚并阻断后续租约恢复。
+                plan.enabled = False
+                plan.note = "Cron 表达式无效，已暂停，请重新创建计划"
+                continue
             version = db.get(VersionRow, plan.version_id)
             user = db.scalar(select(UserRow).filter_by(username=plan.created_by, is_active=True))
             role = user and db.scalar(

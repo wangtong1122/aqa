@@ -207,6 +207,13 @@ def set_quota(
     return {"capacity": capacity}
 
 
+def _schedule_time(cron: str):
+    try:
+        return next_run(cron)
+    except (ValueError, KeyError, OverflowError) as exc:
+        raise HTTPException(422, "请输入有效的五段 Cron 表达式") from exc
+
+
 @router.post("/projects/{project_id}/schedules")
 def add_schedule(
     project_id: str,
@@ -219,12 +226,7 @@ def add_schedule(
     version = assert_writable_version(db, project_id, version_id)
     if version.status != "active":
         raise HTTPException(409, "只能为进行中的版本创建计划")
-    try:
-        if len(cron) > 100:
-            raise ValueError()
-        when = next_run(cron)
-    except (ValueError, KeyError, OverflowError) as exc:
-        raise HTTPException(422, "请输入有效的五段 Cron 表达式") from exc
+    when = _schedule_time(cron)
     row = ScheduleRow(version_id=version_id, cron=cron, next_run=when, created_by=user.username)
     db.add(row)
     db.commit()
@@ -249,6 +251,7 @@ def toggle(
     if not row:
         raise HTTPException(404, "计划不存在")
     row.enabled = enabled
-    row.next_run = next_run(row.cron)
+    if enabled:
+        row.next_run = _schedule_time(row.cron)
     db.commit()
     return row

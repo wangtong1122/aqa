@@ -420,3 +420,24 @@ def test_invalid_report_template_is_rejected_before_enqueue(client):
     with session_scope() as db:
         assert db.scalar(select(OutboxRow)) is None
         assert db.scalar(select(AgentTaskRow)) is None
+
+
+def test_bad_schedule_does_not_block_other_plans(client):
+    from datetime import UTC, datetime
+
+    from aqa.coordination.service import schedule
+    from aqa.db.tables import ScheduleRow, VersionRow
+
+    with session_scope() as db:
+        db.add(VersionRow(id="v", project_id="orders", name="v1"))
+        db.flush()
+        for name, cron in (("broken", "invalid"), ("good", "0 9 * * *")):
+            db.add(ScheduleRow(id=name, version_id="v", cron=cron, created_by="admin", next_run=datetime.now(UTC)))
+    schedule()
+    with session_scope() as db:
+        assert db.get(ScheduleRow, "good").last_task
+        broken = db.get(ScheduleRow, "broken")
+        assert not broken.enabled and "Cron" in broken.note
+    path = "/api/v1/projects/orders/schedules/broken"
+    assert client.patch(path, params={"enabled": False}).status_code == 200
+    assert client.patch(path, params={"enabled": True}).status_code == 422
