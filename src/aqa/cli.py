@@ -2,7 +2,7 @@
 
 仅保留运行时入口与无法直接手写的离线运维辅助命令：
 - 沙箱入口：`aqa worker-exec --task-id <id>`（Docker/K8s 一次性容器入口）
-- 服务启动：`aqa serve`（本地开发脚本入口，容器部署直接使用 `uvicorn aqa.api.app:app`）
+- 服务启动：`aqa serve`（本地开发入口，容器部署直接使用 `uvicorn aqa.api.app:app`）
 - 离线 DDL：`aqa db sql [revision]`（离线打印 MySQL 8.0 迁移 SQL，不连接数据库）
 - 密钥加密：`aqa secret encrypt <plain>`（生成 `enc:v1:...` AES-GCM 密文）
 """

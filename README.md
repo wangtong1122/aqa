@@ -48,6 +48,8 @@
 
 环境要求：Python >= 3.11、`uv`、Node.js >= 22、Docker。
 
+### 首次准备
+
 ```bash
 git clone git@github.com:wangtong1122/aqa.git && cd aqa   # 当前开发分支：v2
 
@@ -57,16 +59,53 @@ uv run playwright install chromium
 (cd services/provider-proxy && npm ci && npm run build)
 (cd web && npm ci && npm run build)
 
-# 2. 复制并配置 .env 与 config/models.yaml（密钥可用 openssl rand -base64 32 生成），启动 MySQL 8.0 并迁移本地数据库
+# 2. 复制配置并替换占位符。密钥可用 openssl rand -base64 32 生成
 cp -n .env.example .env
 cp -n config/models.example.yaml config/models.yaml
-# 编辑以上两份配置，替换占位符。已有本地配置请确认 AQA_EXECUTION_MODE=docker
-docker compose up -d --wait   # 默认只启动 MySQL，监听 127.0.0.1:3311
-uv run alembic upgrade head   # 首次建库或升级前确认 .env 指向本地 AQA 库
-docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .   # 构建本地 Docker 沙箱镜像
 
-# 3. 一键启动模型连接服务 (:8790) + 平台后端 (:4810) + Worker + Scheduler + Web 控制台 (:4811)
-./scripts/platform-ctl.sh start
+# 3. 确认 .env 中 AQA_EXECUTION_MODE=docker，构建本地沙箱镜像
+docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
+```
+
+### 手动启动
+
+在仓库根目录启动 MySQL。Docker Compose 默认只启动 MySQL，监听 `127.0.0.1:3311`。修改端口时同步更新 `.env` 中的 `AQA_MYSQL_PORT` 和 `AQA_DATABASE_URL`。
+
+```bash
+docker compose up -d --wait
+uv run alembic upgrade head   # 首次建库或升级时执行，先确认 .env 指向本地 AQA 库
+```
+
+以下服务都在宿主机前台运行。每条命令各用一个终端，工作目录均为仓库根目录。
+
+**终端 1 · 模型代理（8790）**
+
+```bash
+node --env-file=.env services/provider-proxy/dist/server.js
+```
+
+**终端 2 · 平台 API（4810）**
+
+```bash
+uv run aqa serve --host 127.0.0.1 --port 4810
+```
+
+**终端 3 · Worker，领取并执行任务**
+
+```bash
+uv run python -m aqa.coordination.service worker
+```
+
+**终端 4 · Scheduler，处理定时计划和过期租约**
+
+```bash
+uv run python -m aqa.coordination.service scheduler
+```
+
+**终端 5 · 前端开发服务器（4811）**
+
+```bash
+npm --prefix web run dev -- --host 127.0.0.1 --port 4811
 ```
 
 打开浏览器访问 `http://127.0.0.1:4811`（或 `http://127.0.0.1:4810`），开发环境新库默认本地账号：
@@ -77,9 +116,17 @@ docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .   # 构建本地 D
 
 登录后在左侧 **「项目管理」** 新建你的测试项目即可开始使用。
 
-从旧版本升级时先暂停定时计划并排空任务。调度无需设置模式，已有的 `AQA_QUEUE` 可以删除。API、Worker 和 Scheduler 使用相同的 `AQA_DATABASE_URL` 和工作目录。若任务一直显示排队，请检查 Worker 状态和 `.aqa/logs/worker.log`。
+### 检查与停止
 
-用 `./scripts/platform-ctl.sh status` 查看宿主机服务状态，`docker compose ps` 查看 MySQL 状态。停机时先执行 `./scripts/platform-ctl.sh stop`，再执行 `docker compose stop mysql`。修改端口时同步更新 `.env` 中的 `AQA_MYSQL_PORT` 和 `AQA_DATABASE_URL`。
+```bash
+docker compose ps
+curl -fsS http://127.0.0.1:8790/health
+curl -fsS http://127.0.0.1:4810/api/v1/ready
+```
+
+API、Worker 和 Scheduler 自动读取根目录的 `.env`，共用 `AQA_DATABASE_URL`。若任务一直排队，请检查终端 3 的 Worker 日志。已有的 `AQA_QUEUE` 可以删除。
+
+停机或升级前先暂停定时计划，等待任务执行完毕。在各服务终端按 `Ctrl+C` 退出，最后执行 `docker compose stop mysql`。
 
 ---
 
