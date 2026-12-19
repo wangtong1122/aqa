@@ -20,6 +20,7 @@ import {
   Menu,
   Notebook,
   Plus,
+  QuestionFilled,
   RefreshRight,
   Search,
   SwitchButton,
@@ -483,7 +484,20 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="selector-wrap">
-              <span class="selector-label">版本</span>
+              <span class="selector-label">
+                版本
+                <el-tooltip placement="bottom" :trigger="['hover', 'focus']">
+                  <template #content>
+                    <div class="version-help-text">
+                      <strong>基线版本</strong>汇总所有子版本的需求、用例、缺陷和执行记录，也可以管理和运行核心回归测试。<br />
+                      <strong>子版本</strong>用于新增需求、用例和缺陷，以及运行需求测试和 AI 自主探索。
+                    </div>
+                  </template>
+                  <button type="button" class="version-help" aria-label="查看基线版本和子版本说明">
+                    <el-icon><QuestionFilled /></el-icon>
+                  </button>
+                </el-tooltip>
+              </span>
               <el-select
                 :model-value="store.activeVersionId"
                 placeholder="选择版本"
@@ -502,13 +516,6 @@ onBeforeUnmount(() => {
                   </div>
                 </el-option>
               </el-select>
-              <el-tooltip
-                v-if="store.isBaselineActive"
-                content="基线版本汇总所有子版本的记录。要测试某次更新，请选择对应的子版本。"
-                placement="bottom"
-              >
-                <el-tag size="small" type="info" effect="plain">项目总览</el-tag>
-              </el-tooltip>
               <el-tooltip content="在当前项目下快速新建子版本" placement="bottom">
                 <el-button size="small" :icon="Plus" @click="openCreateVersion">新建版本</el-button>
               </el-tooltip>
@@ -552,15 +559,6 @@ onBeforeUnmount(() => {
       </header>
 
       <main id="main-content" tabindex="-1" class="shell-content">
-        <el-alert
-          v-if="store.isBaselineActive && route.name !== 'tasks' && route.name !== 'models'"
-          class="baseline-alert"
-          type="info"
-          :closable="false"
-          show-icon
-          title="基线版本可查看所有子版本的需求、用例、缺陷和执行记录，也可管理和运行核心回归测试。"
-          description="要新增需求、用例、缺陷，或运行需求测试、AI 自主探索，请先在顶部选择子版本或点击「新建版本」。"
-        />
         <router-view v-slot="{ Component }">
           <transition name="page-fade" mode="out-in">
             <component :is="Component" />
@@ -888,18 +886,6 @@ onBeforeUnmount(() => {
   flex-direction: column;
 }
 
-.baseline-alert {
-  margin-bottom: 12px;
-}
-
-.baseline-alert :deep(.el-alert__title) {
-  color: var(--text-strong);
-}
-
-.baseline-alert :deep(.el-alert__description) {
-  color: var(--el-text-color-regular);
-}
-
 .shell-topbar {
   min-height: 56px;
   height: auto;
@@ -951,10 +937,33 @@ onBeforeUnmount(() => {
 }
 
 .selector-label {
+  display: inline-flex;
+  align-items: center;
   font-size: 12px;
   font-weight: 500;
   color: var(--text-muted);
   white-space: nowrap;
+}
+
+.version-help {
+  display: inline-flex;
+  padding: 5px;
+  margin-right: -4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  cursor: help;
+}
+
+.version-help:hover,
+.version-help:focus-visible {
+  color: var(--primary);
+}
+
+.version-help-text {
+  max-width: min(320px, 80vw);
+  line-height: 1.7;
 }
 
 .project-select {
@@ -962,7 +971,7 @@ onBeforeUnmount(() => {
 }
 
 .version-select {
-  width: 156px;
+  width: 176px;
 }
 
 .ver-option-row {
@@ -1194,7 +1203,7 @@ onBeforeUnmount(() => {
   }
 
   .version-select {
-    width: 130px;
+    width: min(170px, 44vw);
   }
 
   .topbar-cmd-text,
