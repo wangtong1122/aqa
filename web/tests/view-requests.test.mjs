@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { ElMessage } from 'element-plus'
+import { createPinia } from 'pinia'
+import { createSSRApp, effectScope, ssrContextKey } from 'vue'
+import { loadModule } from './app-environment.mjs'
+
+const api = await loadModule('/src/api/index.ts')
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+// 在独立作用域内运行实际 setup 和 watch，无需浏览器或挂载 Element Plus。
+async function setup(t, path, props = {}) {
+  const component = (await loadModule('/src/' + path + '.vue')).default
+  const app = createSSRApp(component).use(createPinia()).provide(ssrContextKey, {})
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  return app.runWithContext(() => scope.run(() => component.setup(props, { expose() {} })))
+}
+
+function defer(t, service, method) {
+  const calls = []
+  t.mock.method(service, method, (...args) => new Promise((resolve, reject) => calls.push({ args, resolve, reject })))
+  return calls
+}
+
+test('reports ignore late responses, reselect valid templates and clear old versions', async t => {
+  const templates = defer(t, api.reportsApi, 'listTemplates')
+  const reports = defer(t, api.reportsApi, 'list')
+  const view = await setup(t, 'views/ReportsView')
+  const select = async id => {
+    view.store.activeProjectId = id
+    view.store.activeVersionId = id + '1'
+    await tick()
+  }
+  await select('a')
+  templates[0].resolve([{ id: 'first' }])
+  await tick()
+  await select('b')
+  templates[1].resolve([{ id: 'second' }])
+  await tick()
+  reports[1].resolve([{ id: 'latest' }])
+  await tick()
+  reports[0].resolve([{ id: 'stale' }])
+  await tick()
+  assert.equal(view.activeReport.value.id, 'latest')
+  assert.equal(view.genTemplateId.value, 'second')
+  await select('a')
+  assert.equal(view.activeReport.value, null)
+  templates[2].resolve([])
+  reports[2].resolve([])
+  await tick()
+  assert.equal(view.genTemplateId.value, '')
+  assert.equal(view.loading.value, false)
+})
+
+test('saving a new template twice updates the first template', async t => {
+  t.mock.method(api.reportsApi, 'listTemplates', async () => [])
+  t.mock.method(ElMessage, 'success', () => {})
+  const create = t.mock.method(api.reportsApi, 'createTemplate', async () => ({ id: 'new' }))
+  const update = t.mock.method(api.reportsApi, 'updateTemplate', async () => ({ id: 'new' }))
+  const view = await setup(t, 'views/ReportsView')
+  view.store.activeProjectId = 'orders'
+  await tick()
+  view.startNewTemplate()
+  view.tplForm.name = 'Report'
+  await view.saveTemplate()
+  await view.saveTemplate()
+  assert.equal(create.mock.callCount(), 1)
+  assert.equal(update.mock.calls[0].arguments[1], 'new')
+})

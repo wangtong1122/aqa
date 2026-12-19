@@ -13,6 +13,7 @@ import {
 } from '@element-plus/icons-vue'
 import { request } from '@/api/client'
 import { reportsApi } from '@/api'
+import { useLatestRequest } from '@/utils/useLatestRequest'
 import { useAppStore } from '@/stores/app'
 import type { ReportTemplate, TestReportItem } from '@/types/api'
 import { GATE_DECISION_MAP, formatTime } from '@/utils/labels'
@@ -35,42 +36,30 @@ const activeReport = computed(
   () => reports.value.find((r) => r.id === selectedReportId.value) || reports.value[0] || null
 )
 
+const beginLoad = useLatestRequest()
+const beginSave = useLatestRequest()
+
 async function loadData() {
-  if (!store.activeProjectId) {
-    templates.value = []
-    reports.value = []
-    return
-  }
-  loading.value = true
+  const current = beginLoad()
+  const { activeProjectId: project, activeVersionId: version } = store
+  loading.value = Boolean(project)
+  if (!project) return
   try {
-    const tpls = await reportsApi.listTemplates(store.activeProjectId)
+    const [tpls, list] = await Promise.all([
+      reportsApi.listTemplates(project),
+      version ? reportsApi.list(project, version) : [],
+    ])
+    if (!current()) return
     templates.value = tpls
-    if (!genTemplateId.value && tpls.length) {
-      genTemplateId.value = tpls[0].id
-    }
-    if (store.activeVersionId) {
-      const list = await reportsApi.list(store.activeProjectId, store.activeVersionId)
-      reports.value = list
-      if (list.length && !list.some((x) => x.id === selectedReportId.value)) {
-        selectedReportId.value = list[0].id
-      }
-    } else {
-      reports.value = []
-    }
+    if (!tpls.some(t => t.id === genTemplateId.value)) genTemplateId.value = tpls[0]?.id || ''
+    reports.value = list
+    if (!list.some(r => r.id === selectedReportId.value)) selectedReportId.value = list[0]?.id || ''
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '加载版本测试报告失败')
+    if (current()) ElMessage.error(err instanceof Error ? err.message : '加载版本测试报告失败')
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
-
-watch(
-  () => [store.activeProjectId, store.activeVersionId],
-  () => {
-    void loadData()
-  },
-  { immediate: true }
-)
 
 async function handleGenerateReport() {
   if (!store.activeProjectId || !store.activeVersionId) return
@@ -83,7 +72,7 @@ async function handleGenerateReport() {
     }})
     // 后台生成先返回任务编号，只有拿到报告 ID 后才能在报告列表中定位成品。
     if(!rep.id){
-      ElMessage.success('报告已排队。可在项目的「调度队列」查看进度，完成后请刷新报告列表。')
+      ElMessage.success('报告已排队。可在「任务管理 → 调度队列」查看进度，完成后请刷新报告列表。')
       return
     }
     genTitle.value = ''
@@ -152,6 +141,24 @@ const tplForm = reactive({
   is_default: false,
 })
 
+watch(
+  [() => store.activeProjectId, () => store.activeVersionId],
+  ([project], previous) => {
+    reports.value = []
+    selectedReportId.value = ''
+    genTitle.value = ''
+    if (project !== previous?.[0]) {
+      beginSave()
+      savingTpl.value = false
+      templates.value = []
+      genTemplateId.value = ''
+      tplDrawerOpen.value = false
+    }
+    void loadData()
+  },
+  { immediate: true }
+)
+
 function openTplDrawer() {
   tplDrawerOpen.value = true
   if (templates.value.length) {
@@ -184,6 +191,9 @@ async function saveTemplate() {
     ElMessage.warning('请填写模板名称与至少 10 个字符的模板正文')
     return
   }
+  if (savingTpl.value) return
+  const current = beginSave()
+  const project = store.activeProjectId
   savingTpl.value = true
   try {
     const payload = {
@@ -192,17 +202,18 @@ async function saveTemplate() {
       template_md: tplForm.template_md,
       is_default: tplForm.is_default,
     }
-    if (editingTplId.value) {
-      await reportsApi.updateTemplate(store.activeProjectId, editingTplId.value, payload)
-    } else {
-      await reportsApi.createTemplate(store.activeProjectId, payload)
-    }
-    templates.value = await reportsApi.listTemplates(store.activeProjectId)
+    const saved = editingTplId.value
+      ? await reportsApi.updateTemplate(project, editingTplId.value, payload)
+      : await reportsApi.createTemplate(project, payload)
+    if (!current()) return
+    // 创建已成功，即使列表刷新失败，再次保存也应更新同一模板。
+    editingTplId.value = saved.id
     ElMessage.success('测试报告模板已保存')
+    await loadData()
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '保存报告模板失败')
+    if (current()) ElMessage.error(err instanceof Error ? err.message : '保存报告模板失败')
   } finally {
-    savingTpl.value = false
+    if (current()) savingTpl.value = false
   }
 }
 </script>
@@ -217,7 +228,7 @@ async function saveTemplate() {
       @refresh="loadData"
     >
       <template #actions>
-        <el-button :icon="Edit" :disabled="!store.activeProjectId" @click="openTplDrawer">管理报告模板</el-button>
+        <el-button :icon="Edit" :disabled="!store.activeProjectId || savingTpl" @click="openTplDrawer">管理报告模板</el-button>
       </template>
 
       <!-- 生成报告工具栏 -->
@@ -354,7 +365,7 @@ async function saveTemplate() {
 
     <!-- 报告模板编辑抽屉 -->
     <el-drawer v-model="tplDrawerOpen" title="测试报告模板管理" size="var(--drawer-detail)" destroy-on-close>
-      <div class="tpl-drawer-body">
+      <div v-loading="savingTpl" class="tpl-drawer-body">
         <div class="tpl-head">
           <div class="filter-group">
             <button
