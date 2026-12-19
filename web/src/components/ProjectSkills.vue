@@ -79,7 +79,7 @@ async function save(skills: Skill[]) {
   for (const stage of Object.keys(labels) as Workflow[]) {
     const chars = skills.reduce((sum, s) => sum + (s.enabled && s.workflows.includes(stage) ? s.content.length : 0), 0)
     if (chars > 8000) {
-      ElMessage.warning(`${labels[stage]}的技能正文合计超过 8000 字，请减少挂载内容`)
+      ElMessage.warning(`${labels[stage]}的技能正文合计超过 8000 字，请精简内容或停用部分技能`)
       return
     }
   }
@@ -142,9 +142,9 @@ onMounted(load)
 <template>
   <section v-loading="loading" class="project-skills">
     <header>
-      <div>
-        <h3>项目技能 <span>{{ enabledCount }} 个启用 · {{ config.skills.length }}/12</span></h3>
-        <p>仅在本项目选定环节补充团队规范。建议写清业务条件、判断标准和验收示例。</p>
+      <div class="summary">
+        <h3>项目技能 <span>已启用 {{ enabledCount }} 个 · 已创建 {{ config.skills.length }} 个，最多 12 个</span></h3>
+        <p>把团队的测试经验写成技能，告诉 AI 要重点测什么、怎么判断结果。启用后，AI 会在本项目新任务的指定环节参考这些要求。</p>
       </div>
       <div class="actions">
         <el-button link @click="showHistory">版本历史</el-button>
@@ -165,8 +165,8 @@ onMounted(load)
       </details>
     </el-dialog>
     <el-alert v-if="error" type="error" :title="error" :closable="false" />
-    <el-empty v-else-if="!config.skills.length && !loading" :image-size="68" description="当前沿用全局规范，尚未挂载项目技能">
-      <p>例如，为用例生成和评审指定金额舍入方式，或让自主探索重点核对跨端状态。</p>
+    <el-empty v-else-if="!config.skills.length && !loading" :image-size="68" description="还没有项目技能，AI 会按平台默认规范测试">
+      <p>例如，给「用例生成」加一条要求：遇到满 100 元减 10 元的活动，要分别测试 99.99 元、100 元和 100.01 元。</p>
     </el-empty>
     <article v-for="(item, index) in config.skills" :key="item.name">
       <div class="summary">
@@ -189,17 +189,17 @@ onMounted(load)
         <el-form-item label="技能名称" required>
           <el-input v-model="draft.name" maxlength="60" placeholder="例如 订单金额校验" />
         </el-form-item>
-        <el-form-item label="生效环节" required>
+        <el-form-item label="在哪些环节使用（可多选）" required>
           <el-checkbox-group v-model="draft.workflows">
             <el-checkbox v-for="(label, key) in labels" :key="key" :value="key">{{ label }}</el-checkbox>
           </el-checkbox-group>
         </el-form-item>
-        <el-form-item label="技能正文 · Markdown" required>
+        <el-form-item label="希望 AI 怎么测试（可直接写，也支持 Markdown）" required>
           <el-input v-model="draft.content" type="textarea" :rows="9" maxlength="6000" show-word-limit
-            placeholder="例如，满减门槛以商品小计为准。分别检查低一分、刚好相等和高一分，核对优惠和最终实付。" />
+            placeholder="例如，满 100 元减 10 元时，检查 99.99 元不减，100 元和 100.01 元都减 10 元。" />
         </el-form-item>
         <el-switch v-model="draft.enabled" active-text="启用技能" />
-        <p>每个环节已启用的项目技能合计最多 8000 字。正文会发送给模型，请勿填写真实账号、密钥或客户信息。</p>
+        <p>同一环节启用的技能合计最多 8000 字。内容会发送给 AI，请勿填写真实账号、密钥或客户信息。</p>
       </el-form>
       <template #footer>
         <el-button :disabled="saving" @click="dialog = false">{{ writable ? '取消' : '关闭' }}</el-button>
