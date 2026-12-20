@@ -58,6 +58,50 @@ test('case filters request only matching IDs on each page', async t => {
   assert.deepEqual(view.pageCases.value.map(row => row.id), ids.slice(10))
 })
 
+test('module filters include descendants, respect path boundaries and combine with unlinked bugs', async t => {
+  let rows = ['订单 / 支付', '订单>退款>审批', '订单管理', ''].map((module, i) =>
+    ({ id: String(i), title: '用例', code: 'T' + i, module }))
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  t.mock.method(ElMessage, 'info', () => {})
+  t.mock.method(ElMessage, 'success', () => {})
+  const index = t.mock.method(api.testCasesApi, 'index', async (_, __, params) =>
+    rows.filter(row => params.has_defect === undefined || params.has_defect === (row.id === '0')))
+  const assign = t.mock.method(api.testCasesApi, 'assignModule', async (_, __, ids, module) => {
+    rows = rows.map(row => ids.includes(row.id) ? { ...row, module } : row)
+    return { updated: ids.length, module }
+  })
+  const view = await setup(t, 'views/TestCasesView')
+  view.store.activeProjectId = 'shop'
+  view.store.activeVersionId = 'v1'
+  view.store.versions = [{ id: 'v1' }]
+  view.store.user = { role: 'qa' }
+  await tick()
+  assert.ok(view.moduleOptions.value.includes('订单 / 退款'))
+  view.selectedCases.value = [rows[2]]
+  view.filterModule.value = '订单'
+  await tick()
+  assert.deepEqual(view.filteredCases.value.map(row => row.id), ['0', '1'])
+  assert.equal(view.selectedCases.value.length, 0)
+  view.filterDefect.value = false
+  await tick()
+  assert.equal(index.mock.calls.at(-1).arguments[2].has_defect, false)
+  assert.deepEqual(view.exportTargetCases.value.map(row => row.id), ['1'])
+  view.filterModule.value = ''
+  await tick()
+  assert.deepEqual(view.filteredCases.value.map(row => row.id), ['3'])
+  view.selectedCases.value = [rows[3]]
+  view.openModuleDialog()
+  view.targetModule.value = '  订单 / 退款  '
+  await view.assignModule()
+  assert.deepEqual(assign.mock.calls[0].arguments, ['shop', 'v1', ['3'], '订单 / 退款'])
+  assert.equal(view.filteredCases.value.length, 0)
+  assert.equal(view.selectedCases.value.length, 0)
+  view.resetFilters()
+  await tick()
+  assert.equal(view.hasActiveFilters.value, false)
+  assert.equal(view.filteredCases.value.length, 4)
+})
+
 test('case approval preserves cross-page selection for script generation within the current filter', async t => {
   let rows = Array.from({ length: 11 }, (_, i) => ({ id: String(i), status: 'in_review' }))
   t.mock.method(globalThis, 'fetch', async () => Response.json([]))

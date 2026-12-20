@@ -418,6 +418,11 @@ export interface TestCasePayload {
 }
 
 export const testCasesApi = {
+  modules: (projectId: string) => request<string[]>(`/projects/${projectId}/case-modules`),
+  assignModule: (projectId: string, versionId: string, caseIds: string[], module: string) =>
+    request<{ updated: number; module: string }>(`/projects/${projectId}/versions/${versionId}/test-cases/module`, {
+      method: 'PATCH', body: { case_ids: caseIds, module },
+    }),
   exportOptions: (projectId: string, versionId: string) =>
     request<ExportOptionsResp>(`/projects/${projectId}/versions/${versionId}/test-cases/export-options`),
   exportXlsx: (projectId: string, versionId: string, payload: TestCaseExportPayload, filename: string) =>
@@ -458,6 +463,7 @@ export const testCasesApi = {
       status?: string
       priority?: string
       dimension?: string
+      has_defect?: boolean
       in_regression?: boolean
       limit?: number
       offset?: number

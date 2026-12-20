@@ -7,21 +7,28 @@ import math
 import re
 import subprocess
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
-from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import select
+from pydantic import BaseModel, Field, StringConstraints, model_validator
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, load_only
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, version_label, version_scope
 from aqa.case_modes import CHECK_KINDS, regression_kind, requires_browser
 from aqa.coordination.queue import enqueue_many
-from aqa.db.repositories.lists import CASE_COLUMNS, latest_scripts, scoped_rows
+from aqa.db.repositories.lists import (
+    CASE_COLUMNS,
+    case_defect_pairs,
+    case_defects,
+    latest_scripts,
+    scoped_rows,
+)
 from aqa.db.session import get_session, storage_root
 from aqa.db.sources import source_changes
 from aqa.db.tables import (
@@ -68,10 +75,18 @@ from aqa.workflows.runtime_bridge import _case_to_test_point
 router = APIRouter(prefix="/projects/{project_id}", tags=["Test Cases & Review"])
 
 
+ModuleName = Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)]
+
+
+class AssignModuleReq(BaseModel):
+    case_ids: list[str] = Field(min_length=1)
+    module: ModuleName
+
+
 class TestCaseIn(BaseModel):
     requirement_id: str | None = None
     title: str = Field(min_length=2, max_length=300)
-    module: str = ""
+    module: ModuleName = ""
     dimension: str = Field(default="functional", pattern="^(functional|ux|unit|security|integration)$")
     priority: str = Field(default="P1", pattern="^(P0|P1|P2|P3)$")
     kinds: list[str] = Field(default_factory=lambda: ["api"])
@@ -205,8 +220,18 @@ class SelectByDiffReq(BaseModel):
     include_p0: bool = True
 
 
-def _case_view(db: Session, c: TestCaseRow) -> dict[str, Any]:
-    return _render_case(c, latest_scripts(db, [c.id]).get(c.id))
+def _case_views(
+    db: Session, rows: Sequence[TestCaseRow], scope: list[str] | None, *, summary: bool = False
+) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    ids = [c.id for c in rows]
+    scripts = latest_scripts(db, ids, summary=summary)
+    defects = case_defects(db, rows[0].project_id, scope, ids, summary=summary)
+    return [
+        {**_render_case(c, scripts.get(c.id), summary=summary), **defects.get(c.id, {})}
+        for c in rows
+    ]
 
 
 def _render_case(c: TestCaseRow, script: TestScriptRow | None, *, summary: bool = False) -> dict[str, Any]:
@@ -225,12 +250,12 @@ def _render_case(c: TestCaseRow, script: TestScriptRow | None, *, summary: bool 
         "requirement_id": c.requirement_id, "title": c.title, "module": c.module, "dimension": c.dimension,
         "priority": c.priority, "trace": c.trace or {}, "status": c.status, "in_regression": c.in_regression,
         "baseline_regression": bool(c.baseline_regression), "regression_kind": c.regression_kind,
-        "version": c.version, "latest_script": latest,
+        "version": c.version, "latest_script": latest, "defect_count": 0,
     }
     if summary:
         return view
     return {
-        **view, "kinds": c.kinds or [], "surfaces": c.surfaces or [], "actor": c.actor,
+        **view, "linked_defects": [], "kinds": c.kinds or [], "surfaces": c.surfaces or [], "actor": c.actor,
         "actors": c.actors or [], "preconditions": c.preconditions or [], "setup_steps": c.setup_steps or [],
         "steps": c.steps or [], "teardown_steps": c.teardown_steps or [], "expectations": c.expectations or [],
         "rule_ids": c.rule_ids or [], "rationale": c.rationale,
@@ -277,6 +302,39 @@ def update_checklist(project_id: str, checklist_id: str, body: ChecklistIn, user
 
 
 # ---- 版本维度测试用例 CRUD
+@router.get("/case-modules")
+def list_case_modules(
+    project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+) -> list[str]:
+    """项目各版本用例和业务规则中使用过的模块，供新建和归类时复用。"""
+    assert_project_access(db, user, project_id)
+    modules = select(TestCaseRow.module).where(TestCaseRow.project_id == project_id).union(
+        select(BusinessRuleRow.module).where(BusinessRuleRow.project_id == project_id)
+    )
+    return sorted({name.strip() for name in db.scalars(modules) if name and name.strip()})
+
+
+@router.patch("/versions/{version_id}/test-cases/module")
+def assign_case_module(
+    project_id: str, version_id: str, body: AssignModuleReq,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    """只修改归类，保持已评审的步骤、预期和锁定状态。空模块表示取消归类。"""
+    assert_project_access(db, user, project_id)
+    assert_writable_version(db, project_id, version_id)
+    ids = set(body.case_ids)
+    result = db.execute(
+        update(TestCaseRow)
+        .where(TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id, TestCaseRow.id.in_(ids))
+        .values(module=body.module)
+    )
+    if result.rowcount != len(ids):
+        db.rollback()
+        raise HTTPException(404, "部分用例不在当前版本中，未修改模块")
+    db.commit()
+    return {"updated": len(ids), "module": body.module}
+
+
 @router.get("/versions/{version_id}/test-cases")
 def list_test_cases(
     project_id: str, version_id: str, requirement_id: str | None = None,
@@ -285,6 +343,7 @@ def list_test_cases(
     user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
     limit: Annotated[int | None, Query(ge=1, le=500)] = None,
     offset: Annotated[int, Query(ge=0)] = 0, summary: bool = False,
+    has_defect: bool | None = None,
     index_only: bool = False, ids: Annotated[list[str] | None, Query(max_length=100)] = None,
 ) -> list[dict]:
     """默认返回原完整列表。轻量列表仅取展示字段，详情按 ID 获取。"""
@@ -303,6 +362,10 @@ def list_test_cases(
         stmt = stmt.where(TestCaseRow.dimension == dimension)
     if in_regression is not None:
         stmt = stmt.where(TestCaseRow.in_regression.is_(in_regression))
+    if has_defect is not None:
+        pairs = case_defect_pairs(project_id, scope)
+        linked = TestCaseRow.id.in_(select(pairs.c.case_id))
+        stmt = stmt.where(linked if has_defect else ~linked)
     stmt = stmt.order_by(TestCaseRow.code, TestCaseRow.id).offset(offset).limit(limit)
     if index_only:
         # 供跨页选择、前端关键词筛选、导出和需求计数复用，不读取脚本或 JSON。
@@ -313,8 +376,7 @@ def list_test_cases(
     if summary:
         stmt = stmt.options(load_only(*CASE_COLUMNS, raiseload=True))
     rows = db.scalars(stmt).all()
-    scripts = latest_scripts(db, (c.id for c in rows), summary=summary)
-    return [_render_case(c, scripts.get(c.id), summary=summary) for c in rows]
+    return _case_views(db, rows, scope, summary=summary)
 
 
 @router.get("/versions/{version_id}/test-cases/export-options")
@@ -430,7 +492,7 @@ def get_test_case(
     row = db.scalar(scoped_rows(TestCaseRow, project_id, scope).where(TestCaseRow.id == case_id))
     if row is None:
         raise HTTPException(404, "测试用例不存在")
-    return _case_view(db, row)
+    return _case_views(db, [row], scope)[0]
 
 
 @router.post("/versions/{version_id}/test-cases")
@@ -447,7 +509,7 @@ def create_test_case(
     )
     db.add(row)
     db.commit()
-    return _case_view(db, row)
+    return _case_views(db, [row], [version_id])[0]
 
 
 @router.put("/versions/{version_id}/test-cases/{case_id}")
@@ -469,7 +531,7 @@ def update_test_case(
         row.status = "in_review"
         row.locked_hash = None
     db.commit()
-    return _case_view(db, row)
+    return _case_views(db, [row], scope)[0]
 
 
 @router.delete("/versions/{version_id}/test-cases/{case_id}")
@@ -957,7 +1019,7 @@ def toggle_case_regression(
             raise HTTPException(422, "包含页面操作的用例不可切换为纯接口回归")
         tc.regression_kind = body.regression_kind
     db.commit()
-    return _case_view(db, tc)
+    return _case_views(db, [tc], scope)[0]
 
 
 @router.post("/versions/{version_id}/regression/select-by-diff")
@@ -1172,11 +1234,11 @@ def list_baseline_regression(
         .order_by(TestCaseRow.created_at.desc())
         .limit(300)
     ).all()
-    scripts = latest_scripts(db, (row.id for row in (*items, *candidates)), summary=summary)
+    views = _case_views(db, [*items, *candidates], None, summary=summary)
     return {
         "baseline_version": {"id": baseline.id, "name": baseline.name},
-        "items": [_render_case(c, scripts.get(c.id), summary=summary) for c in items],
-        "candidates": [_render_case(c, scripts.get(c.id), summary=summary) for c in candidates],
+        "items": views[:len(items)],
+        "candidates": views[len(items):],
     }
 
 
@@ -1199,7 +1261,7 @@ def toggle_baseline_regression(
             raise HTTPException(status_code=400, detail="只有最高优先级（P0）的用例才能加入核心回归列表。")
     tc.baseline_regression = body.enabled
     db.commit()
-    return _case_view(db, tc)
+    return _case_views(db, [tc], None)[0]
 
 
 @router.post("/baseline-regression/generate")

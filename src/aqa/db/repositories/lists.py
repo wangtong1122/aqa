@@ -13,6 +13,7 @@ from aqa.db.tables import (
     DefectRow,
     TestCaseRow,
     TestScriptRow,
+    VersionRow,
 )
 
 
@@ -24,11 +25,11 @@ def scoped_rows(model, project_id: str, scope: list[str] | None):
     return stmt
 
 
-def _batches(ids: Iterable[str]):
+def _batches(ids: Iterable[str], size: int = 900):
     # 兼容旧版全量列表，避免单条 IN 的绑定参数超过数据库上限。
     keys = list(dict.fromkeys(ids))
-    for start in range(0, len(keys), 900):
-        yield keys[start : start + 900]
+    for start in range(0, len(keys), size):
+        yield keys[start : start + size]
 
 
 CASE_COLUMNS = (
@@ -98,6 +99,55 @@ def latest_scripts(
             )
         scripts.update((row.test_case_id, row) for row in db.scalars(stmt))
     return scripts
+
+
+def case_defect_pairs(project_id: str, scope: list[str] | None, ids: list[str] | None = None):
+    """主用例可能也在关联表里，按用例和缺陷 ID 去重；旧数据可能只有主用例。"""
+    defects = select(DefectRow).where(DefectRow.project_id == project_id)
+    if scope is not None:
+        # 核心回归产生的缺陷记录在基线，仍应在直接参与回归的子版本用例上显示。
+        in_scope = DefectRow.version_id.in_(scope)
+        if scope:
+            baseline = select(VersionRow.id).where(VersionRow.project_id == project_id, VersionRow.is_baseline.is_(True))
+            in_scope = in_scope | ((DefectRow.source_kind == "regression") & DefectRow.version_id.in_(baseline))
+        defects = defects.where(in_scope)
+    primary = defects.with_only_columns(
+        DefectRow.test_case_id.label("case_id"), DefectRow.id.label("defect_id")
+    ).where(DefectRow.test_case_id.is_not(None))
+    linked = defects.join(DefectCaseLinkRow, DefectCaseLinkRow.defect_id == DefectRow.id).with_only_columns(
+        DefectCaseLinkRow.test_case_id, DefectRow.id
+    )
+    if ids is not None:
+        primary = primary.where(DefectRow.test_case_id.in_(ids))
+        linked = linked.where(DefectCaseLinkRow.test_case_id.in_(ids))
+    return primary.union(linked).subquery()
+
+
+def case_defects(
+    db: Session, project_id: str, scope: list[str] | None, case_ids: Iterable[str], *, summary: bool
+) -> dict[str, dict]:
+    result = {}
+    # 两个分支各绑定一次用例 ID。列表只查数量，详情再取可供核对的缺陷摘要。
+    for ids in _batches(case_ids, size=450):
+        pairs = case_defect_pairs(project_id, scope, ids)
+        if summary:
+            counts = select(pairs.c.case_id, func.count()).group_by(pairs.c.case_id)
+            result.update((cid, {"defect_count": count}) for cid, count in db.execute(counts))
+            continue
+        stmt = (
+            select(
+                pairs.c.case_id, DefectRow.id, DefectRow.code, DefectRow.title,
+                DefectRow.status, DefectRow.severity,
+            )
+            .join(DefectRow, DefectRow.id == pairs.c.defect_id)
+            .order_by(DefectRow.code, DefectRow.id)
+        )
+        for row in db.execute(stmt).mappings():
+            defect = dict(row)
+            info = result.setdefault(defect.pop("case_id"), {"defect_count": 0, "linked_defects": []})
+            info["linked_defects"].append(defect)
+            info["defect_count"] += 1
+    return result
 
 
 @dataclass

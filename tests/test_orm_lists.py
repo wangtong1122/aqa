@@ -126,6 +126,70 @@ def test_case_list_and_baseline_are_batched(client):
     assert client.get(path, params={"priority": "P1", "limit": 10}).json() == []
 
 
+def test_case_defect_counts_filter_and_detail_share_scope(client):
+    baseline = seed()
+    path = VERSION + "/test-cases"
+    with session_scope() as db:
+        # c0 只做主用例，c1 与所有缺陷关联（d1 同时为主关联），c2 没有关联。
+        db.get(DefectRow, "d0").status = "closed"
+        db.get(DefectRow, "d2").test_case_id = None
+        db.add(DefectCaseLinkRow(test_case_id="c12", defect_id="d0"))
+        db.add(
+            DefectRow(
+                id="outside", code="OTHER", title="其他项目", project_id="other",
+                version_id=db.scalar(select(VersionRow.id).filter_by(project_id="other")),
+                test_case_id="c2",
+            )
+        )
+        db.add(
+            DefectRow(
+                id="reg", code="REG", title="核心回归", project_id="orders", version_id=baseline,
+                source_kind="regression", test_case_id="c3",
+            )
+        )
+    with queries() as sql:
+        rows = client.get(path, params={"summary": True}).json()
+    assert [row["defect_count"] for row in rows[:4]] == [1, 12, 0, 2]
+    assert "linked_defects" not in rows[1]
+    assert sum("defect_case_links" in s for s in sql) == 1
+    assert all("defects.evidence" not in s and "defects.steps" not in s for s in sql)
+    detail = client.get(path + "/c1").json()
+    assert len(detail["linked_defects"]) == detail["defect_count"] == 12
+    assert {d["id"] for d in detail["linked_defects"]} == {f"d{i}" for i in range(12)}
+    assert client.get(path + "/c0").json()["linked_defects"][0]["status"] == "closed"
+    assert client.get(path + "/c2").json()["linked_defects"] == []
+    assert client.get(ROOT + "/versions/v2/test-cases/c12").json()["defect_count"] == 0
+    assert client.get(f"{ROOT}/versions/{baseline}/test-cases/c12").json()["defect_count"] == 1
+    unlinked = client.get(path, params={"index_only": True, "has_defect": False}).json()
+    assert [row["id"] for row in unlinked] == ["c2"]
+    linked = client.get(path, params={"index_only": True, "has_defect": True, "offset": 2, "limit": 1}).json()
+    assert [row["id"] for row in linked] == ["c3"]
+
+
+def test_case_module_assignment_is_atomic_and_preserves_approval(client):
+    from aqa.db.tables import BusinessRuleRow
+
+    baseline = seed()
+    path = VERSION + "/test-cases"
+    with session_scope() as db:
+        db.get(Case, "c12").module = "订单 / 支付"
+        db.get(Case, "c0").locked_hash = "locked"
+        db.add(BusinessRuleRow(project_id="orders", code="R1", title="退款", content="退款规则", module="退款"))
+        db.add(BusinessRuleRow(project_id="other", code="R2", title="示例", content="示例规则", module="其他项目"))
+    assert set(client.get(ROOT + "/case-modules").json()) == {"订单 / 支付", "退款"}
+    body = {"case_ids": ["c0", "c1", "c0"], "module": "  订单 / 退款  "}
+    assert client.patch(f"{ROOT}/versions/{baseline}/test-cases/module", json=body).status_code == 400
+    assert client.patch(path + "/module", json=body).json() == {"updated": 2, "module": "订单 / 退款"}
+    invalid = {"case_ids": ["c0", "c12"], "module": "不可跨版本修改"}
+    assert client.patch(path + "/module", json=invalid).status_code == 404
+    assert client.patch(path + "/module", json={**body, "module": "字" * 129}).status_code == 422
+    detail = client.get(path + "/c0").json()
+    assert (detail["module"], detail["status"], detail["locked_hash"]) == ("订单 / 退款", "approved", "locked")
+    assert client.get(path + "/c1").json()["module"] == "订单 / 退款"
+    client.patch(path + "/module", json={**body, "module": ""}).raise_for_status()
+    assert client.get(path + "/c0").json()["module"] == ""
+
+
 def test_case_page_uses_ids_from_combined_filters(client):
     seed()
     path = VERSION + "/test-cases"

@@ -426,6 +426,8 @@ export interface TestCaseItem {
   requirement_id: string | null
   title: string
   module: string
+  defect_count: number
+  linked_defects: RelatedDefectBrief[]
   dimension: CaseDimension
   priority: CasePriority
   kinds: string[]
@@ -458,7 +460,7 @@ export type CaseIndexItem = Pick<TestCaseItem, 'id' | 'code' | 'title' | 'module
 export type CaseListItem = Pick<TestCaseItem,
   'id' | 'code' | 'project_id' | 'version_id' | 'requirement_id' | 'title' | 'module' |
   'dimension' | 'priority' | 'trace' | 'status' | 'in_regression' | 'baseline_regression' |
-  'regression_kind' | 'version'
+  'regression_kind' | 'version' | 'defect_count'
 > & {
   latest_script: Pick<TestScriptSummary, 'id' | 'version' | 'verification_status' | 'verification_note'> | null
 }

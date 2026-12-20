@@ -3,7 +3,7 @@ import CaseStepSection from '@/components/CaseStepSection.vue'
 import { caseLines } from '@/utils/caseSteps'
 import VersionWriteHint from '@/components/VersionWriteHint.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
-import { ChevronDown, ClipboardList, Ellipsis, ListFilter, Plus as Add, Sparkles, Upload } from '@lucide/vue'
+import { Bug, ChevronDown, ClipboardList, Ellipsis, Folder, ListFilter, Plus as Add, Sparkles, Upload } from '@lucide/vue'
 import { useMedia } from '@/utils/useMedia'
 import CaseMaterials from "@/components/CaseMaterials.vue"
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
@@ -52,9 +52,11 @@ import type {
 } from '@/types/api'
 import {
   CASE_STATUS_MAP,
+  DEFECT_STATUS_MAP,
   DIMENSION_LABELS,
   DIMENSION_OPTIONS,
   PRIORITY_OPTIONS,
+  SEVERITY_MAP,
   SCRIPT_VERIFICATION_MAP,
   formatTime,
 } from '@/utils/labels'
@@ -88,12 +90,70 @@ const accounts = ref<ProjectAccount[]>([])
 
 // 筛选条件
 const filterReq = ref('')
+const filterModule = ref<string>() // undefined 不限，空字符串专指未归类
+const filterDefect = ref<boolean>()
 const filterDimension = ref('')
 const filterPriority = ref('')
 const filterStatus = ref('')
 const filterKeyword = ref('')
 const selectedCases = ref<CaseIndexItem[]>([])
 const caseTableRef = ref<TableInstance | null>(null)
+
+// 与 Excel 导出的模块层级分隔符一致。只在筛选时统一路径，保留原始模块名称。
+function modulePath(name: string) {
+  const raw = name?.trim() || ''
+  return raw.split(/::|[-—/>|]/).map(part => part.trim()).filter(Boolean).join(' / ') || raw
+}
+
+const moduleOptions = computed(() => {
+  const paths = new Set<string>()
+  for (const row of cases.value) {
+    let path = ''
+    for (const part of modulePath(row.module).split(' / ')) {
+      path = path ? `${path} / ${part}` : part
+      if (path) paths.add(path)
+    }
+  }
+  return [...paths].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+})
+
+const projectModules = ref<string[]>([])
+function suggestModules(query: string) {
+  const keyword = query.trim().toLowerCase()
+  return projectModules.value.filter(name => name.toLowerCase().includes(keyword)).map(value => ({ value }))
+}
+
+const moduleDialog = ref(false)
+const targetModule = ref('')
+const clearModule = ref(false)
+const savingModule = ref(false)
+
+function openModuleDialog() {
+  targetModule.value = ''
+  clearModule.value = false
+  moduleDialog.value = true
+}
+
+async function assignModule() {
+  if (!store.canWriteVersion || !selectedCases.value.length || savingModule.value) return
+  if (!clearModule.value && !targetModule.value.trim()) return
+  const { activeProjectId, activeVersionId } = store
+  savingModule.value = true
+  try {
+    const result = await testCasesApi.assignModule(
+      activeProjectId, activeVersionId, selectedCases.value.map(row => row.id), clearModule.value ? '' : targetModule.value.trim()
+    )
+    if (activeProjectId !== store.activeProjectId || activeVersionId !== store.activeVersionId) return
+    moduleDialog.value = false
+    ElMessage.success(result.module ? `已将 ${result.updated} 条用例归入「${result.module}」` : `已取消 ${result.updated} 条用例的归类`)
+    clearCaseSelection()
+    await loadCases()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '修改产品模块失败')
+  } finally {
+    savingModule.value = false
+  }
+}
 
 // ---- 自定义批量导出（xlsx）
 const exportDialog = ref(false)
@@ -171,11 +231,14 @@ async function submitExport() {
 }
 
 const hasActiveFilters = computed(() =>
+  filterModule.value !== undefined || filterDefect.value !== undefined ||
   Boolean(filterReq.value || filterDimension.value || filterPriority.value || filterStatus.value || filterKeyword.value.trim())
 )
 
 function resetFilters() {
   filterReq.value = ''
+  filterModule.value = undefined
+  filterDefect.value = undefined
   filterDimension.value = ''
   filterPriority.value = ''
   filterStatus.value = ''
@@ -187,16 +250,20 @@ function clearCaseSelection() {
   selectedCases.value = []
 }
 
-const filteredCases = computed(() => {
+function filterCases(rows: CaseIndexItem[]) {
   const kw = filterKeyword.value.trim().toLowerCase()
-  if (!kw) return cases.value
-  return cases.value.filter(
-    (c) =>
-      c.code.toLowerCase().includes(kw) ||
-      c.title.toLowerCase().includes(kw) ||
+  const module = filterModule.value
+  if (!kw && module === undefined) return rows
+  return rows.filter(c => {
+    if (module !== undefined) {
+      const path = modulePath(c.module)
+      if (path !== module && !path.startsWith(module + ' / ')) return false
+    }
+    return !kw || c.code.toLowerCase().includes(kw) || c.title.toLowerCase().includes(kw) ||
       c.module.toLowerCase().includes(kw)
-  )
-})
+  })
+}
+const filteredCases = computed(() => filterCases(cases.value))
 
 const caseCount = computed(() => {
   if (!store.activeVersionId) return
@@ -231,7 +298,11 @@ watch([filteredCases, casePage, pageSize], async ([rows, page, size], _, onClean
   }
 })
 
-watch([filterReq, filterDimension, filterPriority, filterStatus, filterKeyword, () => store.activeVersionId, () => store.activeProjectId], () => {
+const indexFilters = [
+  () => store.activeProjectId, () => store.activeVersionId,
+  filterReq, filterDefect, filterDimension, filterPriority, filterStatus,
+]
+watch([...indexFilters, filterModule, filterKeyword], () => {
   casePage.value = 1
   if (selectedCases.value.length) ElMessage.info('筛选范围已更改，已清空跨页选择')
   clearCaseSelection()
@@ -294,6 +365,7 @@ async function loadCases(background = false) {
   try {
     const items = await testCasesApi.index(store.activeProjectId, store.activeVersionId, {
       requirement_id: filterReq.value || undefined,
+      has_defect: filterDefect.value,
       dimension: filterDimension.value || undefined,
       priority: filterPriority.value || undefined,
       status: filterStatus.value || undefined,
@@ -301,7 +373,7 @@ async function loadCases(background = false) {
     if (requestId !== latestList) return
     // 任务更新时保留跨页勾选。若所选用例已失效，避免用旧数据发起批量操作。
     if (background && selectedCases.value.length) {
-      const byId = new Map(items.map(item => [item.id, item]))
+      const byId = new Map(filterCases(items).map(item => [item.id, item]))
       if (selectedCases.value.every(item => byId.has(item.id))) {
         selectedCases.value = selectedCases.value.map(item => byId.get(item.id)!)
       } else {
@@ -344,6 +416,10 @@ watch([() => store.activeProjectId, () => store.activeVersionId], (_, previous) 
     caseDrawerOpen.value = false
     drawerCase.value = null
     filterReq.value = ''
+    filterModule.value = undefined
+    filterDefect.value = undefined
+    moduleDialog.value = false
+    projectModules.value = []
     cases.value = []
     requirements.value = []
     checklists.value = []
@@ -358,8 +434,7 @@ watch([() => store.activeProjectId, () => store.activeVersionId], (_, previous) 
   void loadMeta()
 }, { immediate: true })
 
-watch([() => store.activeProjectId, () => store.activeVersionId, filterReq, filterDimension, filterPriority, filterStatus],
-  () => { void loadCases() }, { immediate: true })
+watch(indexFilters, () => { void loadCases() }, { immediate: true })
 
 // ---- AI 生成用例（支持关联需求、纯文字描述测试目的，或完全留空由 AI 基于已有资料自主生成）
 const genDialog = ref(false)
@@ -1000,6 +1075,18 @@ const isNewCase = ref(false)
 const drawerCase = ref<TestCaseItem | null>(null)
 const savingCase = ref(false)
 
+watch([() => caseDrawerOpen.value && caseDrawerTab.value === 'edit', moduleDialog], async ([editing, assigning], _, onCleanup) => {
+  if ((!editing && !assigning) || !store.canEdit || !store.activeProjectId) return
+  let current = true
+  onCleanup(() => { current = false })
+  try {
+    const modules = await testCasesApi.modules(store.activeProjectId)
+    if (current) projectModules.value = modules
+  } catch {
+    if (current) ElMessage.warning('加载项目模块失败，仍可手动填写模块名称')
+  }
+})
+
 const stepSections = [
   { field: 'preconditions_text', title: '前置条件', placeholder: '执行前需要满足的条件' },
   { field: 'setup_steps_text', title: '测试数据准备', placeholder: '通过业务接口准备测试数据，统一带项目前缀' },
@@ -1048,7 +1135,8 @@ function openNewCaseDrawer() {
   caseDrawerTab.value = 'edit'
   caseForm.requirement_id = filterReq.value || requirements.value[0]?.id || null
   caseForm.title = ''
-  caseForm.module = ''
+  const path = filterModule.value
+  caseForm.module = path ? cases.value.find(row => modulePath(row.module) === path)?.module || path : ''
   caseForm.dimension = 'functional'
   caseForm.priority = 'P1'
   caseForm.kinds = ['api']
@@ -1066,7 +1154,7 @@ function openNewCaseDrawer() {
   caseDrawerOpen.value = true
 }
 
-async function openCaseDrawer(item: CaseIndexItem) {
+async function openCaseDrawer(item: CaseIndexItem, tab: 'edit' | 'defects' = 'edit') {
   const token = ++detailRequest
   const { activeProjectId, activeVersionId } = store
   if (!activeProjectId || !activeVersionId) return
@@ -1080,7 +1168,7 @@ async function openCaseDrawer(item: CaseIndexItem) {
   if (token !== detailRequest || activeProjectId !== store.activeProjectId || activeVersionId !== store.activeVersionId) return
   isNewCase.value = false
   drawerCase.value = row
-  caseDrawerTab.value = 'edit'
+  caseDrawerTab.value = tab
   caseForm.requirement_id = row.requirement_id
   caseForm.title = row.title
   caseForm.module = row.module
@@ -1364,6 +1452,15 @@ function compactRef(refStr: string): string {
       <div class="case-panel">
         <div class="case-filters">
           <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号、标题或模块" />
+          <el-select v-model="filterModule" clearable filterable placeholder="产品模块" aria-label="产品模块"
+            :empty-values="[null, undefined]">
+            <el-option label="未归类" value="" />
+            <el-option v-for="path in moduleOptions" :key="path" :label="path" :value="path" />
+          </el-select>
+          <el-select v-model="filterDefect" clearable placeholder="Bug 关联" aria-label="Bug 关联">
+            <el-option label="有关联 Bug" :value="true" />
+            <el-option label="无关联 Bug" :value="false" />
+          </el-select>
           <el-select v-model="filterDimension" clearable placeholder="测试维度">
             <el-option v-for="d in DIMENSION_OPTIONS" :key="d.value" :label="d.label" :value="d.value" />
           </el-select>
@@ -1385,7 +1482,7 @@ function compactRef(refStr: string): string {
           <el-select v-if="moreFilters || filterReq" v-model="filterReq" clearable placeholder="按需求筛选" style="width: 210px">
             <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
           </el-select>
-          <el-checkbox v-if="moreFilters && !narrow" v-model="showTechnical">显示模块、追溯与脚本状态</el-checkbox>
+          <el-checkbox v-if="moreFilters && !narrow" v-model="showTechnical">显示需求、追溯与脚本状态</el-checkbox>
           <el-button v-if="hasActiveFilters" link type="primary" @click="resetFilters">重置筛选</el-button>
         </div>
         <section class="case-workflow" :class="{ 'has-selection': selectedCases.length }" aria-labelledby="case-workflow-title">
@@ -1394,6 +1491,7 @@ function compactRef(refStr: string): string {
             <div class="flow-selection" role="status">
               <template v-if="selectedCases.length">
                 已选 {{ selectedCases.length }} 条{{ filteredCases.length > pageSize ? '（含跨页）' : '' }}
+                <el-button v-if="store.canWriteVersion" link type="primary" @click="openModuleDialog">设置模块</el-button>
                 <el-button link type="primary" @click="clearCaseSelection">清空选择</el-button>
               </template>
               <span v-else>请先勾选下方用例</span>
@@ -1448,9 +1546,10 @@ function compactRef(refStr: string): string {
               <span v-if="phone" class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
                 {{ CASE_STATUS_MAP[row.status]?.label || row.status }}
               </span>
-              <div v-if="showTechnical && !narrow" class="case-sub">
-                <span v-if="row.module">{{ row.module }}</span>
-                <span v-if="row.requirement_id && reqTitleMap[row.requirement_id]"> · {{ reqTitleMap[row.requirement_id] }}</span>
+              <div class="case-sub">
+                <Folder :size="13" aria-hidden="true" />
+                <span>{{ row.module?.trim() || '未归类' }}</span>
+                <span v-if="showTechnical && row.requirement_id && reqTitleMap[row.requirement_id]"> · {{ reqTitleMap[row.requirement_id] }}</span>
               </div>
               <div v-if="showTechnical && !narrow && hasTrace(row.trace)" class="trace-tags">
                 <span
@@ -1516,7 +1615,16 @@ function compactRef(refStr: string): string {
               </div>
             </template>
           </el-table-column>
-          <el-table-column v-if="!narrow" label="优先级" width="88" align="center">
+          <el-table-column label="关联 Bug" width="102" align="center">
+            <template #default="{ row }">
+              <el-button v-if="row.defect_count" link type="primary" class="case-defects"
+                :aria-label="`查看 ${row.code} 关联的 ${row.defect_count} 个 Bug`" @click.stop="openCaseDrawer(row, 'defects')">
+                <Bug :size="15" aria-hidden="true" />{{ row.defect_count }} 个
+              </el-button>
+              <span v-else class="muted-meta">未关联</span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="!narrow" label="优先级" width="80" align="center">
             <template #default="{ row }">
               <span class="priority" :class="'priority-' + row.priority">{{ row.priority }}</span>
             </template>
@@ -2054,6 +2162,22 @@ function compactRef(refStr: string): string {
       </div>
     </el-drawer>
 
+    <el-dialog v-model="moduleDialog" title="设置产品模块" width="var(--dialog-compact)" destroy-on-close>
+      <el-form label-position="top" @submit.prevent="assignModule">
+        <el-form-item :label="`将已选的 ${selectedCases.length} 条用例归入`">
+          <el-autocomplete v-model="targetModule" :fetch-suggestions="suggestModules" :disabled="clearModule"
+            maxlength="128" clearable placeholder="选择或输入模块，如 订单 / 退款" style="width: 100%" />
+        </el-form-item>
+        <el-checkbox v-model="clearModule">移除模块，设为未归类</el-checkbox>
+        <div class="muted-meta">仅修改模块，保留用例的评审状态。</div>
+      </el-form>
+      <template #footer>
+        <el-button @click="moduleDialog = false">取消</el-button>
+        <el-button type="primary" :loading="savingModule" @click="assignModule"
+          :disabled="!selectedCases.length || (!clearModule && !targetModule.trim())">保存</el-button>
+      </template>
+    </el-dialog>
+
     <!-- 用例详情、预期编辑、脚本与执行记录抽屉 -->
     <el-drawer
       v-model="caseDrawerOpen"
@@ -2091,8 +2215,9 @@ function compactRef(refStr: string): string {
             </div>
 
             <div class="three-col">
-              <el-form-item label="业务模块">
-                <el-input v-model="caseForm.module" placeholder="例如 人员单价" />
+              <el-form-item label="产品模块">
+                <el-autocomplete v-model="caseForm.module" :fetch-suggestions="suggestModules" maxlength="128"
+                  clearable placeholder="选择或输入产品模块" style="width: 100%" />
               </el-form-item>
               <el-form-item label="主测试账号">
                 <el-select v-model="caseForm.actor" clearable filterable allow-create style="width: 100%">
@@ -2277,7 +2402,24 @@ function compactRef(refStr: string): string {
           </el-form>
         </el-tab-pane>
 
-        <!-- Tab 3: 近期执行结果 -->
+        <el-tab-pane v-if="!isNewCase && drawerCase" :label="`关联 Bug（${drawerCase.defect_count}）`" name="defects">
+          <el-table :data="drawerCase.linked_defects" row-key="id" empty-text="此用例暂无关联 Bug">
+            <el-table-column prop="code" label="缺陷编号" width="150" />
+            <el-table-column prop="title" label="缺陷标题" min-width="180" />
+            <el-table-column label="级别" width="82">
+              <template #default="{ row }">{{ SEVERITY_MAP[row.severity]?.label || row.severity }}</template>
+            </el-table-column>
+            <el-table-column label="状态" width="116">
+              <template #default="{ row }">
+                <span class="status-pill" :class="DEFECT_STATUS_MAP[row.status]?.pill || 'pill-muted'">
+                  {{ DEFECT_STATUS_MAP[row.status]?.label || row.status }}
+                </span>
+              </template>
+            </el-table-column>
+          </el-table>
+        </el-tab-pane>
+
+        <!-- 近期执行结果 -->
         <el-tab-pane label="近期执行与原因分析" name="runs" :disabled="isNewCase">
           <CaseRunHistory
             v-if="caseDrawerOpen && caseDrawerTab === 'runs' && drawerCase"
@@ -2357,7 +2499,7 @@ function compactRef(refStr: string): string {
 .case-panel { padding: var(--gutter); display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; }
 .case-filters {
   display: grid;
-  grid-template-columns: minmax(190px,2fr) repeat(3,minmax(112px,1fr)) auto auto;
+  grid-template-columns: minmax(185px,2fr) minmax(136px,1.5fr) minmax(122px,1.2fr) repeat(3,minmax(100px,1fr)) auto auto;
   gap: 10px;
 }
 .case-filters :deep(.el-input__wrapper),
@@ -2461,10 +2603,16 @@ function compactRef(refStr: string): string {
 }
 
 .case-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-wrap: anywhere;
   margin-top: 2px;
   font-size: 12px;
   color: var(--text-muted);
 }
+.case-sub svg { flex-shrink: 0; }
+.case-defects svg { margin-right: 5px; }
 
 .trace-tags {
   margin-top: 4px;
