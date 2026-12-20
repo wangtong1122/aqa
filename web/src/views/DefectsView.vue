@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import VersionWriteHint from '@/components/VersionWriteHint.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
+import DefectEvidence from '@/components/DefectEvidence.vue'
 import DetailPane from '@/components/DetailPane.vue'
 import { useMedia } from '@/utils/useMedia'
 import { Bug, ChevronRight, CircleCheck, TriangleAlert, Ellipsis, ListFilter } from '@lucide/vue'
@@ -18,11 +19,10 @@ import {
   Search,
   VideoPlay,
 } from '@element-plus/icons-vue'
-import { artifactsApi, defectsApi, requirementsApi, testCasesApi } from '@/api'
+import { defectsApi, requirementsApi, testCasesApi } from '@/api'
 import type { ExportColumnOption } from '@/api'
 import { useAppStore } from '@/stores/app'
 import type {
-  DefectArtifactItem,
   DefectEvidenceSummary,
   DefectListItem,
   DefectItem,
@@ -32,7 +32,6 @@ import type {
   DefectVerificationItem,
   RequirementItem,
   CaseIndexItem,
-  TraceInfoResp,
 } from '@/types/api'
 import {
   DEFECT_SOURCE_LABELS,
@@ -40,7 +39,6 @@ import {
   OBSERVATION_OUTCOME_MAP,
   SEVERITY_MAP,
   VERIFICATION_STATUS_MAP,
-  formatBytes,
   formatTime,
 } from '@/utils/labels'
 
@@ -349,16 +347,7 @@ const verifyForm = reactive({
 const reproducing = ref(false)
 const evidenceLoading = ref(false)
 const evidenceSummary = ref<DefectEvidenceSummary | null>(null)
-const evidenceTab = ref('screenshots')
-const traceLoading = ref(false)
-const activeTraceInfo = ref<TraceInfoResp | null>(null)
-const activeTraceName = ref('')
-
-const screenshotArtifacts = computed(() =>
-  (evidenceSummary.value?.artifacts || []).filter((a) => a.kind === 'screenshot' && a.status === 'available')
-)
-const videoArtifacts = computed(() => (evidenceSummary.value?.artifacts || []).filter((a) => a.kind === 'video'))
-const traceArtifacts = computed(() => (evidenceSummary.value?.artifacts || []).filter((a) => a.kind === 'trace'))
+let evidenceRequest = 0
 
 async function loadVerifications(defectId: string) {
   if (!store.activeProjectId || !store.activeVersionId) return
@@ -377,37 +366,15 @@ async function loadVerifications(defectId: string) {
 
 async function loadEvidenceSummary(defectId: string) {
   if (!store.activeProjectId || !store.activeVersionId) return
+  const request = ++evidenceRequest
   evidenceLoading.value = true
-  activeTraceInfo.value = null
-  activeTraceName.value = ''
   try {
     const summary = await defectsApi.evidenceSummary(store.activeProjectId, store.activeVersionId, defectId)
-    if (activeDefect.value?.id !== defectId) return
-    evidenceSummary.value = summary
-    const availTraces = (evidenceSummary.value.artifacts || []).filter((a) => a.kind === 'trace' && a.status === 'available')
-    if (availTraces.length && availTraces[0].trace_info_url) {
-      void loadTraceInfo(availTraces[0])
-    }
+    if (request === evidenceRequest && activeDefect.value?.id === defectId) evidenceSummary.value = summary
   } catch {
-    if (activeDefect.value?.id === defectId) evidenceSummary.value = null
+    if (request === evidenceRequest && activeDefect.value?.id === defectId) evidenceSummary.value = null
   } finally {
-    if (activeDefect.value?.id === defectId) evidenceLoading.value = false
-  }
-}
-
-async function loadTraceInfo(art: DefectArtifactItem) {
-  if (!art.trace_info_url) return
-  traceLoading.value = true
-  activeTraceName.value = art.name
-  try {
-    const info = await artifactsApi.traceInfoByUrl(art.trace_info_url)
-    if (traceArtifacts.value.includes(art) && activeTraceName.value === art.name) activeTraceInfo.value = info
-  } catch (err) {
-    if (!traceArtifacts.value.includes(art) || activeTraceName.value !== art.name) return
-    activeTraceInfo.value = null
-    ElMessage.error(err instanceof Error ? err.message : '离线解析 Trace 失败')
-  } finally {
-    if (traceArtifacts.value.includes(art) && activeTraceName.value === art.name) traceLoading.value = false
+    if (request === evidenceRequest) evidenceLoading.value = false
   }
 }
 
@@ -501,18 +468,19 @@ async function openDetail(item: DefectListItem, refresh = false) {
   }
   if (token !== detailRequest) return
   activeDefect.value = row
-  // 列表同步只更新缺陷本身，保留正在填写的评审意见、证据页签和阅读位置。
-  if (refresh) return
+  // 列表同步时保留正在填写的评审意见、证据页签和阅读位置。
+  if (refresh) {
+    void loadEvidenceSummary(row.id)
+    return
+  }
   if (!narrow.value && detailPane.value?.$el instanceof HTMLElement) detailPane.value.$el.scrollTop = 0
   observations.value = []
   linkedCases.value = []
   verifications.value = []
   evidenceSummary.value = null
-  traceLoading.value = false
   drawerReviewNote.value = row.review_note || ''
   drawerCloseReason.value = row.close_reason || ''
   drawerRecordPattern.value = false
-  evidenceTab.value = 'screenshots'
   detailDrawer.value = true
   void Promise.all([loadObservations(row.id), loadVerifications(row.id), loadEvidenceSummary(row.id)])
 }
@@ -912,102 +880,16 @@ async function submitCreate() {
         </div>
         <!-- AQA-08 / AQA-20 可视化证据与离线 Trace 查看 -->
         <div class="sub-box" v-loading="evidenceLoading">
-          <div class="section-cap" style="margin-bottom: 6px">现场证据与离线 Trace</div>
-          <el-tabs v-model="evidenceTab">
-            <el-tab-pane :label="`截图 (${screenshotArtifacts.length})`" name="screenshots">
-              <div v-if="screenshotArtifacts.length" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
-                <div v-for="art in screenshotArtifacts" :key="art.url" style="border: 1px solid var(--border); border-radius: 6px; overflow: hidden">
-                  <img :src="artifactsApi.withToken(art.url)" :alt="art.name" style="width: 100%; display: block; max-height: 220px; object-fit: contain; background: var(--text)" />
-                  <div class="mono" style="padding: 4px 8px; font-size: 11px; color: var(--text-muted)">{{ art.name }}</div>
-                </div>
-              </div>
-              <div v-else class="muted-note">暂无可用失败截图</div>
-            </el-tab-pane>
-            <el-tab-pane :label="`视频 (${videoArtifacts.length})`" name="videos">
-              <div v-if="videoArtifacts.length" style="display: flex; flex-direction: column; gap: 10px">
-                <div v-for="(art, idx) in videoArtifacts" :key="`${art.name}-${idx}`" style="border: 1px solid var(--border); border-radius: 6px; padding: 8px">
-                  <div style="display: flex; align-items: center; gap: 8px; font-size: 12px; margin-bottom: 6px">
-                    <span class="mono">{{ art.name }}</span>
-                    <el-tag size="small" :type="art.status === 'available' ? 'success' : art.status === 'save_failed' ? 'danger' : 'info'" effect="plain">
-                      {{
-                        art.status === 'available'
-                          ? '可播放'
-                          : art.status === 'pruned'
-                            ? '已清理（通过批次）'
-                            : art.status === 'disabled'
-                              ? '未开启录屏'
-                              : art.status === 'save_failed'
-                                ? '保存失败'
-                                : '文件缺失'
-                      }}
-                    </el-tag>
-                    <span v-if="art.size_bytes" class="num" style="color: var(--text-muted)">{{ formatBytes(art.size_bytes) }}</span>
-                    <span v-if="art.reason" style="color: var(--text-muted)">{{ art.reason }}</span>
-                  </div>
-                  <video v-if="art.status === 'available' && art.url" :src="artifactsApi.withToken(art.url)" controls style="width: 100%; max-height: 320px; background: #000; border-radius: 4px" />
-                </div>
-              </div>
-              <div v-else class="muted-note">暂无录屏记录</div>
-            </el-tab-pane>
-            <el-tab-pane :label="`离线 Trace (${traceArtifacts.length})`" name="trace">
-              <div v-if="traceArtifacts.length" style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px">
-                <template v-for="art in traceArtifacts" :key="art.url || art.name">
-                  <el-button
-                    v-if="art.status === 'available' && art.trace_info_url"
-                    size="small"
-                    :type="activeTraceName === art.name ? 'primary' : 'default'"
-                    plain
-                    @click="loadTraceInfo(art)"
-                  >
-                    解析 {{ art.name }}
-                  </el-button>
-                  <a
-                    v-if="art.status === 'available' && art.url"
-                    :href="artifactsApi.withToken(art.url)"
-                    target="_blank"
-                    rel="noopener"
-                    style="font-size: 12px; align-self: center; color: var(--primary); text-decoration: none"
-                  >
-                    下载 trace.zip
-                  </a>
-                </template>
-              </div>
-              <div v-loading="traceLoading">
-                <template v-if="activeTraceInfo">
-                  <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 6px" class="num">
-                    动作 {{ activeTraceInfo.event_count }} · 网络 {{ activeTraceInfo.network_count }} · 异常 {{ activeTraceInfo.error_count }} · 大小 {{ formatBytes(activeTraceInfo.size_bytes) }}
-                  </div>
-                  <el-table :data="activeTraceInfo.events" size="small" border max-height="240">
-                    <el-table-column prop="index" label="#" width="44" align="center" />
-                    <el-table-column prop="api_name" label="动作" width="150" show-overflow-tooltip />
-                    <el-table-column prop="selector" label="选择器" min-width="160" show-overflow-tooltip />
-                    <el-table-column label="耗时(ms)" width="80" align="right">
-                      <template #default="{ row }">{{ row.duration_ms ?? '-' }}</template>
-                    </el-table-column>
-                    <el-table-column prop="error" label="错误" min-width="140" show-overflow-tooltip />
-                  </el-table>
-                </template>
-                <div v-else-if="!traceArtifacts.length" class="muted-note">暂无 Playwright Trace 文件</div>
-              </div>
-            </el-tab-pane>
-            <el-tab-pane :label="`综合时间线 (${evidenceSummary?.timeline?.length || 0})`" name="timeline">
-              <div v-if="evidenceSummary?.timeline?.length" style="display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto">
-                <div v-for="(ev, idx) in evidenceSummary.timeline" :key="idx" style="font-size: 12px; padding: 6px 8px; border: 1px solid var(--border-subtle); border-radius: 4px">
-                  <div style="display: flex; gap: 8px; align-items: center">
-                    <el-tag size="small" :type="ev.level === 'error' ? 'danger' : ev.level === 'warning' ? 'warning' : 'info'" effect="plain">{{ ev.kind }}</el-tag>
-                    <strong>{{ ev.title }}</strong>
-                    <span class="mono" style="margin-left: auto; color: var(--text-muted); font-size: 11px">{{ formatTime(ev.ts) }}</span>
-                  </div>
-                  <div v-if="ev.detail" style="color: var(--text-muted); margin-top: 2px">{{ ev.detail }}</div>
-                </div>
-              </div>
-              <div v-else class="muted-note">暂无时间线事件</div>
-            </el-tab-pane>
-            <el-tab-pane :label="`原始 JSON (${activeDefect.evidence?.length || 0})`" name="raw">
-              <pre v-if="activeDefect.evidence?.length" class="evidence-pre">{{ JSON.stringify(activeDefect.evidence, null, 2) }}</pre>
-              <div v-else class="muted-note">暂无原始证据引用</div>
-            </el-tab-pane>
-          </el-tabs>
+          <DefectEvidence
+            v-if="evidenceSummary"
+            :key="activeDefect.id"
+            :summary="evidenceSummary"
+            :raw="activeDefect.evidence"
+          />
+          <div v-else class="muted-note">
+            {{ evidenceLoading ? '正在加载现场证据…' : '现场证据加载失败' }}
+            <el-button v-if="!evidenceLoading" link type="primary" @click="loadEvidenceSummary(activeDefect.id)">重试</el-button>
+          </div>
         </div>
 
         <div v-if="store.canEdit" class="filter-group verify-actions">
@@ -1392,17 +1274,6 @@ async function submitCreate() {
   margin: 6px 0 0;
   padding-left: 18px;
   font-size: 13px;
-}
-
-.evidence-pre {
-  margin: 6px 0 0;
-  padding: 10px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  font-family: 'SFMono-Regular', ui-monospace, Menlo, monospace;
-  font-size: 12px;
-  overflow-x: auto;
 }
 
 .drawer-actions {

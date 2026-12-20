@@ -19,6 +19,7 @@ from aqa.context.hub import ProjectContextHub
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import (
     AgentTaskRow,
+    DefectObservationRow,
     DefectRow,
     ProjectRow,
     RequirementRow,
@@ -240,6 +241,63 @@ def test_artifacts_path_traversal_trace_info_evidence_summary_and_reproduce(
     r_upd = client.put("/api/v1/projects/artp", headers=headers, json={"record_video_on_failure": False})
     assert r_upd.status_code == 200
     assert r_upd.json()["record_video_on_failure"] is False
+
+
+def test_defect_evidence_keeps_all_executions_and_identifies_duplicate_screenshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, headers, _ = _boot(tmp_path, monkeypatch)
+    with session_scope() as db:
+        db.add(ProjectRow(id="shop", code="SHOP", name="商店"))
+        version = VersionRow(project_id="shop", name="v1")
+        db.add(version)
+        db.flush()
+        case = CaseRow(project_id="shop", version_id=version.id, code="TP-1", title="结算")
+        run = RunRow(project_id="shop", version_id=version.id, kind="requirement", scope={"exec_run_id": "R1"})
+        db.add_all([case, run])
+        db.flush()
+        defect = DefectRow(
+            project_id="shop", version_id=version.id, code="DEF-1", title="结算失败",
+            source_run_id=run.id, test_case_id=case.id, evidence=["run:R1", "run:R1/shot.png"],
+        )
+        db.add(defect)
+        db.flush()
+        url = f"/api/v1/projects/shop/versions/{version.id}/defects/{defect.id}/evidence-summary"
+        for idx in (3, 5, 2, 1, 4):
+            rid = f"R{idx}"
+            outcome = "passed" if idx == 5 else "failed"
+            db.add(DefectObservationRow(
+                defect_id=defect.id, attempt_id=rid, run_id=run.id, outcome=outcome,
+                evidence=[f"run:{rid}", "shot.png", "page.webm", "trace.zip"],
+            ))
+            folder = workspace_root() / "shop" / "runs" / rid
+            folder.mkdir(parents=True)
+            (folder / "shot.png").write_bytes(b"same" if idx < 5 else b"different")
+            (folder / "page.webm").write_bytes(b"video")
+            (folder / "trace.zip").write_bytes(b"trace")
+            (folder / "other.png").write_bytes(b"other test case")
+            record = {
+                "id": rid, "project": "shop", "kind": "repro", "started_at": f"2026-01-01T00:00:0{idx}Z",
+                "outcomes": [
+                    {"nodeid": "test_one", "test_point_id": "TP-1", "outcome": outcome,
+                     "evidence": ["shot.png", "page.webm", "trace.zip"]},
+                    {"nodeid": "test_two", "test_point_id": "TP-2", "outcome": "failed", "evidence": ["other.png"]},
+                ],
+            }
+            (folder / "run.json").write_text(json.dumps(record), encoding="utf-8")
+
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200
+    summary = response.json()
+    assert [s["source"] for s in summary["sources"]] == [f"run:R{i}" for i in range(5, 0, -1)]
+    assert [s["outcome"] for s in summary["sources"]] == ["passed"] + ["failed"] * 4
+    assert summary["sources"][-1]["kind"] == "requirement"
+    assert len(summary["artifacts"]) == 15
+    shots = [a for a in summary["artifacts"] if a["kind"] == "screenshot"]
+    assert len(shots) == 5
+    assert len({a["url"] for a in shots}) == 5
+    assert len({a["sha256"] for a in shots}) == 2
+    assert all(a["name"] == "shot.png" for a in shots)
 
 
 def test_scheduling_cache_reuse_parallel_budget_smoke_and_critic_status(

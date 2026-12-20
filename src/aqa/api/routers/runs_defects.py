@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -44,6 +46,7 @@ from aqa.db.tables import (
 )
 from aqa.db.utils import next_seq_code as _next_code
 from aqa.export_xlsx import build_defects_xlsx, defect_to_export_row, export_options
+from aqa.models import RunRecord
 from aqa.quality_gates import (
     create_run_manifest,
     refresh_manifest_summary,
@@ -826,6 +829,28 @@ def _classify_artifact_kind(name: str) -> str:
     return "other"
 
 
+def _evidence_ref(ref: str) -> tuple[str, str]:
+    """解析带来源的证据引用。相对路径需要由对应的执行记录定位。"""
+    ref = str(ref or "").strip()
+    if "/runs/" in ref and not ref.startswith(("run:", "exploration:")):
+        ref = "run:" + ref.split("/runs/", 1)[1]
+    source, _, rel = ref.partition("/")
+    if not re.fullmatch(r"(run|exploration):[\w.-]+", source) or source.endswith((":.", ":..")):
+        return "", ""
+    if ".." in Path(rel).parts or rel.startswith("/") or "\\" in rel or "\x00" in rel:
+        return "", ""
+    return source, rel
+
+
+def _screenshot_hash(path: Path) -> str | None:
+    try:
+        with path.open("rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+    except OSError:
+        # 文件可能已被清理。缺少哈希时保留独立条目。
+        return None
+
+
 @router.get("/defects/{defect_id}/evidence-summary")
 def get_defect_evidence_summary(
     project_id: str,
@@ -858,7 +883,6 @@ def get_defect_evidence_summary(
         if o.run_id and o.run_id not in run_ids:
             run_ids.append(o.run_id)
     runs = list(db.scalars(select(TestRunRow).where(TestRunRow.id.in_(run_ids))).all()) if run_ids else []
-    run_map = {r.id: r for r in runs}
 
     # 收集关联用例最新失败结果以抽取首个失败断言与最近通过断言
     results: list[TestResultRow] = []
@@ -912,52 +936,58 @@ def get_defect_evidence_summary(
             "actual": (d.actual or "")[:600],
         }
 
-    # 收集证据引用（run:<exec_run_id>[/rel] 与 exploration:<sid>/rel 与绝对路径）
-    all_ev_refs: list[str] = list(d.evidence or [])
-    for o in obs:
-        for ref in o.evidence or []:
-            if ref not in all_ev_refs:
-                all_ev_refs.append(ref)
-    for res in results[:3]:
-        for ref in res.evidence or []:
-            if ref not in all_ev_refs:
-                all_ev_refs.append(ref)
+    # 一次平台批次可能对应多次 pytest 执行。复现优先按自己的 run: 引用归属。
+    run_sources = {
+        r.id: _evidence_ref(f"run:{r.scope.get('exec_run_id') or ''}")[0]
+        for r in runs if isinstance(r.scope, dict)
+    }
+    runs_by_source = {run_sources[r.id]: r for r in runs if run_sources.get(r.id)}
+    files_by_source: dict[str, set[str]] = {source: set() for source in runs_by_source}
+    observations_by_source: dict[str, DefectObservationRow] = {}
+    results_by_source: dict[str, TestResultRow] = {}
 
-    # 平台批次 ID 用于关联数据库记录，证据目录按 pytest 的 exec_run_id 查找。
-    exec_run_ids: list[str] = []
-    for r in runs:
-        sc = r.scope if isinstance(r.scope, dict) else {}
-        erid = str(sc.get("exec_run_id") or "").strip()
-        if erid and erid not in exec_run_ids:
-            exec_run_ids.append(erid)
-    exp_session_ids: list[str] = []
-    explicit_run_files: list[tuple[str, str]] = []
-    explicit_exp_files: list[tuple[str, str]] = []
-    for ref in all_ev_refs:
-        s = str(ref or "").strip()
-        if s.startswith("run:"):
-            tail = s[4:].strip()
-            parts = tail.split("/", 1)
-            erid = parts[0].strip()
-            if erid and erid not in exec_run_ids:
-                exec_run_ids.append(erid)
-            if len(parts) == 2 and parts[1].strip():
-                explicit_run_files.append((erid, parts[1].strip()))
-        elif s.startswith("exploration:"):
-            tail = s[len("exploration:") :].strip()
-            parts = tail.split("/", 1)
-            sid = parts[0].strip()
-            if sid and sid not in exp_session_ids:
-                exp_session_ids.append(sid)
-            if len(parts) == 2 and parts[1].strip():
-                explicit_exp_files.append((sid, parts[1].strip()))
-        elif "/runs/" in s:
-            m = re.search(r"/runs/([^/]+)/(.+)$", s)
-            if m:
-                erid, rel = m.group(1), m.group(2)
-                if erid not in exec_run_ids:
-                    exec_run_ids.append(erid)
-                explicit_run_files.append((erid, rel))
+    def collect_refs(refs: list[str]) -> set[str]:
+        sources = set()
+        for ref in refs:
+            source, rel = _evidence_ref(ref)
+            if source:
+                sources.add(source)
+                files = files_by_source.setdefault(source, set())
+                if rel:
+                    files.add(rel)
+        return sources
+
+    collect_refs(d.evidence or [])
+    for o in obs:
+        sources = collect_refs(o.evidence or [])
+        if not sources and o.run_id and run_sources.get(o.run_id):
+            sources.add(run_sources[o.run_id])
+        for source in sources:
+            observations_by_source[source] = o
+    for res in results:
+        sources = collect_refs(res.evidence or [])
+        if run_sources.get(res.run_id):
+            sources.add(run_sources[res.run_id])
+        for source in sources:
+            results_by_source.setdefault(source, res)
+
+    evidence_sources: list[dict[str, Any]] = []
+
+    def add_source(source: str, kind: str, started_at: datetime | None, outcome: str = "") -> None:
+        observation = observations_by_source.get(source)
+        result = results_by_source.get(source)
+        if observation:
+            started_at = started_at or observation.created_at
+            outcome = observation.outcome
+        elif result:
+            started_at = started_at or result.created_at
+            outcome = result.outcome
+        evidence_sources.append({
+            "source": source,
+            "kind": kind,
+            "started_at": started_at.astimezone(UTC).isoformat(timespec="microseconds") if started_at else None,
+            "outcome": outcome,
+        })
 
     artifacts: list[dict[str, Any]] = []
     seen_art_keys: set[str] = set()
@@ -967,7 +997,7 @@ def get_defect_evidence_summary(
     runs_root = workspace_root() / project_id / "runs"
 
     def _add_artifact(item: dict[str, Any]) -> None:
-        key = f"{item.get('kind')}:{item.get('url') or item.get('name')}:{item.get('status')}"
+        key = f"{item['source']}:{item['kind']}:{item.get('rel_path') or item['name']}:{item['status']}"
         if key in seen_art_keys:
             return
         seen_art_keys.add(key)
@@ -993,49 +1023,82 @@ def get_defect_evidence_summary(
         )
         return f_url, t_url
 
-    # 显式引用的 run 文件
-    for erid, rel in explicit_run_files:
-        fp = runs_root / erid / rel
+    def add_file(source: str, folder: Path, rel: str) -> None:
+        fp = folder / rel
+        if not _evidence_ref(f"{source}/{rel}")[0] or not fp.resolve().is_relative_to(folder.resolve()):
+            return
         kind = _classify_artifact_kind(rel)
-        f_url, t_url = _run_urls(erid, rel, kind)
-        if fp.is_file():
-            if kind == "http_log":
-                http_log_paths.append(fp)
-            _add_artifact(
-                {
-                    "kind": kind,
-                    "source": f"run:{erid}",
-                    "name": fp.name,
-                    "rel_path": rel,
-                    "status": "available",
-                    "url": f_url,
-                    "trace_info_url": t_url,
-                    "size_bytes": fp.stat().st_size,
-                }
-            )
-        else:
-            _add_artifact(
-                {"kind": kind, "source": f"run:{erid}", "name": Path(rel).name, "rel_path": rel, "status": "missing", "url": ""}
-            )
+        origin, source_id = source.split(":", 1)
+        urls = _run_urls if origin == "run" else _exp_urls
+        f_url, t_url = urls(source_id, rel, kind)
+        exists = fp.is_file()
+        if exists and kind == "http_log":
+            http_log_paths.append(fp)
+        _add_artifact({
+            "kind": kind,
+            "source": source,
+            "name": fp.name,
+            "rel_path": rel,
+            "status": "available" if exists else "missing",
+            "url": f_url if exists else "",
+            "trace_info_url": t_url if exists else "",
+            "size_bytes": fp.stat().st_size if exists else None,
+            "sha256": _screenshot_hash(fp) if exists and kind == "screenshot" else None,
+        })
 
-    # 扫描关联 run 目录与 artifacts_meta
-    for erid in exec_run_ids[:4]:
+    def add_recording_status(source: str, meta: dict[str, Any]) -> None:
+        errors = [str(e) for e in meta.get("save_errors") or []]
+        if errors:
+            save_errors.extend(errors)
+            _add_artifact({
+                "kind": "video", "source": source, "name": "recording_error", "status": "save_failed",
+                "reason": "; ".join(errors[:3]), "url": "",
+            })
+        if meta.get("video_enabled") is False:
+            _add_artifact({
+                "kind": "video", "source": source, "name": "video", "status": "disabled",
+                "reason": "本次执行未开启录屏", "url": "",
+            })
+
+    # run.json 保存真实开始时间，脚本试跑与独立复现常在全部结束后才一起入库。
+    for source, explicit in files_by_source.items():
+        if not source.startswith("run:"):
+            continue
+        erid = source[4:]
         rdir = runs_root / erid
-        meta_obj: dict[str, Any] = {}
-        for r in run_map.values():
-            if isinstance(r.scope, dict) and r.scope.get("exec_run_id") == erid and isinstance(r.artifacts_meta, dict):
-                meta_obj = r.artifacts_meta
-                break
+        if rdir.is_symlink():
+            continue
+        run = runs_by_source.get(source)
+        try:
+            record = RunRecord.model_validate_json((rdir / "run.json").read_bytes())
+        except (OSError, ValueError):
+            record = None
+        matches = [o for o in record.outcomes if tc and o.test_point_id == tc.code] if record else []
+        outcome = matches[0].outcome if matches else ""
+        if any(o.outcome == "failed" for o in matches):
+            outcome = "failed"
+        add_source(
+            source,
+            run.kind if run else (record.kind if record else "run"),
+            record.started_at if record else (run.started_at if run else None),
+            outcome,
+        )
+        # 多用例批次只取当前用例的文件，避免把其他失败用例的截图当成本次现场。
+        paths = {path for o in matches for path in o.evidence}
+        scoped = bool(matches and record and len(matches) < len(record.outcomes))
+        meta_obj = run.artifacts_meta if run and isinstance(run.artifacts_meta, dict) else {}
         if not meta_obj and (rdir / "artifacts_meta.json").is_file():
             try:
                 meta_obj = json.loads((rdir / "artifacts_meta.json").read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 meta_obj = {}
-        save_errors.extend(str(e) for e in (meta_obj.get("save_errors") or []))
-        if meta_obj and meta_obj.get("video_enabled") is False:
-            video_statuses.add("disabled")
+        add_recording_status(source, meta_obj)
+        video_paths: set[str] = set()
         for v in meta_obj.get("videos") or []:
             rel = str(v.get("rel_path") or f"videos/{v.get('name', '')}")
+            if scoped and rel not in paths and rel not in explicit:
+                continue
+            video_paths.add(rel)
             st = str(v.get("status") or "missing")
             f_url, _ = _run_urls(erid, rel, "video")
             _add_artifact(
@@ -1051,66 +1114,30 @@ def get_defect_evidence_summary(
                     "reason": str(v.get("reason") or ""),
                 }
             )
-        if rdir.is_dir():
+        # 优先使用用例清单。旧批次没有清单时才扫描目录。
+        if not paths and not scoped and rdir.is_dir():
             for fp in sorted(rdir.rglob("*"))[:120]:
-                if not fp.is_file():
-                    continue
-                kind = _classify_artifact_kind(fp.name)
-                if kind == "other":
-                    continue
-                rel = str(fp.relative_to(rdir))
-                if kind == "http_log" and fp not in http_log_paths:
-                    http_log_paths.append(fp)
-                f_url, t_url = _run_urls(erid, rel, kind)
-                _add_artifact(
-                    {
-                        "kind": kind,
-                        "source": f"run:{erid}",
-                        "name": fp.name,
-                        "rel_path": rel,
-                        "status": "available",
-                        "url": f_url,
-                        "trace_info_url": t_url,
-                        "size_bytes": fp.stat().st_size,
-                    }
-                )
+                if fp.is_file() and _classify_artifact_kind(fp.name) != "other":
+                    paths.add(str(fp.relative_to(rdir)))
+        for rel in sorted((paths | explicit) - video_paths):
+            add_file(source, rdir, rel)
 
     # 扫描探索会话产物
+    exp_session_ids = [s.split(":", 1)[1] for s in files_by_source if s.startswith("exploration:")]
     exp_rows: dict[str, ExplorationSessionRow] = {}
     if exp_session_ids:
-        for er in db.scalars(select(ExplorationSessionRow).where(ExplorationSessionRow.id.in_(exp_session_ids))).all():
+        for er in db.scalars(select(ExplorationSessionRow).where(
+            ExplorationSessionRow.project_id == project_id, ExplorationSessionRow.id.in_(exp_session_ids)
+        )):
             exp_rows[er.id] = er
-    for sid, rel in explicit_exp_files:
-        er = exp_rows.get(sid)
-        if not er:
-            continue
-        fp = storage_root() / project_id / er.version_id / "explorations" / sid / rel
-        kind = _classify_artifact_kind(rel)
-        f_url, t_url = _exp_urls(sid, rel, kind)
-        if fp.is_file():
-            if kind == "http_log" and fp not in http_log_paths:
-                http_log_paths.append(fp)
-            _add_artifact(
-                {
-                    "kind": kind,
-                    "source": f"exploration:{sid}",
-                    "name": fp.name,
-                    "rel_path": rel,
-                    "status": "available",
-                    "url": f_url,
-                    "trace_info_url": t_url,
-                    "size_bytes": fp.stat().st_size,
-                }
-            )
-        else:
-            _add_artifact({"kind": kind, "source": f"exploration:{sid}", "name": Path(rel).name, "rel_path": rel, "status": "missing", "url": ""})
-
+            add_source(f"exploration:{er.id}", "exploration", er.started_at)
     for sid, er in exp_rows.items():
         edir = storage_root() / project_id / er.version_id / "explorations" / sid
+        source = f"exploration:{sid}"
+        for rel in sorted(files_by_source[source]):
+            add_file(source, edir, rel)
         ameta = er.artifacts_meta if isinstance(er.artifacts_meta, dict) else {}
-        if ameta.get("video_enabled") is False:
-            video_statuses.add("disabled")
-        save_errors.extend(str(e) for e in (ameta.get("save_errors") or []))
+        add_recording_status(source, ameta)
         for v in ameta.get("videos") or []:
             rel = str(v.get("rel_path") or "")
             st = str(v.get("status") or "missing")
@@ -1122,7 +1149,7 @@ def get_defect_evidence_summary(
                     "source": f"exploration:{sid}",
                     "name": str(v.get("name") or Path(rel).name or "video.webm"),
                     "rel_path": rel,
-                    "status": "available" if (st == "available" and exists) else st,
+                    "status": "missing" if st == "available" and not exists else st,
                     "url": f_url if (st == "available" and exists) else "",
                     "reason": str(v.get("reason") or ""),
                     "size_bytes": v.get("size_bytes"),
@@ -1145,10 +1172,7 @@ def get_defect_evidence_summary(
                 }
             )
 
-    if save_errors:
-        _add_artifact({"kind": "video", "source": "runtime", "name": "recording_error", "status": "save_failed", "reason": "; ".join(save_errors[:3]), "url": ""})
-
-    if proj is not None and not bool(getattr(proj, "record_video_on_failure", True)) and "available" not in video_statuses:
+    if proj is not None and not proj.record_video_on_failure and not video_statuses:
         video_statuses.add("disabled")
         _add_artifact({"kind": "video", "source": "config", "name": "video", "status": "disabled", "reason": "项目已关闭失败录屏开关", "url": ""})
 
@@ -1250,6 +1274,7 @@ def get_defect_evidence_summary(
         "root_cause_is_speculative": True,
         "save_errors": save_errors,
         "missing_evidence": missing_evidence,
+        "sources": sorted(evidence_sources, key=lambda s: s["started_at"] or "", reverse=True),
         "artifacts": artifacts,
         "timeline": timeline,
     }

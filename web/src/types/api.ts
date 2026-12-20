@@ -757,6 +757,13 @@ export interface DefectArtifactItem {
   reason?: string
 }
 
+export interface DefectEvidenceSource {
+  source: string
+  kind: string
+  started_at: string | null
+  outcome: string
+}
+
 export interface DefectEvidenceSummary {
   defect_id: string
   defect_code: string
@@ -771,6 +778,7 @@ export interface DefectEvidenceSummary {
   root_cause_is_speculative: boolean
   save_errors: string[]
   missing_evidence: string[]
+  sources?: DefectEvidenceSource[]
   artifacts: DefectArtifactItem[]
   timeline: Array<{ kind: string; ts: string; title: string; detail: string; level: string }>
 }

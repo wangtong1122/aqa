@@ -397,3 +397,51 @@ test('history selection leaves the scoped running and queued counts intact', asy
   await tick()
   assert.equal(view.activeTaskId.value, 'live')
 })
+
+test('defect evidence defaults to the latest failure, groups identical screenshots and isolates Trace responses', async t => {
+  const calls = defer(t, api.artifactsApi, 'traceInfoByUrl')
+  const sources = ['new-pass', 'latest', 'older'].map((source, i) => ({
+    source, kind: 'repro', outcome: i === 0 ? 'passed' : 'failed',
+  }))
+  const artifacts = sources.flatMap(({ source }) => [
+    { source, kind: 'screenshot', status: 'available', sha256: 'same', url: source + '/shot.png' },
+    { source, kind: 'screenshot', status: 'available', sha256: 'same', url: source + '/copy.png' },
+    { source, kind: 'video', status: 'available', url: source + '/page.webm' },
+    { source, kind: 'trace', status: 'available', name: 'trace.zip', trace_info_url: source + '/trace', url: source + '/trace.zip' },
+  ])
+  const view = await setup(t, 'components/DefectEvidence', reactive({ summary: { sources, artifacts } }))
+  assert.equal(view.current.value.source, 'latest')
+  assert.equal(view.history.value.length, 2)
+  assert.equal(view.media.value.screenshot.length, 1)
+  assert.equal(view.preview.value.sources.size, 3)
+  assert.equal(view.file.value.url, 'latest/shot.png')
+  view.selectSource('older')
+  assert.equal(view.file.value.url, 'older/shot.png')
+  assert.equal(view.preview.value.url, 'latest/shot.png')
+  view.tab.value = 'video'
+  assert.equal(view.file.value.url, 'older/page.webm')
+  assert.equal(calls.length, 0)
+  view.tab.value = 'trace'
+  await tick()
+  view.selectSource()
+  await tick()
+  assert.deepEqual(calls.map(call => call.args[0]), ['older/trace', 'latest/trace'])
+  calls[1].resolve({ event_count: 8 })
+  await tick()
+  calls[0].resolve({ event_count: 3 })
+  await tick()
+  assert.equal(view.traceInfo.value.event_count, 8)
+})
+
+test('defect evidence does not mix missing files with another execution or merge unknown hashes', async t => {
+  const sources = ['latest', 'older'].map(source => ({ source, kind: 'repro', outcome: 'failed' }))
+  const artifacts = ['a.png', 'b.png'].map(url => ({ source: 'older', kind: 'screenshot', status: 'available', url }))
+  const view = await setup(t, 'components/DefectEvidence', reactive({ summary: { sources, artifacts } }))
+  assert.equal(view.file.value, undefined)
+  view.selectSource('older')
+  assert.equal(view.media.value.screenshot.length, 2)
+  view.selectedIndex.value = 1
+  assert.equal(view.file.value.url, 'b.png')
+  view.selectSource()
+  assert.equal(view.selectedIndex.value, 0)
+})
