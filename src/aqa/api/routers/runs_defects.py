@@ -168,20 +168,26 @@ def _defect_view(db: Session, d: DefectRow) -> dict[str, Any]:
 
 def _render_defect(d: DefectRow, refs: DefectRelations, *, summary: bool = False) -> dict[str, Any]:
     code, title = refs.cases.get(d.test_case_id, ("", ""))
+    primary = [d.test_case_id] if d.test_case_id else []
+    links = refs.links.get(d.id, [])
     view = {
         "id": d.id, "code": d.code, "project_id": d.project_id, "version_id": d.version_id,
         "test_case_id": d.test_case_id, "test_case_code": code, "test_case_title": title,
+        "linked_cases": [
+            {"test_case_id": cid, "code": refs.cases[cid][0], "title": refs.cases[cid][1]}
+            for cid in dict.fromkeys(primary + links) if cid in refs.cases
+        ],
         "title": d.title, "severity": d.severity, "defect_type": d.defect_type, "status": d.status,
         "root_cause": d.root_cause, "verification_status": d.verification_status or "",
+        "source_kind": d.source_kind, "created_at": d.created_at.isoformat(),
         "updated_at": d.updated_at.isoformat() if d.updated_at else None,
     }
     if summary:
         return view
     rel_ids = [str(x) for x in (d.related_defect_ids or []) if str(x)]
-    linked = refs.links.get(d.id, []) + ([d.test_case_id] if d.test_case_id else [])
     return {
         **view, "requirement_id": d.requirement_id,
-        "linked_case_ids": list(dict.fromkeys(linked)), "observation_count": refs.counts.get(d.id, 0),
+        "linked_case_ids": list(dict.fromkeys(links + primary)), "observation_count": refs.counts.get(d.id, 0),
         "fingerprint": d.fingerprint or "", "build_id": d.build_id or "",
         "fix_build_id": d.fix_build_id or "", "verified_build_id": d.verified_build_id or "",
         "close_reason": d.close_reason or "", "reopen_count": int(d.reopen_count or 0),
@@ -190,8 +196,7 @@ def _render_defect(d: DefectRow, refs: DefectRelations, *, summary: bool = False
         "source_run_id": d.source_run_id, "steps": d.steps or [],
         "expected": d.expected, "actual": d.actual,
         "evidence": d.evidence or [], "repro_count": d.repro_count, "repro_total": d.repro_total,
-        "source_kind": d.source_kind, "confirmed_by": d.confirmed_by, "closed_by": d.closed_by,
-        "review_note": d.review_note, "created_at": d.created_at.isoformat(),
+        "confirmed_by": d.confirmed_by, "closed_by": d.closed_by, "review_note": d.review_note,
     }
 
 

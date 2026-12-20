@@ -211,6 +211,8 @@ def test_case_page_uses_ids_from_combined_filters(client):
 def test_defect_list_and_detail(client):
     seed()
     path = VERSION + "/defects"
+    with session_scope() as db:
+        db.get(DefectRow, "d1").source_kind = "manual"
     with queries() as sql:
         data = client.get(path).json()
     rows = data["items"]
@@ -223,15 +225,41 @@ def test_defect_list_and_detail(client):
         assert row["related_defects"][0]["id"] == "d0"
         assert row["observation_count"] == 1
         assert row["linked_case_ids"] == list(dict.fromkeys(["c1", row["test_case_id"]]))
+        assert row["linked_cases"] == [
+            {"test_case_id": cid, "code": f"T{int(cid[1:]):02}", "title": "边界"}
+            for cid in dict.fromkeys([row["test_case_id"], "c1"])
+        ]
         assert row["evidence"] == ["原始证据"]
     with queries() as sql:
         page = client.get(path, params={"summary": True, "limit": 4, "offset": 2}).json()
     assert page["defect_types"] == data["defect_types"]
     assert [r["id"] for r in page["items"]] == [r["id"] for r in rows[2:6]]
+    for table in ("defect_case_links", "test_cases"):
+        assert sum(f"FROM {table}" in s for s in sql) == 1
+    assert not any("FROM defect_observations" in s for s in sql)
+    summaries = client.get(path, params={"summary": True}).json()["items"]
+    assert [r["linked_cases"] for r in summaries] == [r["linked_cases"] for r in rows]
+    assert {r["source_kind"] for r in summaries} == {"manual", "executable"}
+    assert [(r["source_kind"], r["created_at"]) for r in summaries] == [
+        (r["source_kind"], r["created_at"]) for r in rows
+    ]
     assert all("defects.evidence" not in s and "defects.steps" not in s for s in sql)
     assert client.get(path + "/" + rows[0]["id"]).json() == rows[0]
     assert client.get(ROOT + "/versions/v2/defects/d0").status_code == 404
     assert client.get(path, params={"limit": 5, "status": "closed"}).json()["items"] == []
+
+
+def test_defect_case_links_without_primary_and_manual_without_links(client):
+    seed()
+    path = VERSION + "/defects"
+    with session_scope() as db:
+        db.get(DefectRow, "d0").test_case_id = None
+        db.add(DefectRow(id="manual", code="M", title="手工", project_id="orders",
+                         version_id="v1", source_kind="manual"))
+    rows = {d["id"]: d for d in client.get(path, params={"summary": True}).json()["items"]}
+    assert rows["d0"]["linked_cases"] == [{"test_case_id": "c1", "code": "T01", "title": "边界"}]
+    assert rows["manual"]["linked_cases"] == []
+    assert client.get(path + "/d0").json()["linked_cases"] == rows["d0"]["linked_cases"]
 
 
 def test_queue_rollback_is_owned_by_caller(client):

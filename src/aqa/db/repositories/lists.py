@@ -57,6 +57,8 @@ DEFECT_COLUMNS = (
     DefectRow.severity,
     DefectRow.status,
     DefectRow.defect_type,
+    DefectRow.source_kind,
+    DefectRow.created_at,
     DefectRow.root_cause,
     DefectRow.verification_status,
     DefectRow.updated_at,
@@ -163,15 +165,8 @@ def defect_relations(db: Session, rows: Sequence[DefectRow], *, summary: bool = 
     if not rows:
         return result
     project_id = rows[0].project_id
-    for ids in _batches(d.test_case_id for d in rows if d.test_case_id):
-        cases = select(TestCaseRow.id, TestCaseRow.code, TestCaseRow.title).where(
-            TestCaseRow.project_id == project_id, TestCaseRow.id.in_(ids)
-        )
-        result.cases.update((cid, (code, title)) for cid, code, title in db.execute(cases))
-    # 摘要只需主用例信息，完整响应还要批量加载关联用例、观察次数和相关缺陷。
-    if summary:
-        return result
-
+    # 主用例可能只保存在缺陷记录上，合并缺陷还会在关联表中记录其他用例。
+    case_ids = {d.test_case_id for d in rows if d.test_case_id}
     for ids in _batches(d.id for d in rows):
         links = (
             select(DefectCaseLinkRow.defect_id, DefectCaseLinkRow.test_case_id)
@@ -180,6 +175,16 @@ def defect_relations(db: Session, rows: Sequence[DefectRow], *, summary: bool = 
         )
         for did, cid in db.execute(links):
             result.links[did].append(cid)
+            case_ids.add(cid)
+    for ids in _batches(case_ids):
+        cases = select(TestCaseRow.id, TestCaseRow.code, TestCaseRow.title).where(
+            TestCaseRow.project_id == project_id, TestCaseRow.id.in_(ids)
+        )
+        result.cases.update((cid, (code, title)) for cid, code, title in db.execute(cases))
+    if summary:
+        return result
+
+    for ids in _batches(d.id for d in rows):
         counts = (
             select(DefectObservationRow.defect_id, func.count())
             .where(DefectObservationRow.defect_id.in_(ids))

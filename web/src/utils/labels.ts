@@ -123,7 +123,7 @@ export const SEVERITY_MAP: Record<string, { label: string; pill: string; color: 
 export const DEFECT_STATUS_MAP: Record<string, { label: string; pill: string }> = {
   pending_confirm: { label: '待确认', pill: 'pill-warning' },
   open: { label: '未修复', pill: 'pill-danger' },
-  closed: { label: '关闭', pill: 'pill-success' },
+  closed: { label: '已关闭', pill: 'pill-success' },
   rejected_fp: { label: '误报驳回', pill: 'pill-muted' },
 }
 
@@ -141,7 +141,14 @@ export const DEFECT_SOURCE_LABELS: Record<string, string> = {
   regression: '回归用例',
   exploration: 'AI 自主探索',
   spec_conflict: '需求/源码冲突审计',
-  manual: '手动录入',
+  auth_replay: '权限回放',
+  fix_verify: '修复复测',
+  manual: '人工录入',
+}
+
+export function defectOrigin(kind: string) {
+  if (kind === 'manual') return 'manual'
+  return Object.hasOwn(DEFECT_SOURCE_LABELS, kind) ? 'ai' : 'unknown'
 }
 
 export function normalizeWorkflow(workflow?: string | null): string {

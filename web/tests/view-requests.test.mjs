@@ -442,6 +442,69 @@ test('history selection leaves the scoped running and queued counts intact', asy
   assert.equal(view.activeTaskId.value, 'live')
 })
 
+test('defects filter by origin and status and fetch details only when requested', async t => {
+  const items = [
+    { id: 'm', source_kind: 'manual', status: 'open' },
+    { id: 'a', source_kind: 'executable', status: 'open' },
+    { id: 'b', source_kind: 'exploration', status: 'pending_confirm' },
+    { id: 'c', source_kind: 'spec_conflict', status: 'closed' },
+    { id: 'u', source_kind: '', status: 'open' },
+  ]
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  t.mock.method(api.defectsApi, 'list', async () => ({ items }))
+  const detail = t.mock.method(api.defectsApi, 'detail', async (_, __, id) => items.find(d => d.id === id))
+  const view = await setup(t, 'views/DefectsView')
+  view.store.activeProjectId = 'shop'
+  view.store.activeVersionId = 'v1'
+  await tick()
+  assert.equal(view.pageDefects.value.length, 5)
+  view.selectedDefects.value = [items[0]]
+  view.filterOrigin.value = 'ai'
+  await tick()
+  assert.deepEqual(view.selectedDefects.value, [])
+  assert.deepEqual(view.statusCounts.value, { pending_confirm: 1, open: 1, closed: 1, rejected_fp: 0 })
+  assert.deepEqual(view.exportTargetRows.value.map(row => row.id), ['a', 'b', 'c'])
+  view.filterStatus.value = 'open'
+  assert.deepEqual(view.pageDefects.value.map(row => row.id), ['a'])
+  view.filterOrigin.value = 'manual'
+  await tick()
+  assert.deepEqual(view.pageDefects.value.map(row => row.id), ['m'])
+  view.handleRowClick(items[0], { type: 'selection' })
+  assert.equal(detail.mock.calls.length, 0)
+  view.handleRowClick(items[0], { type: 'default' })
+  await tick()
+  assert.equal(view.detailDrawer.value, true)
+  assert.equal(view.activeOrigin.value, 'manual')
+  view.detailDrawer.value = false
+  view.resetFilters()
+  await view.loadDefects()
+  await tick()
+  assert.equal(view.pageDefects.value.length, 5)
+  assert.equal(view.detailDrawer.value, false)
+  assert.equal(detail.mock.calls.length, 1)
+})
+
+test('defect search matches secondary case codes and titles alongside the origin filter', async t => {
+  const base = { code: 'DEF-1', title: '缺陷', root_cause: '', linked_cases: [] }
+  const linked_cases = [
+    { test_case_id: 'c1', code: 'TP-01', title: '购物车' },
+    { test_case_id: 'c2', code: 'TP-02', title: '结算金额' },
+  ]
+  const view = await setup(t, 'views/DefectsView')
+  view.defects.value = [
+    { ...base, id: 'd1', source_kind: 'manual' },
+    { ...base, id: 'd2', source_kind: 'executable', linked_cases },
+  ]
+  assert.equal(view.origins.ai.label, 'AI 生成')
+  assert.equal(view.origins.manual.label, '人工录入')
+  for (const term of ['tp-02', '结算']) {
+    view.filterKeyword.value = term
+    assert.deepEqual(view.pageDefects.value.map(row => row.id), ['d2'])
+  }
+  view.filterOrigin.value = 'manual'
+  assert.deepEqual(view.pageDefects.value, [])
+})
+
 test('defect evidence defaults to the latest failure, groups identical screenshots and isolates Trace responses', async t => {
   const calls = defer(t, api.artifactsApi, 'traceInfoByUrl')
   const sources = ['new-pass', 'latest', 'older'].map((source, i) => ({

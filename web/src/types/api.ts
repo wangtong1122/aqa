@@ -727,16 +727,17 @@ export interface DefectObservationItem {
   created_at: string | null
 }
 
+export interface LinkedTestCase {
+  test_case_id: string
+  code: string
+  title: string
+}
+
 export interface DefectObservationsResp {
   defect_id: string
   defect_code: string
   items: DefectObservationItem[]
-  linked_cases: Array<{
-    test_case_id: string
-    code: string
-    title: string
-    relation: string
-  }>
+  linked_cases: Array<LinkedTestCase & { relation: string }>
 }
 
 export interface DefectVerificationItem {
@@ -871,6 +872,7 @@ export interface DefectItem {
   test_case_id: string | null
   test_case_code: string
   test_case_title: string
+  linked_cases: LinkedTestCase[]
   linked_case_ids?: string[]
   observation_count?: number
   fingerprint?: string
@@ -904,7 +906,8 @@ export interface DefectItem {
 
 export type DefectListItem = Pick<DefectItem,
   'id' | 'code' | 'project_id' | 'version_id' | 'test_case_id' | 'test_case_code' | 'test_case_title' |
-  'title' | 'severity' | 'defect_type' | 'status' | 'root_cause' | 'verification_status' | 'updated_at'
+  'title' | 'severity' | 'defect_type' | 'status' | 'root_cause' | 'verification_status' |
+  'source_kind' | 'linked_cases' | 'created_at' | 'updated_at'
 >
 
 // ---- 驾驶舱、进化中心、报告、模型与任务

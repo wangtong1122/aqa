@@ -2,11 +2,10 @@
 import VersionWriteHint from '@/components/VersionWriteHint.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import DefectEvidence from '@/components/DefectEvidence.vue'
-import DetailPane from '@/components/DetailPane.vue'
 import { useMedia } from '@/utils/useMedia'
-import { Bug, ChevronRight, CircleCheck, TriangleAlert, Ellipsis, ListFilter } from '@lucide/vue'
+import { Bug, CircleCheck, TriangleAlert, Ellipsis, Sparkles, SquarePen } from '@lucide/vue'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Check,
@@ -39,11 +38,11 @@ import {
   OBSERVATION_OUTCOME_MAP,
   SEVERITY_MAP,
   VERIFICATION_STATUS_MAP,
+  defectOrigin,
   formatTime,
 } from '@/utils/labels'
 
 const route = useRoute()
-const router = useRouter()
 const store = useAppStore()
 
 const loading = ref(false)
@@ -139,36 +138,48 @@ async function submitExport() {
   }
 }
 
-// 筛选条件（status 在客户端实时过滤，确保状态统计胶囊数量始终准确）
+const origins = {
+  manual: { label: DEFECT_SOURCE_LABELS.manual, icon: SquarePen },
+  ai: { label: 'AI 生成', icon: Sparkles },
+  unknown: { label: '来源未知', icon: null },
+}
+const filterOrigin = ref<'all' | 'manual' | 'ai'>('all')
 const filterSeverity = ref('')
 const filterType = ref('')
 const filterStatus = ref('')
 const filterKeyword = ref('')
 
 const hasActiveFilters = computed(() =>
-  Boolean(filterSeverity.value || filterType.value || filterStatus.value || filterKeyword.value.trim())
+  filterOrigin.value !== 'all' || Boolean(filterSeverity.value || filterType.value || filterStatus.value || filterKeyword.value.trim())
 )
 
 function resetFilters() {
+  filterOrigin.value = 'all'
   filterSeverity.value = ''
   filterType.value = ''
   filterStatus.value = ''
   filterKeyword.value = ''
 }
 
-const filteredDefects = computed(() => {
+// 状态栏统计当前来源、关键字、级别及类型下的记录。
+const matchingDefects = computed(() => {
   const kw = filterKeyword.value.trim().toLowerCase()
   return defects.value.filter((d) => {
-    if (filterStatus.value && d.status !== filterStatus.value) return false
+    if (filterOrigin.value !== 'all' && defectOrigin(d.source_kind) !== filterOrigin.value) return false
     if (!kw) return true
     return (
       d.code.toLowerCase().includes(kw) ||
       d.title.toLowerCase().includes(kw) ||
-      d.test_case_code.toLowerCase().includes(kw) ||
+      d.linked_cases.some(tc => tc.code.toLowerCase().includes(kw) || tc.title.toLowerCase().includes(kw)) ||
       d.root_cause.toLowerCase().includes(kw)
     )
   })
 })
+
+const filteredDefects = computed(() => filterStatus.value
+  ? matchingDefects.value.filter(d => d.status === filterStatus.value)
+  : matchingDefects.value
+)
 
 const defectPage = ref(1)
 const pageSize = ref(20)
@@ -176,7 +187,7 @@ const pageDefects = computed(() => {
   const start = (defectPage.value - 1) * pageSize.value
   return filteredDefects.value.slice(start, start + pageSize.value)
 })
-watch([filterSeverity, filterType, filterStatus, filterKeyword, () => store.activeProjectId, () => store.activeVersionId], () => {
+watch([filterOrigin, filterSeverity, filterType, filterStatus, filterKeyword, () => store.activeProjectId, () => store.activeVersionId], () => {
   defectPage.value = 1
   defectTable.value?.clearSelection()
   selectedDefects.value = []
@@ -187,14 +198,15 @@ watch(() => filteredDefects.value.length, count => {
 
 const statusCounts = computed(() => {
   const counts = { pending_confirm: 0, open: 0, closed: 0, rejected_fp: 0 }
-  for (const d of defects.value) {
+  for (const d of matchingDefects.value) {
     if (d.status in counts) counts[d.status as keyof typeof counts] += 1
   }
   return counts
 })
 
 const narrow = useMedia('(max-width: 959px)')
-const showTypes = ref(false)
+const showTypeColumn = useMedia('(min-width: 1540px)')
+const compactTable = useMedia('(max-width: 1339px)')
 let latestList = 0
 async function loadDefects() {
   const requestId = ++latestList
@@ -321,14 +333,14 @@ async function transitionDefect(
 
 // ---- 详情抽屉
 const detailDrawer = ref(false)
-const detailPane = ref<InstanceType<typeof DetailPane>>()
+const detailBody = ref<HTMLElement>()
 const activeDefect = ref<DefectItem | null>(null)
+const activeOrigin = computed(() => defectOrigin(activeDefect.value?.source_kind || ''))
 const drawerReviewNote = ref('')
 const drawerCloseReason = ref('')
 const drawerRecordPattern = ref(false)
 const observationsLoading = ref(false)
 const observations = ref<DefectObservationItem[]>([])
-const linkedCases = ref<Array<{ test_case_id: string; code: string; title: string; relation: string }>>([])
 const selectedObservationIds = ref<string[]>([])
 const splitTitle = ref('')
 const splitting = ref(false)
@@ -441,18 +453,16 @@ async function loadObservations(defectId: string) {
     const res = await defectsApi.observations(store.activeProjectId, store.activeVersionId, defectId)
     if (activeDefect.value?.id !== defectId) return
     observations.value = res.items || []
-    linkedCases.value = res.linked_cases || []
   } catch {
     if (activeDefect.value?.id !== defectId) return
     observations.value = []
-    linkedCases.value = []
   } finally {
     if (activeDefect.value?.id === defectId) observationsLoading.value = false
   }
 }
 
-function defectRowClass({ row }: { row: DefectListItem }) {
-  return detailDrawer.value && activeDefect.value?.id === row.id ? 'selected' : ''
+function handleRowClick(row: DefectListItem, column: { type: string; columnKey?: string }) {
+  if (column.type !== 'selection' && column.columnKey !== 'actions') void openDetail(row)
 }
 
 let detailRequest = 0
@@ -473,9 +483,8 @@ async function openDetail(item: DefectListItem, refresh = false) {
     void loadEvidenceSummary(row.id)
     return
   }
-  if (!narrow.value && detailPane.value?.$el instanceof HTMLElement) detailPane.value.$el.scrollTop = 0
+  detailBody.value?.scrollIntoView({ block: 'start' })
   observations.value = []
-  linkedCases.value = []
   verifications.value = []
   evidenceSummary.value = null
   drawerReviewNote.value = row.review_note || ''
@@ -495,15 +504,16 @@ watch([() => store.activeProjectId, () => store.activeVersionId], () => {
   defects.value = []
 })
 
-watch(pageDefects, rows => {
+watch(detailDrawer, open => {
+  if (!open) detailRequest++
+})
+
+watch(defects, rows => {
+  if (!detailDrawer.value) return
   const current = rows.find(row => row.id === activeDefect.value?.id)
   if (current) {
     if (current.updated_at !== activeDefect.value?.updated_at) void openDetail(current, true)
-  } else if (rows.length && !narrow.value) {
-    openDetail(rows[0])
   } else {
-    detailRequest++
-    activeDefect.value = null
     detailDrawer.value = false
   }
 })
@@ -569,11 +579,6 @@ async function handleUnmergeDefect() {
   } finally {
     unmerging.value = false
   }
-}
-
-function goCase(caseId: string | null) {
-  if (!caseId) return
-  void router.push({ path: '/test-cases', query: { case: caseId } })
 }
 
 // ---- 录入缺陷弹窗
@@ -664,7 +669,7 @@ async function submitCreate() {
           @click="filterStatus = ''"
         >
           <span>全部缺陷</span>
-          <strong class="num">{{ defects.length }}</strong>
+          <strong class="num">{{ matchingDefects.length }}</strong>
         </button>
         <button
           type="button"
@@ -713,18 +718,21 @@ async function submitCreate() {
       </div>
     </WorkspacePanel>
 
-    <div class="defect-layout" :class="{ split: detailDrawer && !narrow }">
     <section class="panel defect-list">
       <div class="filter-group">
-        <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索缺陷" style="flex: 1; min-width: 115px" />
+        <el-radio-group v-model="filterOrigin" aria-label="缺陷来源">
+          <el-radio-button value="all">全部来源</el-radio-button>
+          <el-radio-button value="manual">{{ origins.manual.label }}</el-radio-button>
+          <el-radio-button value="ai">{{ origins.ai.label }}</el-radio-button>
+        </el-radio-group>
+        <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索缺陷编号、标题、关联用例或根因" style="flex: 1; min-width: 220px" />
         <el-select v-model="filterSeverity" clearable placeholder="缺陷级别" style="width: 110px">
           <el-option label="致命" value="critical" />
           <el-option label="严重" value="major" />
           <el-option label="一般" value="minor" />
           <el-option label="提示" value="trivial" />
         </el-select>
-        <el-button :icon="ListFilter" :aria-expanded="showTypes" aria-label="按类型筛选" @click="showTypes = !showTypes" />
-        <el-select v-if="showTypes || filterType" v-model="filterType" clearable placeholder="缺陷类型" style="width: 168px">
+        <el-select v-model="filterType" clearable placeholder="缺陷类型" style="width: 168px">
           <el-option v-for="t in defectTypes" :key="t" :label="t" :value="t" />
         </el-select>
       </div>
@@ -737,10 +745,9 @@ async function submitCreate() {
         class="clickable-table"
         ref="defectTable"
         :data="pageDefects"
-        :row-class-name="defectRowClass"
         row-key="id"
         @selection-change="(rows: DefectListItem[]) => (selectedDefects = rows)"
-        @row-click="(row: DefectListItem) => openDetail(row)"
+        @row-click="handleRowClick"
       >
         <el-table-column type="selection" :reserve-selection="true" width="44" />
         <template #empty>
@@ -753,25 +760,71 @@ async function submitCreate() {
             </div>
           </el-empty>
         </template>
-        <el-table-column label="缺陷信息" min-width="132">
+        <el-table-column label="缺陷编号" width="98">
+          <template #default="{ row }"><span class="mono">{{ row.code }}</span></template>
+        </el-table-column>
+        <el-table-column label="缺陷标题" min-width="194">
           <template #default="{ row }">
-            <div class="issue-meta">
-              <span class="mono">{{ row.code }}</span>
-              <span class="status-pill" :class="SEVERITY_MAP[row.severity]?.pill || 'pill-muted'">
-                {{ SEVERITY_MAP[row.severity]?.label || row.severity }}
-              </span>
-              <span v-if="!filterStatus">{{ DEFECT_STATUS_MAP[row.status]?.label || row.status }}</span>
-            </div>
-            <button class="issue-title" @click.stop="openDetail(row)">{{ row.title }}</button>
+            <button type="button" class="issue-title" :title="row.title" @click.stop="openDetail(row)">
+              {{ row.title }}
+            </button>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="78" align="right">
+        <el-table-column label="缺陷来源" width="104">
           <template #default="{ row }">
+            <span class="origin" :class="defectOrigin(row.source_kind)" :title="DEFECT_SOURCE_LABELS[row.source_kind] || row.source_kind">
+              <component :is="origins[defectOrigin(row.source_kind)].icon" :size="15" aria-hidden="true" />
+              {{ origins[defectOrigin(row.source_kind)].label }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="关联测试用例" width="170">
+          <template #default="{ row }">
+            <div v-if="row.linked_cases.length" class="case-cell">
+              <router-link
+                class="case-link"
+                :to="{ path: '/test-cases', query: { case: row.linked_cases[0].test_case_id } }"
+                :title="row.linked_cases[0].code + ' ' + row.linked_cases[0].title"
+                @click.stop
+              >
+                <span class="mono">{{ row.linked_cases[0].code }}</span>
+                <span class="case-title">{{ row.linked_cases[0].title }}</span>
+              </router-link>
+              <el-button
+                v-if="row.linked_cases.length > 1"
+                link type="primary"
+                :aria-label="`查看全部 ${row.linked_cases.length} 条关联测试用例`"
+                @click.stop="openDetail(row)"
+              >+{{ row.linked_cases.length - 1 }}</el-button>
+            </div>
+            <span v-else class="muted-note">未关联</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="级别" width="76">
+          <template #default="{ row }">
+            <span class="status-pill" :class="SEVERITY_MAP[row.severity]?.pill || 'pill-muted'">
+              {{ SEVERITY_MAP[row.severity]?.label || row.severity }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">
+            <span class="status-pill" :class="DEFECT_STATUS_MAP[row.status]?.pill || 'pill-muted'">
+              {{ DEFECT_STATUS_MAP[row.status]?.label || row.status }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="showTypeColumn" prop="defect_type" label="缺陷类型" width="150" show-overflow-tooltip />
+        <el-table-column label="创建时间" :width="compactTable ? 106 : 158">
+          <template #default="{ row }"><span class="num created-at">{{ formatTime(row.created_at) }}</span></template>
+        </el-table-column>
+        <el-table-column label="操作" column-key="actions" width="92" align="center" fixed="right">
+          <template #default="{ row }">
+            <el-button type="primary" link @click.stop="openDetail(row)">详情</el-button>
             <el-dropdown v-if="store.canEdit" trigger="click">
               <el-button :icon="Ellipsis" aria-label="快捷操作" link :loading="patchingId === row.id" @click.stop />
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item @click="openDetail(row)">查看详情</el-dropdown-item>
                   <el-dropdown-item v-if="row.status === 'pending_confirm'" @click="transitionDefect(row,'open')">确认未修复</el-dropdown-item>
                   <el-dropdown-item v-if="row.status !== 'closed'" @click="transitionDefect(row,'closed')">标记关闭</el-dropdown-item>
                   <el-dropdown-item v-if="['pending_confirm','open'].includes(row.status)" @click="transitionDefect(row,'rejected_fp')">驳回误报</el-dropdown-item>
@@ -779,7 +832,6 @@ async function submitCreate() {
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
-            <ChevronRight :size="17" />
           </template>
         </el-table-column>
       </el-table>
@@ -788,8 +840,8 @@ async function submitCreate() {
         :layout="narrow ? 'prev, pager, next, total' : 'total, sizes, ->, prev, pager, next'" />
     </section>
 
-    <DetailPane ref="detailPane" v-model="detailDrawer" :narrow="narrow" title="缺陷详情与原因分析">
-      <div v-if="activeDefect" class="defect-drawer-body">
+    <el-drawer v-model="detailDrawer" title="缺陷详情" size="var(--drawer-detail)" destroy-on-close>
+      <div v-if="activeDefect" ref="detailBody" class="defect-drawer-body">
         <div class="defect-head">
           <div class="defect-tags">
             <strong class="mono">{{ activeDefect.code }}</strong>
@@ -807,20 +859,11 @@ async function submitCreate() {
             >
               {{ VERIFICATION_STATUS_MAP[activeDefect.verification_status].label }}
             </span>
-            <el-button
-              v-if="activeDefect.test_case_code"
-              size="small"
-              text
-              type="primary"
-              :icon="Link"
-              @click="goCase(activeDefect.test_case_id)"
-            >
-              绑定用例 {{ activeDefect.test_case_code }}
-            </el-button>
           </div>
           <h2 class="defect-title">{{ activeDefect.title }}</h2>
           <div class="defect-meta num">
-            来源：{{ DEFECT_SOURCE_LABELS[activeDefect.source_kind] || activeDefect.source_kind }} · 复现次数：{{
+            来源：{{ origins[activeOrigin].label }}<template v-if="activeOrigin === 'ai'">（{{ DEFECT_SOURCE_LABELS[activeDefect.source_kind] }}）</template>
+            · 复现次数：{{
               activeDefect.repro_count
             }}/{{ activeDefect.repro_total || 1 }} · 创建于 {{ formatTime(activeDefect.created_at) }}
             <template v-if="activeDefect.build_id"> · 构建 {{ activeDefect.build_id }}</template>
@@ -829,19 +872,20 @@ async function submitCreate() {
             <template v-if="(activeDefect.reopen_count || 0) > 0"> · 重开 {{ activeDefect.reopen_count }} 次</template>
             <template v-if="activeDefect.fingerprint"> · 问题标识 {{ activeDefect.fingerprint.slice(0, 12) }}</template>
           </div>
-          <div v-if="linkedCases.length > 1" style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; font-size: 12px">
-            <span style="color: var(--text-muted)">关联用例：</span>
-            <el-button
-              v-for="lc in linkedCases"
-              :key="lc.test_case_id"
-              size="small"
-              link
-              type="primary"
-              class="mono"
-              @click="goCase(lc.test_case_id)"
-            >
-              {{ lc.code || lc.test_case_id.slice(0, 8) }}
-            </el-button>
+          <div class="case-list">
+            <span class="case-label"><el-icon><Link /></el-icon>关联测试用例</span>
+            <div v-if="activeDefect.linked_cases.length">
+              <router-link
+                v-for="tc in activeDefect.linked_cases"
+                :key="tc.test_case_id"
+                class="case-link"
+                :to="{ path: '/test-cases', query: { case: tc.test_case_id } }"
+              >
+                <span class="mono">{{ tc.code }}</span>
+                <span>{{ tc.title }}</span>
+              </router-link>
+            </div>
+            <span v-else>未关联</span>
           </div>
           <div
             v-if="activeDefect.related_defects && activeDefect.related_defects.length"
@@ -871,12 +915,16 @@ async function submitCreate() {
           </div>
         </div>
 
-        <div class="assistant-note">
+        <div v-if="activeOrigin === 'ai'" class="assistant-note">
           <img src="@/assets/mint/assistant.webp" alt="" />
           <div>
             <div class="section-cap">AI 原因分析 <span>推测</span></div>
             <div class="section-text">{{ activeDefect.root_cause || '暂无原因分析' }}</div>
           </div>
+        </div>
+        <div v-else class="sub-box">
+          <div class="section-cap">根因分析</div>
+          <div class="section-text">{{ activeDefect.root_cause || '未填写' }}</div>
         </div>
         <!-- AQA-08 / AQA-20 可视化证据与离线 Trace 查看 -->
         <div class="sub-box" v-loading="evidenceLoading">
@@ -900,7 +948,7 @@ async function submitCreate() {
         <div v-if="evidenceSummary" class="sub-box" style="background: var(--bg-subtle)">
           <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
             <div class="section-cap">失败证据摘要</div>
-            <el-tag size="small" type="warning" effect="plain">AI 分析仅供参考，请以证据为准</el-tag>
+            <el-tag v-if="activeOrigin === 'ai'" size="small" type="warning" effect="plain">AI 分析仅供参考，请以证据为准</el-tag>
           </div>
           <div v-if="evidenceSummary.first_failed_assertion" style="margin-top: 6px; font-size: 12px">
             <strong>第一个未通过的检查项：</strong>
@@ -1054,8 +1102,7 @@ async function submitCreate() {
           </div>
         </div>
       </div>
-    </DetailPane>
-    </div>
+    </el-drawer>
 
     <!-- 录入缺陷弹窗 -->
     <el-dialog v-model="createDialog" title="录入缺陷" width="var(--dialog-form)" destroy-on-close>
@@ -1188,18 +1235,42 @@ async function submitCreate() {
 .stat-chip { flex: 1; display: inline-flex; gap: 7px; align-items: center; justify-content: center; min-height: 40px; white-space: nowrap; padding: 8px 16px; border: 0; border-radius: var(--radius-md); background: transparent; color: var(--text); font-size: 15px; cursor: pointer; }
 .stat-chip:hover { background: var(--bg-hover); }
 .stat-chip.active { background: var(--bg-active); color: var(--text-strong); font-weight: 650; }
-.defect-layout { display: grid; gap: var(--gutter); grid-template-columns: minmax(0,1fr); align-items: start; }
-.defect-layout.split { grid-template-columns: minmax(0, .88fr) minmax(0,1.12fr); }
 .defect-list { padding: 14px; }
-.split > * { max-height: max(300px, calc(100dvh - 274px)); overflow: auto; }
-.defect-list .filter-group { margin-bottom: 10px; }
+.defect-list .filter-group { margin-bottom: 12px; }
 .filter-meta { margin-bottom: 6px; }
-.defect-list :deep(.selected) { --el-table-tr-bg-color: var(--primary-soft); }
-.defect-list :deep(.selected > td) { border-block: 1px solid var(--primary-border); }
-.defect-list :deep(.selected > td:first-child) { border-left: 2px solid var(--mint-500); }
-.defect-list :deep(.el-dropdown) { vertical-align: middle; margin-right: 6px; }
-.issue-title { font-size: 16px; font-weight: 600; margin-top: 6px; padding: 0; border: none; background: transparent; cursor: pointer; text-align: left; color: var(--text); }
-.issue-meta { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--text-muted); flex-wrap: wrap; }
+.defect-list :deep(.el-dropdown) { vertical-align: middle; margin-left: 8px; }
+.issue-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  color: var(--text-strong);
+  font: inherit;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.issue-title:hover { color: var(--primary-hover); text-decoration: underline; }
+.created-at { font-size: 13px; color: var(--text-muted); }
+.origin { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; font-weight: 500; vertical-align: middle; }
+.case-cell, .case-label { display: flex; align-items: center; gap: 6px; }
+.case-cell .case-link { display: grid; min-width: 0; line-height: 20px; }
+.case-cell .case-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.case-link { color: var(--primary); font-size: 13px; text-decoration: none; }
+.case-link .mono { font-weight: 600; }
+.case-link:hover { text-decoration: underline; }
+.case-title { color: var(--text-muted); font-size: 12px; }
+.case-list { display: flex; gap: 14px; margin-top: 12px; font-size: 13px; line-height: 22px; color: var(--text-muted); }
+.case-label { flex: none; align-self: flex-start; }
+.case-list .case-link { display: flex; gap: 8px; }
+.case-list .case-link + .case-link { margin-top: 4px; }
+.case-list .mono { flex: none; max-width: 42%; }
+.origin.manual { color: var(--primary); }
+.origin.ai { color: var(--lavender-ink); }
 .assistant-note { display: flex; align-items: center; background: var(--lavender); border-radius: var(--radius-md); gap: 16px; padding: 12px 16px 12px 8px; min-height: 88px; }
 .assistant-note img { align-self: end; width: 78px; margin-bottom: -12px; }
 .assistant-note span { color: var(--lavender-ink); font-size: 12px; }
@@ -1213,6 +1284,7 @@ async function submitCreate() {
 }
 
 .defect-drawer-body {
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1231,7 +1303,6 @@ async function submitCreate() {
 }
 
 .defect-tags {
-  padding-right: 32px;
   display: flex;
   align-items: center;
   gap: 8px;
