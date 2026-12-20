@@ -94,7 +94,7 @@ kubectl --context "$CTX" -n "$NS" create secret generic aqa-secrets \
 
 ### DBA 初始化或升级
 
-1. 先核对 `SELECT DATABASE();`。空库只执行 `init.sql`。已有库查 `SELECT version_num FROM alembic_version;`，按起点选一份 `upgrade-from-XXXX.sql`。随包提供 0004、0005、0006、0011、0012，目标为 0013。已到目标跳过。其他起点在仓库用 `uv run --locked aqa db sql 0009:0013 > upgrade-from-0009.sql` 按实际版本生成并审核。
+1. 先核对 `SELECT DATABASE();`。空库只执行 `init.sql`。已有库查 `SELECT version_num FROM alembic_version;`，按起点选一份 `upgrade-from-XXXX.sql`。随包提供 0004、0005、0006、0011、0012、0013，目标为 0014。已到目标跳过。其他起点在仓库用 `uv run --locked aqa db sql 0009:0014 > upgrade-from-0009.sql` 按实际版本生成并审核。
 2. 新库按仓库 `docs/database-init.md` 生成管理员 Argon2id 哈希。在同一个 MySQL 会话执行 `SET @aqa_admin_hash = '完整哈希';` 后执行 `SOURCE init_data.sql`，核对管理员、默认清单、报告模板和并发配额。存量项目缺基线时按需运行 `backfill_baselines.sql`。不要导入开发账号。
 3. 再次查询版本号。应用启动和预检均不会执行 DDL 或创建管理员。
 
@@ -138,7 +138,7 @@ kubectl --context "$CTX" -n "$SB" get events --sort-by=.metadata.creationTimesta
 | 现象 | 检查 |
 |---|---|
 | ImagePullBackOff | 当前空间的仓库 Secret、仓库项目、标签与节点架构 |
-| 预检失败或 API 503 | Job 日志、密钥格式、数据库连接及 0013 表结构、NFS 目录写权限 |
+| 预检失败或 API 503 | Job 日志、密钥格式、数据库连接及 0014 表结构、NFS 目录写权限 |
 | 沙箱创建 403 或 Pending | 跨空间 RoleBinding、Job/Secret 权限、配额、PVC 和调度事件 |
 | 任务启动后访问超时 | DNS 标签、NetworkPolicy 目标 IP 与端口、平台库地址、模型代理 |
 | 页面 413、进度延迟、视频不能拖动 | 网关请求体、SSE 缓冲和超时、Range 头 |
@@ -157,7 +157,7 @@ API_IMAGE="$REGISTRY/aqa-v2-api:$TAG" PROXY_IMAGE="$REGISTRY/aqa-v2-provider-pro
 
 ## 6. 物料与外部通知接入
 
-平台库目标版本为 `0013`。从 `0012` 升级只执行 `upgrade-from-0012.sql`，新增模型配置表 `model_configs`。从 `0011` 升级只执行 `upgrade-from-0011.sql`。新表 `case_materials` 保存历史文件原文，`callback_tickets` 保存收件状态和短时密文。数据库和备份按项目数据要求管理。MySQL 的 `max_allowed_packet` 需容纳 8 MiB 文件和插入语句，网关需允许 multipart 开销。为沙箱按一批用例的生效文件总量预留临时盘，账号互斥会为每个执行中的 pytest 批次占用一个专用 MySQL 连接。
+平台库目标版本为 `0014`。从 `0013` 升级只执行 `upgrade-from-0013.sql`，补齐字段注释。从 `0012` 升级只执行 `upgrade-from-0012.sql`，新增模型配置表 `model_configs`。从 `0011` 升级只执行 `upgrade-from-0011.sql`。新表 `case_materials` 保存历史文件原文，`callback_tickets` 保存收件状态和短时密文。数据库和备份按项目数据要求管理。MySQL 的 `max_allowed_packet` 需容纳 8 MiB 文件和插入语句，网关需允许 multipart 开销。为沙箱按一批用例的生效文件总量预留临时盘，账号互斥会为每个执行中的 pytest 批次占用一个专用 MySQL 连接。
 
 通知功能默认关闭。需要时在 `aqa-secrets` 设置以下值，重启读取配置的 API 和 Worker，再启动新任务。
 

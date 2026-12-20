@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta, timezone
@@ -65,6 +66,21 @@ def test_alembic_mysql_offline_ddl_generation() -> None:
     assert "DROP NOT NULL" not in sql
     assert "is_baseline" in sql
     assert "baseline_regression" in sql
+    # 按迁移顺序读取建表、加列和改列语句，以最后一次定义的注释为准。
+    comments = {}
+    for statement in re.finditer(r"(?:CREATE|ALTER) TABLE `?(\w+)`?([^;]+);", sql):
+        table, body = statement.groups()
+        for line in body.splitlines():
+            match = re.match(r"\s*(?:(?:ADD|MODIFY) COLUMN )?`?(\w+)`? .*? COMMENT '((?:''|[^'])*)'", line)
+            if match:
+                comments[table, match[1]] = match[2].replace("''", "'")
+    for table in Base.metadata.tables.values():
+        for column in table.columns:
+            assert column.comment and column.comment.strip(), str(column)
+            assert comments.get((table.name, column.name)) == column.comment, str(column)
+    assert comments["alembic_version", "version_num"]
+    assert "MODIFY COLUMN `id` int NOT NULL AUTO_INCREMENT COMMENT" in sql
+    assert "MODIFY COLUMN `environment` varchar(64) NOT NULL DEFAULT 'default' COMMENT" in sql
     # 确认不存在易触发 64KB 截断的裸 TEXT 列
     for line in sql.splitlines():
         upper = line.strip().upper()
@@ -112,7 +128,7 @@ def test_init_db_stamps_alembic_and_roundtrips_utc_datetime(tmp_path: Path, monk
         eng = init_db(db_url)
         with eng.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert rev == "0013"
+        assert rev == "0014"
 
         shanghai = timezone(timedelta(hours=8))
         local_dt = datetime(2026, 6, 1, 12, 30, 45, 123456, tzinfo=shanghai)

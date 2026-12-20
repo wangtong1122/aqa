@@ -2,7 +2,7 @@
 
 [手动接入三个示例项目](demos/README.md) · [半天上手指南](docs/half-day-guide.md) · [数据库初始化](docs/database-init.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
 
-任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，Scheduler 负责定时计划和异常恢复。Redis 可选，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0013`。在「任务管理」查看队列与定时测试，在「项目管理 → 权限与审计」维护成员权限和查看审计记录，在「项目管理 → 质量协作」完成发布签核。顶栏「我的消息」汇总各项目的个人通知。
+任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，Scheduler 负责定时计划和异常恢复。Redis 可选，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0014`。在「任务管理」查看队列与定时测试，在「项目管理 → 权限与审计」维护成员权限和查看审计记录，在「项目管理 → 质量协作」完成发布签核。顶栏「我的消息」汇总各项目的个人通知。
 
 从「项目管理 → 版本目录 → 源码包 / ZIP」上传不同子版本的同名仓库，即可查看文件增删改并进入全自动测试。上传只提供分析材料，点击测试需另配已部署的测试入口。
 
@@ -174,7 +174,7 @@ uv run pytest -q
 
 # 数据库迁移（离线导出 SQL 交由运维手动执行，或直接调用原生 alembic）
 uv run aqa db sql              # 离线输出全量 MySQL 8.0 建表 DDL（不连库）
-uv run aqa db sql 0006:0013    # 离线输出增量迁移 DDL
+uv run aqa db sql 0013:0014    # 离线输出增量迁移 DDL
 
 # 离线加密敏感配置为 enc:v1:...（需设置 AQA_SECRET_KEY）
 uv run aqa secret encrypt "your-api-key"

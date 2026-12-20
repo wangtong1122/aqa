@@ -17,14 +17,22 @@ class ReviewChecklistRow(Base):
     __tablename__ = "review_checklists"
     __table_args__ = _table_args(comment="用例评审检查清单")
 
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    project_id: Mapped[str | None] = mapped_column(String(64), ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, index=True)
-    name: Mapped[str] = mapped_column(String(128))
-    description: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
-    prompt_instructions: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
-    items: Mapped[list] = mapped_column(JSON, default=list)
-    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
-    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, onupdate=_now)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid, comment="评审清单标识")
+    project_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+        comment="所属项目标识",
+    )
+    name: Mapped[str] = mapped_column(String(128), comment="评审清单名称")
+    description: Mapped[str] = mapped_column(MEDIUM_TEXT, default="", comment="评审清单说明")
+    prompt_instructions: Mapped[str] = mapped_column(MEDIUM_TEXT, default="", comment="提示词补充要求")
+    items: Mapped[list] = mapped_column(JSON, default=list, comment="评审检查项列表")
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, comment="是否默认")
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, default=_now, onupdate=_now, comment="最后更新时间"
+    )
 
 
 class TestCaseRow(Base):
@@ -33,40 +41,58 @@ class TestCaseRow(Base):
     __tablename__ = "test_cases"
     __table_args__ = _table_args(comment="测试用例")
 
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid, comment="用例标识")
     code: Mapped[str] = mapped_column(String(48), index=True, comment="用例编号，如 TP-PROJ-0001")
-    project_id: Mapped[str] = mapped_column(String(64), ForeignKey("projects.id", ondelete="CASCADE"), index=True)
-    version_id: Mapped[str] = mapped_column(String(36), ForeignKey("versions.id", ondelete="CASCADE"), index=True)
-    requirement_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("requirements.id", ondelete="SET NULL"), nullable=True, index=True)
-    title: Mapped[str] = mapped_column(String(300))
-    module: Mapped[str] = mapped_column(String(128), default="")
-    dimension: Mapped[str] = mapped_column(String(32), default="functional")
-    priority: Mapped[str] = mapped_column(String(8), default="P1")
-    kinds: Mapped[list] = mapped_column(JSON, default=list)
-    surfaces: Mapped[list] = mapped_column(JSON, default=list)
-    actor: Mapped[str] = mapped_column(String(64), default="")
-    actors: Mapped[list] = mapped_column(JSON, default=list)
-    preconditions: Mapped[list] = mapped_column(JSON, default=list)
-    setup_steps: Mapped[list] = mapped_column(JSON, default=list)
-    steps: Mapped[list] = mapped_column(JSON, default=list)
-    teardown_steps: Mapped[list] = mapped_column(JSON, default=list)
-    expectations: Mapped[list] = mapped_column(JSON, default=list)
-    rule_ids: Mapped[list] = mapped_column(JSON, default=list)
-    trace: Mapped[dict] = mapped_column(JSON, default=dict)
-    rationale: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
-    status: Mapped[str] = mapped_column(String(24), default="in_review")
+    project_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("projects.id", ondelete="CASCADE"), index=True, comment="所属项目标识"
+    )
+    version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("versions.id", ondelete="CASCADE"), index=True, comment="项目版本标识"
+    )
+    requirement_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("requirements.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="关联需求标识",
+    )
+    title: Mapped[str] = mapped_column(String(300), comment="用例标题")
+    module: Mapped[str] = mapped_column(String(128), default="", comment="业务模块")
+    dimension: Mapped[str] = mapped_column(String(32), default="functional", comment="测试维度")
+    priority: Mapped[str] = mapped_column(String(8), default="P1", comment="优先级")
+    kinds: Mapped[list] = mapped_column(JSON, default=list, comment="用例类型列表")
+    surfaces: Mapped[list] = mapped_column(JSON, default=list, comment="涉及的端")
+    actor: Mapped[str] = mapped_column(String(64), default="", comment="主要执行角色")
+    actors: Mapped[list] = mapped_column(JSON, default=list, comment="参与角色")
+    preconditions: Mapped[list] = mapped_column(JSON, default=list, comment="前置条件")
+    setup_steps: Mapped[list] = mapped_column(JSON, default=list, comment="准备步骤")
+    steps: Mapped[list] = mapped_column(JSON, default=list, comment="用例执行步骤")
+    teardown_steps: Mapped[list] = mapped_column(JSON, default=list, comment="清理步骤")
+    expectations: Mapped[list] = mapped_column(JSON, default=list, comment="预期检查点")
+    rule_ids: Mapped[list] = mapped_column(JSON, default=list, comment="关联业务规则标识列表")
+    trace: Mapped[dict] = mapped_column(JSON, default=dict, comment="需求、接口和源码等溯源信息")
+    rationale: Mapped[str] = mapped_column(MEDIUM_TEXT, default="", comment="用例设计依据")
+    status: Mapped[str] = mapped_column(String(24), default="in_review", comment="用例评审与生效状态")
     # 子版本回归池与项目基线池独立维护。加入前者不会自动把用例加入跨版本的核心回归。
-    in_regression: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
-    baseline_regression: Mapped[bool] = mapped_column(Boolean, default=False, index=True, comment="是否纳入项目基线核心回归池")
-    regression_kind: Mapped[str] = mapped_column(String(16), default="api")
-    version: Mapped[int] = mapped_column(Integer, default=1)
-    locked_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    review_feedback: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    created_by: Mapped[dict] = mapped_column(JSON, default=dict)
-    reviewed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    reviewed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
-    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, onupdate=_now)
+    in_regression: Mapped[bool] = mapped_column(
+        Boolean, default=False, index=True, comment="是否纳入当前版本的回归池"
+    )
+    baseline_regression: Mapped[bool] = mapped_column(
+        Boolean, default=False, index=True, comment="是否纳入项目基线核心回归池"
+    )
+    regression_kind: Mapped[str] = mapped_column(String(16), default="api", comment="回归类型")
+    version: Mapped[int] = mapped_column(Integer, default=1, comment="用例修订版本号")
+    locked_hash: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, comment="评审后锁定的用例预期哈希"
+    )
+    review_feedback: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="评审反馈")
+    created_by: Mapped[dict] = mapped_column(JSON, default=dict, comment="创建人")
+    reviewed_by: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="评审人")
+    reviewed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True, comment="评审时间")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, comment="创建时间")
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime, default=_now, onupdate=_now, comment="最后更新时间"
+    )
 
 
 class TestReviewRow(Base):
@@ -75,18 +101,33 @@ class TestReviewRow(Base):
     __tablename__ = "test_reviews"
     __table_args__ = _table_args(comment="用例评审记录")
 
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    project_id: Mapped[str] = mapped_column(String(64), ForeignKey("projects.id", ondelete="CASCADE"), index=True)
-    version_id: Mapped[str] = mapped_column(String(36), ForeignKey("versions.id", ondelete="CASCADE"), index=True)
-    requirement_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("requirements.id", ondelete="SET NULL"), nullable=True, index=True)
-    checklist_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("review_checklists.id", ondelete="SET NULL"), nullable=True)
-    model: Mapped[str] = mapped_column(String(64), default="")
-    summary: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
-    items: Mapped[list] = mapped_column(JSON, default=list)
-    missing_scenarios: Mapped[list] = mapped_column(JSON, default=list)
-    status: Mapped[str] = mapped_column(String(24), default="completed")
-    created_by: Mapped[str] = mapped_column(String(64), default="")
-    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid, comment="用例评审标识")
+    project_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("projects.id", ondelete="CASCADE"), index=True, comment="所属项目标识"
+    )
+    version_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("versions.id", ondelete="CASCADE"), index=True, comment="项目版本标识"
+    )
+    requirement_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("requirements.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="关联需求标识",
+    )
+    checklist_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("review_checklists.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="评审清单标识",
+    )
+    model: Mapped[str] = mapped_column(String(64), default="", comment="使用的模型")
+    summary: Mapped[str] = mapped_column(MEDIUM_TEXT, default="", comment="用例评审摘要")
+    items: Mapped[list] = mapped_column(JSON, default=list, comment="逐项评审结果")
+    missing_scenarios: Mapped[list] = mapped_column(JSON, default=list, comment="缺失的场景")
+    status: Mapped[str] = mapped_column(String(24), default="completed", comment="评审任务状态")
+    created_by: Mapped[str] = mapped_column(String(64), default="", comment="创建人")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, comment="创建时间")
 
 
 class TestScriptRow(Base):
@@ -95,22 +136,28 @@ class TestScriptRow(Base):
     __tablename__ = "test_scripts"
     __table_args__ = _table_args(comment="自动化测试脚本")
 
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    test_case_id: Mapped[str] = mapped_column(String(36), ForeignKey("test_cases.id", ondelete="CASCADE"), index=True)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid, comment="脚本标识")
+    test_case_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("test_cases.id", ondelete="CASCADE"), index=True, comment="关联用例标识"
+    )
     # test_case_version 标识生成时依据的用例修订。脚本自身的 version 可在用例不变时继续递增。
-    test_case_version: Mapped[int] = mapped_column(Integer, default=1)
+    test_case_version: Mapped[int] = mapped_column(Integer, default=1, comment="用例版本号")
     expected_hash: Mapped[str] = mapped_column(String(128), default="", comment="生成/保存时的用例预期哈希")
     script_hash: Mapped[str] = mapped_column(String(128), default="", comment="脚本源码 SHA-256")
-    kind: Mapped[str] = mapped_column(String(24), default="executable", comment="executable|regression_api")
-    version: Mapped[int] = mapped_column(Integer, default=1)
-    filename: Mapped[str] = mapped_column(String(200))
-    source_code: Mapped[str] = mapped_column(LONG_TEXT)
-    assertions: Mapped[list] = mapped_column(JSON, default=list)
-    verification_status: Mapped[str] = mapped_column(String(24), default="passed", comment="passed|product_defect|unverified")
-    verification_note: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
-    change_reason: Mapped[str] = mapped_column(MEDIUM_TEXT, default="")
-    created_by: Mapped[dict] = mapped_column(JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    kind: Mapped[str] = mapped_column(
+        String(24), default="executable", comment="脚本类型（executable|regression_api）"
+    )
+    version: Mapped[int] = mapped_column(Integer, default=1, comment="脚本版本号")
+    filename: Mapped[str] = mapped_column(String(200), comment="文件名")
+    source_code: Mapped[str] = mapped_column(LONG_TEXT, comment="脚本源码")
+    assertions: Mapped[list] = mapped_column(JSON, default=list, comment="断言集合")
+    verification_status: Mapped[str] = mapped_column(
+        String(24), default="passed", comment="脚本验证状态（passed|product_defect|unverified）"
+    )
+    verification_note: Mapped[str] = mapped_column(MEDIUM_TEXT, default="", comment="验证说明")
+    change_reason: Mapped[str] = mapped_column(MEDIUM_TEXT, default="", comment="变更原因")
+    created_by: Mapped[dict] = mapped_column(JSON, default=dict, comment="创建人")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, comment="创建时间")
 
 
 class CaseMaterialRow(Base):
@@ -118,15 +165,17 @@ class CaseMaterialRow(Base):
 
     __tablename__ = "case_materials"
     __table_args__ = _table_args(comment="人工测试物料与数据模板的不可变修订")
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    test_case_id: Mapped[str] = mapped_column(ForeignKey("test_cases.id",ondelete="CASCADE"),index=True)
-    filename: Mapped[str] = mapped_column(String(160))
-    digest: Mapped[str] = mapped_column(String(64),comment="完整文件 SHA-256")
-    size: Mapped[int] = mapped_column(Integer,comment="字节数")
-    note: Mapped[str] = mapped_column(String(500),comment="使用说明")
-    content: Mapped[bytes] = mapped_column(MATERIAL_BLOB, deferred=True,comment="文件原文，按需读取")
-    created_by: Mapped[str] = mapped_column(String(128))
-    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid, comment="物料修订标识")
+    test_case_id: Mapped[str] = mapped_column(
+        ForeignKey("test_cases.id", ondelete="CASCADE"), index=True, comment="关联用例标识"
+    )
+    filename: Mapped[str] = mapped_column(String(160), comment="文件名")
+    digest: Mapped[str] = mapped_column(String(64), comment="完整文件 SHA-256")
+    size: Mapped[int] = mapped_column(Integer, comment="字节数")
+    note: Mapped[str] = mapped_column(String(500), comment="使用说明")
+    content: Mapped[bytes] = mapped_column(MATERIAL_BLOB, deferred=True, comment="文件原文，按需读取")
+    created_by: Mapped[str] = mapped_column(String(128), comment="创建人")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, comment="创建时间")
     retired_at: Mapped[datetime | None] = mapped_column(UTCDateTime, comment="替换或移除时间")
 
 
@@ -135,13 +184,19 @@ class CallbackTicketRow(Base):
 
     __tablename__ = "callback_tickets"
     __table_args__ = _table_args(comment="外部事件回调及单次消费记录")
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    test_case_id: Mapped[str] = mapped_column(ForeignKey("test_cases.id",ondelete="CASCADE"),index=True)
-    task_id: Mapped[str] = mapped_column(String(128),comment="发起会话标识")
-    execution_id: Mapped[str] = mapped_column(String(64),index=True,comment="独立 pytest 运行标识")
-    status: Mapped[str] = mapped_column(String(24),default="waiting",comment="waiting/received/consumed/expired/closed")
-    digest: Mapped[str] = mapped_column(String(64),default="",comment="去重用回调正文摘要")
-    payload: Mapped[str] = mapped_column(MEDIUM_TEXT,default="",deferred=True,comment="加密事件正文，消费后擦除")
-    created_at: Mapped[datetime] = mapped_column(UTCDateTime,default=_now)
-    expires_at: Mapped[datetime] = mapped_column(UTCDateTime,index=True,comment="最晚接收时间")
-    received_at: Mapped[datetime | None] = mapped_column(UTCDateTime,comment="首次有效回调时间")
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid, comment="回调凭证标识")
+    test_case_id: Mapped[str] = mapped_column(
+        ForeignKey("test_cases.id", ondelete="CASCADE"), index=True, comment="关联用例标识"
+    )
+    task_id: Mapped[str] = mapped_column(String(128), comment="发起会话标识")
+    execution_id: Mapped[str] = mapped_column(String(64), index=True, comment="独立 pytest 运行标识")
+    status: Mapped[str] = mapped_column(
+        String(24), default="waiting", comment="回调状态（waiting/received/consumed/expired/closed）"
+    )
+    digest: Mapped[str] = mapped_column(String(64), default="", comment="去重用回调正文摘要")
+    payload: Mapped[str] = mapped_column(
+        MEDIUM_TEXT, default="", deferred=True, comment="加密事件正文，消费后擦除"
+    )
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, comment="创建时间")
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True, comment="最晚接收时间")
+    received_at: Mapped[datetime | None] = mapped_column(UTCDateTime, comment="首次有效回调时间")

@@ -222,6 +222,7 @@ def prepare(args: argparse.Namespace) -> None:
         ("upgrade-from-0006.sql", "0006:head"),
         ("upgrade-from-0011.sql", "0011:head"),
         ("upgrade-from-0012.sql", "0012:head"),
+        ("upgrade-from-0013.sql", "0013:head"),
     ):
         with (output / filename).open("wb") as sql:
             subprocess.run(
