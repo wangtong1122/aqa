@@ -385,6 +385,15 @@ watch(
   <div class="page-wrap">
     <WorkspacePanel title="业务规则与知识库" :icon="BookOpen"
       hint="从代码和历史资料中提炼规则。修改规则后，系统会标出需重新核对的用例。">
+      <template #tasks>
+        <PageTaskWorkbench
+          ref="taskWorkbenchRef"
+          :project-id="store.activeProjectId"
+          scope="rules"
+          title="规则提炼任务"
+          @task-completed="onTaskDone"
+        />
+      </template>
       <template #actions>
         <el-button :icon="Sparkles" type="primary" :disabled="!store.activeProjectId" @click="openColdStartDialog">
           AI 提炼规则
@@ -409,14 +418,6 @@ watch(
           <el-button size="small" text @click="impactedCases = []">关闭提示</el-button>
         </div>
       </div>
-
-      <PageTaskWorkbench
-        ref="taskWorkbenchRef"
-        :project-id="store.activeProjectId"
-        scope="rules"
-        title="规则提炼任务"
-        @task-completed="onTaskDone"
-      />
 
       <div class="workspace-tabs">
         <el-tabs v-model="activeTab">

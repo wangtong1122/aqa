@@ -64,7 +64,6 @@ const route = useRoute()
 const router = useRouter()
 const store = useAppStore()
 const autopilotWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
-const autopilotWorkbenchWrapRef = ref<HTMLElement | null>(null)
 
 const loadingDetail = ref(false)
 const selectedProjectId = computed(() => store.activeProjectId)
@@ -1534,8 +1533,6 @@ async function triggerAutopilotRequest(force = false) {
   await loadProjectDetail(projectId)
   await nextTick()
   await autopilotWorkbenchRef.value?.watchTask(resp.task_id)
-  await nextTick()
-  autopilotWorkbenchWrapRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   ElMessage.success(`全自动 AI 测试已启动（版本 ${resp.version_name}），7 阶段智能体正在串联运行`)
 }
 
@@ -1608,6 +1605,16 @@ watch(
       refresh-label="刷新列表"
       @refresh="store.loadProjects()"
     >
+      <template #tasks>
+        <PageTaskWorkbench
+          v-if="detail"
+          ref="autopilotWorkbenchRef"
+          :project-id="detail.id"
+          scope="autopilot"
+          title="全自动测试进度"
+          @task-completed="onAutopilotCompleted"
+        />
+      </template>
       <template #actions>
         <el-button type="primary" :icon="Plus" @click="openCreateProject">新建项目</el-button>
       </template>
@@ -2231,18 +2238,6 @@ watch(
           </template>
           <el-empty v-else description="请在左侧选择一个项目进行配置" />
         </section>
-
-        <!-- 项目全自动 AI 测试流水线工作台（全智能体串联） -->
-        <div ref="autopilotWorkbenchWrapRef">
-          <PageTaskWorkbench
-            v-if="detail"
-            ref="autopilotWorkbenchRef"
-            :project-id="detail.id"
-            scope="autopilot"
-            title="全自动测试进度"
-            @task-completed="onAutopilotCompleted"
-          />
-        </div>
         </div>
       </div>
     </WorkspacePanel>

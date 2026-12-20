@@ -239,12 +239,6 @@ textarea,
 
 .workspace-body { padding: var(--gutter); }
 .workspace-tabs { padding: 4px var(--gutter) var(--gutter); }
-.workspace > .workbench-panel {
-  border: 0;
-  border-bottom: 1px solid var(--border-subtle);
-  border-radius: 0;
-  box-shadow: none;
-}
 
 h1,
 h2,

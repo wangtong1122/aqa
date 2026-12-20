@@ -3,8 +3,6 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  ArrowDown,
-  ArrowUp,
   Box,
   Check,
   CircleClose,
@@ -28,6 +26,7 @@ import {
 } from '@element-plus/icons-vue'
 import { tasksApi } from '@/api'
 import { ApiError, request, subscribeTaskStream } from '@/api/client'
+import TaskStatusEntry from '@/components/TaskStatusEntry.vue'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import { useAppStore } from '@/stores/app'
 import type {
@@ -122,7 +121,12 @@ const activeTaskId = ref('')
 const activeTask = ref<AgentTaskItem | null>(null)
 const taskEvents = ref<TaskEventItem[]>([])
 const tracking = ref<'idle' | 'live' | 'polling' | 'retrying'>('idle')
-const expanded = ref(Boolean(props.fixedTaskId))
+const drawerOpen = ref(false)
+const listError = ref('')
+const detailError = ref('')
+const scopeReady = computed(() => Boolean(props.fixedTaskId || (
+  props.projectId && (props.versionId || ['rules', 'autopilot'].includes(props.scope))
+)))
 const statusFilter = ref<'all' | 'running' | 'completed' | 'error'>('all')
 const activeInspectorTab = ref<'trace' | 'context' | 'summary'>('trace')
 const eventCategory = ref<'all' | 'llm' | 'tools' | 'milestones'>('all')
@@ -186,6 +190,7 @@ function stopStream() {
 
 function clearSelection() {
   stopStream()
+  detailError.value = ''
   activeTaskId.value = ''
   activeTask.value = null
   taskEvents.value = []
@@ -199,6 +204,7 @@ function pending(status?: string) {
 
 function ensureClock() {
   if (pending(activeTask.value?.status)) {
+    nowTick.value = Date.now()
     if (clockTimer === null) {
       clockTimer = window.setInterval(() => {
         nowTick.value = Date.now()
@@ -229,7 +235,7 @@ function triggerProgressEmit(ev: TaskEventItem) {
 }
 
 function scrollToBottom() {
-  if (!autoFollow.value) return
+  if (!drawerOpen.value || !autoFollow.value) return
   void nextTick(() => {
     const el = timelineRef.value
     if (el) {
@@ -247,11 +253,15 @@ function showDetail(task: AgentTaskItem) {
   scrollToBottom()
 }
 
-function finishTask(task: AgentTaskItem) {
-  stopStream()
+function notifyCompletion(task: AgentTaskItem) {
   store.notifyTaskCompleted()
   emit('task-completed', task)
-  if (!props.fixedTaskId) void loadScopedTasks(false)
+}
+
+function finishTask(task: AgentTaskItem) {
+  stopStream()
+  notifyCompletion(task)
+  if (!props.fixedTaskId) void loadScopedTasks(!drawerOpen.value)
 }
 
 async function selectAndWatchTask(taskId: string, notifyIfFinished = false): Promise<void> {
@@ -275,6 +285,7 @@ async function selectAndWatchTask(taskId: string, notifyIfFinished = false): Pro
       if (seq !== selectionSeq) return
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
         clearSelection()
+        detailError.value = error.message
         ElMessage.warning(error.message)
         return
       }
@@ -314,7 +325,8 @@ async function selectAndWatchTask(taskId: string, notifyIfFinished = false): Pro
     })
   } catch (error) {
     if (seq !== selectionSeq) return
-    ElMessage.error(error instanceof Error ? error.message : '无法加载任务详情，请刷新重试')
+    detailError.value = error instanceof Error ? error.message : '无法加载任务详情，请刷新重试'
+    ElMessage.error(detailError.value)
   } finally {
     if (seq === selectionSeq) loadingDetail.value = false
   }
@@ -323,11 +335,10 @@ async function selectAndWatchTask(taskId: string, notifyIfFinished = false): Pro
 async function loadScopedTasks(autoSelect = true): Promise<void> {
   const seq = ++loadSeq
   if (props.fixedTaskId) {
-    expanded.value = true
     await selectAndWatchTask(props.fixedTaskId)
     return
   }
-  if (!props.projectId || (!props.versionId && !['rules', 'autopilot'].includes(props.scope))) return
+  if (!scopeReady.value) return
   loadingList.value = true
   try {
     // 由接口统一判断项目、基线和子版本的范围。
@@ -338,25 +349,30 @@ async function loadScopedTasks(autoSelect = true): Promise<void> {
       limit: 40,
     })
     if (seq !== loadSeq) return
+    listError.value = ''
+    // 查看历史、或同时有多个任务时，未订阅的任务也可能结束。合并为一次业务刷新。
+    const previous = new Set(tasks.value.filter(t => pending(t.status) && t.id !== activeTaskId.value).map(t => t.id))
+    const finished = list.find(t => previous.has(t.id) && !pending(t.status))
     tasks.value = list
-    const running = list.find(t => pending(t.status))
-    if (running) expanded.value = true
+    if (finished) notifyCompletion(finished)
     if (!autoSelect) return
-    // 刷新列表时优先保留当前选择，避免新任务到来时打断用户查看历史记录。
-    const target = list.find(t => t.id === activeTaskId.value) || running || list[0]
-    if (!target) clearSelection()
+    // 抽屉内保留用户选择，关闭时只订阅进行中的任务，历史详情按需读取。
+    const selected = drawerOpen.value && list.find(t => t.id === activeTaskId.value)
+    const target = selected || currentTask.value
+    if (!target || (!drawerOpen.value && !pending(target.status))) clearSelection()
     else if (target.id !== activeTaskId.value || tracking.value === 'idle') {
-      await selectAndWatchTask(target.id)
+      await selectAndWatchTask(target.id, pending(target.status))
     }
   } catch (error) {
-    if (seq === loadSeq) ElMessage.error(error instanceof Error ? error.message : '无法加载任务列表，请刷新重试')
+    if (seq !== loadSeq) return
+    listError.value = error instanceof Error ? error.message : '无法加载任务列表，请刷新重试'
+    ElMessage.error(listError.value)
   } finally {
     if (seq === loadSeq) loadingList.value = false
   }
 }
 
 async function watchTask(taskId: string): Promise<void> {
-  expanded.value = true
   activeInspectorTab.value = 'trace'
   statusFilter.value = 'all'
   await Promise.all([selectAndWatchTask(taskId, true), !props.fixedTaskId && loadScopedTasks(false)])
@@ -367,18 +383,6 @@ async function refreshTasks(): Promise<void> {
 }
 
 defineExpose({ watchTask, refreshTasks })
-
-watch(
-  () => [props.projectId, props.versionId, props.scope, props.fixedTaskId],
-  () => {
-    clearSelection()
-    tasks.value = []
-    loadingList.value = false
-    statusFilter.value = 'all'
-    void loadScopedTasks(true)
-  },
-  { immediate: true }
-)
 
 // ---- 计算属性：列表、运行状态、6 维智能体遥测
 const pendingCount = computed(() => tasks.value.filter((t) => pending(t.status)).length)
@@ -397,9 +401,12 @@ const visibleTasks = computed(() => {
 
 const finishedIds = computed(() => visibleTasks.value.filter(t => !pending(t.status)).map(t => t.id))
 
-const hasContent = computed(() => {
-  if (props.fixedTaskId) return Boolean(activeTask.value || loadingDetail.value)
-  return tasks.value.length > 0 || Boolean(activeTask.value)
+// 列表按启动时间倒序排列。查看历史记录不会改变标题栏的任务范围。
+const currentTask = computed(() => {
+  if (props.fixedTaskId) return activeTask.value
+  return tasks.value.find(t => t.status === 'running')
+    || tasks.value.find(t => t.status === 'queued')
+    || tasks.value[0]
 })
 
 const isFullAutoTask = computed(() => normalizeWorkflow(activeTask.value?.workflow) === 'full_auto')
@@ -896,6 +903,93 @@ const elapsedText = computed(() => {
   return `${m}m ${String(s).padStart(2, '0')}s`
 })
 
+const runningLabels: Record<string, string> = {
+  rule_extraction: '正在提炼规则',
+  case_design: '正在生成用例',
+  case_import: '正在导入用例',
+  case_review: '正在评审用例',
+  script_generation: '正在生成脚本',
+  test_execution: '正在执行测试',
+  failure_triage: '正在分析失败原因',
+  exploration: '正在自主探索',
+  full_auto: '全自动测试中',
+}
+
+const entry = computed(() => {
+  const task = currentTask.value
+  const selected = task && task.id === activeTask.value?.id
+  if (listError.value || (detailError.value && (!task || task.id === activeTaskId.value))) {
+    return { status: 'error', label: '加载失败', compact: '加载失败' }
+  }
+  if (selected && tracking.value === 'retrying') {
+    return { status: 'error', label: '正在重连', compact: '重连中' }
+  }
+  if (!task) {
+    const label = loadingList.value || loadingDetail.value ? '同步中' : '待命'
+    return { status: 'idle', label, compact: label }
+  }
+  const status = task.status
+  const compact = statusLabel(status)
+  if (pendingCount.value > 1) {
+    const summary = status === 'queued' ? '排队中' : '进行中'
+    return { status, label: pendingLabel.value, compact: `${summary} ${pendingCount.value}` }
+  }
+  if (status === 'running') {
+    const label = runningLabels[normalizeWorkflow(task.workflow)] || compact
+    return { status, label, compact }
+  }
+  return { status, label: !props.fixedTaskId && !pending(status) ? '最近任务' + compact : compact, compact }
+})
+
+const entryDetail = computed(() => {
+  if (entry.value.status !== 'running' || pendingCount.value > 1 || currentTask.value?.id !== activeTask.value?.id) return ''
+  const stage = autopilotProgress.value
+  if (stage.runningIndex) return `第 ${stage.runningIndex}/${stage.total} 阶段`
+  if (liveMetrics.value.currentTurn) return `第 ${liveMetrics.value.currentTurn} 轮`
+  return elapsedText.value === '-' ? '' : elapsedText.value
+})
+
+function openDrawer() {
+  drawerOpen.value = true
+  statusFilter.value = 'all'
+  if (loadingList.value || loadingDetail.value) return
+  if (listError.value || detailError.value || !currentTask.value) {
+    void refreshTasks()
+  } else if (!pending(activeTask.value?.status) && currentTask.value.id !== activeTaskId.value) {
+    void selectAndWatchTask(currentTask.value.id, pending(currentTask.value.status))
+  }
+}
+
+function followCurrentTask() {
+  const task = currentTask.value
+  if (props.fixedTaskId || !task || pending(activeTask.value?.status)) return
+  if (pending(task.status) && task.id !== activeTaskId.value) void selectAndWatchTask(task.id, true)
+}
+
+// 单条任务由事件流同步。仅在还有其他排队或运行任务时补查列表。
+watch(
+  () => !loadingList.value && !listError.value && tasks.value.some(t => pending(t.status) && t.id !== activeTaskId.value),
+  (refresh, _, onCleanup) => {
+    if (!refresh) return
+    const timer = window.setTimeout(() => void loadScopedTasks(false), 5000)
+    onCleanup(() => window.clearTimeout(timer))
+  }
+)
+
+watch(
+  () => [props.projectId, props.versionId, props.scope, props.fixedTaskId],
+  () => {
+    clearSelection()
+    tasks.value = []
+    drawerOpen.value = false
+    listError.value = ''
+    loadingList.value = false
+    statusFilter.value = 'all'
+    void loadScopedTasks(true)
+  },
+  { immediate: true }
+)
+
 const filteredEvents = computed(() => {
   return taskEvents.value
     .map((ev, index) => ({ ev, index }))
@@ -1209,86 +1303,84 @@ async function handleCleanupFinished() {
 </script>
 
 <template>
-  <section v-if="hasContent" class="panel workbench-panel">
-    <!-- 工作台顶栏 -->
-    <div
-      class="workbench-head"
-      :class="{ clickable: !fixedTaskId }"
-      :role="fixedTaskId ? undefined : 'button'"
-      :tabindex="fixedTaskId ? undefined : 0"
-      :aria-expanded="fixedTaskId ? undefined : expanded"
-      @click="!fixedTaskId && (expanded = !expanded)"
-      @keydown.enter.self="!fixedTaskId && (expanded = !expanded)"
-      @keydown.space.prevent.self="!fixedTaskId && (expanded = !expanded)"
-    >
-      <div class="wb-head-left">
-        <span class="wb-icon-box">
-          <el-icon v-if="pendingCount > 0 || pending(activeTask?.status)" class="is-loading"><Loading /></el-icon>
-          <el-icon v-else><Cpu /></el-icon>
-        </span>
-        <div>
-          <div class="wb-title-row">
-            <h3 class="wb-title">{{ title }}</h3>
-            <span v-if="pendingCount > 0" class="status-pill pill-primary" role="status" aria-live="polite">
-              <span class="status-dot" /> {{ pendingLabel }}
-            </span>
-            <span v-else-if="activeTask" class="status-pill" :class="statusPillClass(activeTask.status)" role="status" aria-live="polite">
-              <span class="status-dot" /> {{ statusLabel(activeTask.status) }}
-            </span>
-            <span v-if="!fixedTaskId" class="wb-count num">最近 {{ tasks.length }} 条任务</span>
-          </div>
-          <div v-if="activeTask" class="wb-sub">
-            当前任务 · {{ WORKFLOW_LABELS[normalizeWorkflow(activeTask.workflow)] || activeTask.workflow }}
-            <template v-if="liveMetrics.modelAlias"> · 模型 <span class="mono">{{ liveMetrics.modelAlias }}</span></template>
-            <template v-if="liveMetrics.currentTurn"> · 第 <span class="num">{{ liveMetrics.currentTurn }}</span> 轮</template>
-            <template v-if="liveMetrics.totalTokens"> · {{ formatNumber(liveMetrics.totalTokens) }} Tokens</template>
-            · 耗时 <span class="num">{{ elapsedText }}</span>
-            <template v-if="taskCoverage">
-              · 文档覆盖
-              <span class="num">{{ taskCoverage.docs_covered ?? 0 }}/{{ taskCoverage.docs_total ?? 0 }}</span>
-              <template v-if="isRuleCoverage">
-                · 规则新增
-                <span class="num">{{ taskCoverage.rules_created ?? 0 }}</span> 条
+  <TaskStatusEntry
+    v-if="scopeReady"
+    :title="title"
+    v-bind="entry"
+    :detail="entryDetail"
+    :expanded="drawerOpen"
+    @open="openDrawer"
+  />
+  <el-drawer
+    v-model="drawerOpen"
+    append-to-body
+    destroy-on-close
+    size="var(--drawer-detail)"
+    body-class="task-drawer-body"
+    @opened="scrollToBottom"
+    @closed="followCurrentTask"
+  >
+    <template #header="{ titleId }">
+      <div class="workbench-head">
+        <div class="wb-head-left">
+          <img class="wb-assistant" src="@/assets/mint/assistant.webp" alt="" />
+          <div>
+            <div class="wb-title-row">
+              <h2 :id="titleId" class="wb-title">{{ title }}</h2>
+              <span v-if="activeTask" class="status-pill" :class="statusPillClass(activeTask.status)">
+                <span class="status-dot" /> {{ statusLabel(activeTask.status) }}
+              </span>
+              <span v-if="!fixedTaskId" class="wb-count num">最近 {{ tasks.length }} 条任务</span>
+            </div>
+            <div v-if="activeTask" class="wb-sub">
+              当前任务 · {{ WORKFLOW_LABELS[normalizeWorkflow(activeTask.workflow)] || activeTask.workflow }}
+              <template v-if="liveMetrics.modelAlias"> · 模型 <span class="mono">{{ liveMetrics.modelAlias }}</span></template>
+              <template v-if="liveMetrics.currentTurn"> · 第 <span class="num">{{ liveMetrics.currentTurn }}</span> 轮</template>
+              <template v-if="liveMetrics.totalTokens"> · {{ formatNumber(liveMetrics.totalTokens) }} Tokens</template>
+              · 耗时 <span class="num">{{ elapsedText }}</span>
+              <template v-if="taskCoverage">
+                · 文档覆盖
+                <span class="num">{{ taskCoverage.docs_covered ?? 0 }}/{{ taskCoverage.docs_total ?? 0 }}</span>
+                <template v-if="isRuleCoverage">
+                  · 规则新增
+                  <span class="num">{{ taskCoverage.rules_created ?? 0 }}</span> 条
+                </template>
+                <template v-else>
+                  · 规则覆盖
+                  <span class="num">{{ taskCoverage.rules_covered ?? 0 }}/{{ taskCoverage.rules_total ?? 0 }}</span>
+                </template>
               </template>
-              <template v-else>
-                · 规则覆盖
-                <span class="num">{{ taskCoverage.rules_covered ?? 0 }}/{{ taskCoverage.rules_total ?? 0 }}</span>
-              </template>
-            </template>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div class="wb-head-actions" @click.stop>
-        <el-button
-          v-if="store.canEdit && pending(activeTask?.status)"
-          type="danger"
-          plain
-          size="small"
-          :icon="CircleClose"
-          :loading="cancelling"
-          @click="handleCancelActive"
-        >
-          {{ activeTask?.status === 'queued' ? '取消排队' : '终止任务' }}
-        </el-button>
-        <el-button size="small" :icon="Refresh" :loading="loadingList || loadingDetail" @click="refreshTasks">
-          刷新
-        </el-button>
-        <el-button
-          v-if="!fixedTaskId"
-          size="small"
-          :icon="expanded ? ArrowUp : ArrowDown"
-          @click="expanded = !expanded"
-        >
-          {{ expanded ? '收起工作台' : '展开运行详情' }}
-        </el-button>
+        <div class="wb-head-actions">
+          <el-button
+            v-if="store.canEdit && pending(activeTask?.status)"
+            type="danger"
+            plain
+            size="small"
+            :icon="CircleClose"
+            :loading="cancelling"
+            @click="handleCancelActive"
+          >
+            {{ activeTask?.status === 'queued' ? '取消排队' : '终止任务' }}
+          </el-button>
+          <el-button size="small" :icon="Refresh" :loading="loadingList || loadingDetail" @click="refreshTasks">
+            刷新
+          </el-button>
+        </div>
       </div>
-    </div>
+    </template>
 
-    <!-- 展开后的深度工作台 -->
-    <div v-show="expanded || fixedTaskId" class="workbench-body">
-      <!-- 多任务切换与维护栏（非 fixedTaskId 模式显示） -->
-      <div v-if="!fixedTaskId" class="task-manager-bar">
+    <div class="workbench-body">
+      <div v-if="listError || detailError" class="callout-box callout-danger" role="alert">
+        {{ listError || detailError }}
+      </div>
+      <div v-if="!tasks.length && !activeTask && !listError && !detailError" class="empty-trace">
+        {{ loadingList || loadingDetail ? '正在同步任务…' : '当前范围暂无 AI 任务，启动后可在这里查看进度和结果。' }}
+      </div>
+      <div v-if="!fixedTaskId && tasks.length" class="task-manager-bar">
         <div class="filter-pills">
           <button
             v-for="opt in [
@@ -1366,7 +1458,7 @@ async function handleCleanupFinished() {
       <template v-if="activeTask">
         <!-- 7 阶段全自动智能体流水线进度条（仅 full_auto 展示） -->
         <div v-if="isFullAutoTask" class="autopilot-pipeline-panel">
-          <div v-if="store.canEdit && !pending(activeTask.status)" style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
+          <div v-if="store.canEdit && !pending(activeTask.status)" class="resume-actions">
             <el-dropdown :disabled="resumeBusy" @command="resumeStage">
               <el-button type="primary" plain :loading="resumeBusy">从指定阶段续跑 ▾</el-button>
               <template #dropdown>
@@ -1438,7 +1530,7 @@ async function handleCleanupFinished() {
                   </template>
                 </template>
                 <template v-else-if="activeTask.status === 'completed'">
-                  测试已完成。点击右侧按钮查看各步骤的结果。
+                  测试已完成，可查看各步骤的结果。
                 </template>
                 <template v-else-if="activeTask.status === 'failed'">
                   测试遇到问题。展开下方步骤查看出错原因。
@@ -2082,29 +2174,23 @@ async function handleCleanupFinished() {
         </div>
       </template>
     </div>
-  </section>
+  </el-drawer>
 </template>
 
 <style scoped>
-.workbench-panel {
-  overflow: hidden;
+:global(.el-drawer__body.task-drawer-body) {
+  padding: 0;
+  background: var(--bg-canvas);
 }
 
 .workbench-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex: 1;
+  min-width: 0;
   gap: 14px;
-  padding: 14px 18px;
-  background: var(--primary-soft);
-}
-
-.workbench-head.clickable {
-  cursor: pointer;
-}
-
-.workbench-head.clickable:hover {
-  background: var(--bg-hover);
+  margin-right: 12px;
 }
 
 .wb-head-left {
@@ -2114,19 +2200,7 @@ async function handleCleanupFinished() {
   min-width: 0;
 }
 
-.wb-icon-box {
-  width: 42px;
-  height: 42px;
-  border-radius: var(--radius-md);
-  background: var(--primary-soft);
-  border: 1px solid var(--primary-border);
-  color: var(--primary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  font-size: 16px;
-}
+.wb-assistant { width: 44px; flex: none; }
 
 .wb-title-row {
   display: flex;
@@ -2165,16 +2239,15 @@ async function handleCleanupFinished() {
 .wb-head-left > div { min-width: 0; overflow-wrap: anywhere; }
 
 @media (max-width: 760px) {
-  .workbench-head { flex-direction: column; align-items: stretch; gap: 10px; padding: 12px; }
+  .workbench-head { flex-direction: column; align-items: stretch; gap: 10px; }
   .wb-head-actions { justify-content: flex-end; }
   .wb-title-row { gap: 6px; }
   .wb-title { flex-basis: 100%; }
-  .wb-icon-box { display: none; }
+  .wb-assistant { display: none; }
   .wb-sub { margin-top: 6px; }
 }
 
 .workbench-body {
-  border-top: 1px solid var(--border);
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
@@ -2291,14 +2364,8 @@ async function handleCleanupFinished() {
 
 .telemetry-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
-}
-
-@media (max-width: 1440px) {
-  .telemetry-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 
 @media (max-width: 900px) {
@@ -2391,7 +2458,10 @@ async function handleCleanupFinished() {
   height: 7px;
   border-radius: 50%;
   background: var(--primary);
-  animation: pulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pulse-dot { animation: pulse 1.4s ease-in-out infinite; }
 }
 
 @keyframes pulse {
@@ -2460,9 +2530,10 @@ async function handleCleanupFinished() {
 
 .autopilot-pipeline-title-wrap {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 260px;
 }
 
+.autopilot-pipeline-title .status-pill { white-space: normal; }
 .autopilot-pipeline-title {
   display: flex;
   align-items: center;
@@ -2480,24 +2551,22 @@ async function handleCleanupFinished() {
   line-height: 1.5;
 }
 
+.resume-actions,
 .autopilot-quick-nav {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  flex-shrink: 0;
+  max-width: 100%;
 }
+.resume-actions { margin-bottom: 12px; }
+.autopilot-quick-nav .el-button + .el-button,
+.resume-actions .el-button + .el-button { margin-left: 0; }
 
 .autopilot-stage-grid {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-}
-
-@media (max-width: 1520px) {
-  .autopilot-stage-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
 }
 
 @media (max-width: 1080px) {

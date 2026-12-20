@@ -418,7 +418,7 @@ async function submitGenerate() {
       model: genForm.model || null,
     })
     genDialog.value = false
-    ElMessage.success('已提交用例生成任务，可在本页查看进度。')
+    ElMessage.success('已提交用例生成任务，可在标题栏的「AI 任务」查看进度。')
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '启动 AI 生成用例失败')
@@ -1358,6 +1358,17 @@ function compactRef(refStr: string): string {
 <template>
   <div class="page-wrap">
     <WorkspacePanel title="测试用例" :icon="ClipboardList" :badge="caseCount">
+      <template #tasks>
+        <PageTaskWorkbench
+          ref="taskWorkbenchRef"
+          :project-id="store.activeProjectId"
+          :version-id="store.activeVersionId"
+          scope="test_cases"
+          title="用例 AI 任务"
+          @task-completed="onTaskDone"
+          @task-progress="onTaskProgress"
+        />
+      </template>
       <template #tools>
         <el-dropdown trigger="click" placement="bottom-end">
           <el-button text class="more-actions" aria-label="更多用例操作">
@@ -1388,16 +1399,6 @@ function compactRef(refStr: string): string {
         </el-button>
       </template>
       <VersionWriteHint action="新建、导入、AI 生成、评审或执行用例" />
-
-      <PageTaskWorkbench
-        ref="taskWorkbenchRef"
-        :project-id="store.activeProjectId"
-        :version-id="store.activeVersionId"
-        scope="test_cases"
-        title="用例 AI 任务"
-        @task-completed="onTaskDone"
-        @task-progress="onTaskProgress"
-      />
 
       <div class="case-panel">
         <div class="case-filters">

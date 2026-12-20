@@ -27,6 +27,7 @@ defineEmits<{ refresh: [] }>()
           </button>
         </el-tooltip>
       </div>
+      <div v-if="$slots.tasks" class="page-tasks"><slot name="tasks" /></div>
       <el-button
         v-if="refreshLabel"
         text
@@ -55,6 +56,14 @@ defineEmits<{ refresh: [] }>()
   border-bottom: 1px solid var(--border-subtle);
 }
 .page-label { display: flex; flex-shrink: 0; align-items: center; gap: 10px; min-width: 0; margin-right: auto; }
+.page-head:has(.page-tasks) { flex-wrap: wrap; }
+.page-head:has(.page-tasks) .page-label { margin-right: 0; }
+.page-tasks {
+  flex: 1 0 210px;
+  container: task-slot / inline-size;
+  display: flex;
+  align-items: center;
+}
 .page-mark {
   display: grid;
   place-items: center;
@@ -102,6 +111,9 @@ defineEmits<{ refresh: [] }>()
 }
 .page-head :deep(.el-button.is-text) { padding-inline: 8px; color: var(--text-muted); }
 .page-head .page-refresh { width: var(--el-component-size); font-size: 16px; }
+@media (min-width: 1001px) and (max-width: 1250px) {
+  .page-head:has(.page-tasks) .page-actions :deep(.el-button) { font-size: 13px; padding-inline: 8px; }
+}
 @media (min-width: 721px) and (max-width: 1000px) {
   .page-head :deep(.el-button) { font-size: 13px; padding-inline: 8px; }
 }

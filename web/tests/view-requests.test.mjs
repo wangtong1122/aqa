@@ -10,17 +10,17 @@ const api = await loadModule('/src/api/index.ts')
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
 // 在独立作用域内运行实际 setup 和 watch，无需浏览器或挂载 Element Plus。
-async function setup(t, path, props = {}) {
+async function setup(t, path, props = {}, emit = () => {}) {
   const component = (await loadModule('/src/' + path + '.vue')).default
   const app = createSSRApp(component).use(createPinia()).provide(ssrContextKey, {})
   app.provide(routeLocationKey, { query: {} }).provide(routerKey, {})
   const scope = effectScope()
+  t.after(() => scope.stop())
   if (!globalThis.window) {
     globalThis.window = { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) }
     t.after(() => { delete globalThis.window })
   }
-  t.after(() => scope.stop())
-  return app.runWithContext(() => scope.run(() => component.setup(props, { expose() {} })))
+  return app.runWithContext(() => scope.run(() => component.setup(props, { emit, expose() {} })))
 }
 
 function defer(t, service, method) {
@@ -324,4 +324,76 @@ test('logout stops inbox reloads and invalidates pending unread counts', async t
   assert.equal(calls.length, 1)
   assert.equal(view.unread.value, 0)
   assert.equal(view.loading.value, false)
+})
+
+test('task entry loads history on demand and drops details when changing version', async t => {
+  const props = reactive({ projectId: 'shop', versionId: 'v1', scope: 'test_cases' })
+  const failed = { id: 'recent', status: 'failed' }
+  t.mock.method(api.tasksApi, 'list', async query => query.version_id === 'v1' ? [failed, { status: 'completed' }] : [])
+  const requests = defer(t, api.tasksApi, 'get')
+  const view = await setup(t, 'components/PageTaskWorkbench', props)
+  await tick()
+  assert.equal(view.entry.value.status, 'failed')
+  assert.equal(requests.length, 0)
+  view.openDrawer()
+  assert.equal(view.drawerOpen.value, true)
+  assert.deepEqual(requests[0].args, ['recent'])
+  props.versionId = 'v2'
+  await tick()
+  requests[0].resolve(failed)
+  await tick()
+  assert.equal(view.drawerOpen.value, false)
+  assert.equal(view.entry.value.status, 'idle')
+  assert.equal(view.activeTask.value, null)
+})
+
+test('task entry follows queue, live progress and completion without opening the drawer', async t => {
+  const events = []
+  let task = { id: 'new', status: 'queued', workflow: 'case_design' }
+  t.mock.method(api.tasksApi, 'list', async () => [{ ...task }])
+  t.mock.method(api.tasksApi, 'get', async () => ({ ...task }))
+  let stream
+  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
+    start(controller) { stream = controller },
+  })))
+  const view = await setup(t, 'components/PageTaskWorkbench', { projectId: 'shop', versionId: 'v1', scope: 'test_cases' },
+    (...args) => events.push(args))
+  Object.assign(window, { setInterval: () => 1, clearInterval() {} })
+  await tick()
+  assert.equal(view.entry.value.status, 'queued')
+  const send = event => stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'))
+  send({ type: 'task_status', status: 'running' })
+  send({ type: 'model_turn', data: { turn: 4 } })
+  await tick()
+  assert.equal(view.entry.value.label, '正在生成用例')
+  assert.equal(view.entryDetail.value, '第 4 轮')
+  task = { ...task, status: 'completed' }
+  send({ type: 'done', status: 'completed' })
+  await tick()
+  assert.equal(view.entry.value.status, 'completed')
+  assert.equal(view.drawerOpen.value, false)
+  assert.deepEqual(events, [['task-completed', task]])
+})
+
+test('history selection leaves the scoped running and queued counts intact', async t => {
+  const tasks = [
+    { id: 'queued', status: 'queued' },
+    { id: 'live', status: 'running' },
+    { id: 'old', status: 'failed' },
+  ]
+  t.mock.method(api.tasksApi, 'list', async () => tasks)
+  t.mock.method(api.tasksApi, 'get', async id => tasks.find(task => task.id === id))
+  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream()))
+  const view = await setup(t, 'components/PageTaskWorkbench', { projectId: 'shop', scope: 'rules' })
+  Object.assign(window, { setInterval: () => 1, clearInterval() {}, setTimeout: () => 2, clearTimeout() {} })
+  await tick()
+  assert.equal(view.activeTaskId.value, 'live')
+  view.openDrawer()
+  await view.selectAndWatchTask('old')
+  assert.equal(view.entry.value.label, '1 个运行中 · 1 个排队中')
+  assert.equal(view.activeTask.value.status, 'failed')
+  view.drawerOpen.value = false
+  view.followCurrentTask()
+  await tick()
+  assert.equal(view.activeTaskId.value, 'live')
 })

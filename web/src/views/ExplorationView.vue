@@ -258,7 +258,7 @@ async function submitLaunch() {
       model: form.model.trim() || null,
     })
     launchOpen.value = false
-    ElMessage.success('已提交探索任务，可在本页查看进度。')
+    ElMessage.success('已提交探索任务，可在标题栏的「AI 任务」查看进度。')
     await loadAll(resp.session_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '发起探索失败')
@@ -330,6 +330,18 @@ watch(
       refresh-label="刷新探索记录"
       @refresh="loadAll()"
     >
+      <template #tasks>
+        <PageTaskWorkbench
+          v-if="activeSession?.task_id"
+          :project-id="store.activeProjectId"
+          :version-id="store.activeVersionId"
+          scope="exploration"
+          :fixed-task-id="activeSession.task_id"
+          title="探索进度与操作记录"
+          @task-completed="loadAll()"
+          @task-progress="onExploreTaskProgress"
+        />
+      </template>
       <template #actions>
         <el-button type="primary" :icon="VideoPlay" :disabled="!store.canWriteVersion" @click="openLaunchDialog">开始自主探索</el-button>
       </template>
@@ -441,18 +453,6 @@ watch(
             <div v-if="activeSession.summary" class="callout-box callout-info" style="margin-bottom: 16px">
               <div><strong>AI 探索总结：</strong>{{ activeSession.summary }}</div>
             </div>
-
-            <PageTaskWorkbench
-              v-if="activeSession.task_id"
-              :project-id="store.activeProjectId"
-              :version-id="store.activeVersionId"
-              scope="exploration"
-              :fixed-task-id="activeSession.task_id"
-              title="探索进度与操作记录"
-              style="margin-bottom: 16px"
-              @task-completed="loadAll()"
-              @task-progress="onExploreTaskProgress"
-            />
 
             <!-- 发现缺陷与沉淀用例 -->
             <div v-if="(activeSession.defects?.length || 0) + (activeSession.proposed_cases?.length || 0) > 0" class="outcome-grid">

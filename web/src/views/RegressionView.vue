@@ -368,6 +368,16 @@ function compactRef(refStr: string): string {
       refresh-label="刷新回归用例"
       @refresh="loadData"
     >
+      <template #tasks>
+        <PageTaskWorkbench
+          ref="taskWorkbenchRef"
+          :project-id="store.activeProjectId"
+          :version-id="baselineVersionId"
+          scope="regression"
+          title="回归 AI 任务"
+          @task-completed="loadData"
+        />
+      </template>
       <template #actions>
         <el-button :icon="Cpu" @click="openCandidateDialog">从子版本加入 P0（{{ candidates.length }}）</el-button>
         <el-button :icon="Sparkles" @click="openAiGenDialog">AI 生成回归用例</el-button>
@@ -385,15 +395,6 @@ function compactRef(refStr: string): string {
       <div class="baseline-note">
         所有子版本共用这份核心回归列表，执行记录统一保存在「全部版本」下。
       </div>
-
-      <PageTaskWorkbench
-        ref="taskWorkbenchRef"
-        :project-id="store.activeProjectId"
-        :version-id="baselineVersionId"
-        scope="regression"
-        title="回归 AI 任务"
-        @task-completed="loadData"
-      />
 
       <!-- 汇总指标条 -->
       <section class="summary-strip metric-strip workspace-body">
@@ -812,7 +813,6 @@ function compactRef(refStr: string): string {
 
 <style scoped>
 .baseline-note { padding: 12px var(--gutter) 0; color: var(--text-muted); font-size: 13px; overflow-wrap: anywhere; }
-.baseline-note:has(+ .workbench-panel) { padding-bottom: 12px; }
 .summary-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
