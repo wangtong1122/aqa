@@ -46,6 +46,8 @@ import {
   SCRIPT_STATUS_MAP,
   SURFACE_KIND_OPTIONS,
   VERSION_STATUS_MAP,
+  versionDescription,
+  versionLabel,
   authStrategyLabel,
   formatBytes,
   formatNumber,
@@ -1166,7 +1168,7 @@ async function removeDatabase(row: ProjectDatabase) {
 // ---- 版本目录 CRUD（即时同步全局版本切换器）
 const verDialog = ref(false)
 const savingVer = ref(false)
-const editingVerId = ref('')
+const editingVersion = ref<ProjectVersion>()
 const verForm = reactive({
   name: '',
   description: '',
@@ -1174,9 +1176,9 @@ const verForm = reactive({
 })
 
 function openVersionModal(row?: ProjectVersion) {
-  editingVerId.value = row?.id || ''
-  verForm.name = row?.name || ''
-  verForm.description = row?.description || ''
+  editingVersion.value = row
+  verForm.name = row ? versionLabel(row) : ''
+  verForm.description = row ? versionDescription(row) : ''
   verForm.status = row?.status || 'active'
   verDialog.value = true
 }
@@ -1189,10 +1191,13 @@ async function submitVersion() {
   savingVer.value = true
   try {
     let createdId: string | undefined
-    if (editingVerId.value) {
-      await projectsApi.updateVersion(detail.value.id, editingVerId.value, {
-        name: verForm.name.trim(),
-        description: verForm.description.trim(),
+    const original = editingVersion.value
+    if (original) {
+      const name = verForm.name.trim()
+      const description = verForm.description.trim()
+      await projectsApi.updateVersion(detail.value.id, original.id, {
+        name: name === versionLabel(original) ? original.name : name,
+        description: description === versionDescription(original) ? original.description : description,
         status: verForm.status,
       })
     } else {
@@ -1224,7 +1229,7 @@ async function archiveVersion(row: ProjectVersion) {
     })
     await loadProjectDetail(detail.value.id)
     await store.refreshVersions()
-    ElMessage.success(row.status === 'archived' ? `已重新启用版本 ${row.name}` : `已归档版本 ${row.name}`)
+    ElMessage.success(row.status === 'archived' ? `已重新启用版本 ${versionLabel(row)}` : `已归档版本 ${versionLabel(row)}`)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '更新版本状态失败')
   }
@@ -1233,7 +1238,7 @@ async function archiveVersion(row: ProjectVersion) {
 async function removeVersion(row: ProjectVersion) {
   if (!detail.value) return
   if (row.is_baseline) {
-    ElMessage.warning('基线版本用于汇总整个项目的测试记录，不能删除。')
+    ElMessage.warning('「全部版本」用于汇总整个项目的测试记录，不能删除。')
     return
   }
   try {
@@ -1983,14 +1988,14 @@ watch(
                 <!-- Tab 6: 版本目录 -->
                 <el-tab-pane :label="`版本目录 (${detail.versions.length})`" name="versions" lazy>
                   <div class="tab-toolbar">
-                    <span class="tab-hint">基线版本用来查看整个项目的测试记录。每次迭代可以新建一个子版本，例如「12 月迭代」，在该版本下添加需求、编写用例和执行测试。</span>
+                    <span class="tab-hint">「全部版本」汇总整个项目的测试记录。每次迭代可以新建一个子版本，例如「12 月迭代」，在该版本下添加需求、编写用例和执行测试。</span>
                     <el-button type="primary" size="small" :icon="Plus" @click="openVersionModal()">新建版本</el-button>
                   </div>
                   <el-table :data="detail.versions" border stripe>
                     <el-table-column prop="name" label="版本名称" width="150">
                       <template #default="{ row }">
-                        <span class="mono" style="font-weight: 600">{{ row.name }}</span>
-                        <el-tag v-if="row.is_baseline" size="small" type="info" effect="plain" style="margin-left: 6px">基线</el-tag>
+                        <span class="mono" style="font-weight: 600">{{ versionLabel(row) }}</span>
+                        <el-tag v-if="row.is_baseline && versionLabel(row) !== '全部版本'" size="small" type="info" effect="plain" style="margin-left: 6px">全部版本</el-tag>
                         <el-tag v-if="row.id === store.activeVersionId" size="small" type="primary" style="margin-left: 6px">当前</el-tag>
                       </template>
                     </el-table-column>
@@ -2009,7 +2014,9 @@ watch(
                         <span v-else>项目总览</span>
                       </template>
                     </el-table-column>
-                    <el-table-column prop="description" label="版本说明" min-width="220" />
+                    <el-table-column prop="description" label="版本说明" min-width="220">
+                      <template #default="{ row }">{{ versionDescription(row) }}</template>
+                    </el-table-column>
                     <el-table-column label="创建时间" width="150">
                       <template #default="{ row }"><span class="num">{{ formatTime(row.created_at) }}</span></template>
                     </el-table-column>
@@ -2947,7 +2954,7 @@ watch(
     </el-dialog>
 
     <!-- 版本目录弹窗 -->
-    <el-dialog v-model="verDialog" :title="editingVerId ? '编辑版本' : '新建版本'" width="var(--dialog-compact)" destroy-on-close>
+    <el-dialog v-model="verDialog" :title="editingVersion ? '编辑版本' : '新建版本'" width="var(--dialog-compact)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="版本名称" required>
           <el-input v-model="verForm.name" placeholder="例如 S.2.40.1 或 20261216迭代" />

@@ -40,6 +40,18 @@ export const SURFACE_KIND_OPTIONS = [
   { value: 'miniapp', label: '小程序' },
 ] as const
 
+// 只替换系统默认显示名，保留接口原值和用户自定义的名称。
+export function versionLabel(version: { name: string; is_baseline?: boolean }): string {
+  return version.is_baseline && version.name === 'develop_基线版本' ? '全部版本' : version.name
+}
+
+export function versionDescription(version: { description: string; is_baseline?: boolean }): string {
+  if (version.is_baseline && version.description === '项目基线版本：聚合所有子版本的需求、用例、缺陷与测试结果') {
+    return '在这里查看所有子版本的需求、用例、缺陷和测试结果。'
+  }
+  return version.description
+}
+
 export const VERSION_STATUS_MAP: Record<string, { label: string; pill: string }> = {
   active: { label: '进行中', pill: 'pill-primary' },
   released: { label: '已发布', pill: 'pill-success' },

@@ -88,7 +88,7 @@ async function openExportDialog() {
     return
   }
   exportScope.value = selectedDefects.value.length ? 'selected' : 'filtered'
-  exportFilename.value = `${store.activeVersion?.name || '缺陷'}-BUG列表`
+  exportFilename.value = `${store.activeVersionLabel || '缺陷'}-BUG列表`
   exportDialog.value = true
   if (!exportOptions.value.length) {
     loadingExportOptions.value = true
@@ -120,7 +120,7 @@ async function submitExport() {
   }
   exporting.value = true
   try {
-    const rawName = exportFilename.value.trim() || `${store.activeVersion?.name || '缺陷'}-BUG列表`
+    const rawName = exportFilename.value.trim() || `${store.activeVersionLabel || '缺陷'}-BUG列表`
     const filename = rawName.toLowerCase().endsWith('.xlsx') ? rawName : `${rawName}.xlsx`
     await defectsApi.exportXlsx(
       store.activeProjectId,

@@ -37,7 +37,7 @@ const candidates = ref<CaseListItem[]>([])
 const runs = ref<TestRunSummary[]>([])
 const selectedCases = ref<CaseListItem[]>([])
 
-// 可加入基线回归的 P0 候选
+// 可加入核心回归的 P0 候选
 const candidateDialog = ref(false)
 const selectedCandidateIds = ref<string[]>([])
 const addingCandidates = ref(false)
@@ -86,7 +86,7 @@ async function runDiffSelect() {
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean)
-    // 匹配范围是跨版本的基线回归池，source_version_id 只指定从哪个子版本读取代码变更。
+    // 匹配范围是跨版本的核心回归池，source_version_id 只指定从哪个子版本读取代码变更。
     diffResult.value = await testCasesApi.selectRegressionByDiff(store.activeProjectId, baselineVersionId.value, {
       source_version_id: diffForm.source_version_id || undefined,
       strategy: diffForm.strategy,
@@ -112,7 +112,7 @@ async function runDiffMatchedCases() {
       auto_diagnose: true,
     })
     diffDialog.value = false
-    ElMessage.success(`已根据代码改动选出并开始执行 ${res.case_count} 条基线回归用例`)
+    ElMessage.success(`已根据代码改动选出并开始执行 ${res.case_count} 条核心回归用例`)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '按代码改动启动回归测试失败')
@@ -233,7 +233,7 @@ async function loadData() {
       void ensureRunDetail(regRuns[0].id)
     }
   } catch (err) {
-    if (request === latestList) ElMessage.error(err instanceof Error ? err.message : '加载基线核心回归用例失败')
+    if (request === latestList) ElMessage.error(err instanceof Error ? err.message : '加载核心回归用例失败')
   } finally {
     if (request === latestList) loading.value = false
   }
@@ -273,7 +273,7 @@ async function handleGenerateApiScripts() {
     ? selectedCases.value
     : cases.value.filter((c) => c.regression_kind === 'api')
   if (!targets.length) {
-    ElMessage.warning('没有可生成接口自动化脚本的 P0 基线回归用例')
+    ElMessage.warning('没有可生成接口自动化脚本的 P0 核心回归用例')
     return
   }
   generatingScripts.value = true
@@ -282,7 +282,7 @@ async function handleGenerateApiScripts() {
       case_ids: targets.map((c) => c.id),
       kind: 'regression_api',
     })
-    ElMessage.success(`已启动基线回归脚本生成任务（共 ${targets.length} 条）`)
+    ElMessage.success(`已启动核心回归脚本生成任务（共 ${targets.length} 条）`)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '触发批量生成脚本失败')
@@ -304,10 +304,10 @@ async function handleRunRegression() {
       case_ids: selectedCases.value.length ? selectedCases.value.map((c) => c.id) : [],
       auto_diagnose: true,
     })
-    ElMessage.success(`已触发基线核心回归执行（共 ${res.case_count} 条用例）`)
+    ElMessage.success(`已触发核心回归执行（共 ${res.case_count} 条用例）`)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '触发基线回归失败')
+    ElMessage.error(err instanceof Error ? err.message : '触发核心回归失败')
   } finally {
     runningRegression.value = false
   }
@@ -378,12 +378,12 @@ function compactRef(refStr: string): string {
           :disabled="!cases.length"
           @click="handleRunRegression"
         >
-          执行基线回归
+          执行核心回归
         </el-button>
       </template>
 
       <div class="baseline-note">
-        所有子版本共用这份回归列表，执行记录保存在基线版本「{{ baselineVersion?.name || 'develop_基线版本' }}」。
+        所有子版本共用这份核心回归列表，执行记录统一保存在「全部版本」下。
       </div>
 
       <PageTaskWorkbench
@@ -398,7 +398,7 @@ function compactRef(refStr: string): string {
       <!-- 汇总指标条 -->
       <section class="summary-strip metric-strip workspace-body">
         <div class="kpi-card">
-          <div class="kpi-label">基线回归用例数</div>
+          <div class="kpi-label">核心回归用例数</div>
           <div class="kpi-value num">{{ cases.length }}</div>
           <div class="kpi-sub">从子版本 P0 用例手动加入</div>
         </div>
@@ -423,7 +423,7 @@ function compactRef(refStr: string): string {
     <!-- 回归用例清单 -->
     <div class="panel">
       <div class="panel-header">
-        <h2 class="panel-title">基线核心回归用例列表（{{ cases.length }}）</h2>
+        <h2 class="panel-title">核心回归用例列表（{{ cases.length }}）</h2>
         <div class="filter-group">
           <el-button :icon="Filter" :disabled="!cases.length" @click="openDiffDialog">按代码改动选择用例</el-button>
           <el-button :icon="Cpu" :loading="generatingScripts" :disabled="!cases.length" @click="handleGenerateApiScripts">批量生成接口脚本</el-button>
@@ -650,7 +650,7 @@ function compactRef(refStr: string): string {
       </div>
     </div>
 
-    <!-- 从子版本 P0 用例加入基线回归池 -->
+    <!-- 从子版本 P0 用例加入核心回归池 -->
     <el-dialog v-model="candidateDialog" title="从子版本 P0 用例加入核心回归列表" width="var(--dialog-table)" destroy-on-close>
       <div class="callout-box callout-info" style="margin-bottom: 14px">
         这里列出所有子版本中已评审通过、但尚未加入核心回归列表的 P0 用例。勾选后点击「加入核心回归列表」。

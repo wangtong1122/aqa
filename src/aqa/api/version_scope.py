@@ -19,6 +19,11 @@ BASELINE_NAME = "develop_基线版本"
 BASELINE_DESCRIPTION = "在这里查看所有子版本的需求、用例、缺陷和测试结果。"
 
 
+def version_label(version: VersionRow) -> str:
+    """界面和导出文件使用显示名，保留数据库中的默认名及项目自定义名称。"""
+    return "全部版本" if version.is_baseline and version.name == BASELINE_NAME else version.name
+
+
 def get_version(db: Session, project_id: str, version_id: str) -> VersionRow:
     v = db.get(VersionRow, version_id)
     if not v or v.project_id != project_id:
@@ -85,7 +90,7 @@ def assert_writable_version(db: Session, project_id: str, version_id: str) -> Ve
     if getattr(v, "is_baseline", False):
         raise HTTPException(
             status_code=400,
-            detail="当前是基线版本。请在顶部「版本」中选择子版本后重试。如果还没有子版本，请点击「新建版本」。",
+            detail="当前选择了「全部版本」。请在顶部选择子版本，或点击「+」新建版本。",
         )
     return v
 

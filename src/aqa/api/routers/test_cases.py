@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, load_only
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
-from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
+from aqa.api.version_scope import assert_writable_version, scope_contains, version_label, version_scope
 from aqa.coordination.queue import enqueue_many
 from aqa.db.repositories.lists import CASE_COLUMNS, latest_scripts, scoped_rows
 from aqa.db.session import get_session, storage_root
@@ -346,7 +346,7 @@ def export_test_cases_xlsx(
         for r in db.scalars(select(RequirementRow).where(RequirementRow.id.in_(req_ids))).all()
     } if req_ids else {}
     ver_map = {
-        v.id: v.name
+        v.id: version_label(v)
         for v in db.scalars(select(VersionRow).where(VersionRow.project_id == project_id)).all()
     }
     kw = (body.keyword or "").strip().lower()
@@ -390,7 +390,7 @@ def export_test_cases_xlsx(
         export_rows.append(
             test_case_to_export_row(
                 c,
-                version_name=ver_map.get(c.version_id, ver.name),
+                version_name=ver_map.get(c.version_id, version_label(ver)),
                 requirement=req_map.get(c.requirement_id) if c.requirement_id else None,
                 round1=r1,
                 round2=r2,
@@ -398,7 +398,7 @@ def export_test_cases_xlsx(
         )
     from aqa.api.routers.runs_defects import _safe_xlsx_filename
 
-    filename = _safe_xlsx_filename(body.filename, f"{ver.name}-测试用例")
+    filename = _safe_xlsx_filename(body.filename, f"{version_label(ver)}-测试用例")
     data = build_test_cases_xlsx(export_rows, body.columns or None)
     headers = {
         "Content-Disposition": f"attachment; filename=\"test_cases.xlsx\"; filename*=UTF-8''{quote(filename)}",
@@ -1120,7 +1120,7 @@ def _baseline_version_for_project(db: Session, project_id: str) -> VersionRow:
         )
     )
     if not v:
-        raise HTTPException(status_code=404, detail="项目尚未生成基线版本")
+        raise HTTPException(status_code=404, detail="项目尚未创建「全部版本」汇总视图")
     return v
 
 
@@ -1178,7 +1178,7 @@ def toggle_baseline_regression(
         raise HTTPException(status_code=404, detail="测试用例不存在")
     if body.enabled:
         if tc.status != "approved":
-            raise HTTPException(status_code=400, detail="只有已评审通过的用例才能加入基线核心回归")
+            raise HTTPException(status_code=400, detail="只有已评审通过的用例才能加入核心回归")
         if tc.priority != "P0":
             raise HTTPException(status_code=400, detail="只有最高优先级（P0）的用例才能加入核心回归列表。")
     tc.baseline_regression = body.enabled

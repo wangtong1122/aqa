@@ -33,6 +33,7 @@ from aqa.api.version_scope import (
     is_baseline_version,
     scope_contains,
     validate_manifest,
+    version_label,
     version_scope,
 )
 from aqa.common import call_proxy_messages, clip_str
@@ -465,7 +466,7 @@ def get_evolution(project_id: str, version_id: str | None = None,
     decisions = db.scalars(
         select(ReleaseDecisionRow).where(ReleaseDecisionRow.project_id == project_id).order_by(ReleaseDecisionRow.created_at.desc()).limit(20)
     ).all()
-    v_name = {v.id: v.name for v in versions}
+    v_name = {v.id: version_label(v) for v in versions}
     current_gate = release_gate(db, target_v) if target_v else None
     trend = []
     sub_versions = [v for v in versions if not getattr(v, "is_baseline", False)]
@@ -733,11 +734,13 @@ def build_report(db, proj, ver, body, actor):
         build_id=body.build_id,
         environment=body.environment,
     )
+    label = version_label(ver)
+    default_title = f"{proj.name} · {label}测试报告" if ver.is_baseline else f"{proj.name} · {label} 版本测试报告"
     rep = TestReportRow(
         project_id=project_id,
         version_id=version_id,
         template_id=tpl.id if tpl else None,
-        title=clip_str(body.title or f"{proj.name} · {ver.name} 版本测试报告", 256),
+        title=clip_str(body.title or default_title, 256),
         content_md=md_text,
         content_html=html_text,
         stats=stats,

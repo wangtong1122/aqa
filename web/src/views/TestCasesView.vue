@@ -119,7 +119,7 @@ async function openExportDialog() {
     return
   }
   exportScope.value = selectedCases.value.length ? 'selected' : 'filtered'
-  exportFilename.value = `${store.activeVersion?.name || '测试用例'}-测试用例`
+  exportFilename.value = `${store.activeVersionLabel || '测试用例'}-测试用例`
   exportDialog.value = true
   if (!exportOptions.value.length) {
     loadingExportOptions.value = true
@@ -151,7 +151,7 @@ async function submitExport() {
   }
   exporting.value = true
   try {
-    const rawName = exportFilename.value.trim() || `${store.activeVersion?.name || '测试用例'}-测试用例`
+    const rawName = exportFilename.value.trim() || `${store.activeVersionLabel || '测试用例'}-测试用例`
     const filename = rawName.toLowerCase().endsWith('.xlsx') ? rawName : `${rawName}.xlsx`
     await testCasesApi.exportXlsx(
       store.activeProjectId,
@@ -1243,7 +1243,7 @@ async function toggleRegression(row: CaseListItem) {
     await loadCases()
     ElMessage.success(next ? `已将 ${row.code} 加入核心回归列表` : `已将 ${row.code} 移出核心回归列表`)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '更新基线回归状态失败')
+    ElMessage.error(err instanceof Error ? err.message : '更新核心回归状态失败')
   }
 }
 
@@ -1344,7 +1344,7 @@ function compactRef(refStr: string): string {
           AI 生成<span class="case-suffix">用例</span>
         </el-button>
       </template>
-      <VersionWriteHint action="新建、导入、AI 评审或执行用例" />
+      <VersionWriteHint action="新建、导入、AI 生成、评审或执行用例" />
 
       <PageTaskWorkbench
         ref="taskWorkbenchRef"
@@ -1515,7 +1515,7 @@ function compactRef(refStr: string): string {
             <template #default="{ row }">
               <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center">
                 <span v-if="row.baseline_regression" class="status-pill pill-primary">
-                  基线回归 · {{ row.regression_kind === 'api' ? '接口' : 'UI' }}
+                  核心回归 · {{ row.regression_kind === 'api' ? '接口' : 'UI' }}
                 </span>
                 <template v-if="row.latest_script">
                   <span class="status-pill pill-muted mono">v{{ row.latest_script.version }}</span>
@@ -1546,7 +1546,7 @@ function compactRef(refStr: string): string {
                   <el-dropdown-menu>
                     <el-dropdown-item v-if="narrow" :icon="Edit" @click="openCaseDrawer(row)">查看详情</el-dropdown-item>
                     <el-dropdown-item v-if="row.status === 'approved' && row.priority === 'P0'" @click="toggleRegression(row)">
-                      {{ row.baseline_regression ? '移出基线回归' : '加入基线回归' }}
+                      {{ row.baseline_regression ? '移出核心回归' : '加入核心回归' }}
                     </el-dropdown-item>
                     <el-dropdown-item :icon="Delete" @click="deleteCase(row)">删除</el-dropdown-item>
                   </el-dropdown-menu>
@@ -1899,7 +1899,7 @@ function compactRef(refStr: string): string {
     <el-dialog v-model="runDialog" title="执行测试用例" width="var(--dialog-short)" destroy-on-close>
       <el-form label-position="top">
         <div class="selection-banner" style="margin-bottom: 14px" role="status">
-          {{ store.activeProject?.name }} · {{ store.activeVersion?.name }} ·
+          {{ store.activeProject?.name }} · {{ store.activeVersionLabel }} ·
           {{ runCount === null ? (runCountError ? '读取失败，请重新打开执行窗口' : '正在核对用例数') : '本次选择 ' + runCount + ' 条用例' }}
         </div>
         <el-form-item label="执行范围">

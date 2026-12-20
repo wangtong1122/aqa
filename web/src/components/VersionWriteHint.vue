@@ -12,7 +12,7 @@ const store = useAppStore()
       请先在<router-link to="/projects">项目管理</router-link>中创建或选择项目。
     </template>
     <template v-else-if="store.isBaselineActive">
-      基线汇总所有子版本。要{{ action }}，请在顶部选择子版本，或点击「+」新建版本。
+      「全部版本」汇总了各子版本的数据。要{{ action }}，请在顶部选择子版本，或点击「+」新建版本。
     </template>
     <template v-else>请在顶部选择版本，或点击「+」新建版本。</template>
   </div>

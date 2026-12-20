@@ -37,6 +37,32 @@ test('only a selected subversion with a write role enables creation', async t =>
   assert.equal(store.canWriteVersion, false)
 })
 
+test('the default baseline displays as 全部版本 without renaming stored or custom versions', async t => {
+  const baseline = { id: 'base', name: 'develop_基线版本', is_baseline: true }
+  t.mock.method(projectsApi, 'listVersions', async () => [
+    baseline,
+    { id: 'v1', name: 'v1.0.0', is_baseline: false },
+  ])
+  await store.selectProject('first')
+  assert.equal(store.activeVersionLabel, '全部版本')
+  assert.equal(store.activeVersion.name, 'develop_基线版本')
+  assert.equal(store.canWriteVersion, false)
+  store.selectVersion('v1')
+  assert.equal(store.activeVersionLabel, 'v1.0.0')
+  assert.equal(store.canWriteVersion, true)
+  baseline.name = '自定义汇总'
+  await store.refreshVersions('base')
+  assert.equal(store.activeVersionLabel, '自定义汇总')
+})
+
+test('only the legacy system description is translated for the version directory', async () => {
+  const { versionDescription } = await loadModule('/src/utils/labels.ts')
+  const description = '项目基线版本：聚合所有子版本的需求、用例、缺陷与测试结果'
+  assert.equal(versionDescription({ is_baseline: true, description }), '在这里查看所有子版本的需求、用例、缺陷和测试结果。')
+  assert.equal(versionDescription({ is_baseline: false, description }), description)
+  assert.equal(versionDescription({ is_baseline: true, description: '自定义说明' }), '自定义说明')
+})
+
 test('rapid A → B → A switches ignore the first A response', async t => {
   const calls = []
   t.mock.method(projectsApi, 'listVersions', () => new Promise(resolve => calls.push(resolve)))

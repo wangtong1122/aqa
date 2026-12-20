@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
+import { versionLabel } from '@/utils/labels'
 import { authApi, projectsApi } from '@/api'
 import { getStoredToken, setStoredToken } from '@/api/client'
 import type { ProjectSummary, ProjectVersion, UserInfo } from '@/types/api'
@@ -31,6 +32,7 @@ export const useAppStore = defineStore('app', () => {
   const isAuthenticated = computed(() => Boolean(user.value))
   const activeProject = computed(() => projects.value.find((p) => p.id === activeProjectId.value) || null)
   const activeVersion = computed(() => versions.value.find((v) => v.id === activeVersionId.value) || null)
+  const activeVersionLabel = computed(() => activeVersion.value ? versionLabel(activeVersion.value) : '')
   const isBaselineActive = computed(() => Boolean(activeVersion.value?.is_baseline))
 
   const canWriteVersion = computed(() => canEdit.value && !!activeVersion.value && !isBaselineActive.value)
@@ -174,6 +176,7 @@ export const useAppStore = defineStore('app', () => {
     versions,
     activeVersionId,
     activeVersion,
+    activeVersionLabel,
     isBaselineActive,
     loadingContext,
     lastCompletedSeq,

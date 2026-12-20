@@ -24,7 +24,7 @@ import { useMedia } from '@/utils/useMedia'
 import PersonalInbox from '@/components/PersonalInbox.vue'
 import { projectsApi } from '@/api'
 import { useAppStore } from '@/stores/app'
-import { VERSION_STATUS_MAP } from '@/utils/labels'
+import { VERSION_STATUS_MAP, versionLabel } from '@/utils/labels'
 
 const inbox = ref<InstanceType<typeof PersonalInbox>>()
 const route = useRoute()
@@ -465,17 +465,17 @@ onBeforeUnmount(() => {
                 :model-value="store.activeVersionId"
                 placeholder="选择版本"
                 class="version-select"
-                :title="store.activeVersion?.name"
+                :title="store.activeVersionLabel"
                 :disabled="!store.activeProjectId"
                 aria-label="切换当前版本"
                 @update:model-value="store.selectVersion"
               >
                 <template #prefix><GitBranch :size="16" /></template>
-                <el-option v-for="v in store.versions" :key="v.id" :label="v.name" :value="v.id">
+                <el-option v-for="v in store.versions" :key="v.id" :label="versionLabel(v)" :value="v.id">
                   <div class="ver-option-row">
-                    <span>{{ v.name }}</span>
-                    <el-tag v-if="v.is_baseline" size="small" type="info" effect="plain">基线</el-tag>
-                    <span class="status-pill" :class="VERSION_STATUS_MAP[v.status]?.pill || 'pill-muted'">
+                    <span>{{ versionLabel(v) }}</span>
+                    <el-tag v-if="v.is_baseline" size="small" type="info" effect="plain">汇总</el-tag>
+                    <span v-else class="status-pill" :class="VERSION_STATUS_MAP[v.status]?.pill || 'pill-muted'">
                       {{ VERSION_STATUS_MAP[v.status]?.label || v.status }}
                     </span>
                   </div>
@@ -488,11 +488,11 @@ onBeforeUnmount(() => {
                 <el-tooltip placement="bottom" :trigger="['hover', 'focus']">
                   <template #content>
                     <div class="version-help-text">
-                      <strong>基线版本</strong>汇总所有子版本的需求、用例、缺陷和执行记录，也可以管理和运行核心回归测试。<br />
+                      <strong>全部版本</strong>汇总整个项目的需求、用例、缺陷和执行记录。<br />
                       <strong>子版本</strong>用于新增需求、用例和缺陷，以及运行需求测试和 AI 自主探索。
                     </div>
                   </template>
-                  <button type="button" class="version-help" aria-label="查看基线版本和子版本说明">
+                  <button type="button" class="version-help" aria-label="查看全部版本和子版本说明">
                     <CircleHelp :size="16" />
                   </button>
                 </el-tooltip>

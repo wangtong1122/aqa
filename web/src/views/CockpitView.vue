@@ -252,7 +252,7 @@ async function handleExportReport() {
   exporting.value = true
   try {
     const rep = await reportsApi.generate(store.activeProjectId, store.activeVersionId, {})
-    const verName = store.activeVersion?.name || 'version'
+    const verName = store.activeVersionLabel || 'version'
     await reportsApi.exportReport(
       store.activeProjectId,
       store.activeVersionId,

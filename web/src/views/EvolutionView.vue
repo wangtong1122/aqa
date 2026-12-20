@@ -347,7 +347,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
               <div class="gate-top">
                 <div>
                   <div style="font-size: 15px; font-weight: 600; color: var(--text-strong)">
-                    当前版本上线评估（{{ store.activeVersion?.name || '-' }}）
+                    当前版本上线评估（{{ store.activeVersionLabel || '-' }}）
                   </div>
                   <p style="margin: 4px 0 0; font-size: 13px; color: var(--text)">{{ data.current_gate.summary }}</p>
                 </div>

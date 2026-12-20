@@ -22,6 +22,7 @@ from markdown_it.token import Token
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from aqa.api.version_scope import version_label
 from aqa.config import workspace_root
 from aqa.context.hub import _normalize_cov_path, build_coverage_ledger
 from aqa.db.session import storage_root
@@ -719,7 +720,16 @@ def render_version_report(
         environment=environment,
     )
     now_str = datetime.now(UTC).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    tpl = _SANDBOX_JINJA.from_string(template_md or DEFAULT_REPORT_TEMPLATE)
+    template = template_md or DEFAULT_REPORT_TEMPLATE
+    label = version_label(version)
+    # 保留已有模板使用的 version.name，不修改持久化版本。
+    if label != version.name:
+        fields = {column.name: getattr(version, column.name) for column in VersionRow.__table__.columns}
+        fields["name"] = label
+        version = VersionRow(**fields)
+        # 兼容已保存的标准报告标题，避免出现“全部版本 版本测试报告”。
+        template = template.replace("{{ version.name }} 版本测试报告", "{{ version.name }}测试报告", 1)
+    tpl = _SANDBOX_JINJA.from_string(template)
     content_md = tpl.render(
         project=project,
         version=version,
@@ -736,7 +746,7 @@ def render_version_report(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>{project.name} · {version.name} 测试报告</title>
+<title>{project.name} · {label} 测试报告</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; color: #101828; background: #f8fafc; margin: 0; padding: 32px; line-height: 1.65; }}
   main {{ max-width: 1040px; margin: 0 auto; background: #fff; border: 1px solid #e4e7ec; border-radius: 10px; padding: 36px 44px; }}

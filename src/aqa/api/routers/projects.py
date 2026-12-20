@@ -862,7 +862,7 @@ def create_version(project_id: str, body: VersionIn, user: UserRow = Depends(req
     if db.scalar(select(VersionRow).where(VersionRow.project_id == project_id, VersionRow.name == body.name)):
         raise HTTPException(status_code=409, detail=f"版本 {body.name} 已存在")
     if body.name == BASELINE_NAME:
-        raise HTTPException(status_code=409, detail=f"{BASELINE_NAME} 是系统基线版本名称，请使用其他子版本名称")
+        raise HTTPException(status_code=409, detail=f"{BASELINE_NAME} 是「全部版本」的系统保留名称，请使用其他子版本名称")
     v = VersionRow(project_id=project_id, **body.model_dump())
     db.add(v)
     db.commit()
@@ -885,7 +885,7 @@ def update_version(project_id: str, version_id: str, body: VersionIn, user: User
     if duplicate:
         raise HTTPException(status_code=409, detail=f"版本名称 {body.name} 已存在")
     if body.name == BASELINE_NAME and not getattr(v, "is_baseline", False):
-        raise HTTPException(status_code=409, detail=f"{BASELINE_NAME} 是系统基线版本名称，请使用其他子版本名称")
+        raise HTTPException(status_code=409, detail=f"{BASELINE_NAME} 是「全部版本」的系统保留名称，请使用其他子版本名称")
     v.name = body.name
     v.description = body.description
     v.status = body.status
@@ -900,6 +900,6 @@ def delete_version(project_id: str, version_id: str, user: UserRow = Depends(req
     if not v or v.project_id != project_id:
         raise HTTPException(status_code=404, detail="版本不存在")
     if getattr(v, "is_baseline", False):
-        raise HTTPException(status_code=400, detail="基线版本用于汇总整个项目的测试记录，不能删除。")
+        raise HTTPException(status_code=400, detail="「全部版本」用于汇总整个项目的测试记录，不能删除。")
     delete_with_snapshots(db, v)
     return {"deleted": version_id}

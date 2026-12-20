@@ -337,6 +337,11 @@ def test_baseline_version_and_regression_lifecycle(tmp_path: Path, monkeypatch: 
             bid = versions[0]["id"]
             assert proj["latest_version"]["id"] == bid
 
+            report = client.post(f"/api/v1/projects/basep/versions/{bid}/reports/generate", headers=headers, json={}).json()
+            assert "全部版本测试报告" in report["title"] and "全部版本测试报告" in report["content_md"]
+            assert "develop_基线版本" not in report["content_md"]
+            assert client.get("/api/v1/projects/basep/versions", headers=headers).json()[0]["name"] == "develop_基线版本"
+
             # 基线版本不可删除、不可直接新建需求/用例
             assert client.delete(f"/api/v1/projects/basep/versions/{bid}", headers=headers).status_code == 400
             assert client.post(

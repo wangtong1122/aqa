@@ -14,7 +14,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, load_only
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
-from aqa.api.version_scope import assert_writable_version, scope_contains, validate_manifest, version_scope
+from aqa.api.version_scope import (
+    assert_writable_version,
+    scope_contains,
+    validate_manifest,
+    version_label,
+    version_scope,
+)
 from aqa.config import workspace_root
 from aqa.coordination.queue import enqueue_many
 from aqa.db.repositories.lists import DEFECT_COLUMNS, DefectRelations, defect_relations, scoped_rows
@@ -460,7 +466,7 @@ def export_defects_xlsx(
         for r in db.scalars(select(RequirementRow).where(RequirementRow.id.in_(req_ids))).all()
     } if req_ids else {}
     ver_map = {
-        v.id: v.name
+        v.id: version_label(v)
         for v in db.scalars(select(VersionRow).where(VersionRow.project_id == project_id)).all()
     }
     kw = (body.keyword or "").strip().lower()
@@ -483,12 +489,12 @@ def export_defects_xlsx(
         export_rows.append(
             defect_to_export_row(
                 d,
-                version_name=ver_map.get(d.version_id, ver.name),
+                version_name=ver_map.get(d.version_id, version_label(ver)),
                 test_case=tc,
                 requirement=req_map.get(d.requirement_id) if d.requirement_id else None,
             )
         )
-    filename = _safe_xlsx_filename(body.filename, f"{ver.name}-BUG列表")
+    filename = _safe_xlsx_filename(body.filename, f"{version_label(ver)}-BUG列表")
     data = build_defects_xlsx(export_rows, body.columns or None)
     headers = {
         "Content-Disposition": f"attachment; filename=\"defects.xlsx\"; filename*=UTF-8''{quote(filename)}",
