@@ -25,7 +25,13 @@ from aqa.api.version_scope import (
 )
 from aqa.config import workspace_root
 from aqa.coordination.queue import enqueue_many
-from aqa.db.repositories.lists import DEFECT_COLUMNS, DefectRelations, defect_relations, scoped_rows
+from aqa.db.repositories.lists import (
+    DEFECT_COLUMNS,
+    DefectRelations,
+    case_results,
+    defect_relations,
+    scoped_rows,
+)
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -443,20 +449,13 @@ def case_run_history(
         raise HTTPException(status_code=404, detail="用例不存在")
     # 先按用例筛选，再分页，避免其他批次挤掉这条用例的历史。
     stmt = (
-        select(TestResultRow, TestRunRow.started_at, TestRunRow.kind, TestRunRow.scope["exec_run_id"].as_string())
-        .join(TestRunRow, TestResultRow.run_id == TestRunRow.id)
-        .where(TestResultRow.test_case_id == case_id, TestRunRow.project_id == project_id)
+        case_results(project_id, scope)
+        .where(TestResultRow.test_case_id == case_id)
+        .add_columns(TestRunRow.started_at, TestRunRow.kind, TestRunRow.scope["exec_run_id"].as_string())
     )
-    if scope is not None:
-        # 核心回归批次挂在基线，结果仍属于上面已校验的子版本用例。
-        baseline = select(VersionRow.id).where(VersionRow.project_id == project_id, VersionRow.is_baseline.is_(True))
-        stmt = stmt.where(
-            TestRunRow.version_id.in_(scope)
-            | ((TestRunRow.kind == "regression") & TestRunRow.version_id.in_(baseline))
-        )
     total = db.scalar(stmt.with_only_columns(func.count(TestResultRow.id)))
     rows = db.execute(
-        stmt.order_by(TestRunRow.started_at.desc(), TestResultRow.created_at.desc(), TestResultRow.id.desc())
+        stmt.order_by(TestRunRow.started_at.desc(), TestRunRow.id.desc(), TestResultRow.created_at.desc(), TestResultRow.id.desc())
         .offset((page - 1) * page_size).limit(page_size)
     )
     return {

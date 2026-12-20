@@ -407,6 +407,7 @@ export interface CaseExpectation {
 }
 
 export interface TestScriptSummary {
+  created_at: string
   id: string
   version: number
   kind: 'executable' | 'regression_api'
@@ -451,6 +452,7 @@ export interface TestCaseItem {
   review_feedback: Record<string, unknown> | null
   reviewed_by: string | null
   reviewed_at: string | null
+  latest_run: { started_at: string; outcome: string; script_version: number } | null
   latest_script: TestScriptSummary | null
   created_at: string
 }
@@ -460,9 +462,9 @@ export type CaseIndexItem = Pick<TestCaseItem, 'id' | 'code' | 'title' | 'module
 export type CaseListItem = Pick<TestCaseItem,
   'id' | 'code' | 'project_id' | 'version_id' | 'requirement_id' | 'title' | 'module' |
   'dimension' | 'priority' | 'trace' | 'status' | 'in_regression' | 'baseline_regression' |
-  'regression_kind' | 'version' | 'defect_count'
+  'regression_kind' | 'version' | 'defect_count' | 'latest_run'
 > & {
-  latest_script: Pick<TestScriptSummary, 'id' | 'version' | 'verification_status' | 'verification_note'> | null
+  latest_script: Pick<TestScriptSummary, 'id' | 'version' | 'created_at' | 'verification_status' | 'verification_note'> | null
 }
 
 export interface ChecklistItemDef {

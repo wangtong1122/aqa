@@ -4,7 +4,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, load_only
 
 from aqa.db.tables import (
@@ -12,6 +12,8 @@ from aqa.db.tables import (
     DefectObservationRow,
     DefectRow,
     TestCaseRow,
+    TestResultRow,
+    TestRunRow,
     TestScriptRow,
     VersionRow,
 )
@@ -94,6 +96,7 @@ def latest_scripts(
                 load_only(
                     TestScriptRow.test_case_id,
                     TestScriptRow.version,
+                    TestScriptRow.created_at,
                     TestScriptRow.verification_status,
                     TestScriptRow.verification_note,
                     raiseload=True,
@@ -101,6 +104,53 @@ def latest_scripts(
             )
         scripts.update((row.test_case_id, row) for row in db.scalars(stmt))
     return scripts
+
+
+def case_results(project_id: str, scope: list[str] | None):
+    """列表与执行历史共用范围。调用方先校验用例归属，再按用例 ID 筛选。"""
+    stmt = (
+        select(TestResultRow)
+        .join(TestRunRow, TestResultRow.run_id == TestRunRow.id)
+        .where(TestRunRow.project_id == project_id)
+    )
+    if scope is not None:
+        # 核心回归的批次挂在基线，结果仍属于参与回归的子版本用例。
+        baseline = select(VersionRow.id).where(VersionRow.project_id == project_id, VersionRow.is_baseline.is_(True))
+        stmt = stmt.where(
+            TestRunRow.version_id.in_(scope)
+            | ((TestRunRow.kind == "regression") & TestRunRow.version_id.in_(baseline))
+        )
+    return stmt
+
+
+def latest_case_runs(
+    db: Session, project_id: str, scope: list[str] | None, case_ids: Iterable[str]
+) -> dict[str, dict]:
+    """每个用例只取最近一次执行摘要，不读取断言、日志或录像。"""
+    latest = {}
+    # 同次执行可能有多组参数，优先展示异常、失败，避免被另一组的通过覆盖。
+    priority = case({"error": 3, "failed": 2, "passed": 1}, value=TestResultRow.outcome, else_=0)
+    rank = func.row_number().over(
+        partition_by=TestResultRow.test_case_id,
+        order_by=(TestRunRow.started_at.desc(), TestRunRow.id.desc(), priority.desc(), TestResultRow.id.desc()),
+    )
+    for ids in _batches(case_ids):
+        ranked = (
+            case_results(project_id, scope)
+            .where(TestResultRow.test_case_id.in_(ids))
+            .with_only_columns(
+                TestResultRow.test_case_id, TestRunRow.started_at, TestResultRow.outcome,
+                TestResultRow.script_version, rank.label("rn"),
+            )
+            .subquery()
+        )
+        for row in db.execute(select(ranked).where(ranked.c.rn == 1)):
+            latest[row.test_case_id] = {
+                "started_at": row.started_at.isoformat(),
+                "outcome": row.outcome,
+                "script_version": row.script_version,
+            }
+    return latest
 
 
 def case_defect_pairs(project_id: str, scope: list[str] | None, ids: list[str] | None = None):

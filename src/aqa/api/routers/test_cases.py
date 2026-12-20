@@ -26,6 +26,7 @@ from aqa.db.repositories.lists import (
     CASE_COLUMNS,
     case_defect_pairs,
     case_defects,
+    latest_case_runs,
     latest_scripts,
     scoped_rows,
 )
@@ -227,9 +228,10 @@ def _case_views(
         return []
     ids = [c.id for c in rows]
     scripts = latest_scripts(db, ids, summary=summary)
+    runs = latest_case_runs(db, rows[0].project_id, scope, ids)
     defects = case_defects(db, rows[0].project_id, scope, ids, summary=summary)
     return [
-        {**_render_case(c, scripts.get(c.id), summary=summary), **defects.get(c.id, {})}
+        {**_render_case(c, scripts.get(c.id), summary=summary), "latest_run": runs.get(c.id), **defects.get(c.id, {})}
         for c in rows
     ]
 
@@ -238,7 +240,7 @@ def _render_case(c: TestCaseRow, script: TestScriptRow | None, *, summary: bool 
     latest = None
     if script:
         latest = {
-            "id": script.id, "version": script.version,
+            "id": script.id, "version": script.version, "created_at": script.created_at.isoformat(),
             "verification_status": script.verification_status or "passed",
             "verification_note": script.verification_note or "",
         }

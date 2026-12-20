@@ -320,3 +320,42 @@ def test_project_summary_query_count_and_latest_version(client):
     login = client.post("/api/v1/auth/login", json=account).json()
     client.headers["Authorization"] = "Bearer " + login["access_token"]
     assert client.get("/api/v1/projects").json() == [by_id["orders"]]
+
+
+def test_case_page_shows_latest_script_and_execution_without_loading_logs(client):
+    from datetime import UTC, datetime, timedelta
+
+    from aqa.db.tables import TestResultRow as Result
+    from aqa.db.tables import TestRunRow as Run
+
+    baseline = seed()
+    start = datetime(2026, 1, 5, 2, 30, tzinfo=UTC)
+    saved = start + timedelta(hours=1)
+    with session_scope() as db:
+        db.scalar(select(Script).filter_by(test_case_id="c0", version=2)).created_at = saved
+        for rid, version, kind, hours in (
+            ("old", "v1", "requirement", -1),
+            ("latest", baseline, "regression", 0),
+            ("other", "v2", "requirement", 1),
+            ("queued", "v1", "requirement", 2),
+        ):
+            db.add(Run(id=rid, project_id="orders", version_id=version, kind=kind,
+                       started_at=start + timedelta(hours=hours), status="queued" if rid == "queued" else "completed"))
+        db.flush()
+        db.add_all([
+            Result(run_id="old", test_case_id="c0", outcome="passed"),
+            Result(run_id="latest", test_case_id="c0", script_version=1, outcome="failed", param_key="a"),
+            Result(run_id="latest", test_case_id="c0", script_version=1, outcome="passed", param_key="b"),
+            Result(run_id="other", test_case_id="c0", outcome="passed"),
+        ])
+
+    path = VERSION + "/test-cases"
+    with queries() as sql:
+        rows = client.get(path, params={"summary": True, "ids": ["c0", "c1", "c2"]}).json()
+    assert rows[0]["latest_script"]["created_at"] == saved.isoformat()
+    assert rows[0]["latest_run"] == {"started_at": start.isoformat(), "outcome": "failed", "script_version": 1}
+    assert rows[1]["latest_script"] and rows[1]["latest_run"] is None
+    assert rows[2]["latest_script"] is None and rows[2]["latest_run"] is None
+    assert sum("FROM test_results" in s for s in sql) == 1
+    assert all("test_results.error_message" not in s and "test_results.evidence" not in s for s in sql)
+    assert datetime.fromisoformat(client.get(path + "/c0/runs").json()["items"][0]["started_at"]) == start

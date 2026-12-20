@@ -61,6 +61,7 @@ import {
   formatTime,
 } from '@/utils/labels'
 import CaseRunHistory from '@/components/CaseRunHistory.vue'
+import { outcomes } from '@/utils/runHistory'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
 const route = useRoute()
@@ -271,6 +272,7 @@ const caseCount = computed(() => {
   return (hasActiveFilters.value ? '匹配 ' : '') + filteredCases.value.length + ' 条'
 })
 
+const compactCases = useMedia('(max-width: 1439px)')
 const narrow = useMedia('(max-width: 959px)')
 const phone = useMedia('(max-width: 479px)')
 const casePage = ref(1)
@@ -1154,7 +1156,7 @@ function openNewCaseDrawer() {
   caseDrawerOpen.value = true
 }
 
-async function openCaseDrawer(item: CaseIndexItem, tab: 'edit' | 'defects' = 'edit') {
+async function openCaseDrawer(item: CaseIndexItem, tab: 'edit' | 'defects' | 'runs' | 'script' = 'edit') {
   const token = ++detailRequest
   const { activeProjectId, activeVersionId } = store
   if (!activeProjectId || !activeVersionId) return
@@ -1482,7 +1484,7 @@ function compactRef(refStr: string): string {
           <el-select v-if="moreFilters || filterReq" v-model="filterReq" clearable placeholder="按需求筛选" style="width: 210px">
             <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
           </el-select>
-          <el-checkbox v-if="moreFilters && !narrow" v-model="showTechnical">显示需求、追溯与脚本状态</el-checkbox>
+          <el-checkbox v-if="moreFilters && !narrow" v-model="showTechnical">显示需求、追溯、回归与脚本验证信息</el-checkbox>
           <el-button v-if="hasActiveFilters" link type="primary" @click="resetFilters">重置筛选</el-button>
         </div>
         <section class="case-workflow" :class="{ 'has-selection': selectedCases.length }" aria-labelledby="case-workflow-title">
@@ -1534,14 +1536,18 @@ function compactRef(refStr: string): string {
             </div>
           </template>
           <el-table-column type="selection" :reserve-selection="true" width="44" />
-          <el-table-column v-if="!narrow" prop="code" label="用例编号" width="144">
+          <el-table-column v-if="!compactCases" prop="code" label="用例编号" width="140">
             <template #default="{ row }">
               <span class="mono" style="font-weight: 600; color: var(--primary)">{{ row.code }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="用例标题" :min-width="narrow ? 128 : 240">
+          <el-table-column label="用例标题" :min-width="narrow ? 128 : 188">
             <template #default="{ row }">
-              <span v-if="narrow" class="mono">{{ row.code }} · {{ row.priority }}</span>
+              <div v-if="compactCases" class="case-code">
+                <span class="mono">{{ row.code }}</span>
+                <span v-if="narrow"> · {{ row.priority }}</span>
+                <span v-else> · {{ DIMENSION_LABELS[row.dimension] || row.dimension }}</span>
+              </div>
               <div class="case-title">{{ row.title }}</div>
               <span v-if="phone" class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
                 {{ CASE_STATUS_MAP[row.status]?.label || row.status }}
@@ -1615,7 +1621,7 @@ function compactRef(refStr: string): string {
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="关联 Bug" width="102" align="center">
+          <el-table-column label="关联 Bug" width="94" align="center">
             <template #default="{ row }">
               <el-button v-if="row.defect_count" link type="primary" class="case-defects"
                 :aria-label="`查看 ${row.code} 关联的 ${row.defect_count} 个 Bug`" @click.stop="openCaseDrawer(row, 'defects')">
@@ -1624,17 +1630,17 @@ function compactRef(refStr: string): string {
               <span v-else class="muted-meta">未关联</span>
             </template>
           </el-table-column>
-          <el-table-column v-if="!narrow" label="优先级" width="80" align="center">
+          <el-table-column v-if="!narrow" label="优先级" width="72" align="center">
             <template #default="{ row }">
               <span class="priority" :class="'priority-' + row.priority">{{ row.priority }}</span>
             </template>
           </el-table-column>
-          <el-table-column v-if="!narrow" label="维度" width="104">
+          <el-table-column v-if="!compactCases" label="维度" width="92">
             <template #default="{ row }">
               <span>{{ DIMENSION_LABELS[row.dimension] || row.dimension }}</span>
             </template>
           </el-table-column>
-          <el-table-column v-if="!phone" label="状态" :width="narrow ? 108 : 136" align="center">
+          <el-table-column v-if="!phone" label="用例状态" width="112" align="center">
             <template #default="{ row }">
               <span class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
                 <span class="status-dot" />
@@ -1642,33 +1648,40 @@ function compactRef(refStr: string): string {
               </span>
             </template>
           </el-table-column>
-          <el-table-column v-if="showTechnical && !narrow" label="回归 / 脚本" width="190">
+          <el-table-column label="自动化脚本" width="150">
             <template #default="{ row }">
-              <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center">
+              <button v-if="row.latest_script" type="button" class="case-activity"
+                :aria-label="`查看 ${row.code} 的脚本 v${row.latest_script.version}，生成于 ${formatTime(row.latest_script.created_at)}`"
+                @click.stop="openCaseDrawer(row, 'script')">
+                <span>已生成 · v{{ row.latest_script.version }}</span>
+                <time class="num" :datetime="row.latest_script.created_at">{{ formatTime(row.latest_script.created_at) }}</time>
+              </button>
+              <span v-else class="muted-meta">未生成</span>
+              <div v-if="showTechnical && !narrow" class="script-checks">
                 <span v-if="row.baseline_regression" class="status-pill pill-primary">
                   核心回归 · {{ row.regression_kind === 'api' ? '接口' : 'UI' }}
                 </span>
-                <template v-if="row.latest_script">
-                  <span class="status-pill pill-muted mono">v{{ row.latest_script.version }}</span>
-                  <el-tooltip
-                    :disabled="!row.latest_script.verification_note"
-                    :content="row.latest_script.verification_note || ''"
-                    placement="top"
-                  >
-                    <span
-                      class="status-pill"
-                      :class="scriptVerificationMeta(row.latest_script.verification_status).pill"
-                      :title="row.latest_script.verification_note || scriptVerificationMeta(row.latest_script.verification_status).label"
-                    >
-                      {{ scriptVerificationMeta(row.latest_script.verification_status).label }}
-                    </span>
-                  </el-tooltip>
-                </template>
-                <span v-else class="status-pill pill-muted">无脚本</span>
+                <el-tooltip v-if="row.latest_script" :disabled="!row.latest_script.verification_note"
+                  :content="row.latest_script.verification_note || ''" placement="top">
+                  <span class="status-pill" :class="scriptVerificationMeta(row.latest_script.verification_status).pill">
+                    {{ scriptVerificationMeta(row.latest_script.verification_status).label }}
+                  </span>
+                </el-tooltip>
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="操作" :width="narrow ? 52 : 120">
+          <el-table-column label="最近执行" width="150">
+            <template #default="{ row }">
+              <button v-if="row.latest_run" type="button" class="case-activity" :data-outcome="row.latest_run.outcome"
+                :aria-label="`查看 ${row.code} 的执行记录，最近执行 ${formatTime(row.latest_run.started_at)}，${outcomes[row.latest_run.outcome]?.label || row.latest_run.outcome}，脚本 v${row.latest_run.script_version}`"
+                @click.stop="openCaseDrawer(row, 'runs')">
+                <span>{{ outcomes[row.latest_run.outcome]?.label || row.latest_run.outcome }} · v{{ row.latest_run.script_version }}</span>
+                <time class="num" :datetime="row.latest_run.started_at">{{ formatTime(row.latest_run.started_at) }}</time>
+              </button>
+              <span v-else class="muted-meta">未执行</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" :width="narrow ? 52 : 104">
             <template #default="{ row }">
               <el-button v-if="!narrow || !store.canEdit" link type="primary" @click.stop="openCaseDrawer(row)">详情</el-button>
               <el-dropdown v-if="store.canEdit" trigger="click" @click.stop>
@@ -2344,6 +2357,7 @@ function compactRef(refStr: string): string {
               {{ scriptVerificationMeta(drawerCase.latest_script.verification_status).label }}
             </span>
             <span class="mono">v{{ drawerCase.latest_script.version }}</span>
+            <span v-if="drawerCase.latest_script.created_at">生成于 {{ formatTime(drawerCase.latest_script.created_at) }}</span>
             <span v-if="drawerCase.latest_script.verification_note" style="font-size: 12px">
               {{ drawerCase.latest_script.verification_note }}
             </span>
@@ -2613,6 +2627,27 @@ function compactRef(refStr: string): string {
 }
 .case-sub svg { flex-shrink: 0; }
 .case-defects svg { margin-right: 5px; }
+.case-code { font-size: 12px; color: var(--text-muted); }
+.case-activity {
+  display: grid;
+  gap: 3px;
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  color: var(--primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.case-activity[data-outcome="passed"] { color: var(--success); }
+.case-activity[data-outcome="failed"] { color: var(--danger); }
+.case-activity[data-outcome="error"] { color: var(--warning); }
+.case-activity[data-outcome="skipped"] { color: var(--text-muted); }
+.case-activity time { font-size: 12px; font-weight: 400; white-space: nowrap; color: var(--text-muted); }
+.case-activity:hover span, .case-activity:focus-visible span { text-decoration: underline; text-underline-offset: 3px; }
+.script-checks { display: grid; justify-items: start; gap: 4px; margin-top: 4px; }
+.script-checks .status-pill { white-space: normal; }
 
 .trace-tags {
   margin-top: 4px;
