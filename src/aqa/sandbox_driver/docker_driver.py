@@ -11,9 +11,7 @@ from aqa.common import rewrite_loopback_url, sandbox_resource_name
 from aqa.config import aqa_home, config_dir, workspace_root
 from aqa.coordination.redis_client import redis_environment
 from aqa.db.session import database_environment, storage_root
-from aqa.sandbox_driver.base import SandboxConfig, SandboxDriver, TaskLaunchSpec
-
-DEFAULT_IMAGE = "aqa-v2-sandbox:latest"
+from aqa.sandbox_driver.base import DEFAULT_IMAGE, SandboxConfig, SandboxDriver, TaskLaunchSpec
 
 _container_name = sandbox_resource_name
 _rewrite_loopback = rewrite_loopback_url

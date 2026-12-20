@@ -1,4 +1,4 @@
-"""AQA v2 数据库驱动工作流引擎子包。
+"""AQA 数据库驱动工作流引擎子包。
 
 按职责拆分原单体 `workflows_db.py`：
 - `runtime_bridge`：SSE 事件总线、任务事件广播、DB↔Runtime 配置转换、预期归一化与 pytest 执行封装；

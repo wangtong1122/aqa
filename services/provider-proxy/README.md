@@ -1,6 +1,6 @@
 # @aqa/provider-proxy
 
-AQA v2 的模型 Provider Proxy。沙箱里运行的 Claude Agent SDK / Claude Code 只认识 Anthropic Messages API，
+AQA 的模型 Provider Proxy。沙箱里运行的 Claude Agent SDK / Claude Code 只认识 Anthropic Messages API，
 本服务负责：
 
 1. 校验每个任务的 **任务 token**（HMAC，Python 侧签发）；

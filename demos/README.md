@@ -40,7 +40,7 @@ docker compose -f demos/compose.yaml stop
 docker compose -f demos/compose.yaml up -d --wait
 ```
 
-在新机器首次准备时，先按[本地启动说明](../README.md#3-快速启动本地开发)准备 AQA 与 `aqa-v2-sandbox:latest` 镜像。然后在仓库根目录执行下面两行。准备程序只创建本地仓库和资料，不创建 AQA 项目，不触发任何测试。
+在新机器首次准备时，先按[本地启动说明](../README.md#3-快速启动本地开发)准备 AQA 与 `aqa-sandbox:latest` 镜像。然后在仓库根目录执行下面两行。准备程序只创建本地仓库和资料，不创建 AQA 项目，不触发任何测试。
 
 ```bash
 uv run --locked python demos/prepare.py

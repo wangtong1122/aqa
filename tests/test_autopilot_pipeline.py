@@ -1163,7 +1163,7 @@ async def test_full_auto_model_fallback_dispatcher_and_docker_timeout_scaling(
         monkeypatch.delenv("AQA_AUTOPILOT_TIMEOUT_S", raising=False)
 
         drv_600 = DockerSandboxDriver(
-            SandboxConfig(mode="docker", image="aqa-v2-sandbox:test", timeout_s=600)
+            SandboxConfig(mode="docker", image="aqa-sandbox:test", timeout_s=600)
         )
         await drv_600.run_task(
             TaskLaunchSpec(task_id="t-normal", project_id="dispproj", workflow="case_design")
@@ -1178,7 +1178,7 @@ async def test_full_auto_model_fallback_dispatcher_and_docker_timeout_scaling(
         )
 
         drv_12000 = DockerSandboxDriver(
-            SandboxConfig(mode="docker", image="aqa-v2-sandbox:test", timeout_s=12000)
+            SandboxConfig(mode="docker", image="aqa-sandbox:test", timeout_s=12000)
         )
         await drv_12000.run_task(
             TaskLaunchSpec(task_id="t-auto-cfg-higher", project_id="dispproj", workflow="full_auto")

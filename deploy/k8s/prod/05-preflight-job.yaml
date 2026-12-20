@@ -24,7 +24,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: preflight
-          image: registry.example.com/team/aqa-prod/aqa-v2-api:REPLACE_TAG
+          image: registry.example.com/team/aqa-prod/aqa-api:REPLACE_TAG
           envFrom:
             - configMapRef:
                 name: aqa-config

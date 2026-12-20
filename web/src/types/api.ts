@@ -1,4 +1,4 @@
-// AQA v2 后端 API 类型定义（与 src/aqa/api/routers/ 严格对齐）
+// AQA 后端 API 类型定义（与 src/aqa/api/routers/ 严格对齐）
 
 export type UserRole = 'admin' | 'qa' | 'viewer'
 

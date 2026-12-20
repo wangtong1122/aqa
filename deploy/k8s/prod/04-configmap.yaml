@@ -18,7 +18,7 @@ data:
   AQA_PROFILE: production
   AQA_CONFIG_DIR: /data/config
   AQA_EXECUTION_MODE: kubernetes
-  AQA_SANDBOX_IMAGE: registry.example.com/team/aqa-prod/aqa-v2-sandbox:REPLACE_TAG
+  AQA_SANDBOX_IMAGE: registry.example.com/team/aqa-prod/aqa-sandbox:REPLACE_TAG
   AQA_K8S_SANDBOX_NAMESPACE: aqa-sandbox-prod
   AQA_K8S_DATA_PVC: aqa-data-pvc
   AQA_K8S_PULL_POLICY: Always

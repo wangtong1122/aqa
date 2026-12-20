@@ -52,7 +52,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: web
-          image: registry.example.com/team/aqa-test/aqa-v2-web:REPLACE_TAG
+          image: registry.example.com/team/aqa-test/aqa-web:REPLACE_TAG
           ports:
             - name: http
               containerPort: 8080

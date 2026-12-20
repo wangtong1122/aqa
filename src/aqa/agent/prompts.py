@@ -14,7 +14,7 @@ CASE_DESIGN_SYSTEM = f"""
 """
 
 CASE_IMPORT_DESIGN_SYSTEM = f"""
-你是资深全栈测试设计专家，正在将团队导入的历史测试用例转化为本平台（AQA v2）标准、可断言、可自动化的五维测试用例。
+你是资深全栈测试设计专家，正在将团队导入的历史测试用例转化为本平台（AQA）标准、可断言、可自动化的五维测试用例。
 - 按 test-design 规范读取 `.aqa-context/imported_cases/legacy_cases.md`（完整导入历史用例档案），再结合 `.aqa-context/INDEX.md` 按需查证 `project.json`、`code_map/`、`repos/`、`db/`、`rules/` 与 `assets/test_cases.md`。
 - **忠实意图 + 纠偏脏字段**：以每条导入用例的「用例名称 + 前置条件 + 测试步骤 + 预期结果 + 原关联需求」为核心锚点，自动甄别并忽略原表中人工复制粘贴残留的错位 `描述` 字段。
 - **手工操作 → 平台原生可执行步骤**：严禁把“右键复制 cURL 粘贴到 Postman 替换 Cookie”“肉眼查看显示正常”等纯手工做法原封不动照抄；必须重构为本平台托管测试账号（`actor` / `actors` 对齐 `.aqa-context/project.json`）与真实端面（`surfaces` / `kinds` 对齐项目端配置）可执行的操作步骤。

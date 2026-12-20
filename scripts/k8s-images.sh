@@ -25,7 +25,7 @@ for component in "${components[@]}"; do
     web) file=deploy/Dockerfile.web; registry=${WEB_REGISTRY:-$REGISTRY} ;;
     *) echo "未知组件 $component" >&2; exit 2 ;;
   esac
-  image="$registry/aqa-v2-$component:$tag"
+  image="$registry/aqa-$component:$tag"
   if [[ $action == build ]]; then
     docker build --platform "${PLATFORM:-linux/amd64}" -f "$file" -t "$image" "$context"
   else

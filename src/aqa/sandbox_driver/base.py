@@ -17,6 +17,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SUPPORTED_EXECUTION_MODES = frozenset({"docker", "kubernetes"})
+DEFAULT_IMAGE = "aqa-sandbox:latest"
 
 
 class SandboxConfig(BaseSettings):
@@ -25,7 +26,7 @@ class SandboxConfig(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore", populate_by_name=True)
 
     mode: str = Field(default="docker", validation_alias="AQA_EXECUTION_MODE")
-    image: str = Field(default="aqa-v2-sandbox:latest", validation_alias="AQA_SANDBOX_IMAGE")
+    image: str = Field(default=DEFAULT_IMAGE, validation_alias="AQA_SANDBOX_IMAGE")
     memory_limit: str = Field(default="2Gi", validation_alias="AQA_SANDBOX_MEMORY")
     cpu_limit: str = Field(default="2", validation_alias="AQA_SANDBOX_CPU")
     timeout_s: int = Field(default=1800, validation_alias="AQA_SANDBOX_TIMEOUT_S")

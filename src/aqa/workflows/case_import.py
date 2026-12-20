@@ -721,7 +721,7 @@ async def run_imported_case_design(
             _SHARD_BUILTIN_TOOLS: list[str] = []
             _SHARD_ALLOWED_MCP = {"report_spec_conflict"}
             _SHARD_SYSTEM_APPEND = (
-                "你是资深全栈测试设计专家，负责将提示词中内嵌的历史测试用例转化为本平台（AQA v2）标准、可断言、可自动化的五维测试用例。\n"
+                "你是资深全栈测试设计专家，负责将提示词中内嵌的历史测试用例转化为本平台（AQA）标准、可断言、可自动化的五维测试用例。\n"
                 "- 所有历史用例与项目真实入口、账号、前端路由、后端接口及数据库表清单均已直接内嵌在用户提示词中，无需读取任何外部文件，请直接调用 `mcp__aqa__save_test_cases` 批量落库。\n"
                 "- 忠实保留每条历史用例核心业务与安全测试意图，自动忽略原表复制粘贴错位的描述噪音；\n"
                 "- 将纯手工步骤（如复制 cURL/Postman/肉眼查看）重构为平台托管账号（`actor`/`actors`）与真实端面（`surfaces`/`kinds`，前端交互标 `ui` 并兼顾接口/库表三角对账，接口越权/网关校验标 `api`）可执行步骤；\n"

@@ -2066,7 +2066,7 @@ def test_browser_explorer_http_200_business_error_and_docker_git_safe_directory(
     monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
     monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{ws / 'aqa.db'}")
 
-    drv = DockerSandboxDriver(SandboxConfig(mode="docker", image="aqa-v2-sandbox:test"))
+    drv = DockerSandboxDriver(SandboxConfig(mode="docker", image="aqa-sandbox:test"))
     _, cmd = drv.build_command(
         TaskLaunchSpec(
             task_id="task-git-safe-1",

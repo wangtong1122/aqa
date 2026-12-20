@@ -2,6 +2,8 @@
 
 运维从下表选择**一个环境**，直接修改该目录下的 YAML，按下文顺序逐份执行 kubectl。无需生成清单或安装 Helm。不要直接对目录执行 `kubectl apply -f .`，先完成数据库迁移，再创建 05 预检 Job。只有预检成功后才能发布应用。
 
+**首次部署**请先读[数据库初始化或升级](#数据库初始化或升级)。DBA 创建空库，运维执行 `aqa-migrate-job` 建表，DBA 执行 `init_data.sql` 初始化管理员和默认数据。后续升级通常只需迁移和核验。
+
 | 清单目录 | 控制面 | 沙箱 | 拉取凭据 | Web Service |
 |---|---|---|---|---|
 | [test](test/) | `aqa-test` | `aqa-sandbox-test` | `lingji-docker` | `test-aqa-web-deployment` |
@@ -15,10 +17,10 @@
 
 | 镜像 | 构建入口 | 用途与入口 |
 |---|---|---|
-| `aqa-v2-web` | `deploy/Dockerfile.web` | Web 服务 80 → Nginx 8080，`/healthz` |
-| `aqa-v2-api` | `deploy/Dockerfile.api` | API 服务 `aqa-api:4810`，Worker、Scheduler、迁移和预检 Job 复用 |
-| `aqa-v2-provider-proxy` | `services/provider-proxy/Dockerfile` | 内部模型代理 `aqa-provider-proxy:8790`，存活 `/health`、就绪 `/ready` |
-| `aqa-v2-sandbox` | `sandbox/Dockerfile` | Worker 每次执行创建临时 Secret 与 Job，无常驻服务 |
+| `aqa-web` | `deploy/Dockerfile.web` | Web 服务 80 → Nginx 8080，`/healthz` |
+| `aqa-api` | `deploy/Dockerfile.api` | API 服务 `aqa-api:4810`，Worker、Scheduler、迁移和预检 Job 复用 |
+| `aqa-provider-proxy` | `services/provider-proxy/Dockerfile` | 内部模型代理 `aqa-provider-proxy:8790`，存活 `/health`、就绪 `/ready` |
+| `aqa-sandbox` | `sandbox/Dockerfile` | Worker 每次执行创建临时 Secret 与 Job，无常驻服务 |
 
 | 文件 | 上线前需核对的值 |
 |---|---|
@@ -115,7 +117,45 @@ kubectl --context "$CTX" -n "$NS" get secret aqa-secrets -o name
 
 ### 数据库初始化或升级
 
-DBA 先创建 MySQL 8.0 平台库（InnoDB、utf8mb4，建议 `max_allowed_packet=64M`）。核对 `SELECT DATABASE();`，已有库再查 `SELECT version_num FROM alembic_version;`。升级前先按第 4 节停发、排空并备份。**每次发布只选一种迁移方式**，不要并行执行 Job 和离线 SQL。
+**已有空库时，建表只需运行一次 `aqa-migrate-job`。** Job 不创建 MySQL 数据库，也不创建登录账号。测试环境使用 `aqa-test`，生产环境使用 `aqa-prod`。两套环境即使库名相同，也必须指向各自的数据库。
+
+| 当前状态 | 运维操作 |
+|---|---|
+| 首次部署，数据库尚不存在 | DBA 建空库并授权 → 迁移建表 → 初始化基础数据 → 核验 → 05 预检 |
+| 已有空库 | 跳过建库，从迁移建表开始 |
+| 已有表，版本低于 `0014` | 按第 4 节停发、排空并备份 → 迁移到目标版本 → 核验 → 05 预检。无需重放基础数据 |
+| 已是 `0014` | 可跳过迁移。若刚建完表还未初始化，先完成基础数据初始化 |
+| 已有业务表但查不到迁移版本，或版本高于镜像要求 | 停止发布，由 DBA 核对目标库、迁移历史和镜像版本，不要按空库处理 |
+
+#### 首次建库与连接检查
+
+DBA 在目标 MySQL 8.0 实例上执行。两份清单默认库名均为 `aqa_platform`，若调整了 `AQA_DATABASE_NAME`，下面的 SQL 和连接命令也要同步替换。仅在库不存在时执行建库语句。
+
+```sql
+CREATE DATABASE aqa_platform
+  DEFAULT CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+```
+
+使用 InnoDB，建议 `max_allowed_packet=64M`。连接目标库后核对实例、库名和当前账号，再确认库内是否已有表。
+
+```sql
+USE aqa_platform;
+SELECT @@hostname AS db_host, @@port AS db_port, DATABASE() AS db_name, CURRENT_USER() AS db_user;
+SHOW TABLES;
+```
+
+若为空库，直接进行连接检查。已有 `alembic_version` 表时，执行 `SELECT version_num FROM alembic_version;`，按上表选择升级步骤。
+
+运维确认已按上文应用 `04-configmap.yaml`、下发 `aqa-secrets` 和镜像拉取凭据。沿用第 1 节选定的目录、`CTX` 和 `NS`，核对下列输出与 DBA 确认的连接信息一致。命令不输出密码。
+
+```bash
+kubectl --context "$CTX" -n "$NS" get configmap aqa-config \
+  -o 'custom-columns=HOST:.data.AQA_DATABASE_HOST,PORT:.data.AQA_DATABASE_PORT,DB:.data.AQA_DATABASE_NAME,USER:.data.AQA_DATABASE_USERNAME'
+kubectl --context "$CTX" -n "$NS" get secret aqa-secrets "$PULL" -o name
+```
+
+**迁移 Job 和离线 SQL 二选一。** 使用 Job 成功建表后，不要再执行 `init.sql` 或增量 DDL，直接进入[迁移后核验与基础数据](#迁移后核验与基础数据)。
 
 #### 方式一 · 手动创建迁移 Job（推荐）
 
@@ -159,7 +199,58 @@ uv run --locked aqa db sql 0013:0014 > upgrade-from-0013.sql
 
 #### 迁移后核验与基础数据
 
-两种方式均需核对 `SELECT version_num FROM alembic_version;` 返回 `0014`。迁移不创建管理员。新库建表后按[数据库初始化说明](../../docs/database-init.md)生成管理员 Argon2id 哈希，在同一连接设置 `@aqa_admin_hash` 并执行 `docs/sql/init_data.sql`。已有项目缺基线时按需执行 `docs/sql/backfill_baselines.sql`。不要导入开发账号。应用和预检均不会执行 DDL 或创建管理员。
+两种迁移方式完成后，均需在目标库执行以下查询，确认库名正确且版本为 `0014`。若结果不符，停止发布。
+
+```sql
+SELECT DATABASE() AS db_name, version_num FROM alembic_version;
+```
+
+**新库首次初始化**使用 [init_data.sql](../../docs/sql/init_data.sql)。该脚本创建缺失的 `admin` 账号，并补齐默认评审清单、报告模板和全局配额。已有管理员的密码不会重置。共享测试环境和生产环境均不要导入 `dev_users.sql`。
+
+1. 在可信终端的仓库根目录生成管理员密码哈希。使用独立强密码，交互输入两次。运维机没有源码或 uv 时，可由构建人员在可信终端执行这一步。仅将完整哈希安全交给 DBA，不要把密码或哈希写入 YAML、工单或仓库。
+
+```bash
+uv run --locked python - <<'PY'
+from getpass import getpass
+from aqa.db.auth_hash import hash_password
+
+password = getpass("新管理员密码 ")
+if not password or password == "Admin@123456" or password.startswith("REPLACE_"):
+    raise SystemExit("请使用独立的管理员密码")
+if password != getpass("再次输入密码 "):
+    raise SystemExit("两次输入不一致")
+print(hash_password(password))
+PY
+```
+
+2. DBA 在另一个终端从仓库根目录启动 MySQL 客户端，将 `HOST`、`3306` 和 `USER` 换成实际值。下方 `SOURCE` 路径相对于客户端的启动目录，也可改为交付文件的绝对路径。
+
+```bash
+MYSQL_HISTFILE=/dev/null mysql -h HOST -P 3306 -u USER -p --default-character-set=utf8mb4 aqa_platform
+```
+
+3. 在**同一个 MySQL 会话**中核对库名，将单引号中的占位文字替换为完整的 `$argon2id$...` 哈希，再执行脚本。使用数据库 GUI 时，在同一连接中执行 SET 和脚本全文。若报错，停止执行，回滚未提交事务并关闭连接，修复后再重试。
+
+```sql
+SELECT DATABASE();
+SET @aqa_admin_hash = '替换为完整的 Argon2id 哈希';
+SOURCE docs/sql/init_data.sql
+```
+
+#### 首次发布验收
+
+```sql
+SELECT username, role, is_active FROM users WHERE username = 'admin';
+SELECT scope, capacity FROM resource_quotas WHERE scope = 'global';
+SELECT name, JSON_LENGTH(items) AS item_count FROM review_checklists
+WHERE project_id IS NULL AND is_default = 1;
+SELECT name, CHAR_LENGTH(template_md) AS template_length FROM report_templates
+WHERE project_id IS NULL AND is_default = 1;
+```
+
+新库应有一个启用的 `admin` 管理员、一条默认容量为 4 的全局配额、一份含 6 项的默认评审清单和一份内容非空的默认报告模板。确认后回到环境清单目录执行第 3 节预检。服务上线后再实际登录验证权限，API 就绪检查无法确认管理员是否已创建。
+
+**存量升级**保留原账号和业务配置，不例行执行 `init_data.sql`。旧项目缺基线时按[数据库初始化说明](../../docs/database-init.md)核查，再按需执行 [backfill_baselines.sql](../../docs/sql/backfill_baselines.sql)。
 
 ## 3. 手动发布与验收
 
@@ -256,8 +347,8 @@ export TAG="${imageversion:-$(git rev-parse --short=12 HEAD)}"
 bash scripts/k8s-images.sh build
 mkdir -p dist
 uv run --locked aqa db sql 0014 > dist/init.sql
-API_IMAGE="$REGISTRY/aqa-v2-api:$TAG" PROXY_IMAGE="$REGISTRY/aqa-v2-provider-proxy:$TAG" \
-  WEB_IMAGE="${WEB_REGISTRY:-$REGISTRY}/aqa-v2-web:$TAG" \
+API_IMAGE="$REGISTRY/aqa-api:$TAG" PROXY_IMAGE="$REGISTRY/aqa-provider-proxy:$TAG" \
+  WEB_IMAGE="${WEB_REGISTRY:-$REGISTRY}/aqa-web:$TAG" \
   bash scripts/smoke_enterprise.sh dist/init.sql
 # 验收通过后由有权限的流水线推送
 bash scripts/k8s-images.sh push

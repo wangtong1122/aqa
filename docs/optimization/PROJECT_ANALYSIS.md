@@ -1,6 +1,6 @@
-# AQA v2 项目分析
+# AQA 项目分析
 
-起点为 v2 分支 f0a0ea4，工作区干净，领先 origin/v2 20 次提交。运行环境为 Python 3.12.4、Node 22.23.1。核心 Python、Vue 和 TypeScript 源文件约 8.1 万行。以 README、docs/architecture.md、docs/baseline-version.md、web/DESIGN.md 和代理 README 为入口，按调用链和运行结果核对。
+起点为提交 `f0a0ea4`，工作区干净，领先远端 20 次提交。运行环境为 Python 3.12.4、Node 22.23.1。核心 Python、Vue 和 TypeScript 源文件约 8.1 万行。以 README、docs/architecture.md、docs/baseline-version.md、web/DESIGN.md 和代理 README 为入口，按调用链和运行结果核对。
 
 ## 数据与模块边界
 

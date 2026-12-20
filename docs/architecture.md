@@ -1,13 +1,13 @@
 # AQA 架构与功能设计
 
 > 本文在初始 grill-me 访谈（32 项决策）基础上，整合了补充产品需求、**AI 自主探索**、**每任务独立一次性容器隔离（docker / kubernetes）**与**全站通俗化交互改造**，并同步标注了当前实现进度。
-> 代码位于本仓库（`github.com/wangtong1122/aqa`，`v2` 分支）。
+> 代码位于本仓库（`github.com/wangtong1122/aqa`）。
 
 ---
 
 ## 1. 核心理念与设计原则
 
-AQA v2 是一套以**强 Agent + 可信工具与硬守卫 + 版本化测试资产闭环 + 人工把关预期与缺陷**为核心的 AI 原生智能测试平台：
+AQA 是一套以**强 Agent + 可信工具与硬守卫 + 版本化测试资产闭环 + 人工把关预期与缺陷**为核心的 AI 原生智能测试平台：
 
 - **强模型直接介入真实上下文**：让智能体按需读取多仓库源码、解析后的多格式需求与原型图、查询只读数据库并操作真实浏览器，而非依赖静态规则引擎拼接产物。
 - **架构克制、模块化分层**：以 `项目 → 版本 → 需求` 为主轴，核心能力收拢在少量职责清晰的服务与工具中，不做重型知识图谱或向量库。
@@ -366,7 +366,7 @@ erDiagram
 
 > 主要差异：`data-agent` 是每用户常驻 Deployment + PVC；AQA 是每任务一次性 Job，用完即毁，证据与上传文件存对象存储。
 
-| 经验 | data-agent 出处 | 在 AQA v2 中怎么用 |
+| 经验 | data-agent 出处 | 在 AQA 中怎么用 |
 | :--- | :--- | :--- |
 | **Anthropic ⇄ OpenAI 协议转换与苍穹签名** | `apps/api/src/modules/agent/provider-proxy/anthropic-chat-translator.ts`、`cangqiong-openai-auth.ts` | 已抽出为独立服务 `services/provider-proxy`（含完整单测），替代 LiteLLM |
 | **密钥不进容器** | Provider Proxy 动态注入 | 沙箱只拿 Proxy 地址 + 按任务签发短效 token；测试账号与模型密钥均不进 Agent 上下文 |

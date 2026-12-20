@@ -1,6 +1,6 @@
-# AQA v2 核心测试模块功能、流程与智能体指南
+# AQA 核心测试模块功能、流程与智能体指南
 
-> **代码基线**：分支 `v2` @ `1cbc6ad`（2026-12-17）｜**API 全局前缀**：`/api/v1`（`src/aqa/api/app.py:62-65`）  
+> **代码基线**：提交 `1cbc6ad`（2026-12-17）｜**API 全局前缀**：`/api/v1`（`src/aqa/api/app.py:62-65`）
 > **编写依据**：全部结论核自仓库实际源码与 `skills/` 定义，未读取或输出 `.env` 中的任何密钥；文内路径均为仓库相对路径并附精确行号。
 
 ## 目录
@@ -16,7 +16,7 @@
 
 ## 1. 文档定位与代码基线
 
-### 1.1 `v2` @ `1cbc6ad` 关键运行时基线
+### 1.1 `1cbc6ad` 关键运行时基线
 
 | 维度 | 当前实现 | 源码依据 |
 | --- | --- | --- |
@@ -110,7 +110,7 @@ API 在业务事务中写入 `agent_tasks` 和 `task_outbox`。Worker 通过 `co
 
 | 维度 | `DockerSandboxDriver`（`docker_driver.py`） | `KubernetesSandboxDriver`（`k8s_driver.py`） |
 | --- | --- | --- |
-| **调用与镜像** | 本机 `docker` CLI；默认镜像 `aqa-v2-sandbox:latest` | 直接 `httpx` 调 K8s REST API；默认命名空间 `aqa-sandbox` |
+| **调用与镜像** | 本机 `docker` CLI；默认镜像 `aqa-sandbox:latest` | 直接 `httpx` 调 K8s REST API；默认命名空间 `aqa-sandbox` |
 | **安全加固** | `--rm`、`--user 10000:10000`、`--read-only`、`--cap-drop=ALL`、`no-new-privileges` | `automountServiceAccountToken: false`、`runAsNonRoot`、`10000:10000`、`seccompProfile: RuntimeDefault`、只读根、`drop: [ALL]` |
 | **资源配额** | `--memory 2g`、`--cpus 2`、`--shm-size 1g` | `req 250m/512Mi`、`lim 2/2Gi`、临时存储 `2Gi`、`/dev/shm` `emptyDir(1Gi)` |
 | **卷挂载** | `config/skills/src(可选)/repo_paths` 均为 `:ro`；`workspace/storage` 为 `:rw`；`/tmp` tmpfs `1g` | `ConfigMap` → `config:ro`；可选 PVC → `storage`；`workspace` 为 `emptyDir(2Gi)`；**不挂 `skills/`、`src/`、`repo_paths`** |
@@ -610,7 +610,7 @@ flowchart TD
 
 ## 6. 源码核查发现的边界与已知差异汇总
 
-> 以下均经 `v2` @ `1cbc6ad` 源码核实，研发/测试在排障、部署或二次开发时需重点留意：
+> 以下均经 `1cbc6ad` 源码核实，研发/测试在排障、部署或二次开发时需重点留意：
 
 ### 运行时、沙箱与事件总线
 

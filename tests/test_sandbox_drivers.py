@@ -46,7 +46,7 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
     (tmp_path / "config").mkdir()
     (tmp_path / "skills").mkdir()
 
-    cfg = SandboxConfig(mode="docker", image="aqa-v2-sandbox:test", memory_limit="2Gi", cpu_limit="2", timeout_s=600)
+    cfg = SandboxConfig(mode="docker", image="aqa-sandbox:test", memory_limit="2Gi", cpu_limit="2", timeout_s=600)
     drv = DockerSandboxDriver(cfg)
     spec = TaskLaunchSpec(
         task_id="task-abc123456789",
@@ -78,7 +78,7 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
     assert "AQA_DATABASE_PASSWORD" in cmd and "AQA_REDIS_PASSWORD" in cmd
     assert not any("PASSWORD=" in value for value in cmd)
     assert "AQA_DB_MAIN_DSN=mysql+pymysql://u:p@host.docker.internal:3306/app?charset=utf8mb4" in cmd
-    assert cmd[-4:] == ["aqa-v2-sandbox:test", "worker-exec", "--task-id", "task-abc123456789"]
+    assert cmd[-4:] == ["aqa-sandbox:test", "worker-exec", "--task-id", "task-abc123456789"]
 
 
 @pytest.mark.asyncio
@@ -142,7 +142,7 @@ async def test_k8s_driver_lifecycle_and_cancel(tmp_path: Path, monkeypatch: pyte
     try:
         cfg = SandboxConfig(
             mode="kubernetes",
-            image="aqa-v2-sandbox:k8s",
+            image="aqa-sandbox:k8s",
             memory_limit="2Gi",
             cpu_limit="2",
             timeout_s=30,
@@ -321,7 +321,7 @@ def test_runtime_status_and_task_cancel_api(tmp_path: Path, monkeypatch: pytest.
     rt_body = rt.json()
     assert rt_body["mode"] == "docker"
     assert rt_body["healthy"] is True
-    assert rt_body["image"] == "aqa-v2-sandbox:latest"
+    assert rt_body["image"] == "aqa-sandbox:latest"
 
     # 2. 任务列表与详情暴露 execution_mode 与 container_ref
     t_detail = client.get(f"/api/v1/tasks/{task_id}", headers=headers).json()

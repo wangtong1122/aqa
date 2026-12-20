@@ -32,7 +32,7 @@ spec:
       terminationGracePeriodSeconds: 120
       containers:
         - name: scheduler
-          image: registry.example.com/team/aqa-prod/aqa-v2-api:REPLACE_TAG
+          image: registry.example.com/team/aqa-prod/aqa-api:REPLACE_TAG
           envFrom:
             - secretRef:
                 name: aqa-secrets

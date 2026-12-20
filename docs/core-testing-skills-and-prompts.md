@@ -1,6 +1,6 @@
-# AQA v2 核心测试技能（Skills）与提示词设计手册
+# AQA 核心测试技能（Skills）与提示词设计手册
 
-> **代码基线**：分支 `v2` @ `1cbc6ad`（2026-12-17）  
+> **代码基线**：提交 `1cbc6ad`（2026-12-17）
 > **姊妹文档**：[核心测试模块功能、流程与智能体指南](core-testing-modules.md)  
 > **编写依据**：全部结论、行号与原文摘录均直接核对自仓库源码与 `skills/` 目录，未读取或包含 `.env` 中的任何密钥。文内未特殊说明的路径均相对于仓库根目录，所有后端业务 API 均挂载于 `/api/v1` 前缀（`src/aqa/api/app.py:62-65`）。
 
@@ -17,7 +17,7 @@
 
 ## 1. 文档定位与代码基线
 
-### 1.1 代码基线（`v2` @ `1cbc6ad`）
+### 1.1 代码基线（`1cbc6ad`）
 
 - 平台基于 **Claude Agent SDK**（`pyproject.toml:10` 声明 `claude-agent-sdk>=0.1.0`，运行时经 `ClaudeSDKClient` 驱动 Claude Code CLI 子进程，`src/aqa/agent/runner.py:584`）运行有状态智能体任务，并通过 `services/provider-proxy` 统一转发 Anthropic `/v1/messages` 请求（支持 `openai_chat` 协议翻译与 `anthropic_messages` 透传）。
 - 沙箱执行仅支持 `docker`（默认）与 `kubernetes` 两种模式，`LocalSandboxDriver` 已在 `1cbc6ad` 移除（`src/aqa/sandbox_driver/base.py:21, 40, 59-65`）；容器内入口为 `aqa worker-exec --task-id <id>`（`src/aqa/cli.py:65-73`），分发 8 个 `agent_tasks.workflow` 标识（`src/aqa/sandbox_driver/dispatcher.py:133-197`）。
@@ -729,7 +729,7 @@ flowchart TD
 
 ## 6. 提示词与技能维护注意事项与源码核查备注
 
-以下 13 项均为 `v2` @ `1cbc6ad` 源码核查确认的真实差异、边界或维护红线，修改提示词、技能或部署配置时须同步关注：
+以下 13 项均为 `1cbc6ad` 源码核查确认的真实差异、边界或维护红线，修改提示词、技能或部署配置时须同步关注：
 
 1. **`GuardPolicy` 拦截 `Read` 访问 `.claude/skills/`（`src/aqa/guard/hooks.py:25, 540`）**：`PROTECTED_PATH_PATTERNS` 含 `\.claude`，会拒绝 `Read`/`Glob`/`Grep` 读取 `.claude/skills/<name>/SKILL.md` 及 `references/*.md`（也会拒绝绝对路径 Bash），但放行 SDK `Skill(<name>)` 工具与相对路径 Bash。**维护建议**：在提示词中引导模型优先调用 `Skill` 工具；若需让模型直接 `Read` `test-design/references/*.md`，须在 `hooks.py` 中对 `work/.claude/skills/` 显式豁免。
 2. **`_compose_workflow_system_append` 为覆写而非合并（`src/aqa/workflows/runtime_bridge.py:55-64`）**：传入 `preferred_attr` 且命中非空常量时，工作流内联 `base_system` 会被**完全丢弃**（当前影响 6 处调用点）。若要修改评审或探索的系统提示，必须改 `src/aqa/agent/prompts.py` 对应常量，修改内联兜底串不会生效。

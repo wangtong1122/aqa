@@ -1,4 +1,4 @@
-name: aqa-v2
+name: aqa
 
 x-container-endpoints: &container-endpoints
   AQA_DATABASE_HOST: mysql

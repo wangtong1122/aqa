@@ -48,8 +48,8 @@ async def _lifespan(_app: FastAPI):
 def create_app() -> FastAPI:
     """装配 FastAPI 实例：注册 CORS、健康检查、`/api/v1` 业务路由。"""
     app = FastAPI(
-        title="AQA v2 Platform API",
-        version="2.1.0",
+        title="AQA Platform API",
+        version="1.0.0",
         docs_url="/api/v1/docs",
         openapi_url="/api/v1/openapi.json",
         lifespan=_lifespan,
@@ -84,7 +84,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/health", tags=["System"])
     def health() -> dict:
-        return {"ok": True, "service": "aqa-v2-api", "version": "2.1.0"}
+        return {"ok": True, "service": "aqa-api", "version": app.version}
 
     @app.get("/api/v1/ready", tags=["System"])
     def ready() -> dict:

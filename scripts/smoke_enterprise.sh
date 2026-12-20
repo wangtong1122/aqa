@@ -43,13 +43,13 @@ common=(--network "$network" --read-only --tmpfs "/data:uid=10000,gid=10000" --t
 # 以真实镜像和临时库运行仓库预检命令，同时检查只读根目录下的共享盘初始化。
 docker run --rm -i --network "$network" --read-only --tmpfs "/data:uid=10000,gid=10000" \
     "${connections[@]}" -e AQA_SECRET_KEY -e AQA_TASK_TOKEN_SECRET -e AQA_JWT_SECRET \
-    "${API_IMAGE:-aqa-v2-api:enterprise}" python -c '
+    "${API_IMAGE:-aqa-api:enterprise}" python -c '
 import os, sys, yaml
 check = yaml.safe_load(sys.stdin)["spec"]["template"]["spec"]["containers"][0]
 os.execv("/bin/sh", ["/bin/sh", "-ec", check["args"][0]])
 ' < deploy/k8s/test/05-preflight-job.yaml
 docker run --rm "${common[@]}" -e AQA_PROFILE=production -e AQA_ADMIN_PASSWORD \
-    "${API_IMAGE:-aqa-v2-api:enterprise}" python -c '
+    "${API_IMAGE:-aqa-api:enterprise}" python -c '
 from aqa.db.seed import ensure_defaults
 from aqa.db.session import session_scope
 with session_scope() as db:
@@ -57,13 +57,13 @@ with session_scope() as db:
 '
 api=$(docker run -d "${common[@]}" --network-alias aqa-api -e AQA_PROFILE=production -e AQA_ADMIN_PASSWORD \
     -e AQA_PROXY_URL=http://proxy:8790 \
-    "${API_IMAGE:-aqa-v2-api:enterprise}")
+    "${API_IMAGE:-aqa-api:enterprise}")
 for ((n=0; n<60; n++)); do
     if docker exec "$api" python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4810/api/v1/ready')" >/dev/null 2>&1; then break; fi
     sleep 1
 done
 proxy=$(docker run -d "${common[@]}" --network-alias proxy -e AQA_PROXY_HOST=0.0.0.0 \
-    "${PROXY_IMAGE:-aqa-v2-provider-proxy:enterprise}")
+    "${PROXY_IMAGE:-aqa-provider-proxy:enterprise}")
 # 可选 Web 验收，按 K8s 的 UID、只读根文件系统与服务 DNS 运行。
 if [[ -n ${WEB_IMAGE:-} ]]; then
     web=$(docker run -d --network "$network" --network-alias web --read-only --tmpfs /tmp \

@@ -1226,7 +1226,7 @@ async function submitCreate() {
     <el-dialog v-model="verifyDialog" title="发起缺陷修复复测" width="var(--dialog-compact)" destroy-on-close>
       <el-form label-position="top">
         <el-form-item label="修复构建标识 / Commit（fix_build_id）" required>
-          <el-input v-model="verifyForm.fix_build_id" placeholder="例如 v2.4.2-fix-9a1b2c" />
+          <el-input v-model="verifyForm.fix_build_id" placeholder="例如 build-102-fix-9a1b2c" />
         </el-form-item>
         <el-form-item label="目标测试环境">
           <el-input v-model="verifyForm.environment" placeholder="default / staging" />

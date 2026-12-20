@@ -1,6 +1,6 @@
-# AQA v2 全自动测试与缺陷闭环改进需求
+# AQA 全自动测试与缺陷闭环改进需求
 
-**2026-12-17 · [wangtong1122/aqa · v2 @ f5e9475](https://github.com/wangtong1122/aqa/tree/f5e9475234aff0c6ec0a4f52d1d0b091b03cfebb)**
+**2026-12-17 · [wangtong1122/aqa · f5e9475](https://github.com/wangtong1122/aqa/tree/f5e9475234aff0c6ec0a4f52d1d0b091b03cfebb)**
 
 **状态：待实施。** 本文记录当前行为、改进需求与验收标准。实测数据对应上方基线提交，性能指标为建议目标。后续实现可在 PR 中引用下表编号，并附上验收证据。
 

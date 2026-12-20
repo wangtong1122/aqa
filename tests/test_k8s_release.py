@@ -161,6 +161,8 @@ def test_workloads_and_services(manifests):
         images["api"] == images["worker"] == images["scheduler"] == images["preflight"] == images["migrate"]
     )
     assert len({image.rsplit(":", 1)[-1] for image in images.values()}) == 1
+    for component in ("api", "web", "sandbox", "provider-proxy"):
+        assert images[component].rsplit("/", 1)[-1].split(":")[0] == f"aqa-{component}"
     assert len(deployments) == 5
     services = [d["spec"] for d in docs if d["kind"] == "Service"]
     assert len(services) == 3

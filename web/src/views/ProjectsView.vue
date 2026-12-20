@@ -2576,7 +2576,7 @@ watch(
             <el-collapse-item title="高级设置 · 测试范围、模型、并发与构建信息" name="advanced">
               <div class="two-col" style="margin-top: 6px">
                 <el-form-item label="构建标识 / Commit（build_id）">
-                  <el-input v-model="autopilotForm.build_id" placeholder="例如 v2.4.1-abc1234" clearable />
+                  <el-input v-model="autopilotForm.build_id" placeholder="例如 build-101-abc1234" clearable />
                 </el-form-item>
                 <el-form-item label="目标测试环境（environment）">
                   <el-input v-model="autopilotForm.environment" placeholder="例如 default / staging" clearable />

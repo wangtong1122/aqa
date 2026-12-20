@@ -1,3 +1,5 @@
+from importlib.metadata import version
+
 from fastapi.testclient import TestClient
 from redis import ConnectionError
 from sqlalchemy import select
@@ -26,6 +28,11 @@ def test_startup_preserves_unseeded_database_and_probes(tmp_path, monkeypatch):
         with session_scope() as db:
             db.add(ProjectRow(id="legacy", code="LEGACY", name="存量项目"))
         with TestClient(create_app()) as client:
+            assert client.get("/api/v1/health").json() == {
+                "ok": True,
+                "service": "aqa-api",
+                "version": version("aqa"),
+            }
             assert client.get("/api/v1/ready").status_code == 200
 
             def unavailable():

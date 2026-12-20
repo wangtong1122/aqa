@@ -4,7 +4,7 @@ import { z } from "zod";
 
 /** 服务根目录（services/provider-proxy）；src/ 与 dist/ 下的本文件都位于其下一层。 */
 export const SERVICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-/** 仓库根目录（aqa-v2）。容器内该推导无意义，应显式设置 AQA_HOME。 */
+/** 仓库根目录（aqa）。容器内该推导无意义，应显式设置 AQA_HOME。 */
 export const REPO_ROOT = resolve(SERVICE_ROOT, "..", "..");
 
 export class ConfigError extends Error {

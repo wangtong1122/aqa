@@ -1,4 +1,4 @@
-# AQA v2 加固测试沙箱镜像（Python 3.12 + Claude Agent SDK + Playwright Chromium）
+# AQA 加固测试沙箱镜像（Python 3.12 + Claude Agent SDK + Playwright Chromium）
 #
 # 安全基线（参考 data-agent/deploy/coding-runtime/Dockerfile）：
 # - 非 root 固定 UID/GID 10000:10000

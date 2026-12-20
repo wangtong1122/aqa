@@ -1,6 +1,6 @@
-# AQA v2 平台后端镜像（FastAPI + Uvicorn + 内置 Playwright/SDK 依赖）
+# AQA 平台后端镜像（FastAPI + Uvicorn + 内置 Playwright/SDK 依赖）
 #
-# 构建：docker build -f deploy/Dockerfile.api -t aqa-v2-api:latest .
+# 构建：docker build -f deploy/Dockerfile.api -t aqa-api:latest .
 FROM python:3.12-slim-bookworm AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

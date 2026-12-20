@@ -1,4 +1,4 @@
-# AQA v2 — AI 原生智能测试平台
+# AQA — AI 原生智能测试平台
 
 [手动接入三个示例项目](demos/README.md) · [半天上手指南](docs/half-day-guide.md) · [数据库初始化](docs/database-init.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
 
@@ -52,7 +52,7 @@
 ### 首次准备
 
 ```bash
-git clone git@github.com:wangtong1122/aqa.git && cd aqa   # 当前开发分支：v2
+git clone git@github.com:wangtong1122/aqa.git && cd aqa
 
 # 1. 安装后端、代理与前端依赖
 uv sync --locked
@@ -64,7 +64,7 @@ uv run playwright install chromium
 cp -n .env.example .env
 
 # 3. 确认 .env 中 AQA_EXECUTION_MODE=docker，构建本地沙箱镜像
-docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
+docker build -f sandbox/Dockerfile -t aqa-sandbox:latest .
 ```
 
 本地 Docker 任务会挂载当前仓库的 `src/`，Python 依赖则来自沙箱镜像。拉取代码后，如果 `pyproject.toml` 或 `uv.lock` 有变化，请重新执行第 3 步，镜像标签需与 `.env` 中的 `AQA_SANDBOX_IMAGE` 一致。宿主机上的 `uv sync` 不会更新镜像。若任务因 `ModuleNotFoundError`（如缺少 `redis`）失败，重建后重新提交任务。
@@ -72,6 +72,8 @@ docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
 ### 手动启动
 
 在仓库根目录启动 MySQL 和 Redis，两个端口仅绑定本机回环地址。宿主机进程和 Compose 共用根目录 `.env`，预览容器内使用服务名和容器端口。Redis 需要密码，示例中的账号和密码仅供本地开发。
+
+已有本地环境请先用 `docker compose ls` 确认原项目名。如果与默认名 `aqa` 不同，在本机 `.env` 中设置 `COMPOSE_PROJECT_NAME=原项目名` 以复用已有 MySQL 卷，避免启动另一套空库。
 
 已有环境请保留原有密钥，对照 [.env.example](.env.example) 补齐 `AQA_DATABASE_HOST`、`AQA_DATABASE_PORT`、`AQA_DATABASE_NAME`、`AQA_DATABASE_USERNAME`、`AQA_DATABASE_PASSWORD` 和 Redis 配置段。把原来的 `AQA_MYSQL_DB`、`AQA_MYSQL_PORT` 分别迁入库名和端口，清理旧的连接串。数据库和 Redis 密码按原文填写，已有 MySQL 卷需沿用原账号和密码。修改后重启宿主机服务。
 
@@ -151,7 +153,7 @@ API、Worker 和 Scheduler 自动读取根目录的 `.env`，共用 MySQL 和 Re
 
 ```bash
 # 1. 构建加固执行沙箱镜像（非 root 10000:10000、只读根文件系统、内置 Chromium，无 curl/wget）
-docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
+docker build -f sandbox/Dockerfile -t aqa-sandbox:latest .
 
 # 2. 本地/单机保持 AQA_EXECUTION_MODE=docker 并启动平台 API
 # （生产集群设为 AQA_EXECUTION_MODE=kubernetes，详见 deploy/k8s/README.md）

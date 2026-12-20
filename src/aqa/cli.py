@@ -1,4 +1,4 @@
-"""AQA v2 平台精简命令行入口。
+"""AQA 平台精简命令行入口。
 
 仅保留运行时入口与无法直接手写的离线运维辅助命令：
 - 沙箱入口：`aqa worker-exec --task-id <id>`（Docker/K8s 一次性容器入口）
@@ -18,7 +18,7 @@ from aqa.config import aqa_home
 from aqa.db.session import _alembic_config, get_engine
 from aqa.secrets import encrypt_value
 
-app = typer.Typer(help="AQA v2 — AI 原生智能测试平台", no_args_is_help=True)
+app = typer.Typer(help="AQA — AI 原生智能测试平台", no_args_is_help=True)
 secret_app = typer.Typer(help="离线凭证加密", no_args_is_help=True)
 db_app = typer.Typer(help="离线数据库迁移 SQL 导出（Alembic）", no_args_is_help=True)
 
@@ -57,7 +57,7 @@ def cmd_serve(
     port: int = typer.Option(4810, "--port", "-p"),
     reload: bool = typer.Option(False, "--reload"),
 ) -> None:
-    """启动 AQA v2 平台后端服务（FastAPI，默认端口 4810）。"""
+    """启动 AQA 平台后端服务（FastAPI，默认端口 4810）。"""
     import uvicorn
 
     uvicorn.run("aqa.api.app:app", host=host, port=port, reload=reload)

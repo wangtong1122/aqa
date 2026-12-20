@@ -52,7 +52,7 @@ spec:
       terminationGracePeriodSeconds: 120
       containers:
         - name: api
-          image: registry.example.com/team/aqa-test/aqa-v2-api:REPLACE_TAG
+          image: registry.example.com/team/aqa-test/aqa-api:REPLACE_TAG
           ports:
             - containerPort: 4810
           envFrom:

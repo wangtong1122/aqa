@@ -1,6 +1,6 @@
 {
   "name": "@aqa/provider-proxy",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "AQA 模型 Provider Proxy：Anthropic Messages ⇄ OpenAI Chat Completions 协议转换、任务 token 鉴权与用量记录",
   "type": "module",

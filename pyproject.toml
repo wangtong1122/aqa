@@ -1,7 +1,7 @@
 [project]
 name = "aqa"
-version = "0.1.0"
-description = "AQA v2 — AI 原生智能测试平台"
+version = "1.0.0"
+description = "AQA — AI 原生智能测试平台"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
