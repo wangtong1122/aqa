@@ -133,8 +133,6 @@ watch([() => store.isAuthenticated, () => store.lastCompletedSeq, () => store.pr
   if (project.value && !store.projects.some(p => p.id === project.value)) project.value = ''
   void load()
 }, { immediate: true })
-
-defineExpose({ open })
 </script>
 
 <template>

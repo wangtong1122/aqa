@@ -1,7 +1,7 @@
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-// 快捷跳转和手动切换共用同一个标签状态，刷新后仍停留在当前标签。
+// 页面链接和手动切换共用同一个标签状态，刷新后仍停留在当前标签。
 export function useRouteTab(defaultTab: string, tabs: string[]) {
   const route = useRoute()
   const router = useRouter()

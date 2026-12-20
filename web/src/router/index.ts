@@ -104,7 +104,7 @@ router.beforeEach(async (to) => {
   }
 
   if (to.meta.title) {
-    document.title = `${String(to.meta.title)} · AQA 智测平台`
+    document.title = `${String(to.meta.title)} - AQA · AI 质量保障平台`
   }
 
   if (to.meta.public) {
