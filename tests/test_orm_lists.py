@@ -126,6 +126,24 @@ def test_case_list_and_baseline_are_batched(client):
     assert client.get(path, params={"priority": "P1", "limit": 10}).json() == []
 
 
+def test_case_page_uses_ids_from_combined_filters(client):
+    seed()
+    path = VERSION + "/test-cases"
+    with session_scope() as db:
+        for i in (0, 1, 2, 3):
+            db.get(Case, f"c{i}").status = "in_review"
+        db.get(Case, "c1").priority = "P1"
+        db.get(Case, "c2").dimension = "ux"
+
+    filters = {"priority": "P0", "dimension": "functional", "status": "in_review"}
+    index = client.get(path, params={**filters, "index_only": True}).json()
+    ids = [row["id"] for row in index]
+    assert ids == ["c0", "c3"]
+    page = client.get(path, params={"summary": True, "ids": ids, "limit": len(ids)}).json()
+    assert [row["id"] for row in page] == ids
+    assert all(row[key] == value for row in page for key, value in filters.items())
+
+
 def test_defect_list_and_detail(client):
     seed()
     path = VERSION + "/defects"

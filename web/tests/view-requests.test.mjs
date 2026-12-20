@@ -29,6 +29,35 @@ function defer(t, service, method) {
   return calls
 }
 
+test('case filters request only matching IDs on each page', async t => {
+  const filters = { priority: 'P0', dimension: 'functional', status: 'in_review' }
+  const ids = Array.from({ length: 11 }, (_, i) => String(2 * i + 1))
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async path => {
+    const url = new URL(path, 'http://localhost')
+    if (!url.pathname.endsWith('/test-cases')) return Response.json([])
+    const params = url.searchParams
+    requests.push(params)
+    if (params.get('index_only') === 'true') return Response.json(ids.map(id => ({ id })))
+    return Response.json(params.getAll('ids').map(id => ({ id, ...filters })))
+  })
+  const view = await setup(t, 'views/TestCasesView')
+  view.store.activeProjectId = 'shop'
+  view.store.activeVersionId = 'v1'
+  view.filterPriority.value = filters.priority
+  view.filterDimension.value = filters.dimension
+  view.filterStatus.value = filters.status
+  await tick()
+  assert.deepEqual(Object.fromEntries(requests[0]), { ...filters, index_only: 'true' })
+  assert.equal(view.filteredCases.value.length, 11)
+  assert.deepEqual(requests[1].getAll('ids'), ids.slice(0, 10))
+  assert.deepEqual(view.pageCases.value.map(row => row.id), ids.slice(0, 10))
+  view.casePage.value = 2
+  await tick()
+  assert.deepEqual(requests[2].getAll('ids'), ids.slice(10))
+  assert.deepEqual(view.pageCases.value.map(row => row.id), ids.slice(10))
+})
+
 test('reports ignore late responses, reselect valid templates and clear old versions', async t => {
   const templates = defer(t, api.reportsApi, 'listTemplates')
   const reports = defer(t, api.reportsApi, 'list')
