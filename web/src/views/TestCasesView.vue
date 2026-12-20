@@ -275,7 +275,8 @@ const caseCount = computed(() => {
   return (hasActiveFilters.value ? '匹配 ' : '') + filteredCases.value.length + ' 条'
 })
 
-const compactCases = useMedia('(max-width: 1439px)')
+const compactCases = useMedia('(max-width: 1579px)')
+const denseCases = useMedia('(max-width: 1369px)')
 const narrow = useMedia('(max-width: 959px)')
 const phone = useMedia('(max-width: 479px)')
 const casePage = ref(1)
@@ -848,6 +849,7 @@ async function saveChecklist() {
 
 // ---- AI 用例评审 & 历史评审报告
 const reviewDialog = ref(false)
+const reviewCase = ref<CaseIndexItem | null>(null)
 const triggeringReview = ref(false)
 const reviewForm = reactive({
   requirement_id: '',
@@ -860,8 +862,10 @@ const reviewHistoryDrawer = ref(false)
 const reviewCaseCodes = computed(() => new Map(cases.value.map(c => [c.id, c.code])))
 const loadingReviews = ref(false)
 
-function openReviewDialog() {
-  reviewForm.requirement_id = selectedCases.value.length ? '' : filterReq.value || ''
+function openReviewDialog(row?: CaseListItem) {
+  if (!store.canWriteVersion || triggeringReview.value) return
+  reviewCase.value = row ?? null
+  reviewForm.requirement_id = row || selectedCases.value.length ? '' : filterReq.value || ''
   reviewForm.checklist_id = checklists.value[0]?.id || ''
   reviewForm.auto_fix = true
   reviewForm.model = ''
@@ -874,12 +878,14 @@ async function submitReview() {
     ElMessage.warning('请先选择项目与版本')
     return
   }
-  if (triggeringReview.value) return
+  if (!reviewDialog.value || !store.canWriteVersion || triggeringReview.value) return
+  const targets = reviewCase.value ? [reviewCase.value] : selectedCases.value
+  const requirement = reviewCase.value ? null : reviewForm.requirement_id || null
   triggeringReview.value = true
   try {
     const res = await testCasesApi.review(store.activeProjectId, store.activeVersionId, {
-      requirement_id: reviewForm.requirement_id || null,
-      case_ids: !reviewForm.requirement_id && selectedCases.value.length ? selectedCases.value.map((c) => c.id) : undefined,
+      requirement_id: requirement,
+      case_ids: !requirement && targets.length ? targets.map(c => c.id) : undefined,
       checklist_id: reviewForm.checklist_id || null,
       auto_fix: reviewForm.auto_fix,
       model: reviewForm.model || null,
@@ -931,13 +937,13 @@ function verdictLabel(v?: string): string {
 // ---- 评审通过并落库（锁定预期，P0/P1 自动入回归池）
 const approving = ref(false)
 
-async function handleApproveSelected() {
-  if (!store.activeProjectId || !store.activeVersionId) return
-  if (approvalReason.value) return
+async function handleApproveSelected(row?: CaseListItem) {
+  if (!store.canWriteVersion || approving.value) return
+  if (row ? row.status === 'approved' : approvalReason.value) return
   approving.value = true
   try {
     const res = await testCasesApi.approve(store.activeProjectId, store.activeVersionId, {
-      case_ids: selectedCases.value.map((c) => c.id),
+      case_ids: row ? [row.id] : selectedCases.value.map(c => c.id),
     })
     const regMsg = res.added_to_regression.length
       ? `，其中 ${res.added_to_regression.length} 条已加入版本回归`
@@ -958,10 +964,10 @@ const { generatingIds, scriptBusyReason, markGenerating, refreshGeneration } = u
   () => store.activeProjectId, () => selectedCases.value,
 )
 
-async function handleGenerateScripts() {
-  if (!store.activeProjectId || !store.activeVersionId) return
-  const ids = selectedCases.value.map((c) => c.id)
-  if (generatingScripts.value || generationReason.value) return
+async function handleGenerateScripts(row?: CaseListItem) {
+  if (!store.canWriteVersion || generatingScripts.value) return
+  if (row ? row.status !== 'approved' || generatingIds.value.has(row.id) : generationReason.value) return
+  const ids = row ? [row.id] : selectedCases.value.map(c => c.id)
   const project = store.activeProjectId
   generatingScripts.value = true
   try {
@@ -982,64 +988,76 @@ async function handleGenerateScripts() {
 
 // ---- 执行所选用例或单/多需求批量执行
 const runDialog = ref(false)
+const runCase = ref<CaseIndexItem | null>(null)
 const triggeringRun = ref(false)
 const runMode = ref<'selected' | 'requirements'>('selected')
 const runReqIds = ref<string[]>([])
 const runAutoDiagnose = ref(true)
 
 // 预检沿用正式执行的脚本匹配规则，不能只凭当前页的「最新脚本」判断跨页选择。
-const byRequirement = computed(() => runDialog.value && runMode.value === 'requirements')
-const runCheck = ref<RunCheck | null>(null)
-const checkError = ref('')
-const checkScope = computed(() => {
-  if (!store.canWriteVersion) return null
-  if (byRequirement.value) return { requirement_ids: [...runReqIds.value] }
-  return selectedCases.value.length ? { case_ids: selectedCases.value.map(c => c.id) } : null
+const accessReason = computed(() => !store.canEdit ? '当前账号只有查看权限'
+  : !store.canWriteVersion ? '请先选择项目和子版本' : '')
+const selectionReason = computed(() => accessReason.value || (!selectedCases.value.length ? '请先勾选用例' : ''))
+
+type RunScope = { case_ids: string[] } | { requirement_ids: string[] }
+
+function useRunCheck(getScope: () => RunScope | null) {
+  const scope = computed(() => store.canWriteVersion ? getScope() : null)
+  const result = ref<RunCheck | null>(null)
+  const error = ref('')
+  watch([scope, () => store.activeProjectId, () => store.activeVersionId], async ([target, project, version], _, onCleanup) => {
+    result.value = null
+    error.value = ''
+    if (!target || !project || !version) return
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    try {
+      const check = await runsApi.check(project, version, target, controller.signal)
+      if (!controller.signal.aborted) result.value = check
+    } catch {
+      if (!controller.signal.aborted) error.value = '核对失败，请刷新用例后重试'
+    }
+  })
+  const reason = computed(() => accessReason.value || (!scope.value ? '请先勾选用例' : '')
+    || error.value || (!result.value ? '正在核对用例与脚本' : ''))
+  return reactive({ scope, result, error, reason })
+}
+
+// 行内操作和按需求执行单独预检，避免覆盖跨页勾选的核对结果。
+const batchCheck = useRunCheck(() => selectedCases.value.length ? { case_ids: selectedCases.value.map(c => c.id) } : null)
+const dialogCheck = useRunCheck(() => {
+  if (!runDialog.value) return null
+  if (runCase.value) return { case_ids: [runCase.value.id] }
+  return runMode.value === 'requirements' ? { requirement_ids: [...runReqIds.value] } : null
 })
-watch([checkScope, () => store.activeProjectId, () => store.activeVersionId], async ([scope, project, version], _, onCleanup) => {
-  runCheck.value = null
-  checkError.value = ''
-  if (!scope || !project || !version) return
-  const controller = new AbortController()
-  onCleanup(() => controller.abort())
-  try {
-    const result = await runsApi.check(project, version, scope, controller.signal)
-    if (!controller.signal.aborted) runCheck.value = result
-  } catch {
-    if (!controller.signal.aborted) checkError.value = '核对失败，请刷新用例后重试'
-  }
-})
+const activeCheck = computed(() => dialogCheck.scope ? dialogCheck : batchCheck)
 watch([() => store.activeProjectId, () => store.activeVersionId], () => {
   runDialog.value = false
   reviewDialog.value = false
 })
 
-const accessReason = computed(() => !store.canEdit ? '当前账号只有查看权限'
-  : !store.canWriteVersion ? '请先选择项目和子版本' : '')
-const selectionReason = computed(() => accessReason.value || (!selectedCases.value.length ? '请先勾选用例' : ''))
-const checkReason = computed(() => accessReason.value || (!checkScope.value ? '请先勾选用例' : '')
-  || checkError.value || (!runCheck.value ? '正在核对用例与脚本' : ''))
-const approvalReason = computed(() => selectionReason.value || checkReason.value
-  || (!runCheck.value?.unapproved ? '所选用例已全部生效' : ''))
-const generationReason = computed(() => selectionReason.value || checkReason.value
-  || (runCheck.value?.unapproved ? `请先确认生效（${runCheck.value.unapproved} 条未生效）` : scriptBusyReason.value))
-const executionReason = computed(() => {
-  const result = runCheck.value
-  if (checkReason.value || !result) return checkReason.value
+const approvalReason = computed(() => batchCheck.reason
+  || (!batchCheck.result?.unapproved ? '所选用例已全部生效' : ''))
+const generationReason = computed(() => batchCheck.reason
+  || (batchCheck.result?.unapproved ? `请先确认生效（${batchCheck.result.unapproved} 条未生效）` : scriptBusyReason.value))
+
+function runBlockedReason({ reason, result }: ReturnType<typeof useRunCheck>) {
+  if (reason || !result) return reason
   if (!result.total) return '当前范围没有已生效的用例'
-  if (result.unapproved) return generationReason.value
+  if (result.unapproved) return `请先确认生效（${result.unapproved} 条未生效）`
   if (result.unverified) return `${result.unverified} 条脚本待验证，请重新生成并完成验证`
   if (result.stale || result.missing) {
     const reasons = [result.missing && `${result.missing} 条缺少脚本`, result.stale && `${result.stale} 条脚本已过期`]
     return reasons.filter(Boolean).join('，') + (result.stale ? '，请重新生成脚本' : '，请先生成脚本')
   }
   return result.ready === result.total ? '' : '请先生成有效脚本'
-})
+}
+const executionReason = computed(() => runBlockedReason(activeCheck.value))
 
 const flowSteps = computed(() => {
-  const check = byRequirement.value ? null : runCheck.value
+  const check = batchCheck.result
   let runHint = '运行脚本并查看结果'
-  if (checkError.value) runHint = '请刷新后重试'
+  if (batchCheck.error) runHint = '请刷新后重试'
   else if (check?.unapproved) runHint = '生效后需有可用脚本'
   else if (check?.unverified) runHint = '待验证，需重新生成'
   else if (check?.stale) runHint = '脚本过期，需重新生成'
@@ -1059,21 +1077,30 @@ const flowSteps = computed(() => {
     },
     {
       label: '执行用例', hint: runHint, scopeLink: '按需求批量执行', primary: true,
-      reason: selectionReason.value || executionReason.value, action: openRunDialog,
+      reason: runBlockedReason(batchCheck), action: openRunDialog,
     },
   ]
 })
 
-function openRunDialog() {
-  runMode.value = selectedCases.value.length ? 'selected' : 'requirements'
+function rowRunHint(row: CaseListItem) {
+  if (row.status !== 'approved') return '请先确认生效'
+  if (!row.latest_script) return '请先生成脚本'
+  return ''
+}
+
+function openRunDialog(row?: CaseListItem) {
+  if (!store.canWriteVersion || triggeringRun.value) return
+  runCase.value = row ?? null
+  runMode.value = row || selectedCases.value.length ? 'selected' : 'requirements'
   runReqIds.value = filterReq.value ? [filterReq.value] : requirements.value.slice(0, 1).map((r) => r.id)
   runAutoDiagnose.value = true
   runDialog.value = true
 }
 
 async function submitRun() {
-  if (triggeringRun.value || executionReason.value || !runCheck.value || !checkScope.value) return
-  const payload = { kind: 'requirement' as const, ...checkScope.value, auto_diagnose: runAutoDiagnose.value }
+  const { scope, result } = activeCheck.value
+  if (!runDialog.value || triggeringRun.value || executionReason.value || !result || !scope) return
+  const payload = { kind: 'requirement' as const, ...scope, auto_diagnose: runAutoDiagnose.value }
   triggeringRun.value = true
   try {
     const res = await runsApi.trigger(store.activeProjectId, store.activeVersionId, payload)
@@ -1519,14 +1546,14 @@ function compactRef(refStr: string): string {
         </div>
         <section class="case-workflow" :class="{ 'has-selection': selectedCases.length }" aria-labelledby="case-workflow-title">
           <div class="flow-intro">
-            <strong id="case-workflow-title">手动操作流程</strong>
+            <strong id="case-workflow-title">批量操作</strong>
             <div class="flow-selection" role="status">
               <template v-if="selectedCases.length">
                 已选 {{ selectedCases.length }} 条{{ filteredCases.length > pageSize ? '（含跨页）' : '' }}
                 <el-button v-if="store.canWriteVersion" link type="primary" @click="openModuleDialog">设置模块</el-button>
                 <el-button link type="primary" @click="clearCaseSelection">清空选择</el-button>
               </template>
-              <span v-else>请先勾选下方用例</span>
+              <span v-else>{{ store.canWriteVersion && !narrow ? '单条可直接操作，批量请勾选' : '请先勾选下方用例' }}</span>
             </div>
           </div>
           <ol class="flow-steps">
@@ -1535,13 +1562,13 @@ function compactRef(refStr: string): string {
                 <span class="flow-action" :tabindex="step.reason ? 0 : undefined"
                   :aria-label="step.reason ? step.label + '，' + step.reason : undefined">
                   <el-button :type="step.primary ? 'primary' : 'default'" :disabled="!!step.reason"
-                    :loading="step.busy" @click="step.action">
+                    :loading="step.busy" @click="step.action()">
                     <span class="step-number" aria-hidden="true">{{ i + 1 }}</span>{{ step.label }}
                   </el-button>
                 </span>
               </el-tooltip>
               <el-button v-if="!selectedCases.length && !accessReason && step.scopeLink"
-                link type="primary" class="scope-link" @click="step.action">
+                link type="primary" class="scope-link" @click="step.action()">
                 {{ step.scopeLink }}
               </el-button>
               <template v-else>{{ step.hint }}</template>
@@ -1566,7 +1593,7 @@ function compactRef(refStr: string): string {
             </div>
           </template>
           <el-table-column type="selection" :reserve-selection="true" width="44" />
-          <el-table-column v-if="!compactCases" prop="code" label="用例编号" width="140">
+          <el-table-column v-if="!compactCases" prop="code" label="用例编号" width="124">
             <template #default="{ row }">
               <span class="mono" style="font-weight: 600; color: var(--primary)">{{ row.code }}</span>
             </template>
@@ -1575,14 +1602,18 @@ function compactRef(refStr: string): string {
             <template #default="{ row }">
               <div v-if="compactCases" class="case-code">
                 <span class="mono">{{ row.code }}</span>
-                <span v-if="narrow"> · {{ row.priority }}</span>
-                <span v-else> · {{ DIMENSION_LABELS[row.dimension] || row.dimension }}</span>
+                <span v-if="denseCases" class="priority" :class="'priority-' + row.priority">{{ row.priority }}</span>
+                <span v-if="!narrow"> · {{ DIMENSION_LABELS[row.dimension] || row.dimension }}</span>
               </div>
               <div class="case-title">{{ row.title }}</div>
               <span v-if="phone" class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
                 {{ CASE_STATUS_MAP[row.status]?.label || row.status }}
               </span>
               <div class="case-sub">
+                <el-button v-if="denseCases && row.defect_count" link type="primary" class="case-defects"
+                  :aria-label="`查看 ${row.code} 关联的 ${row.defect_count} 个 Bug`" @click.stop="openCaseDrawer(row, 'defects')">
+                  <Bug :size="15" aria-hidden="true" />{{ row.defect_count }}
+                </el-button>
                 <Folder :size="13" aria-hidden="true" />
                 <span>{{ row.module?.trim() || '未归类' }}</span>
                 <span v-if="showTechnical && row.requirement_id && reqTitleMap[row.requirement_id]"> · {{ reqTitleMap[row.requirement_id] }}</span>
@@ -1651,7 +1682,7 @@ function compactRef(refStr: string): string {
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="关联 Bug" width="94" align="center">
+          <el-table-column v-if="!denseCases" label="关联 Bug" width="94" align="center">
             <template #default="{ row }">
               <el-button v-if="row.defect_count" link type="primary" class="case-defects"
                 :aria-label="`查看 ${row.code} 关联的 ${row.defect_count} 个 Bug`" @click.stop="openCaseDrawer(row, 'defects')">
@@ -1660,7 +1691,7 @@ function compactRef(refStr: string): string {
               <span v-else class="muted-meta">未关联</span>
             </template>
           </el-table-column>
-          <el-table-column v-if="!narrow" label="优先级" width="72" align="center">
+          <el-table-column v-if="!denseCases" label="优先级" width="72" align="center">
             <template #default="{ row }">
               <span class="priority" :class="'priority-' + row.priority">{{ row.priority }}</span>
             </template>
@@ -1678,7 +1709,7 @@ function compactRef(refStr: string): string {
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="自动化脚本" width="150">
+          <el-table-column label="自动化脚本" width="140">
             <template #default="{ row }">
               <span v-if="generatingIds.has(row.id)" class="status-pill pill-primary">脚本生成中</span>
               <button v-else-if="row.latest_script" type="button" class="case-activity"
@@ -1701,7 +1732,7 @@ function compactRef(refStr: string): string {
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="最近执行" width="154">
+          <el-table-column label="最近执行" width="144">
             <template #default="{ row }">
               <button v-if="row.latest_run" type="button" class="case-activity" :data-tone="resultStatus(row.latest_run).pill" :title="resultStatus(row.latest_run).note"
                 :aria-label="`查看 ${row.code} 的执行记录，最近执行 ${formatTime(row.latest_run.started_at)}，${resultStatus(row.latest_run).label}，脚本 v${row.latest_run.script_version}`"
@@ -1712,22 +1743,40 @@ function compactRef(refStr: string): string {
               <span v-else class="muted-meta">未执行</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" :width="narrow ? 52 : 104">
+          <el-table-column label="操作" fixed="right" :width="narrow ? 52 : store.canWriteVersion ? 272 : 104">
             <template #default="{ row }">
-              <el-button v-if="!narrow || !store.canEdit" link type="primary" @click.stop="openCaseDrawer(row)">详情</el-button>
-              <el-dropdown v-if="store.canEdit" trigger="click" @click.stop>
-                <el-button link :icon="Ellipsis" aria-label="更多操作" @click.stop />
-                <template #dropdown>
-                  <el-dropdown-menu>
-                    <el-dropdown-item v-if="narrow" :icon="Edit" @click="openCaseDrawer(row)">查看详情</el-dropdown-item>
-                    <el-dropdown-item v-if="row.baseline_regression || (row.status === 'approved' && row.priority === 'P0')"
-                      :disabled="!row.baseline_regression && !row.baseline_readiness?.runnable" @click="toggleRegression(row)">
-                      {{ regressionAction(row) }}
-                    </el-dropdown-item>
-                    <el-dropdown-item :icon="Delete" @click="deleteCase(row)">删除</el-dropdown-item>
-                  </el-dropdown-menu>
+              <div class="row-actions" :class="{ 'has-shortcuts': store.canWriteVersion && !narrow }" @click.stop>
+                <el-button v-if="!narrow || !store.canEdit" link type="primary" @click="openCaseDrawer(row)">详情</el-button>
+                <template v-if="store.canWriteVersion && !narrow">
+                  <el-button link type="primary" :disabled="triggeringReview" @click="openReviewDialog(row)">AI 评审</el-button>
+                  <el-button v-if="row.status !== 'approved'" link type="primary" :disabled="approving"
+                    @click="handleApproveSelected(row)">确认生效</el-button>
+                  <el-button v-else link type="primary" :disabled="generatingScripts || generatingIds.has(row.id)"
+                    @click="handleGenerateScripts(row)">
+                    {{ generatingIds.has(row.id) ? '生成中' : row.latest_script ? '重新生成脚本' : '生成脚本' }}
+                  </el-button>
+                  <el-tooltip :disabled="!rowRunHint(row)" :content="rowRunHint(row)" placement="top">
+                    <span :tabindex="rowRunHint(row) ? 0 : undefined"
+                      :aria-label="rowRunHint(row) ? '执行，' + rowRunHint(row) : undefined">
+                      <el-button link type="primary" :disabled="!!rowRunHint(row) || triggeringRun"
+                        @click="openRunDialog(row)">执行</el-button>
+                    </span>
+                  </el-tooltip>
                 </template>
-              </el-dropdown>
+                <el-dropdown v-if="store.canEdit" trigger="click" @click.stop>
+                  <el-button link :icon="Ellipsis" aria-label="更多操作" @click.stop />
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item v-if="narrow" :icon="Edit" @click="openCaseDrawer(row)">查看详情</el-dropdown-item>
+                      <el-dropdown-item v-if="row.baseline_regression || (row.status === 'approved' && row.priority === 'P0')"
+                        :disabled="!row.baseline_regression && !row.baseline_readiness?.runnable" @click="toggleRegression(row)">
+                        {{ regressionAction(row) }}
+                      </el-dropdown-item>
+                      <el-dropdown-item :icon="Delete" @click="deleteCase(row)">删除</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
+              </div>
             </template>
           </el-table-column>
         </el-table>
@@ -2020,7 +2069,10 @@ function compactRef(refStr: string): string {
     <!-- AI 辅助评审弹窗 -->
     <el-dialog v-model="reviewDialog" title="AI 辅助评审测试用例" width="var(--dialog-short)" destroy-on-close>
       <el-form label-position="top">
-        <el-form-item label="待评审需求（选填）">
+        <el-form-item v-if="reviewCase" label="本次仅评审此用例">
+          <div class="single-case"><strong class="mono">{{ reviewCase.code }}</strong>{{ reviewCase.title }}</div>
+        </el-form-item>
+        <el-form-item v-else label="待评审需求（选填）">
           <el-select
             v-model="reviewForm.requirement_id"
             clearable
@@ -2067,15 +2119,18 @@ function compactRef(refStr: string): string {
       <el-form label-position="top">
         <div class="selection-banner" style="margin-bottom: 14px" role="status">
           {{ store.activeProject?.name }} · {{ store.activeVersionLabel }} ·
-          {{ executionReason || `本次执行 ${runCheck?.total} 条用例` }}
+          {{ executionReason || `本次执行 ${activeCheck.result?.total} 条用例` }}
         </div>
-        <el-form-item label="执行范围">
+        <el-form-item v-if="runCase" label="本次仅执行此用例">
+          <div class="single-case"><strong class="mono">{{ runCase.code }}</strong>{{ runCase.title }}</div>
+        </el-form-item>
+        <el-form-item v-else label="执行范围">
           <el-radio-group v-model="runMode">
             <el-radio value="selected" :disabled="!selectedCases.length">执行当前已勾选的用例（{{ selectedCases.length }} 条）</el-radio>
             <el-radio value="requirements">按需求批量执行已生效用例（支持多选）</el-radio>
           </el-radio-group>
         </el-form-item>
-        <el-form-item v-if="runMode === 'requirements'" label="选择需求（留空则执行本版本全部已生效用例）">
+        <el-form-item v-if="!runCase && runMode === 'requirements'" label="选择需求（留空则执行本版本全部已生效用例）">
           <el-select v-model="runReqIds" multiple clearable style="width: 100%" placeholder="可多选需求">
             <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
           </el-select>
@@ -2377,7 +2432,7 @@ function compactRef(refStr: string): string {
         </el-tab-pane>
         <el-tab-pane label="自动化脚本与检查点保护" name="script" :disabled="isNewCase">
           <div v-if="route.query.tab === 'script' && route.query.case === drawerCase?.id" class="callout-box callout-info">
-            如需重新生成脚本，请关闭详情，勾选 {{ drawerCase?.code }}，点击「生成脚本」。脚本验证通过后即可继续回归。
+            如需重新生成脚本，请关闭详情，在 {{ drawerCase?.code }} 的操作列点击「重新生成脚本」。脚本验证通过后即可继续回归。
           </div>
           <div
             v-if="drawerCase?.latest_script"
@@ -2652,6 +2707,29 @@ function compactRef(refStr: string): string {
   .case-panel :deep(.el-dropdown) { margin-left: 0; }
 }
 
+.case-panel :deep(.clickable-table .el-table-column--selection .cell) { position: static; }
+.case-panel :deep(.clickable-table .el-table-column--selection .el-checkbox) {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  justify-content: center;
+}
+.row-actions { display: flex; align-items: center; justify-content: space-between; gap: 2px; cursor: default; }
+.row-actions.has-shortcuts {
+  display: grid;
+  grid-template-columns: 36px 54px 88px 36px 24px;
+  justify-items: center;
+}
+.row-actions .el-button { margin: 0; padding: 6px 4px; min-height: 32px; font-size: 13px; }
+.row-actions .el-button.is-disabled { color: var(--text-muted); pointer-events: none; }
+.row-actions .el-button:not(.is-disabled):hover { background: var(--bg-active); }
+.case-code .priority { margin-left: 6px; padding: 0 5px; line-height: 18px; }
+.row-actions > span { display: inline-flex; }
+.row-actions > span[tabindex] { cursor: not-allowed; }
+.row-actions > span:focus-visible { box-shadow: var(--ring-focus); border-radius: var(--radius-md); }
+.case-panel .row-actions :deep(.el-dropdown) { margin-left: 0; }
+.single-case { line-height: 1.6; overflow-wrap: anywhere; }
+.single-case strong { margin-right: 8px; color: var(--primary); }
 .case-title {
   font-weight: 550;
   color: var(--text-strong);

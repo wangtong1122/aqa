@@ -141,6 +141,87 @@ test('case approval preserves cross-page selection for script generation within 
   assert.equal(view.selectedCases.value.length, 0)
 })
 
+test('row review, approval and script generation target only the clicked case and keep batch selection', async t => {
+  const rows = [{ id: 'draft', status: 'in_review' }, { id: 'ready', status: 'approved' }, { id: 'other' }]
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  t.mock.method(ElMessage, 'success', () => {})
+  t.mock.method(api.testCasesApi, 'index', async () => rows)
+  t.mock.method(api.runsApi, 'check', async () => ({ total: 1, unapproved: 1 }))
+  const review = t.mock.method(api.testCasesApi, 'review', async () => ({ task_id: 'review' }))
+  const approve = t.mock.method(api.testCasesApi, 'approve', async () => ({ approved: ['draft'], added_to_regression: [] }))
+  const generate = t.mock.method(api.testCasesApi, 'generateScripts', async () => ({ task_id: 'script' }))
+  const view = await setup(t, 'views/TestCasesView')
+  view.store.user = { role: 'qa' }
+  view.store.activeProjectId = 'shop'
+  view.store.activeVersionId = 'v1'
+  view.store.versions = [{ id: 'v1' }]
+  view.filterReq.value = 'req'
+  await tick()
+
+  view.openReviewDialog(rows[0])
+  await view.submitReview()
+  assert.equal(review.mock.calls[0].arguments[2].requirement_id, null)
+  assert.deepEqual(review.mock.calls[0].arguments[2].case_ids, ['draft'])
+  view.selectedCases.value = [rows[2]]
+  await tick()
+  await view.handleApproveSelected(rows[0])
+  assert.deepEqual(approve.mock.calls[0].arguments[2].case_ids, ['draft'])
+  await view.handleGenerateScripts(rows[0])
+  view.generatingIds.value.add('ready')
+  await view.handleGenerateScripts(rows[1])
+  assert.equal(generate.mock.calls.length, 0)
+  view.generatingIds.value.clear()
+  await view.handleGenerateScripts(rows[1])
+  assert.deepEqual(generate.mock.calls[0].arguments[2].case_ids, ['ready'])
+  assert.deepEqual(view.selectedCases.value.map(row => row.id), ['other'])
+  view.openReviewDialog()
+  await view.submitReview()
+  assert.deepEqual(review.mock.calls[1].arguments[2].case_ids, ['other'])
+})
+
+test('row execution uses its own preflight, cancels stale checks and never falls back to batch IDs', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  t.mock.method(ElMessage, 'success', () => {})
+  const checks = defer(t, api.runsApi, 'check')
+  const run = t.mock.method(api.runsApi, 'trigger', async () => ({ task_id: 'run', case_count: 1 }))
+  const view = await setup(t, 'views/TestCasesView')
+  view.store.user = { role: 'qa' }
+  view.store.activeProjectId = 'shop'
+  view.store.activeVersionId = 'v1'
+  view.store.versions = [{ id: 'v1' }]
+  await tick()
+  const ok = { total: 1, ready: 1, unapproved: 0, missing: 0, stale: 0, unverified: 0 }
+  view.selectedCases.value = [{ id: 'batch' }]
+  await tick()
+  checks[0].resolve({ ...ok, ready: 0, missing: 1 })
+  await tick()
+  view.openRunDialog({ id: 'first' })
+  await tick()
+  view.runDialog.value = false
+  await tick()
+  assert.ok(checks[1].args[3].aborted)
+  view.openRunDialog({ id: 'second' })
+  await tick()
+  assert.deepEqual(checks[2].args[2], { case_ids: ['second'] })
+  checks[1].resolve(ok)
+  checks[2].resolve({ ...ok, ready: 0, stale: 1 })
+  await tick()
+  assert.match(view.executionReason.value, /过期/)
+  await view.submitRun()
+  assert.equal(run.mock.calls.length, 0)
+  view.runDialog.value = false
+  await tick()
+  view.openRunDialog({ id: 'ready' })
+  await tick()
+  checks[3].resolve(ok)
+  await tick()
+  assert.match(view.flowSteps.value[3].reason, /请先生成脚本/)
+  await view.submitRun()
+  assert.deepEqual(run.mock.calls[0].arguments[2], { kind: 'requirement', case_ids: ['ready'], auto_diagnose: true })
+  assert.deepEqual(view.selectedCases.value.map(row => row.id), ['batch'])
+  assert.match(view.executionReason.value, /请先生成脚本/)
+})
+
 test('case actions ignore stale checks and block outdated or unverified scripts', async t => {
   t.mock.method(globalThis, 'fetch', async () => Response.json([]))
   const calls = defer(t, api.runsApi, 'check')
