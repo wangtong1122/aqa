@@ -49,19 +49,16 @@ import type {
   CaseIndexItem,
   TestCaseItem,
   TestReviewRecord,
-  TestRunDetail,
-  TestRunSummary,
 } from '@/types/api'
 import {
   CASE_STATUS_MAP,
-  DIAGNOSIS_LABELS,
   DIMENSION_LABELS,
   DIMENSION_OPTIONS,
   PRIORITY_OPTIONS,
   SCRIPT_VERIFICATION_MAP,
   formatTime,
 } from '@/utils/labels'
-import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
+import CaseRunHistory from '@/components/CaseRunHistory.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
 const route = useRoute()
@@ -88,7 +85,6 @@ const reviews = ref<TestReviewRecord[]>([])
 const rules = ref<BusinessRule[]>([])
 const surfaces = ref<AppSurface[]>([])
 const accounts = ref<ProjectAccount[]>([])
-const recentRuns = ref<TestRunSummary[]>([])
 
 // 筛选条件
 const filterReq = ref('')
@@ -257,12 +253,11 @@ async function loadMeta() {
   const request = ++latestMeta
   if (!store.activeProjectId || !store.activeVersionId) return
   try {
-    const [reqs, cks, rls, proj, runs] = await Promise.all([
+    const [reqs, cks, rls, proj] = await Promise.all([
       requirementsApi.list(store.activeProjectId, store.activeVersionId),
       testCasesApi.listChecklists(store.activeProjectId),
       rulesApi.list(store.activeProjectId),
       projectsApi.get(store.activeProjectId),
-      runsApi.list(store.activeProjectId, store.activeVersionId, 'requirement'),
     ])
     if (request !== latestMeta) return
     requirements.value = reqs
@@ -270,7 +265,6 @@ async function loadMeta() {
     rules.value = rls
     surfaces.value = proj.surfaces || []
     accounts.value = proj.accounts || []
-    recentRuns.value = runs
     if (route.name !== 'test-cases') return
     if (filterReq.value && !reqs.some(r => r.id === filterReq.value)) {
       filterReq.value = ''
@@ -356,7 +350,6 @@ watch([() => store.activeProjectId, () => store.activeVersionId], (_, previous) 
     rules.value = []
     accounts.value = []
     surfaces.value = []
-    recentRuns.value = []
     reviews.value = []
     if (route.query.req || route.query.case || route.query.generate) {
       void router.replace({ query: { ...route.query, req: undefined, case: undefined, generate: undefined } })
@@ -898,8 +891,6 @@ const triggeringRun = ref(false)
 const runMode = ref<'selected' | 'requirements'>('selected')
 const runReqIds = ref<string[]>([])
 const runAutoDiagnose = ref(true)
-const runDrawerOpen = ref(false)
-const activeRunId = ref('')
 
 // 预检沿用正式执行的脚本匹配规则，不能只凭当前页的「最新脚本」判断跨页选择。
 const byRequirement = computed(() => runDialog.value && runMode.value === 'requirements')
@@ -1050,10 +1041,6 @@ watch([requiresBrowser, () => caseForm.regression_kind], ([required, mode]) => {
 const savingScript = ref(false)
 const guardErrors = ref<string[]>([])
 
-// 当前用例近期执行记录
-const caseRunHistory = ref<Array<{ run_id: string; started_at: string; result: TestRunDetail['results'][number] }>>([])
-const loadingCaseRuns = ref(false)
-
 function openNewCaseDrawer() {
   detailRequest++
   isNewCase.value = true
@@ -1127,32 +1114,6 @@ async function openCaseDrawer(item: CaseIndexItem) {
   guardErrors.value = []
 
   caseDrawerOpen.value = true
-  await loadCaseRunHistory(row.id)
-}
-
-async function loadCaseRunHistory(caseId: string) {
-  if (!store.activeProjectId || !store.activeVersionId) return
-  loadingCaseRuns.value = true
-  caseRunHistory.value = []
-  try {
-    const allRuns = await runsApi.list(store.activeProjectId, store.activeVersionId)
-    const slice = allRuns.slice(0, 6)
-    const details = await Promise.all(
-      slice.map((r) => runsApi.detail(store.activeProjectId, store.activeVersionId, r.id).catch(() => null))
-    )
-    const matched: Array<{ run_id: string; started_at: string; result: TestRunDetail['results'][number] }> = []
-    for (const d of details) {
-      if (!d) continue
-      for (const res of d.results || []) {
-        if (res.test_case_id === caseId) {
-          matched.push({ run_id: d.id, started_at: d.started_at, result: res })
-        }
-      }
-    }
-    caseRunHistory.value = matched
-  } finally {
-    loadingCaseRuns.value = false
-  }
 }
 
 function addExpectation() {
@@ -1621,22 +1582,6 @@ function compactRef(refStr: string): string {
           :pager-count="narrow ? 5 : 7" :page-sizes="[10, 20, 50, 100]" :layout="narrow ? 'prev, pager, next, total' : 'total, sizes, ->, prev, pager, next'" />
       </div>
     </WorkspacePanel>
-
-    <!-- 近期需求执行快捷条 -->
-    <div v-if="recentRuns.length" class="recent-runs-bar">
-      <span class="recent-label">近期执行批次：</span>
-      <button
-        v-for="run in recentRuns.slice(0, 5)"
-        :key="run.id"
-        type="button"
-        class="run-pill-btn"
-        @click="activeRunId = run.id; runDrawerOpen = true"
-      >
-        <span class="mono">{{ formatTime(run.started_at).slice(5) }}</span>
-        <span class="num" style="color: var(--success)">通过 {{ run.summary?.passed ?? 0 }}</span>
-        <span class="num" style="color: var(--danger)">失败 {{ run.summary?.failed ?? 0 }}</span>
-      </button>
-    </div>
 
     <!-- AI 生成用例弹窗（支持不选需求 + 用文字描述测试目的由 AI 结合已知资料自主生成） -->
     <el-dialog v-model="genDialog" title="AI 生成测试用例" width="var(--dialog-form)" destroy-on-close>
@@ -2334,37 +2279,13 @@ function compactRef(refStr: string): string {
 
         <!-- Tab 3: 近期执行结果 -->
         <el-tab-pane label="近期执行与原因分析" name="runs" :disabled="isNewCase">
-          <div v-loading="loadingCaseRuns">
-            <div v-for="entry in caseRunHistory" :key="entry.result.id" class="case-run-card">
-              <div class="case-run-top">
-                <span class="status-pill" :class="entry.result.outcome === 'passed' ? 'pill-success' : 'pill-danger'">
-                  {{ entry.result.outcome === 'passed' ? '通过' : '失败' }}
-                </span>
-                <span class="num" style="color: var(--text-muted)">
-                  {{ formatTime(entry.started_at) }} · 耗时 {{ Number(entry.result.duration_s || 0).toFixed(2) }}s
-                </span>
-                <el-button
-                  text
-                  type="primary"
-                  size="small"
-                  style="margin-left: auto"
-                  @click="activeRunId = entry.run_id; runDrawerOpen = true"
-                >
-                  查看完整批次
-                </el-button>
-              </div>
-              <div v-if="entry.result.error_message" class="mono" style="color: var(--danger); margin-top: 6px">
-                {{ entry.result.error_message }}
-              </div>
-              <div v-if="entry.result.diagnosis_category" style="margin-top: 8px">
-                <span class="status-pill" :class="DIAGNOSIS_LABELS[entry.result.diagnosis_category]?.pill || 'pill-primary'">
-                  {{ DIAGNOSIS_LABELS[entry.result.diagnosis_category]?.label || entry.result.diagnosis_category }}
-                </span>
-                <span style="margin-left: 8px; font-size: 12px">{{ entry.result.diagnosis_reasoning }}</span>
-              </div>
-            </div>
-            <el-empty v-if="!loadingCaseRuns && !caseRunHistory.length" description="该用例暂无近期执行结果" :image-size="60" />
-          </div>
+          <CaseRunHistory
+            v-if="caseDrawerOpen && caseDrawerTab === 'runs' && drawerCase"
+            :key="drawerCase.id"
+            :project-id="store.activeProjectId"
+            :version-id="store.activeVersionId"
+            :case-id="drawerCase.id"
+          />
         </el-tab-pane>
       </el-tabs>
       <template v-if="caseDrawerTab === 'edit'" #footer>
@@ -2372,14 +2293,6 @@ function compactRef(refStr: string): string {
         <el-button v-if="store.canEdit" type="primary" :icon="Check" :loading="savingCase" @click="saveCase">保存测试用例</el-button>
       </template>
     </el-drawer>
-
-    <!-- 完整执行批次详情抽屉 -->
-    <RunDetailDrawer
-      v-model="runDrawerOpen"
-      :project-id="store.activeProjectId"
-      :version-id="store.activeVersionId"
-      :run-id="activeRunId"
-    />
 
     <!-- 自定义批量导出 xlsx 弹窗 -->
     <el-dialog v-model="exportDialog" title="自定义批量导出测试用例（xlsx）" width="var(--dialog-wide)" destroy-on-close>
@@ -2540,37 +2453,6 @@ function compactRef(refStr: string): string {
   .case-empty { min-height: 240px; padding: 22px 8px; }
   .case-empty img { width: 88px; }
   .case-panel :deep(.el-dropdown) { margin-left: 0; }
-}
-
-.recent-runs-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.recent-label {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-muted);
-}
-
-.run-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 10px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.run-pill-btn:hover {
-  border-color: var(--primary-border);
-  background: var(--primary-soft);
 }
 
 .case-title {
@@ -2870,20 +2752,6 @@ function compactRef(refStr: string): string {
   padding-left: 18px;
   font-size: 12px;
   color: var(--text-strong);
-}
-
-.case-run-card {
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  margin-bottom: 10px;
-  background: var(--bg-subtle);
-}
-
-.case-run-top {
-  display: flex;
-  align-items: center;
-  gap: 10px;
 }
 
 .import-filter-bar {

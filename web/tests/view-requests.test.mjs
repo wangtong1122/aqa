@@ -445,3 +445,47 @@ test('defect evidence does not mix missing files with another execution or merge
   view.selectSource()
   assert.equal(view.selectedIndex.value, 0)
 })
+
+test('execution results filter before pagination and reset when changing batches', async t => {
+  const results = Array.from({ length: 11 }, (_, i) => ({ id: String(i), outcome: 'passed' }))
+  results.push({ id: 'failed', outcome: 'failed' }, { id: 'error', outcome: 'error' }, { id: 'skip', outcome: 'skipped' })
+  t.mock.method(api.runsApi, 'detail', async () => ({ results, started_at: '2026-12-20', kind: 'regression' }))
+  const props = reactive({ projectId: 'a', versionId: 'v', runId: '1', modelValue: true })
+  const view = await setup(t, 'components/RunDetailDrawer', props)
+  await tick()
+  assert.deepEqual(view.counts.value, { passed: 11, failed: 1, error: 1, skipped: 1 })
+  view.page.value = 2
+  assert.equal(view.rows.value.length, 4)
+  view.filter.value = 'failed'
+  await tick()
+  assert.equal(view.page.value, 1)
+  assert.deepEqual(view.rows.value.map(r => r.id), ['failed'])
+  view.openResult(view.rows.value[0])
+  assert.equal(view.selected.value.result.id, 'failed')
+  assert.equal(view.selected.value.kind, 'regression')
+  props.runId = '2'
+  await tick()
+  assert.equal(view.filter.value, '')
+  assert.equal(view.selected.value, undefined)
+  assert.equal(view.rows.value.length, 10)
+})
+
+test('project execution history ignores stale pages and starts each version on page one', async t => {
+  const calls = defer(t, api.runsApi, 'history')
+  const view = await setup(t, 'components/ProjectRunHistory', { projectId: 'shop', versions: [] })
+  assert.deepEqual(calls[0].args, ['shop', '', 1, 10])
+  calls[0].resolve({ total: 20, items: [] })
+  await tick()
+  view.page.value = 2
+  await tick()
+  view.version.value = 'v2'
+  await tick()
+  assert.deepEqual(calls[2].args, ['shop', 'v2', 1, 10])
+  calls[2].resolve({ total: 1, items: [{ id: 'new' }] })
+  await tick()
+  calls[1].resolve({ total: 20, items: [{ id: 'stale' }] })
+  await tick()
+  assert.equal(view.items.value[0].id, 'new')
+  assert.equal(view.total.value, 1)
+  assert.equal(view.loading.value, false)
+})

@@ -20,6 +20,7 @@ from aqa.db.tables import (
     ProjectMemberRow,
     QuotaRow,
     ScheduleRow,
+    TestRunRow,
     UserRow,
     VersionRow,
 )
@@ -148,6 +149,38 @@ def change_member(
     member.role = role
     db.commit()
     return {"role": role}
+
+
+@router.get("/projects/{project_id}/run-history")
+def project_run_history(
+    project_id: str,
+    version_id: str | None = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    user: UserRow = Depends(get_current_user),
+    db: Session = Depends(get_session),
+):
+    """按项目分页读取执行记录，列表无需加载执行范围、录像及用例明细。"""
+    assert_project_access(db, user, project_id)
+    run = TestRunRow
+    filters = [run.project_id == project_id]
+    if version_id:
+        filters.append(run.version_id == version_id)
+    total = db.scalar(select(func.count()).select_from(run).where(*filters))
+    rows = db.execute(
+        select(run.id, run.version_id, run.started_at, run.triggered_by, run.kind, run.status, run.summary)
+        .where(*filters)
+        .order_by(run.started_at.desc(), run.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).mappings()
+    # 跳过列表不展示的脚本和清单明细。
+    counters = ("total", "passed", "failed", "error", "errors", "skipped")
+    items = []
+    for row in rows:
+        summary = row["summary"] or {}
+        items.append({**row, "summary": {key: summary[key] for key in counters if key in summary}})
+    return {"total": total, "items": items}
 
 
 @router.get("/projects/{project_id}/operations")

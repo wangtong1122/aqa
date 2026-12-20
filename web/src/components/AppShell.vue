@@ -211,6 +211,10 @@ const allCommands = computed<CommandEntry[]>(() => {
   }))
   const actionCmds: CommandEntry[] = [
     {
+      id: 'tab:runs', label: '执行记录', group: '任务管理', icon: History,
+      keywords: '测试批次 用例结果 执行历史', type: 'route', path: '/tasks?tab=runs',
+    },
+    {
       id: 'tab:schedules', label: '定时测试', group: '任务管理', icon: Calendar,
       keywords: '计划 cron 调度', type: 'route', path: '/tasks?tab=schedules',
     },

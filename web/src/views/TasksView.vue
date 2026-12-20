@@ -8,7 +8,7 @@ import { useAppStore } from '@/stores/app'
 
 const store = useAppStore()
 const operations = ref<InstanceType<typeof ProjectOperations>>()
-const tab = useRouteTab('queue', ['schedules'])
+const tab = useRouteTab('queue', ['runs', 'schedules'])
 </script>
 
 <template>
@@ -17,7 +17,7 @@ const tab = useRouteTab('queue', ['schedules'])
       title="任务管理"
       :icon="CalendarCheck"
       :badge="store.activeProject ? '全部版本' : undefined"
-      :refresh-label="store.activeProject ? '刷新任务' : undefined"
+      :refresh-label="store.activeProject ? (tab === 'runs' ? '刷新执行记录' : '刷新任务') : undefined"
       :refreshing="operations?.loading"
       @refresh="operations?.load()"
     >

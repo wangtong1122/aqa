@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProjectRunHistory from './ProjectRunHistory.vue'
 import { useMedia } from '@/utils/useMedia'
 import { CodeXml, FileText, ListChecks, ShieldCheck, SlidersHorizontal, Sparkles } from '@lucide/vue'
 import { computed, onMounted, ref, watch } from 'vue'
@@ -70,8 +71,12 @@ async function change(path: string, method: string, query: Record<string, string
   }
 }
 
+const history = ref<InstanceType<typeof ProjectRunHistory>>()
 onMounted(load)
-defineExpose({ load, loading })
+defineExpose({
+  load: () => history.value ? history.value.load() : load(),
+  loading: computed(() => loading.value || history.value?.loading),
+})
 </script>
 
 <template>
@@ -137,6 +142,9 @@ defineExpose({ load, loading })
           <el-table-column v-if="!compactTable" label="说明" prop="note" min-width="150" />
         </el-table>
         </div>
+      </el-tab-pane>
+      <el-tab-pane label="执行记录" name="runs" lazy>
+        <ProjectRunHistory v-if="tab === 'runs'" ref="history" :project-id="projectId" :versions="versions" />
       </el-tab-pane>
       <el-tab-pane label="定时测试" name="schedules" class="panel panel-body" lazy>
         <p class="page-desc">计划按北京时间执行全自动测试。若项目已有全自动测试在运行，本次计划会跳过。</p>

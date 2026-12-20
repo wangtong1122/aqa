@@ -614,7 +614,7 @@ export interface TestRunSummary {
   manifest_id?: string | null
   build_id?: string
   environment?: string
-  kind: 'requirement' | 'regression'
+  kind: 'requirement' | 'regression' | 'trial' | 'repro'
   scope: Record<string, unknown>
   status: string
   model: string
@@ -622,6 +622,7 @@ export interface TestRunSummary {
     total?: number
     passed?: number
     failed?: number
+    error?: number
     errors?: number
     skipped?: number
     [k: string]: unknown
@@ -631,7 +632,18 @@ export interface TestRunSummary {
   finished_at: string | null
 }
 
+export type RunHistoryItem = Pick<TestRunSummary,
+  'id' | 'version_id' | 'kind' | 'status' | 'summary' | 'triggered_by' | 'started_at'>
+
+export interface CaseRunEntry {
+  kind: TestRunSummary['kind']
+  started_at: string
+  result: TestResultDetail
+}
+
 export interface ExpectationResultItem {
+  id?: string
+  note?: string
   expectation_id?: string
   op?: string
   expected?: string
@@ -649,6 +661,8 @@ export interface CleanupResultItem {
 }
 
 export interface TestResultDetail {
+  test_case_title?: string
+  artifacts?: Array<{ source: string; path: string }>
   id: string
   test_case_id: string | null
   test_case_code: string

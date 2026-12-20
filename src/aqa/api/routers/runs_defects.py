@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, load_only
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
@@ -392,6 +392,80 @@ def trigger_run(
     }
 
 
+def _result_view(x: TestResultRow, title: str | None, exec_run_id: str) -> dict[str, Any]:
+    # 只关联本条结果明确引用的证据。批次录像可能包含其他用例。
+    paths: dict[tuple[str, str], None] = {}
+    for ref in x.evidence or []:
+        if not isinstance(ref, str):
+            continue
+        source, rel = _evidence_ref(ref)
+        if not source and exec_run_id and ref.startswith(("evidence/", "videos/")):
+            source, rel = _evidence_ref(f"run:{exec_run_id}/{ref}")
+        # 诊断重跑的证据也可能写入同一字段，不能把它们当成本次执行的截图或录像。
+        if not source.startswith("run:") or (exec_run_id and source != f"run:{exec_run_id}"):
+            continue
+        if Path(rel).suffix.lower() in {".png", ".jpg", ".jpeg", ".webm", ".jsonl", ".log", ".txt"}:
+            paths[(source[4:], rel)] = None
+    return {
+        "id": x.id, "test_case_id": x.test_case_id, "test_case_code": x.test_case_code,
+        "test_case_title": title or "",
+        "script_version": x.script_version, "test_case_version": x.test_case_version,
+        "locked_hash": x.locked_hash or "", "script_hash": x.script_hash or "",
+        "param_key": x.param_key or "default", "manifest_item_id": x.manifest_item_id,
+        "is_valid_for_gate": bool(x.is_valid_for_gate),
+        "outcome": x.outcome, "duration_s": x.duration_s,
+        "expectation_results": x.expectation_results or [], "cleanup_results": x.cleanup_results or [],
+        "evidence": x.evidence or [], "error_message": x.error_message,
+        "artifacts": [{"source": source, "path": path} for source, path in paths],
+        "diagnosis_category": x.diagnosis_category, "diagnosis_reasoning": x.diagnosis_reasoning,
+        "healed_script_version": x.healed_script_version,
+    }
+
+
+@router.get("/test-cases/{case_id}/runs")
+def case_run_history(
+    project_id: str, version_id: str, case_id: str,
+    page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100),
+    user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+) -> dict:
+    assert_project_access(db, user, project_id)
+    _, scope = version_scope(db, project_id, version_id)
+    case = db.execute(
+        select(TestCaseRow.title, TestCaseRow.version_id)
+        .where(TestCaseRow.id == case_id, TestCaseRow.project_id == project_id)
+    ).first()
+    if not case or not scope_contains(scope, case.version_id):
+        raise HTTPException(status_code=404, detail="用例不存在")
+    # 先按用例筛选，再分页，避免其他批次挤掉这条用例的历史。
+    stmt = (
+        select(TestResultRow, TestRunRow.started_at, TestRunRow.kind, TestRunRow.scope["exec_run_id"].as_string())
+        .join(TestRunRow, TestResultRow.run_id == TestRunRow.id)
+        .where(TestResultRow.test_case_id == case_id, TestRunRow.project_id == project_id)
+    )
+    if scope is not None:
+        # 核心回归批次挂在基线，结果仍属于上面已校验的子版本用例。
+        baseline = select(VersionRow.id).where(VersionRow.project_id == project_id, VersionRow.is_baseline.is_(True))
+        stmt = stmt.where(
+            TestRunRow.version_id.in_(scope)
+            | ((TestRunRow.kind == "regression") & TestRunRow.version_id.in_(baseline))
+        )
+    total = db.scalar(stmt.with_only_columns(func.count(TestResultRow.id)))
+    rows = db.execute(
+        stmt.order_by(TestRunRow.started_at.desc(), TestResultRow.created_at.desc(), TestResultRow.id.desc())
+        .offset((page - 1) * page_size).limit(page_size)
+    )
+    return {
+        "total": total,
+        "items": [
+            {
+                "started_at": started, "kind": kind,
+                "result": _result_view(result, case.title, exec_id or ""),
+            }
+            for result, started, kind, exec_id in rows
+        ],
+    }
+
+
 @router.get("/runs/{run_id}")
 def get_run_detail(project_id: str, version_id: str, run_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session)) -> dict:
     assert_project_access(db, user, project_id)
@@ -399,24 +473,16 @@ def get_run_detail(project_id: str, version_id: str, run_id: str, user: UserRow 
     r = db.get(TestRunRow, run_id)
     if not r or r.project_id != project_id or not scope_contains(scope, r.version_id):
         raise HTTPException(status_code=404, detail="执行记录不存在")
-    results = db.scalars(select(TestResultRow).where(TestResultRow.run_id == run_id).order_by(TestResultRow.created_at)).all()
+    results = db.execute(
+        select(TestResultRow, TestCaseRow.title)
+        .outerjoin(TestCaseRow, (TestCaseRow.id == TestResultRow.test_case_id) & (TestCaseRow.project_id == project_id))
+        .where(TestResultRow.run_id == run_id)
+        .order_by(TestResultRow.created_at, TestResultRow.id)
+    )
+    exec_run_id = (r.scope or {}).get("exec_run_id", "")
     return {
         **_run_view(r),
-        "results": [
-            {
-                "id": x.id, "test_case_id": x.test_case_id, "test_case_code": x.test_case_code,
-                "script_version": x.script_version, "test_case_version": x.test_case_version,
-                "locked_hash": x.locked_hash or "", "script_hash": x.script_hash or "",
-                "param_key": x.param_key or "default", "manifest_item_id": x.manifest_item_id,
-                "is_valid_for_gate": bool(x.is_valid_for_gate),
-                "outcome": x.outcome, "duration_s": x.duration_s,
-                "expectation_results": x.expectation_results or [], "cleanup_results": x.cleanup_results or [],
-                "evidence": x.evidence or [], "error_message": x.error_message,
-                "diagnosis_category": x.diagnosis_category, "diagnosis_reasoning": x.diagnosis_reasoning,
-                "healed_script_version": x.healed_script_version,
-            }
-            for x in results
-        ],
+        "results": [_result_view(result, title, exec_run_id) for result, title in results],
     }
 
 
