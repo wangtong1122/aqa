@@ -103,13 +103,15 @@ async def run_test_execution(
             triggered_by = str((run_row.triggered_by if run_row else "") or "").strip()
 
             raw_cases = db.scalars(select(TestCaseRow).where(TestCaseRow.project_id == project_id, TestCaseRow.id.in_(case_ids))).all() if case_ids else []
+            if len(raw_cases) != len(set(case_ids)) or any(tc.status != "approved" for tc in raw_cases):
+                raise ValueError("用例已删除或未生效，请重新选择已生效的用例执行")
             cases: list[TestCaseRow] = []
             case_by_code: dict[str, TestCaseRow] = {}
             exec_skip_warns: list[tuple[str, dict[str, Any]]] = []
             for c in raw_cases:
                 try:
                     tp_c = _case_to_test_point(c)
-                    if c.status != "approved" or not all(
+                    if not all(
                         isinstance(e, dict) and str(e.get("id") or "").strip() for e in (c.expectations or [])
                     ):
                         c.expectations = [e.model_dump(mode="json") for e in tp_c.expectations]
@@ -128,6 +130,8 @@ async def run_test_execution(
 
             preferred_kind = "regression_api" if run_kind == "regression" else None
             sel = select_executable_scripts(db, cases, preferred_kind=preferred_kind)
+            if run_row and (run_row.scope or {}).get("require_verified") and sel.unverified:
+                raise ValueError("脚本状态已变更，请先重新生成并完成验证后再执行")
             script_map: dict[str, TestScriptRow] = dict(sel.runnable)
             missing_dicts = [i.to_dict() for i in sel.missing]
             stale_dicts = [i.to_dict() for i in sel.stale]

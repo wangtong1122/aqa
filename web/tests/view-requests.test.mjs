@@ -58,6 +58,89 @@ test('case filters request only matching IDs on each page', async t => {
   assert.deepEqual(view.pageCases.value.map(row => row.id), ids.slice(10))
 })
 
+test('case approval preserves cross-page selection for script generation within the current filter', async t => {
+  let rows = Array.from({ length: 11 }, (_, i) => ({ id: String(i), status: 'in_review' }))
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  t.mock.method(ElMessage, 'success', () => {})
+  t.mock.method(ElMessage, 'info', () => {})
+  t.mock.method(api.testCasesApi, 'index', async () => rows)
+  t.mock.method(api.testCasesApi, 'approve', async (_, __, { case_ids }) => {
+    rows = rows.map(row => case_ids.includes(row.id) ? { ...row, status: 'approved' } : row)
+    return { approved: case_ids, added_to_regression: [] }
+  })
+  t.mock.method(api.runsApi, 'check', async (_, __, { case_ids }) => {
+    const unapproved = rows.filter(row => case_ids.includes(row.id) && row.status !== 'approved').length
+    return { total: case_ids.length, unapproved, missing: case_ids.length - unapproved, stale: 0, ready: 0, unverified: 0 }
+  })
+  const generate = t.mock.method(api.testCasesApi, 'generateScripts', async () => ({ task_id: 'script' }))
+  const view = await setup(t, 'views/TestCasesView')
+  view.store.activeProjectId = 'shop'
+  view.store.activeVersionId = 'v1'
+  await tick()
+  view.store.user = { role: 'qa' }
+  view.store.versions = [{ id: 'v1' }]
+  view.selectedCases.value = [rows[0], rows[10]]
+  await tick()
+  assert.match(view.generationReason.value, /先确认生效/)
+  assert.match(view.executionReason.value, /先确认生效/)
+  await view.handleGenerateScripts()
+  assert.equal(generate.mock.calls.length, 0)
+  await view.handleApproveSelected()
+  await tick()
+  assert.match(view.approvalReason.value, /已全部生效/)
+  assert.match(view.executionReason.value, /请先生成脚本/)
+  assert.deepEqual(view.selectedCases.value.map(row => row.status), ['approved', 'approved'])
+  await view.handleGenerateScripts()
+  assert.deepEqual(generate.mock.calls[0].arguments, ['shop', 'v1', { case_ids: ['0', '10'], kind: 'executable' }])
+  view.filterStatus.value = 'in_review'
+  await tick()
+  assert.equal(view.selectedCases.value.length, 0)
+})
+
+test('case actions ignore stale checks and block outdated or unverified scripts', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  const calls = defer(t, api.runsApi, 'check')
+  const view = await setup(t, 'views/TestCasesView')
+  view.store.user = { role: 'qa' }
+  view.store.activeProjectId = 'shop'
+  view.store.activeVersionId = 'v1'
+  view.store.versions = [{ id: 'v1' }]
+  await tick()
+  assert.ok(view.flowSteps.value.every(step => step.reason))
+  const ok = { total: 1, unapproved: 0, missing: 0, stale: 0, ready: 1, unverified: 0 }
+  view.selectedCases.value = [{ id: 'old' }]
+  await tick()
+  view.selectedCases.value = [{ id: 'new' }]
+  await tick()
+  assert.equal(calls[0].args[3].aborted, true)
+  calls[1].resolve({ ...ok, ready: 0, stale: 1 })
+  calls[0].resolve(ok)
+  await tick()
+  assert.match(view.executionReason.value, /过期/)
+  assert.equal(view.generationReason.value, '')
+  view.selectedCases.value = [{ id: 'trial' }]
+  await tick()
+  calls[2].resolve({ ...ok, ready: 0, unverified: 1 })
+  await tick()
+  assert.match(view.executionReason.value, /待验证/)
+  view.selectedCases.value = [{ id: 'ready' }]
+  await tick()
+  calls[3].resolve(ok)
+  await tick()
+  assert.equal(view.executionReason.value, '')
+  view.openRunDialog()
+  view.runMode.value = 'requirements'
+  await tick()
+  assert.deepEqual(calls[4].args[2], { requirement_ids: [] })
+  assert.ok(view.executionReason.value)
+  calls[4].resolve({ ...ok, ready: 0, total: 0 })
+  await tick()
+  assert.match(view.executionReason.value, /没有已生效/)
+  view.store.user = { role: 'viewer' }
+  await tick()
+  assert.ok(view.flowSteps.value.every(step => step.reason))
+})
+
 test('reports ignore late responses, reselect valid templates and clear old versions', async t => {
   const templates = defer(t, api.reportsApi, 'listTemplates')
   const reports = defer(t, api.reportsApi, 'list')

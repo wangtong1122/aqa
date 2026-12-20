@@ -25,6 +25,7 @@ interface Receipt {
   received_at: string | null
 }
 
+const emit = defineEmits<{ changed: [] }>()
 const props = defineProps<{ project: string; version: string; caseId: string }>()
 const root = `/projects/${props.project}/versions/${props.version}/test-cases/${props.caseId}`
 const files = ref<Revision[]>([])
@@ -72,6 +73,7 @@ async function save(file: File, description: string) {
   body.append('file', file)
   body.append('note', description)
   await uploadForm(root + '/materials', body)
+  emit('changed')
   editor.value = ''
   note.value = ''
   await refresh()
@@ -106,6 +108,7 @@ function remove(row: Revision) {
     const extra = row.filename === 'callback.json' ? '此操作将取消回调检查。' : ''
     await ElMessageBox.confirm(`${extra}移除 ${row.filename} 后需要重新执行用例，历史记录仍可下载。`, '移除测试文件')
     await request(root + '/materials/' + row.id, { method: 'DELETE' })
+    emit('changed')
     await refresh()
   })
 }

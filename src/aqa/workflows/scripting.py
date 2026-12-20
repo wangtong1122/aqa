@@ -70,6 +70,8 @@ async def run_script_generation(
             cases = db.scalars(select(TestCaseRow).where(
                 TestCaseRow.project_id == project_id, TestCaseRow.id.in_(case_ids)
             )).all()
+            if len(cases) != len(set(case_ids)) or any(tc.status != "approved" for tc in cases):
+                raise ValueError("用例已删除或未生效，请重新选择已生效的用例生成脚本")
             inputs = by_case(db, cases)
             # 基线回归池可能包含多个子版本，各自读取自己的源码。
             configs = {

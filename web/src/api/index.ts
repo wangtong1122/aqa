@@ -43,6 +43,7 @@ import type {
   RequirementFile,
   RequirementItem,
   ReviewChecklist,
+  RunCheck,
   RuntimeStatusResp,
   SkillItem,
   SurfaceContract,
@@ -617,6 +618,8 @@ export const testCasesApi = {
 }
 
 export const runsApi = {
+  check: (projectId: string, versionId: string, scope: { case_ids: string[] } | { requirement_ids: string[] }, signal: AbortSignal) =>
+    request<RunCheck>(`/projects/${projectId}/versions/${versionId}/runs/check`, { method: 'POST', body: scope, signal }),
   list: (projectId: string, versionId: string, kind?: 'requirement' | 'regression') =>
     request<TestRunSummary[]>(`/projects/${projectId}/versions/${versionId}/runs`, { query: { kind } }),
   trigger: (

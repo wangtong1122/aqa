@@ -17,7 +17,6 @@ import {
   DocumentChecked,
   Download,
   Edit,
-  Finished,
   List,
   MagicStick,
   Plus,
@@ -44,6 +43,7 @@ import type {
   ProjectAccount,
   RequirementItem,
   ReviewChecklist,
+  RunCheck,
   TaskEventItem,
   CaseListItem,
   CaseIndexItem,
@@ -776,6 +776,7 @@ const reviewForm = reactive({
 })
 
 const reviewHistoryDrawer = ref(false)
+const reviewCaseCodes = computed(() => new Map(cases.value.map(c => [c.id, c.code])))
 const loadingReviews = ref(false)
 
 function openReviewDialog() {
@@ -850,10 +851,7 @@ const approving = ref(false)
 
 async function handleApproveSelected() {
   if (!store.activeProjectId || !store.activeVersionId) return
-  if (!selectedCases.value.length) {
-    ElMessage.warning('请先勾选至少一条待评审测试用例')
-    return
-  }
+  if (approvalReason.value) return
   approving.value = true
   try {
     const res = await testCasesApi.approve(store.activeProjectId, store.activeVersionId, {
@@ -863,7 +861,8 @@ async function handleApproveSelected() {
       ? `，其中 ${res.added_to_regression.length} 条已加入版本回归`
       : ''
     ElMessage.success(`已确认 ${res.approved.length} 条用例并锁定预期结果${regMsg}`)
-    await loadCases()
+    // 保留当前范围内的勾选，方便继续生成脚本。
+    await loadCases(true)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '保存评审结果失败')
   } finally {
@@ -877,10 +876,7 @@ const generatingScripts = ref(false)
 async function handleGenerateScripts() {
   if (!store.activeProjectId || !store.activeVersionId) return
   const ids = selectedCases.value.map((c) => c.id)
-  if (!ids.length) {
-    ElMessage.warning('请先勾选需要生成自动化脚本的用例')
-    return
-  }
+  if (generationReason.value) return
   generatingScripts.value = true
   try {
     const res = await testCasesApi.generateScripts(store.activeProjectId, store.activeVersionId, {
@@ -905,29 +901,82 @@ const runAutoDiagnose = ref(true)
 const runDrawerOpen = ref(false)
 const activeRunId = ref('')
 
-const approvedForRun = ref<CaseIndexItem[] | null>(null)
-const runCountError = ref(false)
-const runCount = computed(() => {
-  if (runMode.value === 'selected') return selectedCases.value.length
-  // 未拿到已批准用例清单时数量未知，返回 0 会让用户误以为当前需求没有可执行用例。
-  if (!approvedForRun.value) return null
-  return approvedForRun.value.filter(c => !runReqIds.value.length || runReqIds.value.includes(c.requirement_id || '')).length
+// 预检沿用正式执行的脚本匹配规则，不能只凭当前页的「最新脚本」判断跨页选择。
+const byRequirement = computed(() => runDialog.value && runMode.value === 'requirements')
+const runCheck = ref<RunCheck | null>(null)
+const checkError = ref('')
+const checkScope = computed(() => {
+  if (!store.canWriteVersion) return null
+  if (byRequirement.value) return { requirement_ids: [...runReqIds.value] }
+  return selectedCases.value.length ? { case_ids: selectedCases.value.map(c => c.id) } : null
 })
-watch([runDialog, runMode], async ([open, mode], _, onCleanup) => {
-  if (!open || mode !== 'requirements' || !store.activeProjectId || !store.activeVersionId) return
-  let current = true
-  onCleanup(() => { current = false })
-  approvedForRun.value = null
-  runCountError.value = false
+watch([checkScope, () => store.activeProjectId, () => store.activeVersionId], async ([scope, project, version], _, onCleanup) => {
+  runCheck.value = null
+  checkError.value = ''
+  if (!scope || !project || !version) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
   try {
-    // 按需求执行的范围独立于表格筛选，需要查询整个版本的已批准用例再按需求计数。
-    const items = await testCasesApi.index(store.activeProjectId, store.activeVersionId, { status: 'approved' })
-    if (current) approvedForRun.value = items
+    const result = await runsApi.check(project, version, scope, controller.signal)
+    if (!controller.signal.aborted) runCheck.value = result
   } catch {
-    if (current) runCountError.value = true
+    if (!controller.signal.aborted) checkError.value = '核对失败，请刷新用例后重试'
   }
 })
-watch([() => store.activeProjectId, () => store.activeVersionId], () => { runDialog.value = false })
+watch([() => store.activeProjectId, () => store.activeVersionId], () => {
+  runDialog.value = false
+  reviewDialog.value = false
+})
+
+const accessReason = computed(() => !store.canEdit ? '当前账号只有查看权限'
+  : !store.canWriteVersion ? '请先选择项目和子版本' : '')
+const selectionReason = computed(() => accessReason.value || (!selectedCases.value.length ? '请先勾选用例' : ''))
+const checkReason = computed(() => accessReason.value || (!checkScope.value ? '请先勾选用例' : '')
+  || checkError.value || (!runCheck.value ? '正在核对用例与脚本' : ''))
+const approvalReason = computed(() => selectionReason.value || checkReason.value
+  || (!runCheck.value?.unapproved ? '所选用例已全部生效' : ''))
+const generationReason = computed(() => selectionReason.value || checkReason.value
+  || (runCheck.value?.unapproved ? `请先确认生效（${runCheck.value.unapproved} 条未生效）` : ''))
+const executionReason = computed(() => {
+  const result = runCheck.value
+  if (checkReason.value || !result) return checkReason.value
+  if (!result.total) return '当前范围没有已生效的用例'
+  if (result.unapproved) return generationReason.value
+  if (result.unverified) return `${result.unverified} 条脚本待验证，请重新生成并完成验证`
+  if (result.stale || result.missing) {
+    const reasons = [result.missing && `${result.missing} 条缺少脚本`, result.stale && `${result.stale} 条脚本已过期`]
+    return reasons.filter(Boolean).join('，') + (result.stale ? '，请重新生成脚本' : '，请先生成脚本')
+  }
+  return result.ready === result.total ? '' : '请先生成有效脚本'
+})
+
+const flowSteps = computed(() => {
+  const check = byRequirement.value ? null : runCheck.value
+  let runHint = '运行脚本并查看结果'
+  if (checkError.value) runHint = '请刷新后重试'
+  else if (check?.unapproved) runHint = '生效后需有可用脚本'
+  else if (check?.unverified) runHint = '待验证，需重新生成'
+  else if (check?.stale) runHint = '脚本过期，需重新生成'
+  else if (check?.missing) runHint = '请先生成脚本'
+  return [
+    {
+      label: 'AI 辅助评审', hint: '可选，也可人工核对', scopeLink: '按需求评审（可选）',
+      reason: selectionReason.value, action: openReviewDialog,
+    },
+    {
+      label: '确认生效', hint: check && !check.unapproved ? '已锁定预期结果' : '核对后锁定预期结果',
+      reason: approvalReason.value, action: handleApproveSelected, busy: approving.value,
+    },
+    {
+      label: '生成脚本', hint: check?.unapproved ? '请先确认生效' : 'AI 编写并试跑脚本',
+      reason: generationReason.value, action: handleGenerateScripts, busy: generatingScripts.value,
+    },
+    {
+      label: '执行用例', hint: runHint, scopeLink: '按需求批量执行', primary: true,
+      reason: selectionReason.value || executionReason.value, action: openRunDialog,
+    },
+  ]
+})
 
 function openRunDialog() {
   runMode.value = selectedCases.value.length ? 'selected' : 'requirements'
@@ -937,30 +986,14 @@ function openRunDialog() {
 }
 
 async function submitRun() {
-  if (!store.activeProjectId || !store.activeVersionId) return
-  const payload: {
-    kind: 'requirement'
-    requirement_ids?: string[]
-    case_ids?: string[]
-    auto_diagnose: boolean
-  } = {
-    kind: 'requirement',
-    auto_diagnose: runAutoDiagnose.value,
-  }
-  if (runMode.value === 'selected') {
-    if (!selectedCases.value.length) {
-      ElMessage.warning('当前未勾选任何用例，请勾选或切换为按需求批量执行')
-      return
-    }
-    payload.case_ids = selectedCases.value.map((c) => c.id)
-  } else {
-    payload.requirement_ids = runReqIds.value
-  }
+  if (executionReason.value || !runCheck.value || !checkScope.value) return
+  const payload = { kind: 'requirement' as const, ...checkScope.value, auto_diagnose: runAutoDiagnose.value }
   triggeringRun.value = true
   try {
     const res = await runsApi.trigger(store.activeProjectId, store.activeVersionId, payload)
     runDialog.value = false
-    ElMessage.success(`已开始执行测试（共 ${res.case_count} 条用例）`)
+    if (res.skipped_count) ElMessage.warning(`已开始执行 ${res.case_count} 条，另有 ${res.skipped_count} 条缺少有效脚本，已跳过`)
+    else ElMessage.success(`已开始执行测试（共 ${res.case_count} 条用例）`)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '启动执行失败')
@@ -1332,11 +1365,13 @@ function compactRef(refStr: string): string {
           </el-button>
           <template #dropdown>
             <el-dropdown-menu>
-              <el-dropdown-item :icon="List" :disabled="!store.activeProjectId" @click="openChecklistDrawer">评审检查清单</el-dropdown-item>
-              <el-dropdown-item :icon="DocumentChecked" :disabled="!store.activeVersionId" @click="openReviewHistory">评审历史记录</el-dropdown-item>
-              <el-dropdown-item :icon="Download" :disabled="!cases.length" @click="openExportDialog">批量导出 Excel</el-dropdown-item>
-              <el-dropdown-item :icon="Cpu" :disabled="!store.canWriteVersion" @click="openReviewDialog">AI 辅助评审</el-dropdown-item>
-              <el-dropdown-item :icon="VideoPlay" :disabled="!store.canWriteVersion" @click="openRunDialog">执行用例</el-dropdown-item>
+              <el-dropdown-item :icon="List" :disabled="!store.activeProjectId" @click="openChecklistDrawer">
+                <span>AI 评审清单<small class="menu-hint">设置 AI 要检查的内容</small></span>
+              </el-dropdown-item>
+              <el-dropdown-item :icon="DocumentChecked" :disabled="!store.activeVersionId" @click="openReviewHistory">
+                <span>AI 评审记录<small class="menu-hint">查看问题、建议和漏测场景</small></span>
+              </el-dropdown-item>
+              <el-dropdown-item divided :icon="Download" :disabled="!cases.length" @click="openExportDialog">批量导出 Excel</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
@@ -1391,18 +1426,36 @@ function compactRef(refStr: string): string {
           <el-checkbox v-if="moreFilters && !narrow" v-model="showTechnical">显示模块、追溯与脚本状态</el-checkbox>
           <el-button v-if="hasActiveFilters" link type="primary" @click="resetFilters">重置筛选</el-button>
         </div>
-        <div v-if="selectedCases.length" class="selection-banner">
-          <div class="selection-banner-left" role="status">
-            已选 {{ selectedCases.length }} 条{{ filteredCases.length > pageSize ? '（含跨页）' : '' }}
-            <el-button link type="primary" @click="clearCaseSelection">清空选择</el-button>
+        <section class="case-workflow" :class="{ 'has-selection': selectedCases.length }" aria-labelledby="case-workflow-title">
+          <div class="flow-intro">
+            <strong id="case-workflow-title">手动操作流程</strong>
+            <div class="flow-selection" role="status">
+              <template v-if="selectedCases.length">
+                已选 {{ selectedCases.length }} 条{{ filteredCases.length > pageSize ? '（含跨页）' : '' }}
+                <el-button link type="primary" @click="clearCaseSelection">清空选择</el-button>
+              </template>
+              <span v-else>请先勾选下方用例</span>
+            </div>
           </div>
-          <div class="filter-group">
-            <el-button :icon="Cpu" :disabled="!store.canWriteVersion" @click="openReviewDialog">AI 辅助评审</el-button>
-            <el-button :icon="Finished" :disabled="!store.canEdit" :loading="approving" @click="handleApproveSelected">确认生效</el-button>
-            <el-button :disabled="!store.canEdit" :loading="generatingScripts" @click="handleGenerateScripts">生成脚本</el-button>
-            <el-button type="primary" :icon="VideoPlay" :disabled="!store.canWriteVersion" @click="openRunDialog">执行用例</el-button>
-          </div>
-        </div>
+          <ol class="flow-steps">
+            <li v-for="(step, i) in flowSteps" :key="step.label">
+              <el-tooltip :content="step.reason" :disabled="!step.reason" placement="top">
+                <span class="flow-action" :tabindex="step.reason ? 0 : undefined"
+                  :aria-label="step.reason ? step.label + '，' + step.reason : undefined">
+                  <el-button :type="step.primary ? 'primary' : 'default'" :disabled="!!step.reason"
+                    :loading="step.busy" @click="step.action">
+                    <span class="step-number" aria-hidden="true">{{ i + 1 }}</span>{{ step.label }}
+                  </el-button>
+                </span>
+              </el-tooltip>
+              <el-button v-if="!selectedCases.length && !accessReason && step.scopeLink"
+                link type="primary" class="scope-link" @click="step.action">
+                {{ step.scopeLink }}
+              </el-button>
+              <template v-else>{{ step.hint }}</template>
+            </li>
+          </ol>
+        </section>
         <el-table
           ref="caseTableRef"
           v-loading="loading || pageLoading"
@@ -1877,7 +1930,7 @@ function compactRef(refStr: string): string {
           </el-select>
         </el-form-item>
         <div class="two-col">
-          <el-form-item label="使用的评审检查清单">
+          <el-form-item label="AI 评审清单">
             <el-select v-model="reviewForm.checklist_id" clearable placeholder="默认检查清单" style="width: 100%">
               <el-option v-for="ck in checklists" :key="ck.id" :label="ck.name" :value="ck.id" />
             </el-select>
@@ -1888,6 +1941,7 @@ function compactRef(refStr: string): string {
             </el-select>
           </el-form-item>
         </div>
+        <div class="strategy-note review-tip">在「更多」中可配置 AI 评审清单。评审完成后，打开「更多 → AI 评审记录」查看问题和修订建议。</div>
         <el-form-item label="自动修改策略">
           <el-switch
             v-model="reviewForm.auto_fix"
@@ -1908,11 +1962,11 @@ function compactRef(refStr: string): string {
       <el-form label-position="top">
         <div class="selection-banner" style="margin-bottom: 14px" role="status">
           {{ store.activeProject?.name }} · {{ store.activeVersionLabel }} ·
-          {{ runCount === null ? (runCountError ? '读取失败，请重新打开执行窗口' : '正在核对用例数') : '本次选择 ' + runCount + ' 条用例' }}
+          {{ executionReason || `本次执行 ${runCheck?.total} 条用例` }}
         </div>
         <el-form-item label="执行范围">
           <el-radio-group v-model="runMode">
-            <el-radio value="selected">执行当前已勾选的用例（{{ selectedCases.length }} 条）</el-radio>
+            <el-radio value="selected" :disabled="!selectedCases.length">执行当前已勾选的用例（{{ selectedCases.length }} 条）</el-radio>
             <el-radio value="requirements">按需求批量执行已生效用例（支持多选）</el-radio>
           </el-radio-group>
         </el-form-item>
@@ -1927,13 +1981,14 @@ function compactRef(refStr: string): string {
       </el-form>
       <template #footer>
         <el-button @click="runDialog = false">取消</el-button>
-        <el-button type="primary" :icon="VideoPlay" :loading="triggeringRun" :disabled="!runCount" @click="submitRun">立即执行</el-button>
+        <el-button type="primary" :icon="VideoPlay" :loading="triggeringRun" :disabled="!!executionReason" @click="submitRun">立即执行</el-button>
       </template>
     </el-dialog>
 
     <!-- 自定义评审清单抽屉 -->
-    <el-drawer v-model="checklistDrawer" title="自定义评审规则与检查清单" size="var(--drawer-detail)" destroy-on-close>
+    <el-drawer v-model="checklistDrawer" title="AI 评审清单" size="var(--drawer-detail)" destroy-on-close>
       <div class="checklist-layout">
+        <div class="strategy-note">在「AI 辅助评审」中选择清单，AI 会按启用的检查项和额外要求核对用例，例如是否覆盖满减边界、预期金额是否明确。保存清单不会启动评审。</div>
         <div class="checklist-head">
           <div class="filter-group">
             <button
@@ -1995,8 +2050,9 @@ function compactRef(refStr: string): string {
     </el-drawer>
 
     <!-- AI 评审历史报告抽屉 -->
-    <el-drawer v-model="reviewHistoryDrawer" title="AI 用例评审历史记录" size="var(--drawer-detail)" destroy-on-close>
+    <el-drawer v-model="reviewHistoryDrawer" title="AI 评审记录" size="var(--drawer-detail)" destroy-on-close>
       <div v-loading="loadingReviews" class="review-history-body">
+        <div class="strategy-note">查看 AI 发现的问题、修订建议和漏测场景。评审通过后，仍需在用例列表中点击「确认生效」锁定预期结果。</div>
         <div v-for="rev in reviews" :key="rev.id" class="review-card">
           <div class="review-card-head">
             <div>
@@ -2013,7 +2069,7 @@ function compactRef(refStr: string): string {
           <el-table v-if="rev.items?.length" :data="rev.items" size="small" border stripe>
             <el-table-column label="用例编号" width="140">
               <template #default="{ row }">
-                <span class="mono" style="font-weight: 600">{{ row.case_code || row.test_case_code || '-' }}</span>
+                <span class="mono" style="font-weight: 600">{{ row.case_code || row.test_case_code || reviewCaseCodes.get(row.test_case_id) || row.test_case_id || '-' }}</span>
               </template>
             </el-table-column>
             <el-table-column label="评审结论" width="96" align="center">
@@ -2034,7 +2090,7 @@ function compactRef(refStr: string): string {
                 <ul v-if="Array.isArray(row.suggestions) && row.suggestions.length" class="mini-bullet-list">
                   <li v-for="(sg, i) in row.suggestions" :key="i">{{ sg }}</li>
                 </ul>
-                <span v-else>{{ Array.isArray(row.suggestions) ? '-' : row.suggestions || '-' }}</span>
+                <span v-else>{{ Array.isArray(row.suggestions) ? '-' : row.suggestion || row.suggestions || '-' }}</span>
               </template>
             </el-table-column>
           </el-table>
@@ -2195,7 +2251,7 @@ function compactRef(refStr: string): string {
 
         <!-- Tab 2: 自动化脚本 -->
         <el-tab-pane label="测试文件与回调" name="materials" :disabled="isNewCase" lazy>
-          <CaseMaterials v-if="drawerCase" :key="drawerCase.id" :project="store.activeProjectId" :version="drawerCase.version_id" :case-id="drawerCase.id" />
+          <CaseMaterials v-if="drawerCase" :key="drawerCase.id" :project="store.activeProjectId" :version="drawerCase.version_id" :case-id="drawerCase.id" @changed="loadCases(true)" />
         </el-tab-pane>
         <el-tab-pane label="自动化脚本与检查点保护" name="script" :disabled="isNewCase">
           <div
@@ -2380,10 +2436,7 @@ function compactRef(refStr: string): string {
   .case-panel :deep(td.el-table__cell) { padding-block: 10px; }
 }
 .more-actions svg { margin-left: 5px; }
-@media (max-width: 520px) {
-  .case-panel .selection-banner .filter-group { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .selection-banner .filter-group .el-button { padding-inline: 4px; font-size: 13px; }
-}
+.menu-hint { display: block; color: var(--text-muted); font-size: 12px; line-height: 1.5; }
 @media (max-width: 365px) {
   .case-suffix { display: none; }
 }
@@ -2411,6 +2464,63 @@ function compactRef(refStr: string): string {
 }
 .case-empty strong { font-size: 16px; font-weight: 600; color: var(--text-strong); margin-top: 6px; }
 .selection-banner { background: var(--bg-active); border: 0; }
+.case-workflow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.case-workflow.has-selection { background: var(--bg-active); }
+.flow-intro { display: flex; flex-direction: column; gap: 6px; }
+.flow-intro strong { color: var(--text-strong); font-size: 15px; }
+.flow-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.flow-selection .el-button { font-size: inherit; padding: 0; }
+.flow-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  flex: 1;
+  max-width: 760px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 12px;
+  text-align: center;
+}
+.flow-action { display: block; }
+.flow-action[tabindex] { cursor: not-allowed; }
+.flow-action[tabindex]:focus-visible { box-shadow: var(--ring-focus); border-radius: var(--radius-md); }
+.flow-action .el-button.is-disabled { pointer-events: none; }
+.flow-steps .scope-link { font-size: inherit; padding: 0; }
+.flow-action .el-button { width: 100%; margin-bottom: 5px; padding-inline: 4px; }
+.flow-steps .el-button.is-disabled { color: var(--text-muted); background: transparent; border-color: var(--border-strong); }
+.flow-steps .is-disabled .step-number { color: inherit; background: var(--border-subtle); }
+.has-selection .flow-action .el-button--default:not(.is-disabled) { color: var(--primary); border-color: var(--primary-border); }
+.step-number {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin-right: 6px;
+  border-radius: 50%;
+  font-size: 12px;
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+@media (max-width: 959px) {
+  .case-workflow { flex-direction: column; align-items: stretch; padding: 10px 12px; gap: 8px; }
+  .flow-intro { flex-flow: row wrap; align-items: center; justify-content: space-between; }
+  .flow-steps { max-width: none; gap: 8px; }
+}
+@media (max-width: 620px) {
+  .flow-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .flow-action .el-button { font-size: 13px; }
+}
 .priority { display: inline-block; background: var(--bg-subtle); padding: 0 10px; font-weight: 600; border-radius: 7px; }
 .priority-P0 { background: var(--peach); color: var(--peach-ink); }
 .priority-P1 { background: var(--lemon); color: var(--lemon-ink); }
@@ -2555,6 +2665,7 @@ function compactRef(refStr: string): string {
   flex-wrap: wrap;
 }
 
+.review-tip { margin-bottom: 14px; }
 .strategy-note { flex-basis: 100%; font-size: 12px; color: var(--text-muted); }
 .import-mode-grid {
   display: grid;

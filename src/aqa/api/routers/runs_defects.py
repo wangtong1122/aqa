@@ -205,14 +205,10 @@ def list_runs(project_id: str, version_id: str, kind: str | None = None,
     return [_run_view(r) for r in db.scalars(stmt.order_by(TestRunRow.started_at.desc()).limit(100)).all()]
 
 
-@router.post("/runs")
-def trigger_run(
-    project_id: str, version_id: str, body: RunTriggerReq,
-    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
-) -> dict:
-    """触发单需求/多需求可执行用例运行，或版本全量 P0/P1 回归用例运行。"""
-    assert_project_access(db, user, project_id)
-    assert_writable_version(db, project_id, version_id)
+def _run_scope(
+    db: Session, project_id: str, version_id: str, body: RunTriggerReq, *, metadata_only: bool = False,
+) -> tuple[list[TestCaseRow], list[str], str, str, dict[str, str]]:
+    """预检和正式执行共用范围解析，勾选用例时保留未生效项以便提示。"""
     req_filter = list(dict.fromkeys(str(r).strip() for r in (body.requirement_ids or []) if str(r).strip()))
     if req_filter and not body.case_ids:
         _, invalid_reqs = resolve_scope_requirements(db, project_id, version_id, req_filter)
@@ -222,86 +218,82 @@ def trigger_run(
                 detail={"message": f"显式选择的需求不存在或不属于当前版本: {', '.join(invalid_reqs)}", "invalid_requirement_ids": invalid_reqs},
             )
 
+    scope = select(TestCaseRow).where(
+        TestCaseRow.project_id == project_id, TestCaseRow.version_id == version_id,
+    ).order_by(TestCaseRow.priority, TestCaseRow.code)
+    if metadata_only:
+        scope = scope.options(load_only(
+            TestCaseRow.id, TestCaseRow.code, TestCaseRow.title, TestCaseRow.status, TestCaseRow.version,
+            TestCaseRow.expectations, TestCaseRow.locked_hash, TestCaseRow.kinds, TestCaseRow.dimension,
+            TestCaseRow.regression_kind, raiseload=True,
+        ))
+    approved = scope.where(TestCaseRow.status == "approved")
+    regression = approved.where(TestCaseRow.in_regression.is_(True))
     if body.case_ids:
         uniq_cids = list(dict.fromkeys(body.case_ids))
-        cases = list(
-            db.scalars(
-                select(TestCaseRow)
-                .where(
-                    TestCaseRow.project_id == project_id,
-                    TestCaseRow.version_id == version_id,
-                    TestCaseRow.id.in_(uniq_cids),
-                )
-                .order_by(TestCaseRow.priority, TestCaseRow.code)
-            ).all()
-        )
+        cases = list(db.scalars(scope.where(TestCaseRow.id.in_(uniq_cids))))
         if len(cases) != len(uniq_cids):
             raise HTTPException(422, "所选用例不存在或不属于当前子版本")
         scope_type, scope_level = ("regression" if body.kind == "regression" else "custom"), "partial"
     elif body.kind == "regression":
-        cases = list(
-            db.scalars(
-                select(TestCaseRow)
-                .where(
-                    TestCaseRow.project_id == project_id,
-                    TestCaseRow.version_id == version_id,
-                    TestCaseRow.in_regression.is_(True),
-                    TestCaseRow.status.notin_(("rejected", "deprecated")),
-                )
-                .order_by(TestCaseRow.priority, TestCaseRow.code)
-            ).all()
-        )
+        cases = list(db.scalars(regression))
         scope_type, scope_level = "regression", "full"
     elif req_filter:
-        cases = list(
-            db.scalars(
-                select(TestCaseRow)
-                .where(
-                    TestCaseRow.project_id == project_id,
-                    TestCaseRow.version_id == version_id,
-                    TestCaseRow.requirement_id.in_(req_filter),
-                    TestCaseRow.status == "approved",
-                )
-                .order_by(TestCaseRow.priority, TestCaseRow.code)
-            ).all()
-        )
+        cases = list(db.scalars(approved.where(TestCaseRow.requirement_id.in_(req_filter))))
         scope_type, scope_level = "requirement", "partial"
     else:
-        cases = list(
-            db.scalars(
-                select(TestCaseRow)
-                .where(
-                    TestCaseRow.project_id == project_id,
-                    TestCaseRow.version_id == version_id,
-                    TestCaseRow.status == "approved",
-                )
-                .order_by(TestCaseRow.priority, TestCaseRow.code)
-            ).all()
-        )
+        cases = list(db.scalars(approved))
         scope_type, scope_level = "version", "full"
 
     # 先保留用户指定的范围。额外补入的回归用例单独标记来源，重叠用例只登记一次。
     origin_map: dict[str, str] = {c.id: "scope" for c in cases}
     if body.include_regression and (req_filter or body.case_ids):
-        for rc in db.scalars(
-            select(TestCaseRow)
-            .where(
-                TestCaseRow.project_id == project_id,
-                TestCaseRow.version_id == version_id,
-                TestCaseRow.status == "approved",
-                TestCaseRow.in_regression.is_(True),
-            )
-            .order_by(TestCaseRow.priority, TestCaseRow.code)
-        ).all():
+        for rc in db.scalars(regression):
             if rc.id not in origin_map:
                 origin_map[rc.id] = "regression"
                 cases.append(rc)
 
+    return cases, req_filter, scope_type, scope_level, origin_map
+
+
+@router.post("/runs/check")
+def check_run(
+    project_id: str, version_id: str, body: RunTriggerReq,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict[str, int]:
+    """仅核对操作条件，既不创建运行记录也不入队。"""
+    assert_project_access(db, user, project_id)
+    assert_writable_version(db, project_id, version_id)
+    cases, *_ = _run_scope(db, project_id, version_id, body, metadata_only=True)
+    approved = [tc for tc in cases if tc.status == "approved"]
+    sel = select_executable_scripts(
+        db, approved, preferred_kind="regression_api" if body.kind == "regression" else None, metadata_only=True,
+    )
+    return {
+        "total": len(cases), "unapproved": len(cases) - len(approved),
+        "missing": len(sel.missing), "stale": len(sel.stale),
+        "ready": len(sel.ready), "unverified": len(sel.unverified),
+    }
+
+
+@router.post("/runs")
+def trigger_run(
+    project_id: str, version_id: str, body: RunTriggerReq,
+    user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
+) -> dict:
+    """触发单需求/多需求可执行用例运行，或版本全量 P0/P1 回归用例运行。"""
+    assert_project_access(db, user, project_id)
+    assert_writable_version(db, project_id, version_id)
+    cases, req_filter, scope_type, scope_level, origin_map = _run_scope(db, project_id, version_id, body)
+    if any(tc.status != "approved" for tc in cases):
+        raise HTTPException(400, "所选用例中有未生效的用例，请先确认生效后再执行")
     if not cases:
         raise HTTPException(status_code=400, detail="没有符合条件的已锁定测试用例可执行")
 
     preferred_kind = "regression_api" if body.kind == "regression" else None
     sel = select_executable_scripts(db, cases, preferred_kind=preferred_kind)
+    if body.kind == "requirement" and sel.unverified:
+        raise HTTPException(400, "存在待验证脚本，请先重新生成并完成验证后再执行")
     missing_dicts = [i.to_dict() for i in sel.missing]
     stale_dicts = [i.to_dict() for i in sel.stale]
     if not sel.runnable:
@@ -358,6 +350,7 @@ def trigger_run(
             "requirement_ids": req_filter,
             "case_ids": case_ids,
             "planned_case_ids": [c.id for c in cases],
+            "require_verified": body.kind == "requirement",
             "include_regression": body.include_regression,
             "manifest_id": manifest.id,
             "missing_scripts": missing_dicts,

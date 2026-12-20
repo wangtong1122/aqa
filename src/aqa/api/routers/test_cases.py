@@ -865,6 +865,8 @@ def approve_and_lock_cases(
         tc = db.get(TestCaseRow, cid)
         if not tc or tc.project_id != project_id or not scope_contains(scope, tc.version_id):
             continue
+        if tc.status == "approved":
+            continue  # 混选时保留已生效用例的原确认人和时间。
         tc.status = "approved"
         tc.locked_hash = expectation_hash(tc.expectations or [])
         tc.reviewed_by = user.username
@@ -1290,6 +1292,7 @@ def run_baseline_regression(
     stmt = select(TestCaseRow).where(
         TestCaseRow.project_id == project_id,
         TestCaseRow.baseline_regression.is_(True),
+        TestCaseRow.status == "approved",
     )
     if body.case_ids:
         stmt = stmt.where(TestCaseRow.id.in_(list(dict.fromkeys(body.case_ids))))
@@ -1404,6 +1407,8 @@ def trigger_script_gen(
             raise HTTPException(status_code=400, detail="请先将用例加入核心回归列表，再生成回归脚本。")
     elif any(c.version_id != ver.id for c in cases):
         raise HTTPException(status_code=400, detail="测试用例不属于当前子版本")
+    if any(tc.status != "approved" for tc in cases):
+        raise HTTPException(400, "所选用例中有未生效的用例，请先确认生效后再生成脚本")
     task = AgentTaskRow(
         project_id=project_id, version_id=version_id, workflow="script_generation",
         model=body.model or "", payload=body.model_dump(), created_by=user.username,

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from aqa.case_modes import requires_browser
 from aqa.common import clip_str
@@ -268,6 +268,7 @@ def select_executable_scripts(
     cases: list[TestCaseRow],
     *,
     preferred_kind: str | None = None,
+    metadata_only: bool = False,
 ) -> ScriptSelectionResult:
     """统一脚本选择函数（匹配用例版本与预期哈希，绝不回退到旧脚本）。"""
     result = ScriptSelectionResult()
@@ -279,14 +280,17 @@ def select_executable_scripts(
 
     inputs = inputs_by_case(db, cases)
     case_ids = [c.id for c in cases]
-    all_scripts = db.scalars(
+    stmt = (
         select(TestScriptRow)
-        .where(TestScriptRow.test_case_id.in_(case_ids))
+        .where(TestScriptRow.test_case_id.in_(case_ids), TestScriptRow.source_code != "")
         .order_by(TestScriptRow.version.desc(), TestScriptRow.created_at.desc())
-    ).all()
+    )
+    if metadata_only:
+        stmt = stmt.options(defer(TestScriptRow.source_code), defer(TestScriptRow.assertions), defer(TestScriptRow.verification_note))
+    all_scripts = db.scalars(stmt).all()
     by_case: dict[str, list[TestScriptRow]] = {}
     for sc in all_scripts:
-        if (sc.filename or "").strip() and sc.source_code is not None:
+        if (sc.filename or "").strip():
             by_case.setdefault(sc.test_case_id, []).append(sc)
 
     status_rank = {"passed": 0, "product_defect": 1, "unverified": 2}

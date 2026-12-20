@@ -481,12 +481,22 @@ export interface ReviewChecklist {
   is_default: boolean
 }
 
+export interface RunCheck {
+  total: number
+  unapproved: number
+  missing: number
+  stale: number
+  ready: number
+  unverified: number
+}
+
 export interface ReviewCaseVerdict {
   case_code?: string
   test_case_code?: string
   test_case_id?: string
   verdict?: 'pass' | 'needs_revision' | 'reject' | string
   issues?: string[]
+  suggestion?: string
   suggestions?: string[] | string
   revised?: boolean
 }

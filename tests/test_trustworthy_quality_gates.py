@@ -631,6 +631,58 @@ def test_aqa02_autopilot_review_disabled_or_failed_never_approves(tmp_path: Path
 # ====================================================================
 
 
+def test_manual_run_checks_approval_and_current_scripts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, headers = _setup_env(tmp_path, monkeypatch)
+    with session_scope() as db:
+        vid = _make_version(db).id
+        pending = _make_case(db, vid, "TC-P", "待评审", status="in_review")
+        ready = _make_case(db, vid, "TC-R", "已生效")
+        stale = _make_case(db, vid, "TC-S", "版本变化", version=2)
+        missing = _make_case(db, vid, "TC-M", "无脚本")
+        trial = _make_case(db, vid, "TC-T", "待验证")
+        _make_script(db, pending)
+        _make_script(db, ready)
+        _make_script(db, stale, tc_version=1)
+        _make_script(db, trial, verification_status="unverified")
+        ids = [tc.id for tc in (pending, ready, stale, missing, trial)]
+    base = f"/api/v1/projects/tqg/versions/{vid}"
+
+    def post(path, **payload):
+        return client.post(base + path, headers=headers, json=payload)
+
+    check = post("/runs/check", case_ids=ids)
+    assert check.json() == {"total": 5, "unapproved": 1, "ready": 1, "missing": 1, "stale": 1, "unverified": 1}
+    assert post("/runs/check", requirement_ids=[]).json()["total"] == 4
+    for path in ("/scripts/generate", "/runs"):
+        blocked = post(path, case_ids=ids[:2])
+        assert blocked.status_code == 400 and "确认生效" in blocked.text
+    assert post("/runs", case_ids=[ids[4]]).status_code == 400
+    with session_scope() as db:
+        assert db.scalar(select(AgentTaskRow)) is None
+        assert db.scalar(select(RunRow)) is None
+
+    # 无需先发起 AI 评审，人工确认只锁定未生效项。
+    approved = post("/test-cases/approve", case_ids=ids[:2])
+    assert len(approved.json()["approved"]) == 1
+    assert post("/runs/check", case_ids=ids[:2]).json()["ready"] == 2
+    generation = post("/scripts/generate", case_ids=ids[:2]).json()
+    run = post("/runs", case_ids=ids[:2]).json()
+    assert run["case_count"] == 2
+
+    # 排队期间用例重新进入评审，任务启动时必须再次检查。
+    with session_scope() as db:
+        db.get(CaseRow, ids[0]).status = "in_review"
+    from aqa.workflows.scripting import run_script_generation
+
+    asyncio.run(run_script_generation(generation["task_id"], "tqg", ids[:2], "executable", None))
+    asyncio.run(wf_execution.run_test_execution(run["task_id"], "tqg", vid, run["run_id"], ids[:2], "requirement", False, None))
+    with session_scope() as db:
+        for task_id in (generation["task_id"], run["task_id"]):
+            task = db.get(AgentTaskRow, task_id)
+            assert task.status == "failed" and "未生效" in task.error
+        assert db.get(RunRow, run["run_id"]).status == "failed"
+
+
 def test_aqa03_script_selection_and_all_entrypoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client, headers = _setup_env(tmp_path, monkeypatch)
 
