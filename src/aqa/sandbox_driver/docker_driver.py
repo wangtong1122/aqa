@@ -1,4 +1,4 @@
-"""Docker 一次性沙箱驱动：每任务起一个加固 `--rm` 容器，流式转发事件到 SSE，结束或取消自动销毁。"""
+"""Docker 一次性沙箱驱动：每任务起一个加固 `--rm` 容器，沙箱通过 Redis 通知 SSE 订阅者，结束或取消自动销毁。"""
 
 from __future__ import annotations
 
@@ -9,8 +9,9 @@ from typing import Any
 
 from aqa.common import rewrite_loopback_url, sandbox_resource_name
 from aqa.config import aqa_home, config_dir, workspace_root
-from aqa.db.session import database_url, storage_root
-from aqa.sandbox_driver.base import SandboxConfig, SandboxDriver, TaskLaunchSpec, parse_event_line
+from aqa.coordination.redis_client import redis_environment
+from aqa.db.session import database_environment, storage_root
+from aqa.sandbox_driver.base import SandboxConfig, SandboxDriver, TaskLaunchSpec
 
 DEFAULT_IMAGE = "aqa-v2-sandbox:latest"
 
@@ -57,7 +58,12 @@ class DockerSandboxDriver(SandboxDriver):
         sources = st / "_sources"
         sources.mkdir(exist_ok=True)
 
-        container_db_url = _rewrite_loopback(database_url())
+        connections = database_environment() | redis_environment()
+        for name in ("AQA_DATABASE_HOST", "AQA_REDIS_HOST"):
+            if connections.get(name) in ("localhost", "127.0.0.1", "::1"):
+                connections[name] = "host.docker.internal"
+        if "AQA_DATABASE_URL" in connections:
+            connections["AQA_DATABASE_URL"] = _rewrite_loopback(connections["AQA_DATABASE_URL"])
 
         proxy = _rewrite_loopback(spec.proxy_url or os.environ.get("AQA_PROXY_URL", "http://127.0.0.1:8790"))
 
@@ -100,11 +106,10 @@ class DockerSandboxDriver(SandboxDriver):
             "AQA_CONFIG_DIR": "/opt/aqa/config",
             "AQA_WORKSPACE": str(ws),
             "AQA_STORAGE_DIR": str(st),
-            "AQA_DATABASE_URL": container_db_url,
+            **connections,
             "AQA_PROXY_URL": proxy,
             "AQA_REWRITE_LOCALHOST": "host.docker.internal",
             "AQA_SANDBOX": "1",
-            "AQA_WORKER_STDOUT_EVENTS": "1",
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": "safe.directory",
             "GIT_CONFIG_VALUE_0": "*",
@@ -116,13 +121,14 @@ class DockerSandboxDriver(SandboxDriver):
             if v:
                 env_vars[k] = _rewrite_loopback(v) if k.endswith("_DSN") else v
         for k, v in env_vars.items():
-            cmd += ["-e", f"{k}={v}"]
+            # docker -e NAME 从父进程读取，避免把平台密码写入进程命令行。
+            cmd += ["-e", k if k in ("AQA_DATABASE_PASSWORD", "AQA_REDIS_PASSWORD") else f"{k}={v}"]
 
         cmd += [self.cfg.image, "worker-exec", "--task-id", spec.task_id]
         return cname, cmd
 
     async def run_task(self, spec: TaskLaunchSpec) -> str:
-        from aqa.workflows import emit_task_event, event_bus
+        from aqa.workflows import emit_task_event
 
         cname, cmd = self.build_command(spec)
         self._active[spec.task_id] = cname
@@ -145,11 +151,7 @@ class DockerSandboxDriver(SandboxDriver):
                     if not raw:
                         break
                     line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                    # 标记过的行用于实时转发，普通输出只留尾部供异常退出时诊断，避免长期积累容器日志。
-                    ev = parse_event_line(line)
-                    if ev is not None:
-                        event_bus.publish(f"task:{spec.task_id}", ev)
-                    elif line:
+                    if line:
                         tail_lines.append(line)
                         if len(tail_lines) > 40:
                             tail_lines.pop(0)

@@ -63,7 +63,7 @@ SOURCE docs/sql/init_data.sql
 仅在隔离开发库执行。以下命令使用仓库默认 Compose 服务，在仓库根目录运行。已经建表的库跳过 `alembic upgrade head` 或按实际版本升级。
 
 ```bash
-docker compose up -d --wait mysql
+docker compose up -d --wait mysql redis
 uv run --locked alembic upgrade head
 cat docs/sql/dev_users.sql docs/sql/init_data.sql | docker compose exec -T mysql \
   sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --default-character-set=utf8mb4 -u"$MYSQL_USER" "$MYSQL_DATABASE"'

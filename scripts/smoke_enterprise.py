@@ -84,7 +84,7 @@ def check_reports(client: httpx.Client, version: str):
 
 if __name__ == "__main__":
     base = "http://127.0.0.1:4810/api/v1/"
-    wait_ready("http://proxy:8790/health")
+    wait_ready("http://proxy:8790/ready")
     if os.getenv("CHECK_WEB"):
         wait_ready("http://web:8080/healthz")
         with httpx.Client(base_url="http://web:8080") as web:

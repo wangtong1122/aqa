@@ -2,14 +2,27 @@ import { readFileSync } from "node:fs";
 import { createPool, type PoolOptions, type RowDataPacket } from "mysql2/promise";
 import { buildLoadedConfig, ConfigError, type Env, type LoadedConfig } from "./config.js";
 
-const LOCAL_DATABASE = "mysql://aqa:aqa_local_2026@127.0.0.1:3311/aqa_platform";
-
-export function databaseOptions(env: Env): PoolOptions {
-  const dsn = env.AQA_PROXY_DATABASE_URL?.trim() || env.AQA_DATABASE_URL?.trim();
-  if (!dsn && env.NODE_ENV === "production") throw new ConfigError("生产环境需要配置 AQA_DATABASE_URL");
+function databaseConnection(env: Env): PoolOptions {
+  const dsn = env.AQA_PROXY_DATABASE_URL?.trim() || (!env.AQA_DATABASE_HOST && env.AQA_DATABASE_URL?.trim());
+  if (!dsn) {
+    for (const name of ["HOST", "PORT", "NAME", "USERNAME", "PASSWORD"]) {
+      if (!env["AQA_DATABASE_" + name]?.trim()) throw new ConfigError("缺少 AQA_DATABASE_" + name);
+    }
+    const port = Number(env.AQA_DATABASE_PORT);
+    if (!/^\d+$/.test(env.AQA_DATABASE_PORT!) || port < 1 || port > 65535) {
+      throw new ConfigError("AQA_DATABASE_PORT 端口无效");
+    }
+    return {
+      host: env.AQA_DATABASE_HOST,
+      port,
+      user: env.AQA_DATABASE_USERNAME,
+      password: env.AQA_DATABASE_PASSWORD,
+      database: env.AQA_DATABASE_NAME,
+    };
+  }
   let url: URL;
   try {
-    url = new URL(dsn || LOCAL_DATABASE);
+    url = new URL(dsn);
   } catch {
     throw new ConfigError("平台数据库连接地址无效");
   }
@@ -23,8 +36,14 @@ export function databaseOptions(env: Env): PoolOptions {
     user: decodeURIComponent(url.username),
     password: decodeURIComponent(url.password),
     database: decodeURIComponent(url.pathname.slice(1)),
-    charset: "utf8mb4",
     ssl: ca ? { ca: readFileSync(ca), rejectUnauthorized: true } : undefined,
+  };
+}
+
+export function databaseOptions(env: Env): PoolOptions {
+  return {
+    ...databaseConnection(env),
+    charset: "utf8mb4",
     connectTimeout: 5000,
     connectionLimit: 4,
     queueLimit: 100,

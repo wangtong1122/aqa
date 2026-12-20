@@ -15,7 +15,7 @@ import typer
 from dotenv import load_dotenv
 
 from aqa.config import aqa_home
-from aqa.db.session import _alembic_config, database_url, get_engine
+from aqa.db.session import _alembic_config, get_engine
 from aqa.secrets import encrypt_value
 
 app = typer.Typer(help="AQA v2 — AI 原生智能测试平台", no_args_is_help=True)
@@ -45,7 +45,8 @@ def cmd_db_sql(
     """以离线模式打印 MySQL 8.0 迁移 DDL SQL（不连接数据库，供运维审核执行）。"""
     from alembic import command
 
-    cfg = _alembic_config(database_url())
+    # 离线导出只需要方言，不读取部署凭据。
+    cfg = _alembic_config("mysql+pymysql://localhost/aqa_platform?charset=utf8mb4")
     cfg.attributes["configure_logger"] = True
     command.upgrade(cfg, revision, sql=True)
 

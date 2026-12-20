@@ -1,5 +1,11 @@
 name: aqa-v2
 
+x-container-endpoints: &container-endpoints
+  AQA_DATABASE_HOST: mysql
+  AQA_DATABASE_PORT: "3306"
+  AQA_REDIS_HOST: redis
+  AQA_REDIS_PORT: "6379"
+
 services:
   mysql:
     image: mysql:8.0
@@ -13,12 +19,12 @@ services:
     environment:
       # 仅供本地开发，宿主机默认连接使用相同的应用账号。
       MYSQL_ROOT_PASSWORD: "aqa_root_local_2026"
-      MYSQL_USER: "aqa"
-      MYSQL_PASSWORD: "aqa_local_2026"
-      MYSQL_DATABASE: ${AQA_MYSQL_DB:-aqa_platform}
+      MYSQL_USER: ${AQA_DATABASE_USERNAME:?}
+      MYSQL_PASSWORD: ${AQA_DATABASE_PASSWORD:?}
+      MYSQL_DATABASE: ${AQA_DATABASE_NAME:?}
       TZ: UTC
     ports:
-      - "127.0.0.1:${AQA_MYSQL_PORT:-3311}:3306"
+      - "127.0.0.1:${AQA_DATABASE_PORT:?}:3306"
     volumes:
       - aqa-mysql-data:/var/lib/mysql
     healthcheck:
@@ -28,6 +34,21 @@ services:
       retries: 12
       start_period: 20s
 
+  redis:
+    image: redis:7.4.9-alpine
+    restart: unless-stopped
+    user: redis
+    environment:
+      REDISCLI_AUTH: ${AQA_REDIS_PASSWORD:?}
+    command: ["sh", "-ec", 'exec redis-server --requirepass "$$REDISCLI_AUTH" --save "" --appendonly no']
+    ports:
+      - "127.0.0.1:${AQA_REDIS_PORT:?}:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   provider-proxy:
     profiles: ["preview"]
     build:
@@ -35,6 +56,8 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     depends_on:
+      redis:
+        condition: service_healthy
       platform-api:
         condition: service_healthy
     ports:
@@ -44,7 +67,7 @@ services:
     environment:
       AQA_PROXY_HOST: 0.0.0.0
       AQA_HOME: /data
-      AQA_DATABASE_URL: mysql+pymysql://aqa:aqa_local_2026@mysql:3306/${AQA_MYSQL_DB:-aqa_platform}?charset=utf8mb4
+      <<: *container-endpoints
       NODE_ENV: production
     volumes:
       - ./.aqa:/data/.aqa:rw
@@ -56,7 +79,7 @@ services:
     tmpfs:
       - /tmp:size=64m
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8790/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8790/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -68,6 +91,8 @@ services:
       dockerfile: deploy/Dockerfile.api
     restart: unless-stopped
     depends_on:
+      redis:
+        condition: service_healthy
       mysql:
         condition: service_healthy
     ports:
@@ -75,7 +100,7 @@ services:
     env_file:
       - .env
     environment:
-      AQA_DATABASE_URL: mysql+pymysql://aqa:aqa_local_2026@mysql:3306/${AQA_MYSQL_DB:-aqa_platform}?charset=utf8mb4
+      <<: *container-endpoints
       AQA_PROXY_URL: http://provider-proxy:8790
       AQA_STORAGE_DIR: /data/workspace/storage
     volumes:

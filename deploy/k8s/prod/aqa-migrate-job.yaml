@@ -37,11 +37,31 @@ spec:
           workingDir: /opt/aqa
           command: ["alembic", "upgrade", "head"]
           env:
-            - name: AQA_DATABASE_URL
+            - name: AQA_DATABASE_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: aqa-config
+                  key: AQA_DATABASE_HOST
+            - name: AQA_DATABASE_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: aqa-config
+                  key: AQA_DATABASE_PORT
+            - name: AQA_DATABASE_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: aqa-config
+                  key: AQA_DATABASE_NAME
+            - name: AQA_DATABASE_USERNAME
+              valueFrom:
+                configMapKeyRef:
+                  name: aqa-config
+                  key: AQA_DATABASE_USERNAME
+            - name: AQA_DATABASE_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: aqa-secrets
-                  key: AQA_DATABASE_URL
+                  key: AQA_DATABASE_PASSWORD
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

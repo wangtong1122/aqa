@@ -80,7 +80,6 @@ from aqa.workflows.defects import (
 )
 from aqa.workflows.exploration import _get_persona_prompt_text
 from aqa.workflows.runtime_bridge import (
-    _SUPPRESSED_STDOUT_TASK_IDS,
     _build_web_ui_e2e_design_mandate,
     _collect_active_web_ui_surfaces,
     _finish_task,
@@ -1600,9 +1599,8 @@ async def _run_child_stage(
     version_id: str | None = None,
 ) -> tuple[str, dict[str, Any], str]:
     """执行子阶段工作流协程，实时将子任务非 done 事件转发至主全自动任务，并同步里程碑进度至 live_progress。"""
-    # 先订阅再启动协程，避免漏掉最早的进度。由父任务统一写入标准输出，防止同一事件输出两次。
+    # 先订阅再启动协程，避免漏掉最早的进度。
     q = event_bus.subscribe(f"task:{child_task_id}")
-    _SUPPRESSED_STDOUT_TASK_IDS.add(child_task_id)
 
     def _forward_event(ev: dict[str, Any]) -> None:
         ev_type = str(ev.get("type") or "")
@@ -1677,7 +1675,6 @@ async def _run_child_stage(
             with contextlib.suppress(asyncio.QueueEmpty):
                 _forward_event(q.get_nowait())
         event_bus.unsubscribe(f"task:{child_task_id}", q)
-        _SUPPRESSED_STDOUT_TASK_IDS.discard(child_task_id)
 
     with session_scope() as db:
         crow = db.get(AgentTaskRow, child_task_id)

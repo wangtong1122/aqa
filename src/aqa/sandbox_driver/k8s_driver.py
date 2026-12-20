@@ -4,7 +4,7 @@
 - 仅在 `aqa-sandbox` 命名空间创建一次性 Secret（存本任务所需环境变量）+ batch/v1 Job；
 - Pod 强安全上下文：runAsNonRoot=true、uid/gid 10000、readOnlyRootFilesystem=true、drop ALL、seccomp RuntimeDefault；
 - `/tmp` 与 `/dev/shm` 使用 emptyDir 承接（支持 Playwright Chromium）；
-- 轮询 Pod 就绪后实时拉取容器日志并转发 `@@AQA_EVENT@@` 到控制面 SSE；
+- 沙箱直接发 Redis 事件，Worker 仅轮询 Job 状态；
 - 任务完成、失败或取消时自动清理临时 Secret（取消/超时同时删除 Job 及其 Pod）。
 """
 
@@ -19,8 +19,9 @@ from typing import Any
 import httpx
 
 from aqa.common import sandbox_resource_name
-from aqa.db.session import database_url
-from aqa.sandbox_driver.base import SandboxConfig, SandboxDriver, TaskLaunchSpec, parse_event_line
+from aqa.coordination.redis_client import redis_environment
+from aqa.db.session import database_environment
+from aqa.sandbox_driver.base import SandboxConfig, SandboxDriver, TaskLaunchSpec
 
 SA_TOKEN_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 _job_name = sandbox_resource_name
@@ -58,10 +59,10 @@ class KubernetesSandboxDriver(SandboxDriver):
 
     def build_secret_manifest(self, spec: TaskLaunchSpec, name: str) -> dict[str, Any]:
         data: dict[str, str] = {
-            "AQA_DATABASE_URL": database_url(),
+            **database_environment(),
+            **redis_environment(),
             "AQA_PROXY_URL": spec.proxy_url or os.environ.get("AQA_PROXY_URL", "http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790"),
             "AQA_SANDBOX": "1",
-            "AQA_WORKER_STDOUT_EVENTS": "1",
             "TZ": os.environ.get("TZ", "UTC"),
         }
         for k, v in spec.secret_env.items():
@@ -177,7 +178,7 @@ class KubernetesSandboxDriver(SandboxDriver):
         }
 
     async def run_task(self, spec: TaskLaunchSpec) -> str:
-        from aqa.workflows import emit_task_event, event_bus
+        from aqa.workflows import emit_task_event
 
         base = self._api_base()
         if not base:
@@ -199,25 +200,8 @@ class KubernetesSandboxDriver(SandboxDriver):
                     raise RuntimeError(f"创建 K8s 沙箱 Job 失败: HTTP {r_job.status_code} {r_job.text[:200]}")
 
                 emit_task_event(spec.task_id, "sandbox_started", f"已创建一次性 K8s 沙箱 Job {ref}", {"container_ref": ref, "mode": "kubernetes"})
-                seen_lines = 0
                 deadline = asyncio.get_running_loop().time() + timeout
                 while asyncio.get_running_loop().time() < deadline:
-                    # 拉取关联 Pod 日志增量
-                    pods_resp = await client.get(f"/api/v1/namespaces/{ns}/pods", params={"labelSelector": f"job-name={name}"})
-                    if pods_resp.status_code == 200:
-                        items = pods_resp.json().get("items") or []
-                        if items:
-                            pod_name = items[0]["metadata"]["name"]
-                            log_resp = await client.get(f"/api/v1/namespaces/{ns}/pods/{pod_name}/log")
-                            if log_resp.status_code == 200:
-                                # Pod 日志接口每轮返回已有内容，跳过上轮读过的行，防止向订阅者重复转发进度。
-                                lines = log_resp.text.splitlines()
-                                for line in lines[seen_lines:]:
-                                    ev = parse_event_line(line)
-                                    if ev is not None:
-                                        event_bus.publish(f"task:{spec.task_id}", ev)
-                                seen_lines = len(lines)
-
                     jr = await client.get(f"/apis/batch/v1/namespaces/{ns}/jobs/{name}")
                     if jr.status_code == 404:
                         raise RuntimeError(f"K8s 沙箱 Job {ref} 已删除")

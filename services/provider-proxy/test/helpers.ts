@@ -4,11 +4,19 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildLoadedConfig, type Env } from "../src/config.js";
+import type { ModelLimiter } from "../src/limits.js";
 import { silentLogger } from "../src/logger.js";
 import { createProxyApp, createProxyContext, type ProxyApp } from "../src/proxy.js";
 import { signTaskToken, type TaskTokenPayload } from "../src/task-token.js";
 
 export const TEST_SECRET = "test-secret-0123456789-abcdefghijklmnopqrstuvwxyz";
+
+// 协议和鉴权用例隔离外部依赖。真实并发配额在 limits.test.ts 中验证。
+export const testLimiter: ModelLimiter = {
+  ready: async () => {},
+  reserve: async () => async () => {},
+  close: async () => {},
+};
 
 export const TEST_DATA_RETURN_HEADERS = {
   x_systemname: "集中运营平台",
@@ -136,7 +144,7 @@ export type RunningProxy = {
 export async function startProxy(
   raw: unknown,
   envExtra: Env = {},
-  overrides: { upstreamTimeoutMs?: number; maxBodyBytes?: number; fetchImpl?: typeof fetch } = {}
+  overrides: { upstreamTimeoutMs?: number; maxBodyBytes?: number; fetchImpl?: typeof fetch; limiter?: ModelLimiter } = {}
 ): Promise<RunningProxy> {
   // 每个代理实例独占临时目录，避免并行测试读取对方的用量记录和追踪文件。
   const home = mkdtempSync(join(tmpdir(), "aqa-proxy-test-"));
@@ -149,7 +157,7 @@ export async function startProxy(
     ...envExtra,
   };
   const loaded = buildLoadedConfig(raw, env);
-  const app = createProxyApp(createProxyContext(loaded, env, silentLogger, overrides));
+  const app = createProxyApp(createProxyContext(loaded, env, silentLogger, { limiter: testLimiter, ...overrides }));
   await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));
   const { port } = app.server.address() as AddressInfo;
   return {

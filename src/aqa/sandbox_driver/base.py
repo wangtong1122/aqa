@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -17,20 +16,7 @@ from typing import Any
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# 沙箱容器 stdout 向控制面转发实时 SSE 事件的行前缀
-EVENT_LINE_PREFIX = "@@AQA_EVENT@@"
 SUPPORTED_EXECUTION_MODES = frozenset({"docker", "kubernetes"})
-
-
-def parse_event_line(line: str) -> dict[str, Any] | None:
-    """解析沙箱 stdout 中携带 `EVENT_LINE_PREFIX` 的 JSON 事件行；非事件或非法 JSON 返回 `None`。"""
-    if not line.startswith(EVENT_LINE_PREFIX):
-        return None
-    try:
-        parsed = json.loads(line[len(EVENT_LINE_PREFIX) :])
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        return None
 
 
 class SandboxConfig(BaseSettings):

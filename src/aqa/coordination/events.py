@@ -2,61 +2,26 @@
 
 import asyncio
 import json
-import os
-from functools import lru_cache
 
-import redis
 from sqlalchemy import select
 
+from aqa.coordination.redis_client import cache, key
 from aqa.db.session import session_scope
 from aqa.db.tables import AgentTaskRow, TaskEventRow
 
 
-def key(suffix):
-    return os.getenv("AQA_PREFIX", "aqa_dev") + ":" + suffix
-
-
-@lru_cache(maxsize=4)
-def connection(url):
-    return redis.Redis.from_url(
-        url,
-        socket_connect_timeout=0.4,
-        socket_timeout=1.5,
-        retry=redis.retry.Retry(redis.backoff.NoBackoff(), 0),
-    )
-
-
-def cache():
-    url = os.getenv("AQA_REDIS_URL")
-    return connection(url) if url else None
-
-
 def signal(channel):
-    client = cache()
-    if client is None:
-        return
-    try:
-        stream = key(channel)
-        pipe = client.pipeline(transaction=False)
+    stream = key(channel)
+    with cache().pipeline(transaction=False) as pipe:
         pipe.xadd(stream, {"changed": 1}, maxlen=128)
         pipe.expire(stream, 3600)
         pipe.execute()
-    except redis.RedisError:
-        pass  # 消息仅用于降低延迟，读端超时会主动补读。
 
 
 def wait_for_change(task_id, offset):
-    client = cache()
-    if client is not None:
-        try:
-            rows = client.xread({key("task:" + task_id): offset}, block=650)
-            return rows[0][1][-1][0] if rows else offset
-        except redis.RedisError:
-            pass
-    import time
-
-    time.sleep(0.5)
-    return offset
+    # 超时后按 MySQL 游标补读，覆盖事务提交晚于唤醒信号的情况。
+    rows = cache().xread({key("task:" + task_id): offset}, block=650)
+    return rows[0][1][-1][0] if rows else offset
 
 
 def recent_with_cursor(db, task_id):

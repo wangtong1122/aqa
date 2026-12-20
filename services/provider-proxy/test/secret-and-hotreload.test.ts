@@ -10,7 +10,7 @@ import { createProxyApp, createProxyContext } from "../src/proxy.js";
 import { decryptSecretValue } from "../src/secret.js";
 import { signTaskToken } from "../src/task-token.js";
 import { buildForwardHeaders } from "../src/upstream.js";
-import { TEST_SECRET } from "./helpers.js";
+import { TEST_SECRET, testLimiter } from "./helpers.js";
 
 function encryptLikePython(plain: string, keyB64: string): string {
   const key = Buffer.from(keyB64, "base64");
@@ -128,7 +128,7 @@ test("empty database starts and picks up the first encrypted model without a res
     );
   };
 
-  const ctx = createProxyContext(loaded, env, createLogger({ level: "error" }), { fetchImpl: fakeFetch });
+  const ctx = createProxyContext(loaded, env, createLogger({ level: "error" }), { fetchImpl: fakeFetch, limiter: testLimiter });
   ctx.loadModels = load;
   const app = createProxyApp(ctx);
   await new Promise<void>((r) => app.server.listen(0, "127.0.0.1", r));

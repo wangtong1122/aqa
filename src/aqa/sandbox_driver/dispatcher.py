@@ -224,7 +224,6 @@ async def cancel_dispatched_task(task_id: str) -> bool:
         mode = row.execution_mode
         ref = row.container_ref or ""
         row.result = {**(row.result or {}), "container_ref": ref, "stopped": False}
-    event_bus.publish(f"task:{task_id}", {"type": "done", "status": "cancelled", "error": error})
     if queued_index:
         from aqa.ingest.history import discard_objects
 
@@ -238,6 +237,7 @@ async def cancel_dispatched_task(task_id: str) -> bool:
                 row.result = {**(row.result or {}), "container_ref": ref, "stopped": stopped}
                 if not stopped:
                     row.error = error + "，未确认容器退出，请检查沙箱状态"
+    event_bus.publish(f"task:{task_id}", {"type": "done", "status": "cancelled", "error": error})
     return True
 
 

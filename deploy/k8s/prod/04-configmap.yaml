@@ -5,6 +5,15 @@ metadata:
   name: aqa-config
   namespace: aqa-prod
 data:
+  AQA_DATABASE_HOST: mysql-prod.example.com
+  AQA_DATABASE_PORT: "3306"
+  AQA_DATABASE_NAME: aqa_platform
+  AQA_DATABASE_USERNAME: aqa
+  AQA_REDIS_HOST: redis-prod.example.com
+  AQA_REDIS_PORT: "31000"
+  AQA_REDIS_TIMEOUT: 3s
+  AQA_PREFIX: aqa_prod
+  AQA_MODEL_LIMITS: '{"*":8}'
   AQA_PROXY_URL: http://aqa-provider-proxy.aqa-prod.svc:8790
   AQA_PROFILE: production
   AQA_CONFIG_DIR: /data/config

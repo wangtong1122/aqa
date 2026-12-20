@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import hashlib
 import json
-import os
 import re
 import shutil
 import tempfile
@@ -48,7 +47,6 @@ from aqa.models import (
     normalize_expectation_id,
 )
 from aqa.runtime.db import execution_accounts
-from aqa.sandbox_driver.base import EVENT_LINE_PREFIX
 from aqa.store import Store
 
 ALL_BUILTIN_TOOLS = ["Read", "Grep", "Glob", "Bash", "Write", "Edit"]
@@ -174,7 +172,6 @@ class EventBus:
 
 
 event_bus = EventBus()
-_SUPPRESSED_STDOUT_TASK_IDS: set[str] = set()
 
 
 def _append_task_event(session: Session, task_id: str, ev: dict[str, Any]) -> None:
@@ -185,15 +182,10 @@ def _append_task_event(session: Session, task_id: str, ev: dict[str, Any]) -> No
         session.add(TaskEventRow(task_id=task_id, payload=ev))
 
 
-def _emit_stdout_event(task_id: str, ev: dict[str, Any]) -> None:
-    if os.environ.get("AQA_WORKER_STDOUT_EVENTS") == "1" and task_id not in _SUPPRESSED_STDOUT_TASK_IDS:
-        print(f"{EVENT_LINE_PREFIX}{json.dumps(ev, ensure_ascii=False)}", flush=True)
-
-
 def emit_task_event(
     task_id: str, kind: str, message: str, data: dict[str, Any] | None = None, *, db: Session | None = None
 ) -> None:
-    """将任务事件持久化，通知 SSE 订阅者并转发至沙箱 stdout。"""
+    """将任务事件持久化，通过 Redis Stream 唤醒 SSE 订阅者。"""
     ev = {"type": kind, "message": message, "data": data or {}, "ts": datetime.now(UTC).isoformat()}
     # 调用方传入会话时，事件与业务变更一起提交。此时唤醒信号可能先到，订阅端仍需按游标补读。
     if db is not None:
@@ -202,7 +194,6 @@ def emit_task_event(
         with session_scope() as s:
             _append_task_event(s, task_id, ev)
     event_bus.publish(f"task:{task_id}", ev)
-    _emit_stdout_event(task_id, ev)
 
 
 def _set_task_model(task_id: str, alias: str) -> None:
@@ -1057,7 +1048,6 @@ def _finish_task(
                 )
     done_ev = {"type": "done", "status": status, "result": result, "error": error}
     event_bus.publish(f"task:{task_id}", done_ev)
-    _emit_stdout_event(task_id, done_ev)
 
 
 finish_task = _finish_task

@@ -1,4 +1,4 @@
-import { reserveModel } from "./limits.js";
+import { createModelLimiter, type ModelLimiter } from "./limits.js";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
@@ -37,6 +37,7 @@ export type ProxyContext = {
   loaded: LoadedConfig;
   loadModels?: () => Promise<LoadedConfig>;
   env: Env;
+  limiter: ModelLimiter;
   logger: Logger;
   usage: UsageRecorder;
   trace: TraceWriter;
@@ -57,12 +58,13 @@ export function createProxyContext(
   loaded: LoadedConfig,
   env: Env,
   logger: Logger,
-  overrides: Partial<Pick<ProxyContext, "upstreamTimeoutMs" | "maxBodyBytes" | "fetchImpl">> = {}
+  overrides: Partial<Pick<ProxyContext, "upstreamTimeoutMs" | "maxBodyBytes" | "fetchImpl" | "limiter">> = {}
 ): ProxyContext {
   return {
     loaded,
     env,
     logger,
+    limiter: overrides.limiter ?? createModelLimiter(env),
     usage: new UsageRecorder(loaded.usageLogPath, logger),
     trace: new TraceWriter(loaded.trace, logger),
     upstreamTimeoutMs:
@@ -154,6 +156,16 @@ async function handleRequest(ctx: ProxyContext, req: IncomingMessage, res: Serve
 
   if (path === "health" && (method === "GET" || method === "HEAD")) {
     sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (path === "ready" && (method === "GET" || method === "HEAD")) {
+    try {
+      await ctx.limiter.ready();
+      sendJson(res, 200, { ok: true });
+    } catch {
+      sendError(res, 503, "Model quota service unavailable");
+    }
     return;
   }
 
@@ -440,7 +452,7 @@ async function forward(ctx: ProxyContext, p: ForwardParams) {
   try {
     // 额度服务不可用时返回 503。明确达到并发上限才返回 429，并告知客户端何时重试。
     try {
-      release = await reserveModel(ctx.env, resolved.alias, ctx.upstreamTimeoutMs);
+      release = await ctx.limiter.reserve(resolved.alias, ctx.upstreamTimeoutMs);
     } catch {
       state.error = "Model quota service unavailable";
       sendError(res, 503, state.error);

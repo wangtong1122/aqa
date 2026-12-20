@@ -26,6 +26,8 @@ spec:
         - name: preflight
           image: registry.example.com/team/aqa-prod/aqa-v2-api:REPLACE_TAG
           envFrom:
+            - configMapRef:
+                name: aqa-config
             - secretRef:
                 name: aqa-secrets
           command:
@@ -33,27 +35,7 @@ spec:
             - -ec
           args:
             - |
-              python - <<'PY'
-              import base64, os
-              from alembic.script import ScriptDirectory
-              from sqlalchemy import text
-              from aqa.db.session import _alembic_config, database_url, get_engine
-
-              for name in ("AQA_DATABASE_URL", "AQA_SECRET_KEY", "AQA_TASK_TOKEN_SECRET", "AQA_JWT_SECRET"):
-                  value = os.getenv(name, "").strip()
-                  if not value or "REPLACE_" in value or (name.endswith("SECRET") and len(value) < 32):
-                      raise SystemExit(f"请核对 Secret 中的 {name}")
-              if len(base64.b64decode(os.environ["AQA_SECRET_KEY"], validate=True)) != 32:
-                  raise SystemExit("AQA_SECRET_KEY 解码后需为 32 字节")
-              if not database_url().startswith("mysql+pymysql://"):
-                  raise SystemExit("需要 MySQL 平台库")
-              head = ScriptDirectory.from_config(_alembic_config(database_url())).get_current_head()
-              with get_engine().connect() as conn:
-                  current = conn.scalar(text("SELECT version_num FROM alembic_version"))
-                  if current != head:
-                      raise SystemExit(f"数据库当前版本 {current}，镜像要求 {head}，请联系 DBA")
-              print("数据库版本核验通过", head)
-              PY
+              python -m aqa.coordination.preflight
               mkdir -p /data/storage/_sources /data/workspace /data/config /data/.aqa /data/skills
               for dir in storage storage/_sources workspace config .aqa skills; do
                 probe=$(mktemp "/data/$dir/.aqa-check.XXXXXX")

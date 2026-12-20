@@ -27,6 +27,7 @@ provider-proxy ──(openai_chat：翻译为 /chat/completions；anthropic_mess
 
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
+| GET | `/ready` | 否 | 检查 Redis 连接，失败返回 503 |
 | GET | `/health` | 否 | `{"ok":true}` |
 | GET | `/v1/models` | 是 | 已配置的模型别名列表（兼容 Anthropic / OpenAI 格式） |
 | POST | `/v1/messages`（也接受 `/messages`、`/api/v1/messages`） | 是 | 主路径；按模型协议翻译或透传 |
@@ -45,7 +46,7 @@ provider-proxy ──(openai_chat：翻译为 /chat/completions；anthropic_mess
 
 模型、供应商和路由由管理员在平台页面维护，代理按请求从 MySQL 的 `model_configs` 表加载。字段定义见 [config.ts](src/config.ts)。
 
-- 首次运行前准备好平台表。生产代理需要设置 `AQA_DATABASE_URL` 或 `AQA_PROXY_DATABASE_URL`。
+- 首次运行前准备好平台表。代理与 API 共用 MySQL 和 Redis。达到模型并发上限返回 429，无法获取 Redis 配额返回 503。
 - 启动只解析环境变量和默认监听配置，连接池在首次已鉴权的模型请求时建连。未配置模型时，模型清单为空，推理请求返回 503 并提示管理员新增模型。
 - 相对路径（`proxy.usage_log`、`proxy.trace.dir`）相对 `AQA_HOME`（未设置时为仓库根目录）解析。
 - 苍穹使用代理内置的固定 AppID，每次请求动态生成 csid，无需 API Key。修改 AppID 后需要重新构建并重启代理。
@@ -68,7 +69,10 @@ Provider 类型：
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `AQA_DATABASE_URL` | 开发环境为本地 3311 端口的 aqa_platform | 与平台 API 连接同一 MySQL 库 |
+| `AQA_DATABASE_HOST`、`AQA_DATABASE_PORT`、`AQA_DATABASE_NAME`、`AQA_DATABASE_USERNAME`、`AQA_DATABASE_PASSWORD` | 必填 | 与平台 API 连接同一 MySQL 库，密码使用原文 |
+| `AQA_REDIS_HOST`、`AQA_REDIS_PORT` 或 `AQA_REDIS_CLUSTER_NODES` | 二选一 | 单一入口或逗号分隔的 `host:port` 集群节点 |
+| `AQA_REDIS_PASSWORD`、`AQA_PREFIX` | 必填 | Redis 密码与环境独立键前缀 |
+| `AQA_REDIS_TIMEOUT`、`AQA_MODEL_LIMITS` | `3s`、`{"*":8}` | 连接和命令超时、按模型别名控制的并发数 |
 | `AQA_PROXY_DATABASE_URL` | 同上 | 可选，代理专用只读账号连接串 |
 | `AQA_HOME` | 仓库根目录 | 相对路径解析基准（容器内为 `/data`） |
 | `AQA_TASK_TOKEN_SECRET` | — | 任务 token HMAC 密钥（≥ 32 字符） |
@@ -83,11 +87,13 @@ Provider 类型：
 ## 本地运行
 
 ```bash
+# 在仓库根目录按 README 配好 .env 和平台表
+docker compose up -d --wait mysql redis
 cd services/provider-proxy
-npm install
-export AQA_TASK_TOKEN_SECRET='please-change-me-to-a-32+-char-secret'
-npm run dev                            # tsx watch；或 npm run build && npm start
-npm test                               # node:test（tsx loader）
+npm ci
+node --env-file=../../.env --import tsx --watch src/server.ts
+npm test
+AQA_TEST_REDIS=1 node --env-file=../../.env --import tsx --test test/limits.test.ts
 npm run typecheck
 ```
 
@@ -155,12 +161,7 @@ Agent SDK 中同样通过 `env` 传入上述变量（或 `model: "glm-5.1"`）�
 ## Docker
 
 ```bash
-docker build -t aqa/provider-proxy:dev services/provider-proxy
-docker run --rm -p 8790:8790 --read-only \
-  -e AQA_DATABASE_URL \
-  -v $PWD/.aqa:/data/.aqa \
-  -e AQA_TASK_TOKEN_SECRET=... -e AQA_SECRET_KEY=... \
-  aqa/provider-proxy:dev
+docker compose --profile preview up -d --build provider-proxy
 ```
 
 镜像基于 `node:20-bookworm-slim` 多阶段构建，以 uid `10000` 非 root 运行，兼容 `readOnlyRootFilesystem`（只写挂载的 `/data`）；

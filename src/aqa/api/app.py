@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from redis.exceptions import RedisClusterException, RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -31,6 +32,7 @@ from aqa.api.routers import (
 )
 from aqa.config import aqa_home
 from aqa.coordination.dedup import TaskConflict
+from aqa.coordination.redis_client import cache, redis_environment
 from aqa.db.session import get_engine
 
 
@@ -38,6 +40,7 @@ from aqa.db.session import get_engine
 async def _lifespan(_app: FastAPI):
     """只加载配置和初始化连接池，建表与基础数据由部署阶段管理。"""
     load_dotenv(aqa_home() / ".env", override=False)
+    redis_environment()
     get_engine()
     yield
 
@@ -65,6 +68,11 @@ def create_app() -> FastAPI:
             "detail": {"message": str(exc), "task_id": exc.task_id, "status": exc.status},
         })
 
+    @app.exception_handler(RedisError)
+    @app.exception_handler(RedisClusterException)
+    async def redis_unavailable(request: Request, exc: Exception):
+        return JSONResponse(status_code=503, content={"detail": "Redis 未就绪，请检查连接和权限"})
+
     @app.middleware("http")
     async def audit_mutation(request: Request, call_next):
         from starlette.concurrency import run_in_threadpool
@@ -80,7 +88,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/ready", tags=["System"])
     def ready() -> dict:
-        """独立检查当前镜像依赖的表，数据库暂不可用时只摘流量，避免重启风暴。"""
+        """检查 MySQL 表和 Redis。依赖短暂不可用时停止接收流量。"""
         try:
             with get_engine().connect() as conn:
                 # LIMIT 0 仍会校验表和列是否存在，无需业务数据就能发现尚未应用的迁移。
@@ -94,6 +102,7 @@ def create_app() -> FastAPI:
                 conn.execute(text("SELECT id FROM task_events LIMIT 0"))
         except SQLAlchemyError as exc:
             raise HTTPException(503, "平台数据库未就绪，请核查连接和数据库迁移") from exc
+        cache().ping()
         return {"ok": True}
 
     prefix = "/api/v1"

@@ -146,8 +146,9 @@ def execution_accounts(project_id: str, aliases: list[str | None]) -> Iterator[N
     with contextlib.ExitStack() as stack:
         for name in names:
             stack.enter_context(actor_session_lock(project_id, name))
-        if os.getenv("AQA_DATABASE_URL") and make_url(database_url()).get_backend_name() == "mysql":
-            engine = create_engine(database_url(), poolclass=NullPool, connect_args={"connect_timeout": 10})
+        url = database_url() if os.getenv("AQA_DATABASE_HOST") or os.getenv("AQA_DATABASE_URL") else None
+        if url and make_url(url).get_backend_name() == "mysql":
+            engine = create_engine(url, poolclass=NullPool, connect_args={"connect_timeout": 10})
             conn = stack.enter_context(engine.connect())
             for name in names:
                 key = hashlib.sha256(f"aqa-actor/{project_id}/{name}".encode()).hexdigest()

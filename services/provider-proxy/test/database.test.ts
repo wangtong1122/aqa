@@ -3,7 +3,7 @@ import test from "node:test";
 import { databaseLoader, databaseOptions } from "../src/database.js";
 import { silentLogger } from "../src/logger.js";
 import { createProxyApp, createProxyContext } from "../src/proxy.js";
-import { baseRawConfig, makeToken, TEST_SECRET } from "./helpers.js";
+import { baseRawConfig, makeToken, TEST_SECRET, testLimiter } from "./helpers.js";
 
 test("proxy reads platform MySQL URLs and accepts a separate read-only account", () => {
   const env = { AQA_DATABASE_URL: "mysql+pymysql://user:p%40ss%2Fword@db:3311/app?charset=utf8mb4" };
@@ -13,7 +13,23 @@ test("proxy reads platform MySQL URLs and accepts a separate read-only account",
   assert.equal(options.password, "p@ss/word");
   assert.equal(options.database, "app");
   assert.equal(databaseOptions({ ...env, AQA_PROXY_DATABASE_URL: "mysql://reader@db/app" }).user, "reader");
-  assert.throws(() => databaseOptions({ NODE_ENV: "production" }), /AQA_DATABASE_URL/);
+  assert.throws(() => databaseOptions({ NODE_ENV: "production" }), /AQA_DATABASE_HOST/);
+});
+
+test("split database settings use the raw password and take priority over a retired URL", () => {
+  const env = {
+    AQA_DATABASE_HOST: "mysql", AQA_DATABASE_PORT: "3306", AQA_DATABASE_USERNAME: "aqa",
+    AQA_DATABASE_NAME: "platform", AQA_DATABASE_PASSWORD: "x@%2F/:# ",
+    AQA_DATABASE_URL: "mysql://retired@old/db",
+  };
+  const db = databaseOptions(env);
+  assert.equal(db.host, "mysql");
+  assert.equal(db.port, 3306);
+  assert.equal(db.user, "aqa");
+  assert.equal(db.database, "platform");
+  assert.equal(db.password, env.AQA_DATABASE_PASSWORD);
+  assert.throws(() => databaseOptions({ ...env, AQA_DATABASE_PASSWORD: "" }), /PASSWORD/);
+  assert.throws(() => databaseOptions({ ...env, AQA_DATABASE_PORT: "65536" }), /PORT/);
 });
 
 test("authenticated requests see the latest database snapshot and never fall back to stale models", async () => {
@@ -25,7 +41,7 @@ test("authenticated requests see the latest database snapshot and never fall bac
     reads++;
     return stored;
   });
-  const ctx = createProxyContext(await load(), env, silentLogger);
+  const ctx = createProxyContext(await load(), env, silentLogger, { limiter: testLimiter });
   ctx.loadModels = load;
   const app = createProxyApp(ctx);
   await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));

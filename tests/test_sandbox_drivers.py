@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from aqa import sandbox_driver
+from aqa.coordination.redis_client import cache, key
 from aqa.db.session import init_db, reset_engine, session_scope
 from aqa.db.tables import AgentTaskRow
 from aqa.sandbox_driver import (
@@ -24,8 +25,7 @@ from aqa.sandbox_driver import (
     get_sandbox_driver,
     reset_sandbox_driver,
 )
-from aqa.sandbox_driver.base import EVENT_LINE_PREFIX
-from aqa.workflows import db_to_project_config, event_bus
+from aqa.workflows import db_to_project_config
 from tests.helpers import seed_demo_projects
 
 
@@ -37,7 +37,12 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setenv("AQA_HOME", str(tmp_path))
     monkeypatch.setenv("AQA_WORKSPACE", str(ws))
     monkeypatch.setenv("AQA_STORAGE_DIR", str(tmp_path / "storage"))
-    monkeypatch.setenv("AQA_DATABASE_URL", "mysql+pymysql://aqa:secret@127.0.0.1:3309/aqa_platform?charset=utf8mb4")
+    monkeypatch.delenv("AQA_DATABASE_URL", raising=False)
+    monkeypatch.setenv("AQA_DATABASE_HOST", "127.0.0.1")
+    monkeypatch.setenv("AQA_DATABASE_PORT", "3309")
+    monkeypatch.setenv("AQA_DATABASE_USERNAME", "aqa")
+    monkeypatch.setenv("AQA_DATABASE_NAME", "aqa_platform")
+    monkeypatch.setenv("AQA_DATABASE_PASSWORD", "secret")
     (tmp_path / "config").mkdir()
     (tmp_path / "skills").mkdir()
 
@@ -66,10 +71,12 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
     assert f"AQA_WORKSPACE={ws.resolve()}" in cmd
     source_dir = (tmp_path / "storage/_sources").resolve()
     assert f"{source_dir}:{source_dir}:ro" in cmd
-    assert "AQA_WORKER_STDOUT_EVENTS=1" in cmd
     assert "AQA_REWRITE_LOCALHOST=host.docker.internal" in cmd
     assert "AQA_PROXY_URL=http://host.docker.internal:8790" in cmd
-    assert "AQA_DATABASE_URL=mysql+pymysql://aqa:secret@host.docker.internal:3309/aqa_platform?charset=utf8mb4" in cmd
+    assert "AQA_DATABASE_HOST=host.docker.internal" in cmd and "AQA_DATABASE_PORT=3309" in cmd
+    assert "AQA_REDIS_HOST=host.docker.internal" in cmd and "AQA_REDIS_PORT=6379" in cmd
+    assert "AQA_DATABASE_PASSWORD" in cmd and "AQA_REDIS_PASSWORD" in cmd
+    assert not any("PASSWORD=" in value for value in cmd)
     assert "AQA_DB_MAIN_DSN=mysql+pymysql://u:p@host.docker.internal:3306/app?charset=utf8mb4" in cmd
     assert cmd[-4:] == ["aqa-v2-sandbox:test", "worker-exec", "--task-id", "task-abc123456789"]
 
@@ -89,7 +96,6 @@ async def test_k8s_driver_lifecycle_and_cancel(tmp_path: Path, monkeypatch: pyte
         task_id = task.id
 
     recorded: dict[str, Any] = {"secret": None, "job": None, "deleted": [], "polls": 0}
-    sample_event = {"type": "step", "message": "访问审批页完成", "data": {"step": 1}}
 
     class _FakeK8sHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -119,18 +125,6 @@ async def test_k8s_driver_lifecycle_and_cancel(tmp_path: Path, monkeypatch: pyte
         def do_GET(self) -> None:
             if self.path.startswith("/apis/batch/v1/namespaces/aqa-sandbox/jobs?"):
                 self._json(200, {"items": []})
-                return
-            if self.path.startswith("/api/v1/namespaces/aqa-sandbox/pods?"):
-                self._json(200, {"items": [{"metadata": {"name": "aqa-pod-1"}}]})
-                return
-            if self.path == "/api/v1/namespaces/aqa-sandbox/pods/aqa-pod-1/log":
-                text = f"booting...\n{EVENT_LINE_PREFIX}{json.dumps(sample_event, ensure_ascii=False)}\n"
-                raw = text.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
                 return
             if self.path.startswith("/apis/batch/v1/namespaces/aqa-sandbox/jobs/aqa-task-"):
                 recorded["polls"] += 1
@@ -163,50 +157,43 @@ async def test_k8s_driver_lifecycle_and_cancel(tmp_path: Path, monkeypatch: pyte
         h = drv.health()
         assert h["mode"] == "kubernetes" and h["healthy"] is True and h["namespace"] == "aqa-sandbox"
 
-        # 2. 订阅 SSE 通道并运行 Job
-        q = event_bus.subscribe(f"task:{task_id}")
-        try:
-            spec = TaskLaunchSpec(
-                task_id=task_id,
-                project_id="finops",
-                workflow="exploration",
-                secret_env={"AQA_TASK_TOKEN_SECRET": "k8s-secret"},
-                proxy_url="http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790",
-            )
-            ref = await drv.run_task(spec)
-            assert ref.startswith("aqa-sandbox/aqa-task-")
+        # 2. 验证 Job 创建、Redis 启动事件和清理
+        spec = TaskLaunchSpec(
+            task_id=task_id,
+            project_id="finops",
+            workflow="exploration",
+            secret_env={"AQA_TASK_TOKEN_SECRET": "k8s-secret"},
+            proxy_url="http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790",
+        )
+        ref = await drv.run_task(spec)
+        assert ref.startswith("aqa-sandbox/aqa-task-")
 
-            # 验证一次性 Secret 与纵深防御 Job 清单
-            sec = recorded["secret"]
-            assert sec is not None
-            assert sec["stringData"]["AQA_WORKER_STDOUT_EVENTS"] == "1"
-            assert sec["stringData"]["AQA_TASK_TOKEN_SECRET"] == "k8s-secret"
+        # 验证一次性 Secret 与纵深防御 Job 清单
+        sec = recorded["secret"]
+        assert sec is not None
+        assert sec["stringData"]["AQA_TASK_TOKEN_SECRET"] == "k8s-secret"
+        assert sec["stringData"]["AQA_REDIS_PASSWORD"] == "test-password"
+        assert sec["stringData"]["AQA_PREFIX"] == "aqa_unit"
 
-            job = recorded["job"]
-            assert job is not None
-            assert job["spec"]["backoffLimit"] == 0
-            pod_spec = job["spec"]["template"]["spec"]
-            assert pod_spec["automountServiceAccountToken"] is False
-            assert pod_spec["securityContext"]["runAsNonRoot"] is True
-            assert pod_spec["securityContext"]["runAsUser"] == 10000
-            assert pod_spec["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
-            container = pod_spec["containers"][0]
-            assert container["securityContext"]["readOnlyRootFilesystem"] is True
-            assert container["securityContext"]["allowPrivilegeEscalation"] is False
-            assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
-            assert container["args"] == ["worker-exec", "--task-id", task_id]
+        job = recorded["job"]
+        assert job is not None
+        assert job["spec"]["backoffLimit"] == 0
+        pod_spec = job["spec"]["template"]["spec"]
+        assert pod_spec["automountServiceAccountToken"] is False
+        assert pod_spec["securityContext"]["runAsNonRoot"] is True
+        assert pod_spec["securityContext"]["runAsUser"] == 10000
+        assert pod_spec["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+        container = pod_spec["containers"][0]
+        assert container["securityContext"]["readOnlyRootFilesystem"] is True
+        assert container["securityContext"]["allowPrivilegeEscalation"] is False
+        assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
+        assert container["args"] == ["worker-exec", "--task-id", task_id]
 
-            # 验证日志中的 @@AQA_EVENT@@ 已转发到 SSE 队列
-            forwarded = []
-            while not q.empty():
-                forwarded.append(q.get_nowait())
-            assert any(ev.get("type") == "step" and ev.get("message") == "访问审批页完成" for ev in forwarded)
+        assert cache().xlen(key(f"task:{task_id}")) == 1
 
-            # 验证任务完成后临时 Secret 已自动清理
-            job_name = ref.split("/", 1)[1]
-            assert f"/api/v1/namespaces/aqa-sandbox/secrets/{job_name}-env" in recorded["deleted"]
-        finally:
-            event_bus.unsubscribe(f"task:{task_id}", q)
+        # 验证任务完成后临时 Secret 已自动清理
+        job_name = ref.split("/", 1)[1]
+        assert f"/api/v1/namespaces/aqa-sandbox/secrets/{job_name}-env" in recorded["deleted"]
 
         # 3. 验证 cancel_task 同时删除 Job 与 Secret
         recorded["deleted"].clear()

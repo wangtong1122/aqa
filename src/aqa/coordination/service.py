@@ -17,6 +17,7 @@ from sqlalchemy import func, select
 from aqa.config import aqa_home
 from aqa.coordination.dedup import active_pipeline_id
 from aqa.coordination.queue import claim, due, enqueue, heartbeat
+from aqa.coordination.redis_client import cache, redis_environment
 from aqa.db.session import session_scope
 from aqa.db.tables import (
     AgentTaskRow,
@@ -212,7 +213,11 @@ def run(tid, gen):
 
 
 def poll_tasks(pool):
-    for tid, gen in due("pending"):
+    pending = due("pending")
+    if pending:
+        # Redis 故障期间保留 MySQL 待领取记录，避免领取后因无法发事件而失败。
+        cache().ping()
+    for tid, gen in pending:
         if claim(tid, gen):
             pool.submit(run, tid, gen)
 
@@ -221,6 +226,7 @@ def main(role):
     load_dotenv(aqa_home() / ".env")
     if role not in ("worker", "scheduler"):
         raise SystemExit("请选择 worker 或 scheduler")
+    redis_environment()
     with ThreadPoolExecutor(max_workers=32) as pool:
         last_cleanup = 0.0
         while True:

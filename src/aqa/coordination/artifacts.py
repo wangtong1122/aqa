@@ -3,29 +3,22 @@
 import json
 from pathlib import Path
 
-import redis
-
-from aqa.coordination.events import cache, key
+from aqa.coordination.redis_client import cache, key
 
 
 def read_index(folder: Path, name: str):
     client = cache()
     path = folder / name
-    if client is None:
-        return json.loads(path.read_bytes())
     identity = key(f"source:v1:{folder.name}:{name}")
-    try:
-        data = client.get(identity)
-        if data is not None:
+    data = client.get(identity)
+    if data is not None:
+        try:
             return json.loads(data)
-    except (redis.RedisError, ValueError):
-        pass
-    # 缓存不可用或内容损坏时以磁盘文件为准。大索引仍可读取，只跳过缓存写入。
+        except ValueError:
+            client.delete(identity)
+    # 首次读取或内容损坏时从不可变快照填充缓存，大索引只读不写。
     raw = path.read_bytes()
     result = json.loads(raw)
     if len(raw) <= 512 * 1024:
-        try:
-            client.set(identity, raw, ex=86400)
-        except redis.RedisError:
-            pass
+        client.set(identity, raw, ex=86400)
     return result

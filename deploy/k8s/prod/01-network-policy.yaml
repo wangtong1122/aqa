@@ -1,4 +1,4 @@
-# 最后两条出站规则分别替换为平台 MySQL 和获准测试目标的实际网段及端口。
+# 按实际 MySQL、Redis 和获准测试目标替换出站网段及端口。集群需覆盖拓扑返回的所有节点。
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -76,6 +76,12 @@ spec:
       ports:
         - protocol: TCP
           port: 3306
+    - to:
+        - ipBlock:
+            cidr: 192.0.2.11/32
+      ports:
+        - protocol: TCP
+          port: 31000
     - to:
         - ipBlock:
             cidr: 198.51.100.0/28

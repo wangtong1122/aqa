@@ -33,6 +33,8 @@ def test_namespaces_rbac_and_storage(manifests):
             continue
         in_sandbox = doc["kind"] in ("Role", "RoleBinding", "ResourceQuota", "LimitRange", "NetworkPolicy")
         assert doc["metadata"]["namespace"] == (sandbox if in_sandbox else control)
+    (role,) = resources("Role")
+    assert {name for rule in role["rules"] for name in rule["resources"]} == {"jobs", "secrets"}
     (binding,) = resources("RoleBinding")
     assert binding["subjects"] == [
         {"kind": "ServiceAccount", "name": "aqa-orchestrator", "namespace": control}
@@ -55,6 +57,21 @@ def test_namespaces_rbac_and_storage(manifests):
         assert spec["persistentVolumeReclaimPolicy"] == "Retain"
 
     config = resources("ConfigMap")[0]["data"]
+    assert config["AQA_PREFIX"] == "aqa_" + directory.name
+    assert config["AQA_REDIS_TIMEOUT"] == "3s"
+    assert config["AQA_MODEL_LIMITS"] == '{"*":8}'
+    for name in ("AQA_REDIS_PASSWORD", "AQA_DATABASE_PASSWORD"):
+        assert name in secret["stringData"] and name not in config
+    assert "AQA_DATABASE_URL" not in config | secret["stringData"]
+    for name in ("HOST", "PORT", "NAME", "USERNAME"):
+        assert config["AQA_DATABASE_" + name] and "AQA_DATABASE_" + name not in secret["stringData"]
+    if directory.name == "test":
+        assert "AQA_REDIS_HOST" not in config and "AQA_REDIS_PORT" not in config
+        ports = {int(n.split(":")[-1]) for n in config["AQA_REDIS_CLUSTER_NODES"].split(",")}
+        assert ports == {7001, 7002, 7003}
+    else:
+        assert config["AQA_REDIS_HOST"] and "AQA_REDIS_CLUSTER_NODES" not in config
+        ports = {int(config["AQA_REDIS_PORT"])}
     assert config["AQA_K8S_SANDBOX_NAMESPACE"] == sandbox
     assert config["AQA_K8S_DATA_PVC"] == "aqa-data-pvc"
     assert config["AQA_PROXY_URL"] == f"http://aqa-provider-proxy.{control}.svc:8790"
@@ -67,7 +84,9 @@ def test_namespaces_rbac_and_storage(manifests):
         for svc in resources("Service")
         if svc["metadata"]["name"] in ("aqa-api", "aqa-provider-proxy")
     }
-    for rule in policies["aqa-sandbox-allow-sut-template"]["egress"]:
+    egress = policies["aqa-sandbox-allow-sut-template"]["egress"]
+    assert ports <= {p["port"] for rule in egress for p in rule["ports"]}
+    for rule in egress:
         assert rule["ports"]
         assert all(ip_network(target["ipBlock"]["cidr"]).prefixlen for target in rule["to"])
 
@@ -88,6 +107,12 @@ def test_workloads_and_services(manifests):
         role = container["name"]
         images[role] = container["image"]
         assert pod["imagePullSecrets"] == [{"name": pull}]
+        if role in ("preflight", "api", "provider-proxy", "worker", "scheduler"):
+            assert {"configMapRef": {"name": "aqa-config"}} in container["envFrom"]
+            assert {"secretRef": {"name": "aqa-secrets"}} in container["envFrom"]
+        if role == "provider-proxy":
+            assert container["readinessProbe"]["httpGet"]["path"] == "/ready"
+            assert container["livenessProbe"]["httpGet"]["path"] == "/health"
         if doc["kind"] == "Job":
             assert pod["automountServiceAccountToken"] is False
             if role == "preflight":
@@ -99,12 +124,13 @@ def test_workloads_and_services(manifests):
                 assert container["workingDir"] == "/opt/aqa"
                 assert container["command"] == ["alembic", "upgrade", "head"]
                 assert "envFrom" not in container
-                assert container["env"] == [
-                    {
-                        "name": "AQA_DATABASE_URL",
-                        "valueFrom": {"secretKeyRef": {"name": "aqa-secrets", "key": "AQA_DATABASE_URL"}},
-                    }
-                ]
+                fields = {item["name"]: item["valueFrom"] for item in container["env"]}
+                assert set(fields) == {"AQA_DATABASE_" + n for n in ("HOST", "PORT", "NAME", "USERNAME", "PASSWORD")}
+                for name, ref in fields.items():
+                    if name.endswith("_PASSWORD"):
+                        assert ref == {"secretKeyRef": {"name": "aqa-secrets", "key": name}}
+                    else:
+                        assert ref == {"configMapKeyRef": {"name": "aqa-config", "key": name}}
             continue
         labels = spec["template"]["metadata"]["labels"]
         assert spec["selector"]["matchLabels"].items() <= labels.items()

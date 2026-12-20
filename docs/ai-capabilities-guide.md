@@ -56,7 +56,7 @@ flowchart TB
   - 复制当前工作流用到的测试规范到 `.claude/skills/`（支持控制台在线编辑 5 套 [skills/](../skills/)：`test-design`、`case-review`、`pytest-script`、`triage`、`exploration`）；
   - 通过环境变量白名单清空父进程多余变量，并挂载进程内 MCP Server（前缀 `mcp__aqa__`）；
   - 开放 `ALL_BUILTIN_TOOLS`（`Read` / `Grep` / `Glob` / `Bash` / `Write` / `Edit` / `Task`，其中 **`Task` 已放开支持受控只读子智能体并行深挖**），全局禁用 `WebFetch` / `WebSearch` / `NotebookEdit` / `KillShell` / `BashOutput`；
-  - 所有思考块、工具调用、守卫拦截、Token 与耗时实时写入 `transcript.jsonl` 并通过 `@@AQA_EVENT@@` + SSE 推送至前端任务工作台。
+  - 所有思考块、工具调用、守卫拦截、Token 与耗时实时写入 `transcript.jsonl` 并通过 Redis Stream 唤醒 API，由 SSE 推送至前端任务工作台。
 
 - **模式 B：轻量单次直调 LLM（HTTP `POST /v1/messages`）**  
   不走 Agent SDK 多轮循环，由平台或工具代码直接向 Provider Proxy 发送单次 Anthropic Messages 请求，适用于：

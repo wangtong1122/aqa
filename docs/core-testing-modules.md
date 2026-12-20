@@ -116,7 +116,7 @@ API 在业务事务中写入 `agent_tasks` 和 `task_outbox`。Worker 通过 `co
 | **卷挂载** | `config/skills/src(可选)/repo_paths` 均为 `:ro`；`workspace/storage` 为 `:rw`；`/tmp` tmpfs `1g` | `ConfigMap` → `config:ro`；可选 PVC → `storage`；`workspace` 为 `emptyDir(2Gi)`；**不挂 `skills/`、`src/`、`repo_paths`** |
 | **密钥与时区** | `docker run -e` 传入；自动将回环改写为 `host.docker.internal`；`TZ=Asia/Shanghai` | 临时 Opaque Secret `<job>-env`（`finally` 删除）；不改写回环；`TZ=UTC` |
 | **超时与取消** | `1800s`；**`full_auto` 提升至 `max(timeout_s, 7200s)`**；超时/取消执行 `docker rm -f` | `activeDeadlineSeconds=1800s`（**无 `full_auto` 提升**），`backoffLimit: 0`，`TTL=120s`；删除 Job + Secret |
-| **事件转发** | 异步逐行读 `stdout`（合并 `stderr`）解析 `@@AQA_EVENT@@` | 每 `1.5s` 轮询全量 `pods/{pod}/log` 按 `seen_lines` 切片解析 |
+| **事件转发** | 沙箱通过 Redis Stream 唤醒 SSE，容器输出用于异常诊断 | 沙箱通过 Redis Stream 唤醒 SSE，Worker 仅轮询 Job 状态 |
 
 - **沙箱镜像基线**（`sandbox/Dockerfile:7-65`）：`python:3.12-slim-bookworm`，安装 `bash`/`git`/`ripgrep`/`fonts-wqy-zenhei`/`playwright chromium`（`/opt/playwright-browsers`），**卸载 `curl` 与 `wget`**，非 root 用户 `runtime`（`10000:10000`），`ENTRYPOINT ["aqa"]`。
 
@@ -186,8 +186,8 @@ API 在业务事务中写入 `agent_tasks` 和 `task_outbox`。Worker 通过 `co
 
 ### 3.6 `EventBus`、SSE 事件回传与遥测聚合
 
-- **事件持久化**　`emit_task_event` 将事件追加到 MySQL 的 `task_events`，同时通知进程内的 `EventBus`。沙箱按配置将事件输出到 stdout。任务详情最多返回最近 500 条事件。
-- **SSE 端点**　`GET /api/v1/events/tasks/{task_id}` 按 `Last-Event-ID` 从数据库续读，终态补发 `done`。可选的 Redis Stream 用于唤醒订阅者。
+- **事件持久化**　`emit_task_event` 将事件追加到 MySQL 的 `task_events`，同时通知进程内的 `EventBus`。沙箱直接通过 Redis Stream 通知 API。任务详情最多返回最近 500 条事件。
+- **SSE 端点**　`GET /api/v1/events/tasks/{task_id}` 按 `Last-Event-ID` 从数据库续读，终态补发 `done`。Redis Stream 用于唤醒订阅者。
 - **7 类运行事件**（`runner.py:509-731`）：`agent_init`、`llm_thinking`、`tool_call`、`tool_result`、`llm_text`、`guard_denied`、`agent_summary`（字段经 `_compact_value` 裁剪）。
 - **遥测聚合**（`_build_agent_telemetry`，`runtime_bridge.py:209-292`）：累加多轮/多子任务 `total_turns`、`duration_ms`、`duration_api_ms`、`total_cost_usd`、4 类 Token（`input/output/cache_read/cache_creation`）、`tool_calls`、`guard_denials_count` 与 `sub_agents` 明细。
 
@@ -488,7 +488,7 @@ flowchart TD
 ### 4.10 全自动 Autopilot 编排（`full_auto`）
 
 **1. 功能定位与触发入口**
-- 在**单个沙箱容器内**串行编排 7 个阶段 + 前置冒烟（`run_full_auto_pipeline`，`src/aqa/workflows/autopilot.py:1834`），经 `_run_child_stage` 在同进程内驱动子工作流协程，抑制子任务 stdout 并聚合事件、资产计数与遥测到主任务。
+- 在**单个沙箱容器内**串行编排 7 个阶段 + 前置冒烟（`run_full_auto_pipeline`，`src/aqa/workflows/autopilot.py:1834`），经 `_run_child_stage` 在同进程内驱动子工作流协程，聚合事件、资产计数与遥测到主任务。
 - 触发入口（`projects.py`）：
   - `POST /api/v1/projects/{pid}/autopilot/preview`（`L369`）：只读预览范围、必测用例与脚本就绪度（`preview_execution_scope`）。
   - `POST /api/v1/projects/{pid}/autopilot`（`L418`）→ `workflow="full_auto"`。前置校验：至少 1 项项目上下文；可写子版本（未传取最新 `active` 非基线，缺则 400）；`requirement_ids` 归属当前版本；单项目同跑互斥（`force=False` 返 409）。
@@ -616,9 +616,9 @@ flowchart TD
 
 1. **Agent 运行器无 wall-clock 总超时**：`src/aqa/agent/runner.py:467-705` 未对 `ClaudeSDKClient` 施加 `asyncio.wait_for`，仅靠 `max_turns` 与外层沙箱超时兜底。
 2. **`GuardPolicy` 拦截 `Read` 访问 `.claude/skills/`**：`src/aqa/guard/hooks.py:25` 正则会拦截 `Read` 与绝对路径 Bash 访问 `.claude/`，而提示词要求先读 `.claude/skills/<name>/SKILL.md`；SDK `Skill` 工具及相对路径 `Bash cat .claude/...`（`hooks.py:540` 仅检 `/` 或 `~` 开头 token）不受此拦截。另 `_check_git_segment`（`hooks.py:398-408`）跳过 `-c` 键值（实际隔离依赖无 `curl/wget`、非 root、只读根容器沙箱）。
-3. **Docker vs Kubernetes 驱动差异**：`full_auto` 提升 `7200s` 仅在 `src/aqa/sandbox_driver/docker_driver.py:132-134` 生效，`k8s_driver.py:116,188` 仍为 `1800s`；K8s **不挂载** `skills/`、`src/` 与 `repo_paths`（`k8s_driver.py:83-99`），`workspace` 为 `emptyDir(2Gi)`（`context_cache` 与 `_latest` 跨 Job 不持久化），每 `1.5s` 全量拉取 Pod 日志；默认时区 Docker `Asia/Shanghai`、K8s `UTC`。
+3. **沙箱网络**　Docker 通过 `host.docker.internal` 访问宿主机映射的 MySQL 和 Redis 端口。Kubernetes 按环境注入连接参数，需放通 MySQL、Redis 和集群拓扑返回地址。
 4. **在线编辑 Skills 的生效边界**：`PUT /api/v1/skills/{id}`（`src/aqa/api/routers/cockpit_evolution.py:936-947`）直接写 API 本地磁盘，仅宿主机 API + Docker 只读挂载时对**新容器**生效；在 `docker-compose.yml:76-78`（未挂 `skills/`/`config/`/`docker.sock`）与 K8s 下不会同步到沙箱且重建丢失，也不支持编辑 `references/` 或增删技能。
-5. **多进程事件延迟**　未配置 Redis 时，每个 SSE 连接在等待事件期间每隔 0.5 秒读取一次 MySQL，需关注高并发时的数据库负载。
+5. **多进程事件延迟**　Redis Stream 唤醒订阅者，阻塞读取超时后按 MySQL 游标补读。Redis 故障会影响就绪检查和实时更新，恢复后可凭 Last-Event-ID 续读。
 6. **模型路由与配置细节**：`resolve_model_metadata`（`runner.py:101-106`）命中 `_ROUTE_FALLBACKS` 时仍标 `route_source` 为默认路由（实际 `alias` 正确）。
 7. **`CLAUDE.md` 知识库计数恒为 0**：`src/aqa/agent/runner.py:395` 读 `counts.get('knowledge', 0)`，而 `src/aqa/context/hub.py:1750` 写入键名为 `knowledge_docs`。
 8. **`code_map/_latest` 依赖刷新触发**：`src/aqa/reports.py:314` 读取 `context_cache/<pid>/code_map/_latest/backend_apis.json`，该目录由 `refresh_project_context`（`src/aqa/context/hub.py:1994`）写入；未执行 `context-refresh` 或 Autopilot Stage 1 时覆盖率分母仅退化为用例 `trace.api_endpoints`。另 `code_map_collector.py:1169` 的 OpenAPI 探测对 `allowed_hosts` 做精确匹配（未复用 `localhost`/`127.0.0.1` 互认）。

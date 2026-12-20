@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import threading
@@ -64,7 +65,25 @@ class _FakeOpenAIHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(resp).encode())
 
 
-def test_python_to_node_provider_proxy_interop(tmp_path: Path) -> None:
+@pytest.fixture
+def proxy_redis(tmp_path):
+    """连独立的临时 Redis，验证 Node 代理的真实限流脚本，不接触开发库。"""
+    executable = shutil.which("redis-server")
+    if not executable:
+        pytest.skip("跨语言联调需安装 redis-server")
+    port = _free_port()
+    with subprocess.Popen(
+        [executable, "--bind", "127.0.0.1", "--port", str(port), "--save", "", "--appendonly", "no",
+         "--requirepass", "test-password"],
+        cwd=tmp_path, stdout=subprocess.DEVNULL,
+    ) as server:
+        try:
+            yield str(port)
+        finally:
+            server.terminate()
+
+
+def test_python_to_node_provider_proxy_interop(tmp_path: Path, proxy_redis: str) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     proxy_entry = repo_root / "services" / "provider-proxy" / "dist" / "server.js"
     if not proxy_entry.exists():
@@ -115,6 +134,7 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path) -> None:
     env = {
         **os.environ,
         "AQA_HOME": str(tmp_path),
+        "AQA_REDIS_PORT": proxy_redis,
         "TEST_SNAPSHOT": json.dumps(cfg),
         "AQA_TASK_TOKEN_SECRET": secret,
         "LOCAL_OPENAI_API_KEY": "upstream-real-key",
@@ -128,12 +148,13 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path) -> None:
         base = f"http://127.0.0.1:{proxy_port}"
         for _ in range(40):
             try:
-                if httpx.get(f"{base}/health", timeout=0.5).status_code == 200:
+                if httpx.get(f"{base}/ready", timeout=0.5, trust_env=False).status_code == 200:
                     break
-            except Exception:  # noqa: BLE001
-                time.sleep(0.1)
+            except httpx.TransportError:
+                pass
+            time.sleep(0.1)
         else:
-            raise AssertionError(f"provider-proxy 启动超时: {proc.stderr.read().decode() if proc.stderr else ''}")
+            raise AssertionError("provider-proxy 启动超时，请检查 Redis 和代理配置")
 
         # 3. 用 Python 签发任务 token，发 Anthropic /v1/messages 请求
         token = sign_task_token(secret, task_id="TASK-INTEROP", project="finops", workflow="case_design", model="glm-5.1")
@@ -147,6 +168,7 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path) -> None:
                 "tools": [{"name": "list_accounts", "description": "list", "input_schema": {"type": "object"}}],
             },
             timeout=5.0,
+            trust_env=False,
         )
         assert r.status_code == 200, r.text
         data = r.json()

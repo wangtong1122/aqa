@@ -1,7 +1,7 @@
 """数据库连接、会话管理与 Alembic 迁移入口（平台主库统一使用 MySQL 8.0）。
 
 关键工程保障：
-1. 默认连接串指向 MySQL 8.0（`mysql+pymysql://...`），自动将 `mysql://` 归一化为 `mysql+pymysql://`
+1. 从分项配置构造连接串，指向 MySQL 8.0（`mysql+pymysql://...`），自动将 `mysql://` 归一化为 `mysql+pymysql://`
    并补齐 `charset=utf8mb4`；仅在显式传入 `sqlite://` URL 时允许 SQLite（供无库单元测试使用）。
 2. 修复 `str(_engine.url)` 掩码密码导致的引擎重复创建/连接池泄漏问题，使用带锁的明文 URL 对比并在切换时 `dispose()`。
 3. 为 MySQL 配置 `pool_pre_ping`、`pool_recycle=1800`、`pool_size`/`max_overflow`、超时与 `allow_nan=False`
@@ -25,7 +25,7 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from aqa.config import aqa_home, workspace_root
 
-DEFAULT_MYSQL_URL = "mysql+pymysql://aqa:aqa_local_2026@127.0.0.1:3311/aqa_platform?charset=utf8mb4"
+_DATABASE_FIELDS = ("HOST", "PORT", "NAME", "USERNAME", "PASSWORD")
 _MYSQL_MIGRATION_LOCK = "aqa_schema_migration"
 
 
@@ -55,7 +55,7 @@ def normalize_database_url(raw: str) -> str:
     """
     cleaned = (raw or "").strip()
     if not cleaned:
-        return DEFAULT_MYSQL_URL
+        raise ValueError("平台数据库连接串不能为空")
 
     parsed: URL = make_url(cleaned)
     driver = parsed.drivername.lower()
@@ -75,10 +75,36 @@ def normalize_database_url(raw: str) -> str:
     )
 
 
+def database_environment() -> dict[str, str]:
+    """迁移和运行服务共用分项配置，任务沙箱只接收平台库连接所需字段。"""
+    url = os.getenv("AQA_DATABASE_URL", "").strip()
+    names = [f"AQA_DATABASE_{field}" for field in _DATABASE_FIELDS]
+    # 保留显式 SQLite 测试库和只传 DSN 的调用方。存量 Secret 中的旧 URL 不覆盖新配置。
+    if url.startswith("sqlite") or (url and not any(name in os.environ for name in names)):
+        return {"AQA_DATABASE_URL": normalize_database_url(url)}
+    for name in names:
+        if not os.getenv(name, "").strip():
+            raise ValueError(f"缺少 {name}")
+    port = os.environ["AQA_DATABASE_PORT"]
+    if not port.isdecimal() or not 1 <= int(port) <= 65535:
+        raise ValueError("AQA_DATABASE_PORT 端口无效")
+    return {name: os.environ[name] for name in names}
+
+
 def database_url() -> str:
-    """读取并归一化当前生效的平台数据库连接串（环境变量 `AQA_DATABASE_URL`）。"""
-    env = os.environ.get("AQA_DATABASE_URL", "").strip()
-    return normalize_database_url(env or DEFAULT_MYSQL_URL)
+    """使用原始密码构造 MySQL URL，由 SQLAlchemy 负责转义。"""
+    env = database_environment()
+    if url := env.get("AQA_DATABASE_URL"):
+        return url
+    return URL.create(
+        "mysql+pymysql",
+        host=env["AQA_DATABASE_HOST"],
+        port=int(env["AQA_DATABASE_PORT"]),
+        database=env["AQA_DATABASE_NAME"],
+        username=env["AQA_DATABASE_USERNAME"],
+        password=env["AQA_DATABASE_PASSWORD"],
+        query={"charset": "utf8mb4"},
+    ).render_as_string(hide_password=False)
 
 
 def _json_serializer(obj: Any) -> str:

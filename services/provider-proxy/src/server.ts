@@ -11,12 +11,13 @@ const logger = createLogger({ level: (process.env.AQA_LOG_LEVEL as LogLevel | un
 async function main() {
   let database: ReturnType<typeof openModelDatabase> | undefined;
   let app: ReturnType<typeof createProxyApp>;
+  let ctx: ReturnType<typeof createProxyContext>;
   let loaded: LoadedConfig;
   try {
     database = openModelDatabase(process.env);
     // 启动只解析进程配置。连接池按需建连，模型在鉴权后的请求中读取。
     loaded = buildLoadedConfig({ providers: {}, models: {} }, process.env, "environment");
-    const ctx = createProxyContext(loaded, process.env, logger);
+    ctx = createProxyContext(loaded, process.env, logger);
     ctx.loadModels = database.load;
     app = createProxyApp(ctx);
   } catch (error) {
@@ -63,7 +64,7 @@ async function main() {
     force.unref();
     // 等正在处理的请求和记录写入结束后再关闭数据库，避免退出期间中断配置读取。
     void app.idle().then(async () => {
-      await database?.close();
+      await Promise.all([database?.close(), ctx.limiter.close()]);
       logger.info("已退出");
       process.exit(0);
     });

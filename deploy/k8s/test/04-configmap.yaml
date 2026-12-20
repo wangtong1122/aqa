@@ -5,6 +5,14 @@ metadata:
   name: aqa-config
   namespace: aqa-test
 data:
+  AQA_DATABASE_HOST: mysql-test.example.com
+  AQA_DATABASE_PORT: "3306"
+  AQA_DATABASE_NAME: aqa_platform
+  AQA_DATABASE_USERNAME: aqa
+  AQA_REDIS_CLUSTER_NODES: "redis-test.example.com:7001,redis-test.example.com:7002,redis-test.example.com:7003"
+  AQA_REDIS_TIMEOUT: 3s
+  AQA_PREFIX: aqa_test
+  AQA_MODEL_LIMITS: '{"*":8}'
   AQA_PROXY_URL: http://aqa-provider-proxy.aqa-test.svc:8790
   AQA_PROFILE: production
   AQA_CONFIG_DIR: /data/config
