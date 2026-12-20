@@ -2,6 +2,7 @@
 import VersionWriteHint from '@/components/VersionWriteHint.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import DefectEvidence from '@/components/DefectEvidence.vue'
+import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import { useMedia } from '@/utils/useMedia'
 import { Bug, CircleCheck, TriangleAlert, Ellipsis, Sparkles, SquarePen } from '@lucide/vue'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
@@ -908,11 +909,13 @@ async function submitCreate() {
         <div class="compare-grid">
           <div class="compare-card">
             <div class="section-cap"><CircleCheck :size="18" /> 预期结果</div>
-            <div class="section-text">{{ activeDefect.expected || '未填写' }}</div>
+            <MarkdownViewer v-if="activeOrigin === 'ai'" ai :content="activeDefect.expected || '未填写'" />
+            <div v-else class="section-text">{{ activeDefect.expected || '未填写' }}</div>
           </div>
           <div class="compare-card compare-actual">
             <div class="section-cap"><TriangleAlert :size="18" /> 实际结果</div>
-            <div class="section-text">{{ activeDefect.actual || '未填写' }}</div>
+            <MarkdownViewer v-if="activeOrigin === 'ai'" ai :content="activeDefect.actual || '未填写'" />
+            <div v-else class="section-text">{{ activeDefect.actual || '未填写' }}</div>
           </div>
         </div>
 
@@ -920,7 +923,7 @@ async function submitCreate() {
           <img src="@/assets/mint/assistant.webp" alt="" />
           <div>
             <div class="section-cap">AI 原因分析 <span>推测</span></div>
-            <div class="section-text">{{ activeDefect.root_cause || '暂无原因分析' }}</div>
+            <MarkdownViewer ai :content="activeDefect.root_cause || '暂无原因分析'" />
           </div>
         </div>
         <div v-else class="sub-box">
@@ -968,7 +971,10 @@ async function submitCreate() {
         <div class="sub-box">
           <div class="section-cap">复现步骤</div>
           <ol v-if="activeDefect.steps?.length" class="steps-ol">
-            <li v-for="(s, i) in activeDefect.steps" :key="i">{{ s }}</li>
+            <li v-for="(s, i) in activeDefect.steps" :key="i">
+              <MarkdownViewer v-if="activeOrigin === 'ai'" ai inline :content="s" />
+              <template v-else>{{ s }}</template>
+            </li>
           </ol>
           <div v-else class="muted-note">暂无复现步骤</div>
         </div>
@@ -1274,6 +1280,8 @@ async function submitCreate() {
 .origin.ai { color: var(--lavender-ink); }
 .assistant-note { display: flex; align-items: center; background: var(--lavender); border-radius: var(--radius-md); gap: 16px; padding: 12px 16px 12px 8px; min-height: 88px; }
 .assistant-note img { align-self: end; width: 78px; margin-bottom: -12px; }
+.assistant-note > div { min-width: 0; }
+.assistant-note .md-prose, .compare-card .md-prose { margin-top: 6px; }
 .assistant-note span { color: var(--lavender-ink); font-size: 12px; }
 .verify-actions .el-button { flex: 1; }
 @media (max-width: 600px) {
@@ -1330,7 +1338,7 @@ async function submitCreate() {
   background: var(--bg-surface);
 }
 
-.compare-card { background: var(--primary-soft); border: none; }
+.compare-card { min-width: 0; background: var(--primary-soft); border: none; }
 .compare-card svg { color: var(--success); vertical-align: middle; }
 .compare-actual { background: var(--danger-soft); }
 .compare-actual svg { color: var(--danger); }

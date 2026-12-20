@@ -14,6 +14,7 @@ import {
 } from '@element-plus/icons-vue'
 import { explorationsApi, modelsApi, projectsApi, requirementsApi } from '@/api'
 import { getStoredToken } from '@/api/client'
+import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import RecordingPlayer from '@/components/RecordingPlayer.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 import { useAppStore } from '@/stores/app'
@@ -450,9 +451,10 @@ watch(
             <div v-if="activeSession.error" class="callout-box callout-danger" style="margin-bottom: 14px">
               <div><strong>执行异常：</strong>{{ activeSession.error }}</div>
             </div>
-            <div v-if="activeSession.summary" class="callout-box callout-info" style="margin-bottom: 16px">
-              <div><strong>AI 探索总结：</strong>{{ activeSession.summary }}</div>
-            </div>
+            <section v-if="activeSession.summary?.trim()" class="callout-box callout-info exploration-summary">
+              <strong>AI 探索总结</strong>
+              <MarkdownViewer ai :content="activeSession.summary" />
+            </section>
 
             <!-- 发现缺陷与沉淀用例 -->
             <div v-if="(activeSession.defects?.length || 0) + (activeSession.proposed_cases?.length || 0) > 0" class="outcome-grid">
@@ -521,8 +523,8 @@ watch(
                   </div>
                   <div class="step-url">{{ st.title || '无标题' }} · {{ st.url }}</div>
                   <div v-if="st.review" class="review">
-                    <div v-if="st.review.purpose"><b>操作依据</b>{{ st.review.purpose }}</div>
-                    <div v-if="st.review.expected"><b>预期结果</b>{{ st.review.expected }}</div>
+                    <div v-if="st.review.purpose"><b>操作依据</b><MarkdownViewer ai inline :content="st.review.purpose" /></div>
+                    <div v-if="st.review.expected"><b>预期结果</b><MarkdownViewer ai inline :content="st.review.expected" /></div>
                     <div><b>实际观察</b>{{ st.review.observation }} <span v-if="st.timings_ms?.total"> · {{ st.timings_ms.total }} ms</span></div>
                     <div><b>复核建议</b>{{ st.review.advice }}</div>
                   </div>
@@ -677,6 +679,7 @@ watch(
   overflow: hidden;
 }
 .detail-panel {
+  min-width: 0;
   padding: 16px;
 }
 .list-panel .panel-body,
@@ -785,6 +788,17 @@ watch(
 }
 .text-danger {
   color: var(--danger);
+}
+.exploration-summary {
+  flex-direction: column;
+  align-items: stretch;
+  margin-bottom: 16px;
+}
+.exploration-summary > strong {
+  color: var(--primary);
+}
+.exploration-summary :deep(table) {
+  background: var(--bg-surface);
 }
 .outcome-grid {
   display: grid;

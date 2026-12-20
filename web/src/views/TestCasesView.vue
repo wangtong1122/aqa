@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import CaseStepSection from '@/components/CaseStepSection.vue'
+import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import { caseLines } from '@/utils/caseSteps'
 import VersionWriteHint from '@/components/VersionWriteHint.vue'
 import ConcurrencySelect from '@/components/ConcurrencySelect.vue'
@@ -2224,7 +2225,7 @@ function compactRef(refStr: string): string {
               </div>
             </div>
           </div>
-          <p v-if="rev.summary" class="review-summary">{{ rev.summary }}</p>
+          <MarkdownViewer v-if="rev.summary" ai class="review-summary" :content="rev.summary" />
 
           <el-table v-if="rev.items?.length" :data="rev.items" size="small" border stripe>
             <el-table-column label="用例编号" width="140">
@@ -2240,7 +2241,7 @@ function compactRef(refStr: string): string {
             <el-table-column label="发现问题" min-width="180">
               <template #default="{ row }">
                 <ul v-if="row.issues?.length" class="mini-bullet-list">
-                  <li v-for="(iss, i) in row.issues" :key="i">{{ iss }}</li>
+                  <li v-for="(iss, i) in row.issues" :key="i"><MarkdownViewer ai :content="iss" /></li>
                 </ul>
                 <span v-else style="color: var(--text-muted)">无</span>
               </template>
@@ -2248,9 +2249,11 @@ function compactRef(refStr: string): string {
             <el-table-column label="修订建议" min-width="180">
               <template #default="{ row }">
                 <ul v-if="Array.isArray(row.suggestions) && row.suggestions.length" class="mini-bullet-list">
-                  <li v-for="(sg, i) in row.suggestions" :key="i">{{ sg }}</li>
+                  <li v-for="(sg, i) in row.suggestions" :key="i"><MarkdownViewer ai :content="sg" /></li>
                 </ul>
-                <span v-else>{{ Array.isArray(row.suggestions) ? '-' : row.suggestion || row.suggestions || '-' }}</span>
+                <MarkdownViewer v-else-if="!Array.isArray(row.suggestions) && (row.suggestion || row.suggestions)"
+                  ai :content="row.suggestion || row.suggestions" />
+                <span v-else>-</span>
               </template>
             </el-table-column>
           </el-table>
@@ -2259,7 +2262,7 @@ function compactRef(refStr: string): string {
             <div class="missing-title">AI 提醒可能遗漏的测试场景</div>
             <ul class="missing-list">
               <li v-for="(ms, idx) in rev.missing_scenarios" :key="idx">
-                {{ typeof ms === 'string' ? ms : `${ms.title || ''} ${ms.description || ''}` }}
+                <MarkdownViewer ai :content="typeof ms === 'string' ? ms : [ms.title, ms.description].filter(Boolean).join('\n\n')" />
               </li>
             </ul>
           </div>
@@ -3024,8 +3027,6 @@ function compactRef(refStr: string): string {
 
 .review-summary {
   margin: 0 0 10px;
-  font-size: 13px;
-  color: var(--text);
 }
 
 .mini-bullet-list {

@@ -990,9 +990,14 @@ watch(
   { immediate: true }
 )
 
+const modelPreviewLimit = 420
 const filteredEvents = computed(() => {
   return taskEvents.value
-    .map((ev, index) => ({ ev, index }))
+    .map((ev, index) => ({
+      ev,
+      index,
+      modelText: ev.type === 'llm_text' ? String(ev.data?.text || ev.message || '') : '',
+    }))
     .filter(({ ev }) => {
       if (eventCategory.value === 'all') return true
       if (eventCategory.value === 'llm') {
@@ -1740,7 +1745,7 @@ async function handleCleanupFinished() {
 
               <div v-if="filteredEvents.length" ref="timelineRef" class="trace-timeline">
                 <div
-                  v-for="{ ev, index } in filteredEvents"
+                  v-for="{ ev, index, modelText } in filteredEvents"
                   :key="index"
                   class="trace-row"
                   :class="`trace-kind-${ev.type}`"
@@ -1769,25 +1774,23 @@ async function handleCleanupFinished() {
 
                   <!-- llm_text 事件 -->
                   <template v-else-if="ev.type === 'llm_text'">
-                    <div class="trace-msg">
-                      {{
-                        expandedEvents[index]
-                          ? ev.data?.text
-                          : String(ev.data?.text || ev.message || '').slice(0, 420)
-                      }}
-                    </div>
+                    <MarkdownViewer
+                      v-if="modelText" ai :content="modelText"
+                      :class="{ 'model-preview': modelText.length > modelPreviewLimit && !expandedEvents[index] }"
+                    />
                     <div class="trace-foot-actions">
                       <span v-if="(ev.data?.usage as Record<string, unknown>)?.output_tokens" class="muted-meta num">
                         本轮输出 {{ (ev.data?.usage as Record<string, unknown>).output_tokens }} Tokens
                       </span>
                       <el-button
-                        v-if="String(ev.data?.text || '').length > 420"
+                        v-if="modelText.length > modelPreviewLimit"
                         link
                         type="primary"
                         size="small"
+                        :aria-expanded="!!expandedEvents[index]"
                         @click="toggleEventExpand(index)"
                       >
-                        {{ expandedEvents[index] ? '收起原文' : '展开全文' }}
+                        {{ expandedEvents[index] ? '收起全文' : '展开全文' }}
                       </el-button>
                     </div>
                   </template>
@@ -2126,7 +2129,7 @@ async function handleCleanupFinished() {
               <div v-if="liveMetrics.finalSummary" class="summary-section">
                 <div class="section-caption" style="margin-bottom: 8px">智能体最终总结输出</div>
                 <div class="md-box">
-                  <MarkdownViewer :content="liveMetrics.finalSummary" />
+                  <MarkdownViewer ai :content="liveMetrics.finalSummary" />
                 </div>
               </div>
 
@@ -2711,6 +2714,12 @@ async function handleCleanupFinished() {
   font-size: 12px;
   color: var(--text-muted);
   flex-shrink: 0;
+}
+
+/* 折叠时保留完整 Markdown，避免截断表格、链接和代码块。 */
+.model-preview {
+  max-height: 12em;
+  overflow-y: hidden;
 }
 
 .trace-msg {

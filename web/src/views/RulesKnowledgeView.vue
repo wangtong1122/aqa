@@ -48,6 +48,11 @@ const filterCategory = ref('')
 const filterStatus = ref('')
 const filterKeyword = ref('')
 
+// AI 更新已有规则时会保留最初的来源。
+function isExtractedRule(rule: BusinessRule) {
+  return rule.source === 'import' || rule.source === 'code_scan' || rule.updated_by === 'aqa-rule-extraction'
+}
+
 // 规则变更影响提醒横幅
 const impactedCases = ref<string[]>([])
 const impactedRuleCode = ref('')
@@ -447,7 +452,8 @@ watch(
                 <template #default="{ row }">
                   <div class="row-detail">
                     {{ row.code }} · {{ row.module }} · {{ ruleCategoryLabel(row.category) }} · v{{ row.version }}
-                    <p>{{ row.content }}</p>
+                    <MarkdownViewer v-if="isExtractedRule(row)" ai :content="row.content" />
+                    <p v-else>{{ row.content }}</p>
                     <div class="filter-group">
                       <el-button link @click="openRuleModal(row)">编辑</el-button>
                       <el-button link @click="toggleRuleStatus(row)">{{ row.status === 'active' ? '停用' : '启用' }}</el-button>
@@ -466,7 +472,12 @@ watch(
                   <span class="status-pill pill-primary">{{ ruleCategoryLabel(row.category) }}</span>
                 </template>
               </el-table-column>
-              <el-table-column v-if="!compactTable" prop="content" label="规则口径描述" min-width="260" show-overflow-tooltip />
+              <el-table-column v-if="!compactTable" prop="content" label="规则口径描述" min-width="260" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <MarkdownViewer v-if="isExtractedRule(row)" ai :content="row.content" />
+                  <template v-else>{{ row.content }}</template>
+                </template>
+              </el-table-column>
               <el-table-column v-if="!compactTable" label="版本" width="70" align="center">
                 <template #default="{ row }"><span class="mono num">v{{ row.version }}</span></template>
               </el-table-column>

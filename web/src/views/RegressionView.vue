@@ -18,6 +18,7 @@ import type { DiffSelectResp, BaselineCase, TestRunDetail, TestRunSummary } from
 import { DIMENSION_LABELS, formatTime } from '@/utils/labels'
 import { diagnosisLabel, resultStatus, runStates } from '@/utils/runHistory'
 import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
+import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
 const router = useRouter()
@@ -510,9 +511,7 @@ function compactRef(refStr: string): string {
                           {{ diagnosisLabel(res)?.label || res.diagnosis_category }}
                         </span>
                       </div>
-                      <div v-if="res.diagnosis_reasoning" style="font-size: 12px; color: var(--text-strong)">
-                        {{ res.diagnosis_reasoning }}
-                      </div>
+                      <MarkdownViewer v-if="res.diagnosis_reasoning" ai :content="res.diagnosis_reasoning" />
                       <div v-if="res.error_message" class="mono" style="color: var(--danger); margin-top: 2px">
                         {{ res.error_message }}
                       </div>

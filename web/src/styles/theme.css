@@ -756,10 +756,27 @@ h4,
 
 /* Markdown 渲染区样式 */
 .md-prose {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
   color: var(--text);
   font-size: 13px;
   line-height: 1.7;
-  word-break: break-word;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.md-prose.md-inline {
+  color: inherit;
+  font: inherit;
+}
+
+.md-prose > :first-child {
+  margin-top: 0;
+}
+
+.md-prose > :last-child {
+  margin-bottom: 0;
 }
 
 .md-prose h1 {
@@ -787,6 +804,17 @@ h4,
 
 .md-prose p {
   margin: 8px 0;
+}
+
+.md-prose hr {
+  margin: 16px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+.md-prose a {
+  color: var(--primary);
+  text-underline-offset: 2px;
 }
 
 .md-prose ul,
@@ -827,6 +855,12 @@ h4,
   background: var(--bg-subtle);
   font-weight: 600;
   color: var(--text-strong);
+  white-space: nowrap;
+}
+
+.md-prose td {
+  min-width: 5.5em;
+  vertical-align: top;
 }
 
 .md-prose code {
