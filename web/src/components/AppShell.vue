@@ -7,10 +7,7 @@ import {
   Bell,
   Calendar,
   DataAnalysis,
-  Expand,
-  Fold,
   MagicStick,
-  Menu,
   Plus,
   Search,
   SwitchButton,
@@ -19,7 +16,7 @@ import {
 } from '@element-plus/icons-vue'
 import { LayoutDashboard, Folder, BookOpen, FileText, ListChecks, RotateCcw, CalendarCheck,
   Compass, Bug, History, ChartNoAxesCombined, Settings, Search as SearchIcon,
-  CircleHelp, GitBranch, PanelLeftClose, PanelLeftOpen } from '@lucide/vue'
+  CircleHelp, GitBranch, ChevronDown } from '@lucide/vue'
 import { useMedia } from '@/utils/useMedia'
 import PersonalInbox from '@/components/PersonalInbox.vue'
 import { projectsApi } from '@/api'
@@ -92,27 +89,18 @@ const navGroups: NavGroup[] = [
 
 const allNavItems = navGroups.flatMap((g) => g.items.map((item) => ({ ...item, group: g.title })))
 
-// ---- 响应式侧边栏折叠与移动端抽屉
-const SIDEBAR_STORAGE_KEY = 'aqa_sidebar_collapsed'
-const compact = useMedia('(max-width: 1199px)')
-const mobile = useMedia('(max-width: 959px)')
-const savedCollapsed = () => compact.value || localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1'
-const sidebarCollapsed = ref(savedCollapsed())
-watch(compact, () => { sidebarCollapsed.value = savedCollapsed() })
-const mobileNavOpen = ref(false)
-watch(mobile, () => { mobileNavOpen.value = false })
-
-function toggleSidebarCollapsed() {
-  sidebarCollapsed.value = !sidebarCollapsed.value
-  if (!compact.value) localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarCollapsed.value ? '1' : '0')
-}
-
-watch(
-  () => route.fullPath,
-  () => {
-    mobileNavOpen.value = false
-  }
-)
+// 主工作流常驻，其他入口复用命令面板的导航配置。
+const primaryNav = [
+  { path: '/cockpit', label: '概览' },
+  { path: '/rules', label: '业务规则' },
+  { path: '/test-cases', label: '测试用例' },
+  { path: '/defects', label: '缺陷' },
+]
+const narrow = useMedia('(max-width: 959px)')
+const moreItems = computed(() => allNavItems.filter(item =>
+  narrow.value || !primaryNav.some(link => link.path === item.path)
+))
+const currentMore = computed(() => moreItems.value.find(item => item.path === route.path))
 
 // ---- 快速新建版本弹窗
 const versionDialogOpen = ref(false)
@@ -257,15 +245,6 @@ const allCommands = computed<CommandEntry[]>(() => {
       type: 'action',
       action: openCreateVersion,
     },
-    {
-      id: 'act:toggle-sidebar',
-      label: sidebarCollapsed.value ? '展开左侧导航栏' : '收起左侧导航栏',
-      group: '快捷操作',
-      icon: sidebarCollapsed.value ? Expand : Fold,
-      keywords: '侧边栏 折叠 展开 sidebar',
-      type: 'action',
-      action: toggleSidebarCollapsed,
-    },
   ]
   return [...navCmds, ...actionCmds]
 })
@@ -349,8 +328,6 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     } else {
       openCommandPalette()
     }
-  } else if (e.key === 'Escape' && mobileNavOpen.value) {
-    mobileNavOpen.value = false
   }
 }
 
@@ -376,84 +353,21 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="shell-root" :class="{ compact: sidebarCollapsed }">
-    <!-- 无障碍跳转主内容链接 -->
+  <div class="shell-root">
     <a href="#main-content" class="skip-link">跳至主内容</a>
-
-    <!-- 移动端抽屉遮罩 -->
-    <div v-if="mobileNavOpen" class="mobile-backdrop" aria-hidden="true" @click="mobileNavOpen = false" />
-
-    <!-- 左侧固定导航栏（支持桌面折叠与移动端滑出） -->
-    <aside
-      class="shell-sidebar" :inert="mobile && !mobileNavOpen"
-      :class="{ collapsed: sidebarCollapsed, 'mobile-open': mobileNavOpen }"
-      aria-label="应用侧边栏"
-    >
-      <router-link to="/cockpit" class="brand-header" aria-label="AQA 智测平台首页" @click="mobileNavOpen = false" :title="sidebarCollapsed ? 'AQA 智测平台' : undefined">
-        <img class="brand-mark" src="@/assets/mint/mark.webp" alt="AQA" />
-        <div v-show="!sidebarCollapsed || mobileNavOpen" class="brand-info">
-          <div class="brand-name">AQA 智测平台</div>
-        </div>
-      </router-link>
-
-      <nav class="sidebar-nav" aria-label="主导航">
-        <div v-for="group in navGroups" :key="group.title" class="nav-group">
-          <el-tooltip
-            v-for="item in group.items"
-            :key="item.path"
-            :content="item.label"
-            placement="right"
-            :disabled="!sidebarCollapsed || mobileNavOpen"
-            :show-after="200"
-          >
-            <router-link
-              :to="item.path"
-              class="nav-item" @click="mobileNavOpen = false"
-              :class="{ active: route.path === item.path }"
-              :aria-current="route.path === item.path ? 'page' : undefined"
-              :aria-label="item.label"
-            >
-              <el-icon class="nav-icon"><component :is="item.icon" /></el-icon>
-              <span v-show="!sidebarCollapsed || mobileNavOpen" class="nav-label">{{ item.label }}</span>
-            </router-link>
-          </el-tooltip>
-        </div>
-      </nav>
-
-    </aside>
-
-    <!-- 右侧主工作区 -->
-    <div class="shell-main" :inert="mobile && mobileNavOpen">
+    <div class="shell-main">
       <header class="shell-topbar">
         <div class="topbar-left">
-          <button
-            type="button"
-            class="collapse-btn"
-            :aria-label="sidebarCollapsed ? '展开导航栏' : '收起导航栏'"
-            :title="sidebarCollapsed ? '展开导航栏' : '收起导航栏'"
-            @click="toggleSidebarCollapsed"
-          >
-            <PanelLeftOpen v-if="sidebarCollapsed" :size="18" />
-            <PanelLeftClose v-else :size="18" />
-          </button>
-          <button
-            type="button"
-            class="mobile-menu-btn"
-            aria-label="打开导航菜单"
-            :aria-expanded="mobileNavOpen"
-            @click="mobileNavOpen = !mobileNavOpen"
-          >
-            <el-icon :size="18"><Menu /></el-icon>
-          </button>
-
-          <span class="mobile-brand">AQA 智测平台</span>
+          <router-link to="/cockpit" class="brand-header" aria-label="AQA 智测平台首页">
+            <img class="brand-mark" src="@/assets/mint/mark.webp" alt="" />AQA
+          </router-link>
           <div class="topbar-context">
             <div class="selector-wrap">
               <el-select
                 :model-value="store.activeProjectId"
                 placeholder="选择项目"
                 class="project-select"
-                :title="store.activeProject?.name"
+                :title="store.activeProject && store.activeProject.name + ' (' + store.activeProject.code + ')'"
                 filterable
                 :loading="store.loadingContext"
                 aria-label="切换当前项目"
@@ -504,6 +418,29 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+
+        <nav aria-label="主导航" class="main-nav">
+          <router-link
+            v-for="link in primaryNav" v-show="!narrow" :key="link.path"
+            :to="link.path" class="nav-link"
+          >{{ link.label }}</router-link>
+          <el-dropdown trigger="click" @command="router.push($event)">
+            <button type="button" class="nav-link" :class="{ 'router-link-active': currentMore }" aria-label="更多功能">
+              {{ currentMore?.label || '更多' }} <ChevronDown :size="14" />
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item
+                  v-for="(item, i) in moreItems" :key="item.path" :command="item.path"
+                  :divided="i > 0 && moreItems[i - 1].group !== item.group"
+                  :class="{ 'current-link': route.path === item.path }"
+                >
+                  <component :is="item.icon" :size="16" />{{ item.label }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </nav>
 
         <div class="topbar-actions">
           <el-tooltip :content="`快速跳转 (${shortcutLabel})`" placement="bottom">
@@ -637,60 +574,46 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .shell-root {
-  --rail: 212px;
-  --pad: clamp(18px, 1.65vw, 28px);
-  --header-height: 60px;
-}
-.shell-root.compact { --rail: 64px; }
-.shell-sidebar {
-  position: fixed;
-  inset: 0 auto 0 0;
-  z-index: 40;
-  width: var(--rail);
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-surface);
-  border-right: 1px solid var(--border);
-}
-.brand-header, .nav-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  color: var(--text);
-  text-decoration: none;
-  white-space: nowrap;
+  --pad: clamp(22px, 3.6vw, 68px);
+  --header-height: 56px;
 }
 .brand-header {
-  min-height: var(--header-height);
-  padding-inline: 20px;
-  gap: 9px;
-  border-bottom: 1px solid var(--border);
-}
-.brand-mark { width: 31px; }
-.brand-name { font-size: 17px; font-weight: 700; color: var(--text-strong); }
-.sidebar-nav {
   display: flex;
-  flex-direction: column;
-  flex: 1;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  padding: 14px 10px 10px;
+  align-items: center;
+  gap: 7px;
+  font-size: 19px;
+  font-weight: 750;
+  color: var(--text-strong);
+  text-decoration: none;
 }
-.nav-group:last-child { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
-.nav-item {
-  height: 40px;
-  padding-inline: 14px;
-  border-radius: 9px;
-  font-size: 14px;
+.brand-mark { width: 27px; }
+.main-nav {
+  display: flex;
+  align-items: stretch;
+  gap: clamp(16px, 2vw, 36px);
+  align-self: stretch;
+  white-space: nowrap;
+}
+.main-nav :deep(.el-dropdown) { align-items: stretch; }
+.main-nav .nav-link, .shell-topbar .main-nav button.nav-link {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  font: inherit;
   font-weight: 500;
-  margin-bottom: 4px;
+  line-height: 1.5;
+  padding: 2px 0 0;
+  color: var(--text);
+  text-decoration: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
 }
-.nav-icon { font-size: 18px; color: var(--text-muted); }
-.nav-item:hover { background: var(--bg-hover); }
-.nav-item.active { background: var(--bg-active); color: var(--primary); font-weight: 600; }
-.nav-item.active .nav-icon { color: inherit; }
-.collapsed:not(.mobile-open) :is(.brand-header,.nav-item) { justify-content: center; padding: 0; }
-.shell-main { margin-left: var(--rail); }
+.main-nav .nav-link:hover, .current-link, .shell-topbar .main-nav .router-link-active,
+.shell-topbar .main-nav button.router-link-active {
+  color: var(--primary);
+  border-bottom-color: currentColor;
+}
+.current-link { background: var(--primary-soft); }
 .shell-topbar, .topbar-left, .topbar-context, .selector-wrap, .topbar-actions, .ver-option-row {
   display: flex;
   align-items: center;
@@ -698,13 +621,16 @@ onBeforeUnmount(() => {
   gap: 12px;
 }
 .shell-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
   justify-content: space-between;
   min-height: var(--header-height);
-  padding-inline: var(--pad);
+  padding-inline: clamp(16px, 2vw, 36px);
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
 }
-.shell-content { padding: 20px var(--pad) 32px; outline: none; }
+.shell-content { max-width: 1660px; margin: auto; padding: 8px var(--pad) 32px; outline: none; }
 .shell-topbar button:where(:not(.el-button)) {
   display: inline-flex;
   align-items: center;
@@ -718,31 +644,29 @@ onBeforeUnmount(() => {
 }
 .shell-topbar button:not(.el-button):hover { color: var(--primary); background: var(--bg-hover); }
 .topbar-left { gap: 10px; }
-.collapse-btn, .mobile-menu-btn, .version-help { width: 32px; height: 34px; }
-.collapse-btn, .mobile-menu-btn { margin-left: -6px; }
-.shell-topbar .mobile-menu-btn, .mobile-brand { display: none; }
-.topbar-context { gap: 10px; }
+.version-help { width: 26px; height: 32px; }
+.topbar-context { gap: 2px; }
 .topbar-context::before { content: ''; height: 18px; border-left: 1px solid var(--border); margin-right: 4px; }
-.selector-wrap { gap: 6px; }
-.project-select { width: clamp(180px,16vw,256px); }
-.version-select { width: clamp(194px,14vw,234px); }
+.selector-wrap { gap: 2px; }
+.project-select { width: clamp(192px,13vw,224px); }
+.version-select { width: clamp(128px,10vw,196px); }
 .selector-wrap :deep(.el-select__wrapper), .new-version {
   min-height: 34px;
   height: 34px;
   border-radius: var(--radius-sm);
   border: 0;
-  box-shadow: inset 0 0 0 1px var(--border);
-  font-size: 13px;
+  box-shadow: none;
+  font-size: 14px;
   font-weight: 500;
 }
 .selector-wrap :deep(.el-select__wrapper:hover), .new-version:hover { box-shadow: inset 0 0 0 1px var(--border-strong); }
 .selector-wrap :deep(.el-select__wrapper.is-focused) { box-shadow: inset 0 0 0 1px var(--primary); }
 .selector-wrap :deep(.el-select__prefix) { color: var(--primary-hover); }
-.new-version { width: 34px; flex: none; font-size: 16px; padding: 0; }
+.new-version { width: 28px; flex: none; font-size: 16px; padding: 0; }
 .version-help-text { max-width: min(340px,80vw); line-height: 1.8; }
 .selector-label { display: flex; }
 .ver-option-row { justify-content: space-between; }
-.topbar-actions { gap: 14px; }
+.topbar-actions { gap: 14px; flex: none; }
 .shell-topbar .topbar-cmd-btn {
   height: 34px;
   padding: 0 8px 0 11px;
@@ -836,32 +760,23 @@ onBeforeUnmount(() => {
   color: var(--text);
 }
 
-@media (max-width: 1120px) {
+@media (max-width: 1280px) {
   .topbar-cmd-btn span, .topbar-cmd-btn kbd { display: none; }
-  .shell-topbar .topbar-cmd-btn { width: 34px; background: transparent; padding: 0; }
+  .shell-topbar .topbar-cmd-btn { width: 32px; background: transparent; padding: 0; }
+  .shell-root { --pad: 20px; }
+  .topbar-actions, .topbar-left { gap: 6px; }
 }
-@media (max-width: 959px) {
-  .shell-root { --pad: 14px; --header-height: 54px; }
-  .shell-main { margin: 0; }
-  .shell-content { padding-top: 16px; }
-  .shell-topbar .mobile-menu-btn { display: inline-flex; }
-  .mobile-backdrop { position: fixed; inset: 0; z-index: 39; background: rgb(6 46 35 / 30%); }
-  .shell-sidebar { display: none; width: 224px; }
-  .shell-sidebar.mobile-open { display: flex; }
-  .shell-topbar .collapse-btn { display: none; }
-  .topbar-actions { gap: 8px; }
+@media (max-width: 1120px) {
+  .main-nav { gap: 13px; }
+  .selector-wrap :deep(.el-select__prefix) { display: none; }
+  .selector-wrap :deep(.el-select__wrapper) { padding-inline: 6px; }
+  .topbar-context::before { display: none; }
 }
-@media (max-width: 720px) {
-  .shell-topbar { display: grid; grid-template-columns: auto 1fr auto; gap: 6px; padding-block: 9px 12px; }
+@media (max-width: 800px) {
+  .shell-topbar { flex-wrap: wrap; gap: 8px; padding-block: 8px; }
   .topbar-left { display: contents; }
-  .mobile-brand { display: block; font-weight: 650; font-size: 15px; }
-  .topbar-context { grid-row: 2; grid-column: 1 / -1; gap: 6px; margin-top: 3px; }
-  .topbar-context::before, .selector-wrap :deep(.el-select__prefix) { display: none; }
-  .selector-wrap { flex: 1; gap: 4px; }
-  .selector-wrap:last-child { flex: 1.45; }
-  .selector-wrap :deep(.el-select) { width: 100%; min-width: 0; }
-  .selector-wrap :deep(.el-select__wrapper) { padding-inline: 8px; gap: 3px; }
-  .version-help { width: 24px; }
-  .topbar-actions > :deep(.el-dropdown) { padding-left: 10px; }
+  .topbar-context { order: 1; flex-basis: 100%; }
+  .selector-wrap { flex: 1; }
+  .selector-wrap :deep(.el-select) { width: 100%; }
 }
 </style>

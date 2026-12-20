@@ -163,8 +163,9 @@ export const WORKFLOW_LABELS: Record<string, string> = {
   script_generation: 'AI 生成自动化脚本',
   test_execution: '执行测试并分析失败原因',
   failure_triage: '分析失败原因并尝试修复脚本',
-  exploration: 'AI 自主逛页面找问题',
-  full_auto: '一键全自动 AI 测试（全智能体串联）',
+  exploration: 'AI 自主探索',
+  report: '测试报告生成',
+  full_auto: '全自动 AI 测试',
 }
 
 export const DIAGNOSIS_LABELS: Record<string, { label: string; pill: string }> = {

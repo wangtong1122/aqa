@@ -206,8 +206,8 @@ const scoreAndFpOption = computed<EChartsOption | null>(() => {
         symbol: 'circle',
         symbolSize: 8,
         connectNulls: false,
-        lineStyle: { width: 2.5, color: chartColor('mint-500') },
-        itemStyle: { color: chartColor('mint-500') },
+        lineStyle: { width: 2.5, color: chartColor('chart-line') },
+        itemStyle: { color: chartColor('chart-line') },
         data: list.map((t) => t.quality_score),
       },
       {
@@ -247,7 +247,7 @@ const assetsAndDefectsOption = computed<EChartsOption | null>(() => {
         name: '已生效用例数',
         type: 'bar',
         barMaxWidth: 24,
-        itemStyle: { color: chartColor('mint-500'), borderRadius: [4, 4, 0, 0] },
+        itemStyle: { color: chartColor('chart-line'), borderRadius: [4, 4, 0, 0] },
         data: list.map((t) => t.cases_approved),
       },
       {

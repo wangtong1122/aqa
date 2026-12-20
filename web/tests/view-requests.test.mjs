@@ -740,3 +740,71 @@ test('core regression reuses verified scripts and never runs an empty recommenda
   }
   assert.deepEqual(run.mock.calls.map(c => c.arguments[1].case_ids), [[], ['1'], ['0']])
 })
+
+test('module view keeps grouped index order across pages and counts selected rows on other pages', async t => {
+  const rows = Array.from({ length: 12 }, (_, i) => ({ id: String(i), module: i % 2 ? '支付' : '结算' }))
+  const cleared = t.mock.method(ElMessage, 'info', () => {})
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  t.mock.method(api.testCasesApi, 'index', async () => rows)
+  t.mock.method(api.testCasesApi, 'page', async (_, __, ids) => rows.filter(r => ids.includes(r.id)))
+  const view = await setup(t, 'views/TestCasesView')
+  view.store.activeProjectId = 'shop'
+  view.store.activeVersionId = 'v1'
+  await tick()
+  view.groupByModule.value = true
+  await tick()
+  const span = rowIndex => view.moduleSpan({ column: { columnKey: 'module' }, rowIndex })
+  assert.deepEqual(view.pageCases.value.map(r => r.id), ['0', '2', '4', '6', '8', '10', '1', '3', '5', '7'])
+  assert.deepEqual(span(0), [6, 1])
+  assert.deepEqual(span(1), [0, 0])
+  assert.deepEqual(span(6), [4, 1])
+  view.selectedCases.value = [rows[3]]
+  view.casePage.value = 2
+  await tick()
+  assert.deepEqual(span(0), [2, 1])
+  assert.equal(view.selectedElsewhere.value, 1)
+  view.groupByModule.value = false
+  await tick()
+  assert.equal(view.casePage.value, 1)
+  assert.equal(view.selectedElsewhere.value, 0)
+  view.filterDefect.value = false
+  view.filterModule.value = ''
+  assert.equal(view.extraFilterCount.value, 2)
+  await tick()
+  assert.equal(cleared.mock.callCount(), 1)
+  assert.equal(view.selectedCases.value.length, 0)
+})
+
+test('rule browser follows filtered records, separates labeled paragraphs and preserves source', async t => {
+  const view = await setup(t, 'views/RulesKnowledgeView')
+  const content = '【需求】满 100 元立减 10 元。【冲突】未减免。'
+  view.rules.value = [
+    { id: 'a', code: 'A', title: '金额', module: '订单', content },
+    { id: 'b', code: 'B', title: '下单', module: '订单', content: '【接口】\n`POST /orders`' },
+  ]
+  assert.deepEqual(view.ruleSections.value.map(s => s.heading), ['需求', '冲突'])
+  assert.equal(view.ruleGroups.value[0].rows.length, 2)
+  view.filterKeyword.value = '下单'
+  assert.equal(view.selectedRule.value.id, 'b')
+  assert.deepEqual(view.ruleSections.value, [])
+  view.filterKeyword.value = '无匹配'
+  assert.equal(view.selectedRule.value, undefined)
+  assert.equal(view.rules.value[0].content, content)
+})
+
+test('unresolved defect view matches the cockpit and retains separate status filters', async t => {
+  const view = await setup(t, 'views/DefectsView')
+  view.defects.value = ['open', 'pending_confirm', 'closed', 'rejected_fp'].map(status => ({ status }))
+  view.filterStatus.value = 'unresolved'
+  assert.deepEqual(view.filteredDefects.value.map(d => d.status), ['open', 'pending_confirm'])
+  view.filterStatus.value = 'open'
+  assert.equal(view.filteredDefects.value.length, 1)
+})
+
+test('report preview deduplicates the title and handles legacy missing scores without editing stored reports', async t => {
+  const view = await setup(t, 'views/ReportsView')
+  const content_md = '# 商城报告\n质量评分 None / 100\n质量评分 0 / 100'
+  view.reports.value = [{ id: 'one', title: '商城报告', content_md }]
+  assert.equal(view.previewMarkdown.value.trim(), '质量评分未评估\n质量评分 0 / 100')
+  assert.equal(view.reports.value[0].content_md, content_md)
+})

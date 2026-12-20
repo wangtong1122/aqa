@@ -71,7 +71,6 @@ async function handleLogin() {
 <template>
   <div class="login-page">
     <div class="login-brand"><img src="@/assets/mint/mark.webp" alt="" />AQA 智测平台</div>
-    <img class="welcome" src="@/assets/mint/welcome.webp" alt="" />
     <div class="login-card">
       <h1>欢迎回来</h1>
       <p>登录 AQA 智测平台</p>
@@ -142,57 +141,15 @@ async function handleLogin() {
 </template>
 
 <style scoped>
-.login-page {
-  min-height: 100dvh;
-  display: grid;
-  grid-template-columns: minmax(0, 1.23fr) minmax(380px, 1fr);
-  padding: 116px 4vw 64px;
-  gap: 4vw;
-  align-items: center;
-  background: var(--primary-soft) url('@/assets/mint/hills.webp') center bottom / cover no-repeat;
-}
-.login-brand {
-  position: absolute;
-  left: 4vw;
-  top: 4vh;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  font-weight: 750;
-  font-size: clamp(21px,2.45vw,40px);
-  color: var(--text-strong);
-}
-.login-brand img { width: 1.8em; }
-.welcome { width: 100%; max-height: 80vh; object-fit: contain; }
-.login-card {
-  width: 100%;
-  max-width: 640px;
-  padding: clamp(36px,4vw,68px) clamp(32px,3.6vw,60px);
-  background: var(--bg-surface);
-  border-radius: 30px;
-  box-shadow: var(--shadow-md);
-}
-h1 { font-size: clamp(38px,3.25vw,54px); margin: 0; color: var(--text-strong); }
-p { font-size: 18px; margin: 6px 0 36px; color: var(--text-muted); }
-.login-card :deep(.el-form-item) { margin-bottom: 24px; }
-.login-card :deep(.el-form-item__label) { font-size: 16px; font-weight: 600; }
-.login-card :deep(.el-input__wrapper) { min-height: clamp(52px,4.2vw,68px); font-size: 17px; border-radius: 13px; }
-.login-card :deep(.el-input__icon) { font-size: 20px; }
-.login-card .el-button { height: clamp(54px,4.3vw,70px); margin-top: 14px; font-size: 21px; border-radius: 13px; }
+.login-page { display: grid; min-height: 100dvh; padding: 84px 24px; place-items: center; background: var(--bg-subtle); }
+.login-brand { display: flex; position: absolute; left: 32px; top: 24px; gap: 9px; align-items: center; font-size: 18px; font-weight: 650; }
+.login-brand img { width: 28px; }
+.login-card { width: min(100%, 420px); padding: 36px; background: var(--bg-surface); border-radius: 12px; border: 1px solid var(--border); box-shadow: var(--shadow-sm); }
+h1 { font-size: 26px; margin: 0; color: var(--text-strong); }
+p { font-size: 14px; margin: 4px 0 24px; color: var(--text-muted); }
+.login-card .el-button { margin-top: 6px; }
 .hint-head { cursor: pointer; color: var(--text-muted); font-size: 13px; margin-top: 20px; text-align: center; }
 .hint-list { margin-top: 10px; }
-@media (max-width: 820px) {
-  .login-page { grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 0; align-content: center; padding: 72px 16px 20px; }
-  .login-brand { top: 16px; }
-  .welcome { width: min(46vw,23vh); }
-  .login-card { padding: 24px; max-width: 500px; border-radius: var(--radius-lg); }
-  h1 { font-size: 26px; }
-  p { margin-bottom: 20px; font-size: 15px; }
-  .login-card :deep(.el-form-item) { margin-bottom: 14px; }
-  .login-card :deep(.el-input__wrapper), .login-card .el-button { min-height: 46px; height: 46px; }
-  .hint-row { flex-wrap: wrap; }
-}
-
 .hint-filled {
   margin-left: auto;
   display: inline-flex;

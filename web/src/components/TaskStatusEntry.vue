@@ -23,7 +23,6 @@ defineEmits<{ open: [] }>()
     :aria-expanded="expanded"
     @click="$emit('open')"
   >
-    <img src="@/assets/mint/assistant.webp" alt="" />
     <strong>AI 任务</strong>
     <span class="entry-state">
       <span v-if="status === 'running'" class="signal" aria-hidden="true"><i /><i /><i /><i /><i /></span>
@@ -48,11 +47,11 @@ defineEmits<{ open: [] }>()
   gap: 7px;
   max-width: 100%;
   height: var(--el-component-size);
-  padding: 0 9px 0 4px;
-  border: 1px solid var(--primary-border);
-  border-radius: 99px;
-  background: linear-gradient(105deg, var(--bg-active), var(--primary-soft));
-  color: var(--primary);
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
   font: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -62,19 +61,18 @@ defineEmits<{ open: [] }>()
 }
 .task-entry:hover { box-shadow: var(--shadow-sm), 0 0 0 3px var(--primary-soft); }
 .task-entry:active { filter: brightness(.95); }
-.task-entry img { width: 29px; height: 30px; object-fit: contain; }
-.task-entry strong { font-size: 13px; font-weight: 650; }
+.task-entry strong { font-size: 13px; font-weight: 500; }
 .entry-state { display: inline-flex; align-items: center; gap: 5px; }
 .entry-state::before { content: ''; height: 12px; width: 1px; background: currentColor; opacity: .24; margin-right: 3px; }
 .compact-label { display: none; }
 .entry-arrow { opacity: .75; }
 .task-entry[data-status="running"] {
-  background: linear-gradient(105deg, var(--pine-950), var(--primary-hover));
+  background: var(--primary);
   border-color: var(--primary);
   color: var(--bg-surface);
   box-shadow: var(--shadow-sm);
 }
-.entry-detail { color: var(--mint-100); }
+.entry-detail { color: inherit; }
 .task-entry[data-status="queued"] {
   background: var(--warning-soft);
   border-color: var(--warning-border);
@@ -91,7 +89,7 @@ defineEmits<{ open: [] }>()
   color: var(--text-muted);
 }
 .signal { display: flex; align-items: center; gap: 2px; height: 16px; }
-.signal i { width: 2px; height: 6px; border-radius: 2px; background: var(--mint-200); }
+.signal i { width: 2px; height: 6px; border-radius: 2px; background: currentColor; }
 .signal i:nth-child(2n) { height: 11px; animation-delay: -.5s; }
 .signal i:nth-child(3) { height: 16px; animation-delay: -.25s; }
 @media (prefers-reduced-motion: no-preference) {

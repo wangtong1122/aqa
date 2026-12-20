@@ -429,11 +429,11 @@ watch(
                 <strong class="kpi-val">{{ activeSession.steps_executed }} / {{ activeSession.max_steps }}</strong>
               </div>
               <div class="kpi-mini">
-                <span class="kpi-label">逛过页面</span>
+                <span class="kpi-label">访问页面</span>
                 <strong class="kpi-val">{{ activeSession.pages_visited_count }}</strong>
               </div>
               <div class="kpi-mini">
-                <span class="kpi-label">发现 Bug</span>
+                <span class="kpi-label">发现缺陷</span>
                 <strong class="kpi-val" :class="{ 'text-danger': activeSession.findings_count > 0 }">
                   {{ activeSession.findings_count }}
                 </strong>
@@ -451,7 +451,7 @@ watch(
             <div v-if="activeSession.error" class="callout-box callout-danger" style="margin-bottom: 14px">
               <div><strong>执行异常：</strong>{{ activeSession.error }}</div>
             </div>
-            <section v-if="activeSession.summary?.trim()" class="callout-box callout-info exploration-summary">
+            <section v-if="activeSession.summary?.trim()" class="exploration-summary">
               <strong>AI 探索总结</strong>
               <MarkdownViewer ai :content="activeSession.summary" />
             </section>
@@ -672,11 +672,15 @@ watch(
 <style scoped>
 .explore-grid {
   display: grid;
-  grid-template-columns: clamp(280px, 27%, 360px) minmax(0, 1fr);
+  grid-template-columns: clamp(250px, 23%, 320px) minmax(0, 1fr);
 }
 .list-panel {
+  align-self: start;
+  position: sticky;
+  top: 68px;
+  max-height: calc(100dvh - 84px);
   border-right: 1px solid var(--border-subtle);
-  overflow: hidden;
+  overflow: auto;
 }
 .detail-panel {
   min-width: 0;
@@ -737,9 +741,7 @@ watch(
   margin-left: auto;
 }
 .detail-header {
-  padding: 18px;
-  background: var(--primary-soft);
-  border-radius: var(--radius-md);
+  padding: 0;
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
@@ -765,33 +767,26 @@ watch(
 }
 .kpi-strip {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 10px;
-  margin-bottom: 14px;
+  grid-template-columns: repeat(4,minmax(0,1fr)) minmax(168px,1.5fr);
+  gap: 0;
+  margin: 6px 0 14px;
 }
-.kpi-mini {
-  background: var(--bg-subtle);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+.kpi-strip .kpi-mini {
+  display: grid;
+  align-content: start;
+  padding: 4px 12px;
+  gap: 3px;
 }
-.kpi-label {
-  font-size: 14px;
-  color: var(--text-muted);
-}
-.kpi-val {
-  font-size: 18px;
-  color: var(--text-strong);
-}
+.kpi-strip .kpi-mini:first-child { padding-left: 0; }
+.kpi-strip .kpi-label { font-size: 13px; color: var(--text-muted); font-weight: 400; }
+.kpi-val { font-size: 17px; color: var(--text-strong); }
+.kpi-mini:last-child .kpi-val { font-size: 14px; line-height: 26px; }
 .text-danger {
   color: var(--danger);
 }
 .exploration-summary {
-  flex-direction: column;
-  align-items: stretch;
+  padding-block: 14px;
+  border-top: 1px solid var(--border);
   margin-bottom: 16px;
 }
 .exploration-summary > strong {
@@ -989,8 +984,8 @@ watch(
   border-radius: 4px;
   font-weight: 500;
 }
-@media (max-width: 1100px) {
-  .list-panel { border-right: 0; border-bottom: 1px solid var(--border-subtle); }
+@media (max-width: 959px) {
+  .list-panel { position: static; max-height: 220px; border-right: 0; border-bottom: 1px solid var(--border-subtle); }
   .explore-grid {
     grid-template-columns: minmax(0, 1fr);
   }

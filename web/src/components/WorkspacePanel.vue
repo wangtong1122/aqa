@@ -28,16 +28,16 @@ defineEmits<{ refresh: [] }>()
         </el-tooltip>
       </div>
       <div v-if="$slots.tasks" class="page-tasks"><slot name="tasks" /></div>
-      <el-button
-        v-if="refreshLabel"
-        text
-        class="page-refresh"
-        :icon="RefreshCw"
-        :title="refreshLabel"
-        :aria-label="refreshLabel"
-        :loading="refreshing"
-        @click="$emit('refresh')"
-      />
+      <el-tooltip v-if="refreshLabel" :content="refreshLabel" :show-after="350" :trigger="['hover', 'focus']">
+        <el-button
+          text
+          class="page-refresh"
+          :icon="RefreshCw"
+          :aria-label="refreshLabel"
+          :loading="refreshing"
+          @click="$emit('refresh')"
+        />
+      </el-tooltip>
       <slot name="tools" />
       <div v-if="$slots.actions" class="page-actions">
         <slot name="actions" />
@@ -52,31 +52,23 @@ defineEmits<{ refresh: [] }>()
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 14px var(--gutter);
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 18px 0 15px;
+  flex-wrap: wrap;
 }
 .page-label { display: flex; flex-shrink: 0; align-items: center; gap: 10px; min-width: 0; margin-right: auto; }
 .page-head:has(.page-tasks) { flex-wrap: wrap; }
 .page-head:has(.page-tasks) .page-label { margin-right: 0; }
 .page-tasks {
-  flex: 1 0 210px;
+  flex: 1 1 160px;
+  min-width: 140px;
   container: task-slot / inline-size;
   display: flex;
   align-items: center;
 }
-.page-mark {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 34px;
-  height: 34px;
-  border-radius: var(--radius-md);
-  background: var(--primary-soft);
-  color: var(--primary-hover);
-}
+.page-mark { display: inline-flex; color: var(--primary); }
 .page-title {
   margin: 0;
-  font-size: 18px;
+  font-size: clamp(23px, 1.8vw, 28px);
   font-weight: 650;
   line-height: 1.4;
   color: var(--text-strong);

@@ -1328,7 +1328,6 @@ async function handleCleanupFinished() {
     <template #header="{ titleId }">
       <div class="workbench-head">
         <div class="wb-head-left">
-          <img class="wb-assistant" src="@/assets/mint/assistant.webp" alt="" />
           <div>
             <div class="wb-title-row">
               <h2 :id="titleId" class="wb-title">{{ title }}</h2>
@@ -2203,7 +2202,6 @@ async function handleCleanupFinished() {
   min-width: 0;
 }
 
-.wb-assistant { width: 44px; flex: none; }
 
 .wb-title-row {
   display: flex;
@@ -2246,7 +2244,6 @@ async function handleCleanupFinished() {
   .wb-head-actions { justify-content: flex-end; }
   .wb-title-row { gap: 6px; }
   .wb-title { flex-basis: 100%; }
-  .wb-assistant { display: none; }
   .wb-sub { margin-top: 6px; }
 }
 

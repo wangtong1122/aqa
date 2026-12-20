@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
-import { BookOpen, Sparkles } from '@lucide/vue'
+import { BookOpen, Sparkles, Folder, ChevronRight, Ellipsis } from '@lucide/vue'
 import { useLatestRequest } from '@/utils/useLatestRequest'
-import { useMedia } from '@/utils/useMedia'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -33,7 +32,6 @@ import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
 const router = useRouter()
 const store = useAppStore()
-const compactTable = useMedia('(max-width: 959px)')
 const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
 const activeTab = ref('rules')
@@ -67,6 +65,30 @@ const filteredRules = computed(() => {
       r.module.toLowerCase().includes(kw) ||
       r.content.toLowerCase().includes(kw)
   )
+})
+
+// 目录只保存 ID。刷新、删除和筛选后，详情始终从当前结果中读取。
+const selectedRuleId = ref('')
+const selectedRule = computed(() =>
+  filteredRules.value.find(rule => rule.id === selectedRuleId.value) ?? filteredRules.value[0]
+)
+// 仅拆分带有段首标记的连续叙述，代码块、Markdown 文档及编辑内容均保留原样。
+const ruleSections = computed(() => {
+  const content = selectedRule.value?.content.trim() ?? ''
+  if (!content.startsWith('【') || content.includes('\n')) return []
+  return content.split(/(?<=[。！？])\s*(?=【[^】]{1,24}】)/u).map(section => {
+    const heading = section.match(/^【([^】]{1,24})】/u)
+    return { heading: heading?.[1], text: section.slice(heading?.[0].length ?? 0).trim() }
+  })
+})
+const ruleGroups = computed(() => {
+  const groups = new Map<string, BusinessRule[]>()
+  for (const rule of filteredRules.value) {
+    const name = rule.module.trim() || '未归类'
+    if (!groups.has(name)) groups.set(name, [])
+    groups.get(name)!.push(rule)
+  }
+  return Array.from(groups, ([name, rows]) => ({ name, rows }))
 })
 
 const beginRules = useLatestRequest()
@@ -178,6 +200,7 @@ async function submitRule() {
       }
     } else {
       const created = await rulesApi.create(store.activeProjectId, { ...ruleForm })
+      selectedRuleId.value = created.id
       ElMessage.success(`已新增业务规则 ${created.code}`)
     }
     ruleDialog.value = false
@@ -375,6 +398,8 @@ watch(
     selectedDocIds.value = []
     uploadFileList.value = []
     impactedCases.value = []
+    selectedRuleId.value = ''
+    rules.value = []
     ruleDialog.value = false
     docDrawerOpen.value = false
     coldStartDialog.value = false
@@ -427,7 +452,7 @@ watch(
       <div class="workspace-tabs">
         <el-tabs v-model="activeTab">
           <!-- Tab 1: 业务规则中心 -->
-          <el-tab-pane :label="`业务规则中心 (${rules.length})`" name="rules" lazy>
+          <el-tab-pane :label="`规则目录 (${filteredRules.length})`" name="rules" lazy>
             <div class="tab-bar">
               <div class="filter-group">
                 <el-select v-model="filterCategory" clearable placeholder="规则分类" style="width: 160px">
@@ -441,67 +466,68 @@ watch(
               </div>
               <div class="filter-group">
                 <el-button :icon="Refresh" @click="loadRules">刷新</el-button>
-                <el-button type="primary" :icon="Plus" :disabled="!store.activeProjectId" @click="openRuleModal()">
-                  手动新增规则
+                <el-button :icon="Plus" :disabled="!store.activeProjectId" @click="openRuleModal()">
+                  新增规则
                 </el-button>
               </div>
             </div>
 
-            <el-table v-loading="loadingRules" :data="filteredRules">
-              <el-table-column v-if="compactTable" type="expand" width="36">
-                <template #default="{ row }">
-                  <div class="row-detail">
-                    {{ row.code }} · {{ row.module }} · {{ ruleCategoryLabel(row.category) }} · v{{ row.version }}
-                    <MarkdownViewer v-if="isExtractedRule(row)" ai :content="row.content" />
-                    <p v-else>{{ row.content }}</p>
-                    <div class="filter-group">
-                      <el-button link @click="openRuleModal(row)">编辑</el-button>
-                      <el-button link @click="toggleRuleStatus(row)">{{ row.status === 'active' ? '停用' : '启用' }}</el-button>
-                      <el-button link type="danger" @click="deleteRule(row)">删除</el-button>
-                    </div>
-                  </div>
-                </template>
-              </el-table-column>
-              <el-table-column v-if="!compactTable" prop="code" label="规则编号" width="108">
-                <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
-              </el-table-column>
-              <el-table-column prop="title" label="规则名称" :min-width="compactTable ? 124 : 180" />
-              <el-table-column v-if="!compactTable" prop="module" label="所属模块" width="120" />
-              <el-table-column v-if="!compactTable" label="分类" width="124">
-                <template #default="{ row }">
-                  <span class="status-pill pill-primary">{{ ruleCategoryLabel(row.category) }}</span>
-                </template>
-              </el-table-column>
-              <el-table-column v-if="!compactTable" prop="content" label="规则口径描述" min-width="260" show-overflow-tooltip>
-                <template #default="{ row }">
-                  <MarkdownViewer v-if="isExtractedRule(row)" ai :content="row.content" />
-                  <template v-else>{{ row.content }}</template>
-                </template>
-              </el-table-column>
-              <el-table-column v-if="!compactTable" label="版本" width="70" align="center">
-                <template #default="{ row }"><span class="mono num">v{{ row.version }}</span></template>
-              </el-table-column>
-              <el-table-column label="状态" width="90" align="center">
-                <template #default="{ row }">
-                  <span class="status-pill" :class="row.status === 'active' ? 'pill-success' : 'pill-muted'">
-                    {{ row.status === 'active' ? '启用' : '停用' }}
+            <div v-loading="loadingRules" class="rule-browser">
+              <nav v-if="selectedRule" aria-label="按模块浏览规则" class="rule-directory">
+                <details v-for="group in ruleGroups" :key="group.name" open>
+                  <summary>
+                    <ChevronRight class="disclosure" :size="14" />
+                    <Folder :size="16" />
+                    <span>{{ group.name }}</span>
+                    <small>{{ group.rows.length }}</small>
+                  </summary>
+                  <button v-for="rule in group.rows" :key="rule.id" type="button" class="rule-link"
+                    :aria-current="rule.id === selectedRule.id ? 'true' : undefined"
+                    :title="rule.title" @click="selectedRuleId = rule.id">
+                    <small>{{ rule.code }}</small>
+                    <span>{{ rule.title }}</span>
+                    <small v-if="rule.status !== 'active'">已停用</small>
+                  </button>
+                </details>
+              </nav>
+              <article v-if="selectedRule" :key="selectedRule.id" class="rule-article">
+                <div class="filter-group rule-meta">
+                  {{ selectedRule.code }} · v{{ selectedRule.version }}
+                  <span class="status-pill" :class="selectedRule.status === 'active' ? 'pill-success' : 'pill-muted'">
+                    {{ selectedRule.status === 'active' ? '已启用' : '已停用' }}
                   </span>
+                  <span>{{ selectedRule.module || '未归类' }} · {{ ruleCategoryLabel(selectedRule.category) }}</span>
+                  <el-button link type="primary" :icon="Edit" class="edit-rule" @click="openRuleModal(selectedRule)">编辑规则</el-button>
+                  <el-dropdown trigger="click">
+                    <el-button text :icon="Ellipsis" aria-label="更多规则操作" />
+                    <template #dropdown>
+                      <el-dropdown-menu>
+                        <el-dropdown-item @click="toggleRuleStatus(selectedRule)">{{ selectedRule.status === 'active' ? '停用规则' : '启用规则' }}</el-dropdown-item>
+                        <el-dropdown-item divided :icon="Delete" @click="deleteRule(selectedRule)">删除规则</el-dropdown-item>
+                      </el-dropdown-menu>
+                    </template>
+                  </el-dropdown>
+                </div>
+                <h2>{{ selectedRule.title }}</h2>
+                <template v-if="ruleSections.length">
+                  <section v-for="(section, index) in ruleSections" :key="index" class="rule-section">
+                    <h3 v-if="section.heading">{{ section.heading }}</h3>
+                    <MarkdownViewer v-if="isExtractedRule(selectedRule)" ai :content="section.text" />
+                    <div v-else class="rule-text">{{ section.text }}</div>
+                  </section>
                 </template>
-              </el-table-column>
-              <el-table-column v-if="!compactTable" label="操作" width="216" align="right">
-                <template #default="{ row }">
-                  <el-button text type="primary" size="small" :icon="Edit" @click="openRuleModal(row)">编辑</el-button>
-                  <el-button text type="warning" size="small" @click="toggleRuleStatus(row)">
-                    {{ row.status === 'active' ? '停用' : '启用' }}
-                  </el-button>
-                  <el-button text type="danger" size="small" :icon="Delete" @click="deleteRule(row)">删除</el-button>
-                </template>
-              </el-table-column>
-            </el-table>
+                <MarkdownViewer v-else-if="isExtractedRule(selectedRule)" ai :content="selectedRule.content" />
+                <div v-else class="rule-text">{{ selectedRule.content }}</div>
+              </article>
+              <el-empty v-else-if="!loadingRules" description="没有符合条件的业务规则">
+                <el-button v-if="filterCategory || filterStatus || filterKeyword" link type="primary"
+                  @click="filterCategory = filterStatus = filterKeyword = ''">清除筛选</el-button>
+              </el-empty>
+            </div>
           </el-tab-pane>
 
           <!-- Tab 2: 项目知识库与历史资料导入 -->
-          <el-tab-pane :label="`项目知识库与历史资料 (${docs.length})`" name="knowledge" lazy>
+          <el-tab-pane :label="`知识库 (${docs.length})`" name="knowledge" lazy>
             <div class="upload-panel">
               <div class="upload-left">
                 <div class="upload-head">批量导入历史资料（自动整理成文档供 AI 参考）</div>
@@ -663,6 +689,34 @@ watch(
 </template>
 
 <style scoped>
+.rule-browser { display: grid; grid-template-columns: minmax(310px, 30%) minmax(0, 1fr); border-top: 1px solid var(--border); min-height: 160px; }
+.rule-browser > .el-empty { grid-column: 1 / -1; }
+.rule-directory { padding: 12px 16px 12px 0; max-height: max(260px, calc(100dvh - 258px)); overflow-y: auto; scrollbar-width: thin; }
+.rule-directory summary, .rule-link { display: flex; align-items: center; gap: 10px; padding: 9px 10px; cursor: pointer; font-size: 14px; }
+.rule-directory summary { font-weight: 600; overflow-wrap: anywhere; }
+.rule-directory summary::-webkit-details-marker { display: none; }
+.rule-directory svg { color: var(--primary); flex: none; }
+.rule-directory .disclosure { color: var(--text-muted); }
+.rule-directory details[open] .disclosure { transform: rotate(90deg); }
+.rule-directory small { font-size: 12px; color: var(--text-muted); white-space: nowrap; }
+.rule-link { border: 0; background: none; color: var(--text); border-radius: 5px; width: 100%; text-align: left; font-family: inherit; }
+.rule-link span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rule-link:hover { background: var(--bg-hover); }
+.rule-link[aria-current] { background: var(--bg-active); color: var(--primary); font-weight: 500; }
+.rule-article { border-left: 1px solid var(--border); padding: 16px clamp(24px, 3vw, 54px); overflow-wrap: anywhere; min-width: 0; }
+.rule-article h2 { margin: 12px 0 18px; font-size: 21px; line-height: 1.5; }
+.rule-text, .rule-article :deep(.md-prose) { max-width: 850px; font-size: 15px; line-height: 1.95; }
+.rule-text { white-space: pre-wrap; }
+.rule-section { max-width: 850px; }
+.rule-section + .rule-section { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border-subtle); }
+.rule-section h3 { font-size: 15px; font-weight: 600; margin: 0 0 6px; }
+.rule-meta { color: var(--text-muted); font-size: 13px; gap: 12px; }
+.rule-meta .edit-rule { margin-left: auto; }
+@media (max-width: 920px) {
+  .rule-browser { grid-template-columns: minmax(0,1fr); }
+  .rule-directory { max-height: 220px; }
+  .rule-article { border: 0; border-top: 1px solid var(--border); padding-inline: 0; }
+}
 .tab-bar {
   display: flex;
   align-items: center;

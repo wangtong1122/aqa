@@ -235,10 +235,11 @@ async function submitExport() {
   }
 }
 
-const hasActiveFilters = computed(() =>
-  filterModule.value !== undefined || filterDefect.value !== undefined ||
-  Boolean(filterReq.value || filterDimension.value || filterPriority.value || filterStatus.value || filterKeyword.value.trim())
-)
+const extraFilterCount = computed(() => [
+  filterModule.value !== undefined, filterDefect.value !== undefined, filterReq.value,
+  filterDimension.value, filterPriority.value,
+].filter(Boolean).length)
+const hasActiveFilters = computed(() => Boolean(extraFilterCount.value || filterStatus.value || filterKeyword.value.trim()))
 
 function resetFilters() {
   filterReq.value = ''
@@ -268,7 +269,30 @@ function filterCases(rows: CaseIndexItem[]) {
       c.module.toLowerCase().includes(kw)
   })
 }
-const filteredCases = computed(() => filterCases(cases.value))
+const groupByModule = ref(false)
+const filteredCases = computed(() => {
+  const matches = filterCases(cases.value)
+  if (!groupByModule.value) return matches
+  // 只对索引分组，当前页仍然按 ID 加载；保留模块和组内记录首次出现的顺序。
+  const modules = new Map<string, CaseIndexItem[]>()
+  for (const item of matches) {
+    const name = modulePath(item.module)
+    if (!modules.has(name)) modules.set(name, [])
+    modules.get(name)!.push(item)
+  }
+  return [...modules.values()].flat()
+})
+
+watch(groupByModule, () => { casePage.value = 1 })
+function moduleSpan({ column, rowIndex }: { column: { columnKey?: string }, rowIndex: number }) {
+  if (column.columnKey !== 'module') return
+  const rows = pageCases.value
+  const name = modulePath(rows[rowIndex].module)
+  if (rowIndex && modulePath(rows[rowIndex - 1].module) === name) return [0, 0]
+  let end = rowIndex + 1
+  while (end < rows.length && modulePath(rows[end].module) === name) end++
+  return [end - rowIndex, 1]
+}
 
 const caseCount = computed(() => {
   if (!store.activeVersionId) return
@@ -276,8 +300,8 @@ const caseCount = computed(() => {
   return (hasActiveFilters.value ? '匹配 ' : '') + filteredCases.value.length + ' 条'
 })
 
-const compactCases = useMedia('(max-width: 1579px)')
-const denseCases = useMedia('(max-width: 1369px)')
+const compactCases = useMedia('(max-width: 1399px)')
+const denseCases = useMedia('(max-width: 1120px)')
 const narrow = useMedia('(max-width: 959px)')
 const phone = useMedia('(max-width: 479px)')
 const casePage = ref(1)
@@ -285,6 +309,10 @@ const pageSize = ref(10)
 const moreFilters = ref(false)
 const showTechnical = ref(false)
 const pageCases = ref<CaseListItem[]>([])
+const selectedElsewhere = computed(() => {
+  const current = new Set(pageCases.value.map(row => row.id))
+  return selectedCases.value.filter(row => !current.has(row.id)).length
+})
 const pageLoading = ref(false)
 // 按当前页 ID 读取，刷新期间插入的新行不会导致偏移错位。
 watch([filteredCases, casePage, pageSize], async ([rows, page, size], _, onCleanup) => {
@@ -295,7 +323,11 @@ watch([filteredCases, casePage, pageSize], async ([rows, page, size], _, onClean
   pageLoading.value = ids.length > 0
   try {
     const items = await testCasesApi.page(store.activeProjectId, store.activeVersionId, ids)
-    if (current) pageCases.value = items
+    if (current) {
+      // 详情接口可能按编号返回。以索引顺序展示，避免同一模块被拆成多段。
+      const byId = new Map(items.map(row => [row.id, row]))
+      pageCases.value = ids.flatMap(id => byId.get(id) ?? [])
+    }
   } catch (err) {
     if (!current) return
     pageCases.value = []
@@ -396,7 +428,7 @@ async function loadCases(background = false) {
       const target = cases.value.find((c) => c.id === route.query.case || c.code === route.query.case)
       if (target && (!drawerCase.value || drawerCase.value.id !== target.id)) {
         if (route.query.tab === 'script' || route.query.tab === 'edit') {
-          casePage.value = Math.floor(cases.value.indexOf(target) / pageSize.value) + 1
+          casePage.value = Math.floor(Math.max(0, filteredCases.value.indexOf(target)) / pageSize.value) + 1
         }
         void openCaseDrawer(target, route.query.tab === 'script' ? 'script' : 'edit')
       }
@@ -414,7 +446,10 @@ watch(
   () => route.query,
   (q) => {
     if (route.name !== 'test-cases') return
-    if (typeof q.req === 'string') filterReq.value = q.req
+    if (typeof q.req === 'string') {
+      filterReq.value = q.req
+      moreFilters.value = true
+    }
     if (typeof q.status === 'string') filterStatus.value = q.status
   },
   { immediate: true }
@@ -1065,7 +1100,7 @@ const flowSteps = computed(() => {
   else if (check?.missing) runHint = '请先生成脚本'
   return [
     {
-      label: 'AI 辅助评审', hint: '可选，也可人工核对', scopeLink: '按需求评审（可选）',
+      label: 'AI 辅助评审', hint: '可选，也可人工核对', scopeLink: '按需求评审',
       reason: selectionReason.value, action: openReviewDialog,
     },
     {
@@ -1466,7 +1501,8 @@ function compactRef(refStr: string): string {
 
 <template>
   <div class="page-wrap">
-    <WorkspacePanel title="测试用例" :icon="ClipboardList" :badge="caseCount">
+    <WorkspacePanel title="测试用例" :icon="ClipboardList" :badge="caseCount"
+      hint="点击标题查看完整用例。勾选后可跨页批量操作，切换筛选会清空选择。AI 评审可选，确认生效后可生成并执行脚本。">
       <template #tasks>
         <PageTaskWorkbench
           ref="taskWorkbenchRef"
@@ -1510,8 +1546,37 @@ function compactRef(refStr: string): string {
       <VersionWriteHint action="新建、导入、AI 生成、评审或执行用例" />
 
       <div class="case-panel">
-        <div class="case-filters">
-          <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号、标题或模块" />
+        <div class="case-tools">
+          <div class="view-tabs" role="group" aria-label="用例视图">
+            <button type="button" :aria-pressed="!groupByModule" @click="groupByModule = false">
+              <ClipboardList :size="16" />全部用例
+            </button>
+            <button type="button" :aria-pressed="groupByModule" @click="groupByModule = true">
+              <Folder :size="16" />按模块分组
+            </button>
+          </div>
+          <span v-if="!selectedCases.length && !accessReason" class="scope-actions">
+            <template v-for="step in flowSteps" :key="step.label">
+              <el-button v-if="step.scopeLink" text @click="step.action()">{{ step.scopeLink }}</el-button>
+            </template>
+          </span>
+          <el-input v-model="filterKeyword" :prefix-icon="Search" clearable placeholder="搜索编号、标题或模块" aria-label="搜索用例" />
+          <el-select v-model="filterStatus" clearable placeholder="用例状态" aria-label="用例状态" class="status-filter">
+            <el-option label="待评审" value="in_review" />
+            <el-option label="已生效" value="approved" />
+            <el-option label="需重新核对" value="rule_changed" />
+            <el-option label="草稿" value="draft" />
+            <el-option label="已淘汰" value="rejected" />
+          </el-select>
+          <el-button :icon="ListFilter" :aria-expanded="moreFilters" aria-controls="case-filters"
+            :type="moreFilters || extraFilterCount ? 'primary' : 'default'" plain @click="moreFilters = !moreFilters">
+            筛选{{ extraFilterCount ? ' · ' + extraFilterCount : '' }}
+          </el-button>
+          <el-tooltip content="刷新用例" :show-after="350" :trigger="['hover', 'focus']">
+            <el-button :icon="Refresh" aria-label="刷新用例" @click="refreshGeneration(); loadCases()" />
+          </el-tooltip>
+        </div>
+        <div v-show="moreFilters" id="case-filters" class="case-filters">
           <el-select v-model="filterModule" clearable filterable placeholder="产品模块" aria-label="产品模块"
             :empty-values="[null, undefined]">
             <el-option label="未归类" value="" />
@@ -1521,102 +1586,72 @@ function compactRef(refStr: string): string {
             <el-option label="有关联 Bug" :value="true" />
             <el-option label="无关联 Bug" :value="false" />
           </el-select>
-          <el-select v-model="filterDimension" clearable placeholder="测试维度">
+          <el-select v-model="filterDimension" clearable placeholder="测试维度" aria-label="测试维度">
             <el-option v-for="d in DIMENSION_OPTIONS" :key="d.value" :label="d.label" :value="d.value" />
           </el-select>
-          <el-select v-model="filterPriority" clearable placeholder="优先级">
+          <el-select v-model="filterPriority" clearable placeholder="优先级" aria-label="优先级">
             <el-option v-for="p in PRIORITY_OPTIONS" :key="p" :label="p" :value="p" />
           </el-select>
-          <el-select v-model="filterStatus" clearable placeholder="用例状态">
-            <el-option label="待评审" value="in_review" />
-            <el-option label="已生效" value="approved" />
-            <el-option label="需重新核对" value="rule_changed" />
-            <el-option label="草稿" value="draft" />
-            <el-option label="已淘汰" value="rejected" />
-          </el-select>
-          <el-button :icon="ListFilter" :aria-expanded="moreFilters" aria-label="更多筛选与列设置" title="更多筛选与列设置"
-            :type="moreFilters || filterReq ? 'primary' : 'default'" @click="moreFilters = !moreFilters" />
-          <el-button :icon="Refresh" aria-label="刷新用例" title="刷新用例" @click="refreshGeneration(); loadCases()" />
-        </div>
-        <div v-if="moreFilters || filterReq || hasActiveFilters" class="filter-group">
-          <el-select v-if="moreFilters || filterReq" v-model="filterReq" clearable placeholder="按需求筛选" style="width: 210px">
+          <el-select v-model="filterReq" clearable placeholder="按需求筛选" aria-label="按需求筛选">
             <el-option v-for="r in requirements" :key="r.id" :label="`${r.code} ${r.title}`" :value="r.id" />
           </el-select>
-          <el-checkbox v-if="moreFilters && !narrow" v-model="showTechnical">显示需求、追溯、回归与脚本验证信息</el-checkbox>
+        </div>
+        <div v-if="moreFilters || hasActiveFilters || showTechnical" class="filter-group">
+          <el-checkbox v-if="(moreFilters || showTechnical) && !narrow" v-model="showTechnical">显示需求、追溯、回归与脚本验证信息</el-checkbox>
           <el-button v-if="hasActiveFilters" link type="primary" @click="resetFilters">重置筛选</el-button>
         </div>
-        <section class="case-workflow" :class="{ 'has-selection': selectedCases.length }" aria-labelledby="case-workflow-title">
-          <div class="flow-intro">
-            <strong id="case-workflow-title">批量操作</strong>
-            <div class="flow-selection" role="status">
-              <template v-if="selectedCases.length">
-                已选 {{ selectedCases.length }} 条{{ filteredCases.length > pageSize ? '（含跨页）' : '' }}
-                <el-button v-if="store.canWriteVersion" link type="primary" @click="openModuleDialog">设置模块</el-button>
-                <el-button link type="primary" @click="clearCaseSelection">清空选择</el-button>
-              </template>
-              <span v-else>{{ store.canWriteVersion && !narrow ? '单条可直接操作，批量请勾选' : '请先勾选下方用例' }}</span>
-            </div>
-          </div>
-          <ol class="flow-steps">
-            <li v-for="(step, i) in flowSteps" :key="step.label">
-              <el-tooltip :content="step.reason" :disabled="!step.reason" placement="top">
-                <span class="flow-action" :tabindex="step.reason ? 0 : undefined"
-                  :aria-label="step.reason ? step.label + '，' + step.reason : undefined">
-                  <el-button :type="step.primary ? 'primary' : 'default'" :disabled="!!step.reason"
-                    :loading="step.busy" @click="step.action()">
-                    <span class="step-number" aria-hidden="true">{{ i + 1 }}</span>{{ step.label }}
-                  </el-button>
-                </span>
-              </el-tooltip>
-              <el-button v-if="!selectedCases.length && !accessReason && step.scopeLink"
-                link type="primary" class="scope-link" @click="step.action()">
-                {{ step.scopeLink }}
-              </el-button>
-              <template v-else>{{ step.hint }}</template>
-            </li>
-          </ol>
-        </section>
         <el-table
           ref="caseTableRef"
           v-loading="loading || pageLoading"
           class="clickable-table"
           :data="pageCases"
+          :span-method="groupByModule ? moduleSpan : undefined"
           row-key="id"
           @selection-change="(rows: CaseListItem[]) => (selectedCases = rows)"
           @row-click="(row: CaseListItem) => openCaseDrawer(row)"
         >
           <template #empty>
             <div v-if="!loading" class="case-empty" role="status">
-              <img src="@/assets/mint/folder.webp" width="108" alt="" />
               <strong>{{ hasActiveFilters ? '没有匹配的用例' : '暂无测试用例' }}</strong>
               <span v-if="hasActiveFilters">请调整关键词或重置筛选条件。</span>
               <span v-else-if="store.canWriteVersion">可在右上方导入已有用例、手动新建或使用 AI 生成用例。</span>
             </div>
           </template>
           <el-table-column type="selection" :reserve-selection="true" width="44" />
-          <el-table-column v-if="!compactCases" prop="code" label="用例编号" width="124">
+          <el-table-column v-if="groupByModule" column-key="module" class-name="module-group" label="产品模块" width="136">
+            <template #default="{ row }">
+              <el-tooltip :content="'仅看模块 · ' + (row.module || '未归类')" :show-after="350" :trigger="['hover', 'focus']">
+                <button type="button" class="module-filter" @click.stop="filterModule = modulePath(row.module); moreFilters = true">
+                  <Folder :size="15" />{{ row.module || '未归类' }}
+                </button>
+              </el-tooltip>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="!compactCases" prop="code" label="用例编号" width="132">
             <template #default="{ row }">
               <span class="mono" style="font-weight: 600; color: var(--primary)">{{ row.code }}</span>
             </template>
           </el-table-column>
           <el-table-column label="用例标题" :min-width="narrow ? 128 : 188">
             <template #default="{ row }">
-              <div v-if="compactCases" class="case-code">
-                <span class="mono">{{ row.code }}</span>
-                <span v-if="denseCases" class="priority" :class="'priority-' + row.priority">{{ row.priority }}</span>
-                <span v-if="!narrow"> · {{ DIMENSION_LABELS[row.dimension] || row.dimension }}</span>
-              </div>
-              <div class="case-title">{{ row.title }}</div>
+              <el-tooltip :content="row.title" :trigger="['hover','focus']" :show-after="450" placement="top-start">
+                <button type="button" class="case-title" @click.stop="openCaseDrawer(row)">{{ row.title }}</button>
+              </el-tooltip>
               <span v-if="phone" class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
                 {{ CASE_STATUS_MAP[row.status]?.label || row.status }}
               </span>
-              <div class="case-sub">
+              <div v-if="!groupByModule || compactCases || showTechnical" class="case-sub">
+                <span v-if="compactCases" class="mono">{{ row.code }}</span>
+                <span v-if="denseCases" class="priority" :class="'priority-' + row.priority">{{ row.priority }}</span>
                 <el-button v-if="denseCases && row.defect_count" link type="primary" class="case-defects"
                   :aria-label="`查看 ${row.code} 关联的 ${row.defect_count} 个 Bug`" @click.stop="openCaseDrawer(row, 'defects')">
                   <Bug :size="15" aria-hidden="true" />{{ row.defect_count }}
                 </el-button>
-                <Folder :size="13" aria-hidden="true" />
-                <span>{{ row.module?.trim() || '未归类' }}</span>
+                <span v-if="compactCases && !narrow">{{ DIMENSION_LABELS[row.dimension] || row.dimension }}</span>
+                <template v-if="!groupByModule">
+                  <Folder :size="13" aria-hidden="true" />
+                  <span class="module-name" :title="row.module">{{ row.module?.trim() || '未归类' }}</span>
+                </template>
                 <span v-if="showTechnical && row.requirement_id && reqTitleMap[row.requirement_id]"> · {{ reqTitleMap[row.requirement_id] }}</span>
               </div>
               <div v-if="showTechnical && !narrow && hasTrace(row.trace)" class="trace-tags">
@@ -1744,31 +1779,28 @@ function compactRef(refStr: string): string {
               <span v-else class="muted-meta">未执行</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" fixed="right" :width="narrow ? 52 : store.canWriteVersion ? 272 : 104">
+          <el-table-column v-if="store.canEdit" label="操作" fixed="right" :width="store.canWriteVersion ? 136 : 70" align="right">
             <template #default="{ row }">
-              <div class="row-actions" :class="{ 'has-shortcuts': store.canWriteVersion && !narrow }" @click.stop>
-                <el-button v-if="!narrow || !store.canEdit" link type="primary" @click="openCaseDrawer(row)">详情</el-button>
-                <template v-if="store.canWriteVersion && !narrow">
-                  <el-button link type="primary" :disabled="triggeringReview" @click="openReviewDialog(row)">AI 评审</el-button>
+              <div class="row-actions" @click.stop>
+                <template v-if="store.canWriteVersion">
                   <el-button v-if="row.status !== 'approved'" link type="primary" :disabled="approving"
                     @click="handleApproveSelected(row)">确认生效</el-button>
-                  <el-button v-else link type="primary" :disabled="generatingScripts || generatingIds.has(row.id)"
-                    @click="handleGenerateScripts(row)">
-                    {{ generatingIds.has(row.id) ? '生成中' : row.latest_script ? '重新生成脚本' : '生成脚本' }}
-                  </el-button>
-                  <el-tooltip :disabled="!rowRunHint(row)" :content="rowRunHint(row)" placement="top">
-                    <span :tabindex="rowRunHint(row) ? 0 : undefined"
-                      :aria-label="rowRunHint(row) ? '执行，' + rowRunHint(row) : undefined">
-                      <el-button link type="primary" :disabled="!!rowRunHint(row) || triggeringRun"
-                        @click="openRunDialog(row)">执行</el-button>
-                    </span>
-                  </el-tooltip>
+                  <el-button v-else-if="!row.latest_script" link type="primary" :disabled="generatingScripts || generatingIds.has(row.id)"
+                    @click="handleGenerateScripts(row)">{{ generatingIds.has(row.id) ? '生成中' : '生成脚本' }}</el-button>
+                  <el-button v-else link type="primary" :disabled="triggeringRun" @click="openRunDialog(row)">执行</el-button>
                 </template>
-                <el-dropdown v-if="store.canEdit" trigger="click" @click.stop>
-                  <el-button link :icon="Ellipsis" aria-label="更多操作" @click.stop />
+                <el-dropdown trigger="click" @click.stop>
+                  <el-button link :icon="Ellipsis" :aria-label="row.code + ' 更多操作'" @click.stop />
                   <template #dropdown>
                     <el-dropdown-menu>
-                      <el-dropdown-item v-if="narrow" :icon="Edit" @click="openCaseDrawer(row)">查看详情</el-dropdown-item>
+                      <el-dropdown-item :icon="Edit" @click="openCaseDrawer(row)">查看详情</el-dropdown-item>
+                      <template v-if="store.canWriteVersion">
+                        <el-dropdown-item :disabled="triggeringReview" @click="openReviewDialog(row)">AI 评审</el-dropdown-item>
+                        <el-dropdown-item v-if="row.status === 'approved' && row.latest_script"
+                          :disabled="generatingScripts || generatingIds.has(row.id)"
+                          @click="handleGenerateScripts(row)">重新生成脚本</el-dropdown-item>
+                        <el-dropdown-item v-if="rowRunHint(row)" disabled>执行 · {{ rowRunHint(row) }}</el-dropdown-item>
+                      </template>
                       <el-dropdown-item v-if="row.baseline_regression || (row.status === 'approved' && row.priority === 'P0')"
                         :disabled="!row.baseline_regression && !row.baseline_readiness?.runnable" @click="toggleRegression(row)">
                         {{ regressionAction(row) }}
@@ -1783,6 +1815,22 @@ function compactRef(refStr: string): string {
         </el-table>
         <el-pagination v-if="filteredCases.length" v-model:current-page="casePage" v-model:page-size="pageSize" :total="filteredCases.length"
           :pager-count="narrow ? 5 : 7" :page-sizes="[10, 20, 50, 100]" :layout="narrow ? 'prev, pager, next, total' : 'total, sizes, ->, prev, pager, next'" />
+        <section v-if="selectedCases.length" class="case-workflow" aria-label="批量操作">
+          <strong role="status">已选 {{ selectedCases.length }} 条
+            <span v-if="selectedElsewhere">（其他页 {{ selectedElsewhere }} 条）</span>
+          </strong>
+          <el-button v-if="store.canWriteVersion" text @click="openModuleDialog">设置模块</el-button>
+          <template v-for="step in flowSteps" :key="step.label">
+            <el-tooltip :content="step.reason || step.hint" :trigger="['hover', 'focus']" :show-after="280" placement="top">
+              <span class="flow-action" :tabindex="step.reason ? 0 : undefined"
+                :aria-label="step.reason ? step.label + '，' + step.reason : undefined">
+                <el-button :type="step.primary && !step.reason ? 'primary' : 'default'" :disabled="!!step.reason"
+                  :loading="step.busy" @click="step.action()">{{ step.label }}</el-button>
+              </span>
+            </el-tooltip>
+          </template>
+          <el-button link type="primary" @click="clearCaseSelection">清空选择</el-button>
+        </section>
       </div>
     </WorkspacePanel>
 
@@ -2267,7 +2315,7 @@ function compactRef(refStr: string): string {
             </ul>
           </div>
         </div>
-        <el-empty v-if="!loadingReviews && !reviews.length" description="当前版本暂无 AI 评审记录，可点击工具栏「AI 辅助评审」发起" />
+        <el-empty v-if="!loadingReviews && !reviews.length" description="当前版本暂无 AI 评审记录。勾选用例后，可在底部选择「AI 辅助评审」。" />
       </div>
     </el-drawer>
 
@@ -2609,23 +2657,19 @@ function compactRef(refStr: string): string {
 @media (max-width: 365px) {
   .case-suffix { display: none; }
 }
-.case-panel { padding: var(--gutter); display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; }
+.case-panel { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; }
 .case-filters {
   display: grid;
-  grid-template-columns: minmax(185px,2fr) minmax(136px,1.5fr) minmax(122px,1.2fr) repeat(3,minmax(100px,1fr)) auto auto;
+  grid-template-columns: 1.5fr 1fr 1fr 1fr 1.6fr;
   gap: 10px;
 }
-.case-filters :deep(.el-input__wrapper),
-.case-filters :deep(.el-select__wrapper),
-.case-filters .el-button { min-height: var(--el-component-size); }
-.case-filters .el-button { width: var(--el-component-size); margin: 0; padding: 0; font-size: 16px; }
 .case-panel :deep(.el-table__empty-text) { width: 100%; line-height: 1.6; }
 .case-empty {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  min-height: clamp(260px, 40vh, 400px);
+  min-height: 140px;
   padding: 28px 16px;
   gap: 6px;
   font-size: 13px;
@@ -2633,80 +2677,51 @@ function compactRef(refStr: string): string {
 }
 .case-empty strong { font-size: 16px; font-weight: 600; color: var(--text-strong); margin-top: 6px; }
 .selection-banner { background: var(--bg-active); border: 0; }
+.case-tools, .view-tabs, .scope-actions, .case-workflow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.case-tools { border-bottom: 1px solid var(--border); padding-block: 2px 8px; }
+.case-tools .el-button { margin: 0; }
+.view-tabs { margin-right: auto; gap: 22px; }
+.view-tabs button {
+  border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text);
+  display: inline-flex; align-items: center; gap: 7px; font: inherit; cursor: pointer;
+  height: 42px; margin-bottom: -9px; padding: 0 2px 8px;
+}
+.view-tabs button:hover, .view-tabs button[aria-pressed="true"] { color: var(--primary); }
+.view-tabs button[aria-pressed="true"] { border-color: currentColor; font-weight: 600; }
+.case-tools .el-input { width: clamp(205px, 17vw, 288px); }
+.status-filter { width: 134px; }
+.scope-actions { gap: 0; }
+.scope-actions .el-button { padding-inline: 8px; font-size: 13px; color: var(--text-muted); }
 .case-workflow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
-  background: var(--bg-subtle);
-  border-radius: var(--radius-md);
-  color: var(--text-muted);
-  font-size: 13px;
+  justify-self: center; position: sticky; bottom: 16px; z-index: 10; background: var(--text-strong);
+  box-shadow: 0 6px 18px #10182826; padding: 7px 12px; border-radius: 10px; gap: 4px;
 }
-.case-workflow.has-selection { background: var(--bg-active); }
-.flow-intro { display: flex; flex-direction: column; gap: 6px; }
-.flow-intro strong { color: var(--text-strong); font-size: 15px; }
-.flow-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.flow-selection .el-button { font-size: inherit; padding: 0; }
-.flow-steps {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  flex: 1;
-  max-width: 760px;
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  font-size: 12px;
-  text-align: center;
-}
-.flow-action { display: block; }
+.case-panel:has(.case-workflow) :deep(.el-table :focus-visible) { scroll-margin-bottom: 82px; }
+.case-workflow :focus-visible { outline-color: white; }
+.case-workflow strong { color: white; font-size: 13px; padding: 0 14px 0 4px; border-right: 1px solid #ffffff42; margin-right: 4px; }
+.case-workflow .el-button { background: transparent; margin: 0; border: 0; color: #fff; padding: 0 10px; }
+.case-workflow .el-button:not(.is-disabled):hover { background: #ffffff24; }
+.case-workflow .el-button.is-disabled { color: #a0a7b5; pointer-events: none; }
 .flow-action[tabindex] { cursor: not-allowed; }
-.flow-action[tabindex]:focus-visible { box-shadow: var(--ring-focus); border-radius: var(--radius-md); }
-.flow-action .el-button.is-disabled { pointer-events: none; }
-.flow-steps .scope-link { font-size: inherit; padding: 0; }
-.flow-action .el-button { width: 100%; margin-bottom: 5px; padding-inline: 4px; }
-.flow-steps .el-button.is-disabled { color: var(--text-muted); background: transparent; border-color: var(--border-strong); }
-.flow-steps .is-disabled .step-number { color: inherit; background: var(--border-subtle); }
-.has-selection .flow-action .el-button--default:not(.is-disabled) { color: var(--primary); border-color: var(--primary-border); }
-.step-number {
-  display: inline-grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  margin-right: 6px;
-  border-radius: 50%;
-  font-size: 12px;
-  background: var(--primary-soft);
-  color: var(--primary);
+.case-panel :deep(td.module-group) { vertical-align: top; background: var(--bg-subtle); }
+.module-filter {
+  display: inline-flex; gap: 6px; color: var(--text-strong); border: 0; background: none; cursor: pointer;
+  max-width: 100%; text-align: left; padding: 6px 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; line-height: 1.5;
 }
-@media (max-width: 959px) {
-  .case-workflow { flex-direction: column; align-items: stretch; padding: 10px 12px; gap: 8px; }
-  .flow-intro { flex-flow: row wrap; align-items: center; justify-content: space-between; }
-  .flow-steps { max-width: none; gap: 8px; }
-}
-@media (max-width: 620px) {
-  .flow-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .flow-action .el-button { font-size: 13px; }
-}
+.module-filter svg { flex: none; color: var(--primary); margin-top: 2px; }
+.module-filter:hover { color: var(--primary); }
 .priority { display: inline-block; background: var(--bg-subtle); padding: 0 10px; font-weight: 600; border-radius: 7px; }
 .priority-P0 { background: var(--peach); color: var(--peach-ink); }
 .priority-P1 { background: var(--lemon); color: var(--lemon-ink); }
 .priority-P2 { background: var(--lavender); color: var(--lavender-ink); }
 .case-panel :deep(.el-dropdown) { vertical-align: middle; margin-left: 10px; }
 @media (max-width: 959px) {
-  .case-filters { grid-template-columns: repeat(2,minmax(0,1fr)) var(--el-component-size); gap: 8px; }
-  .case-filters > :nth-child(4) { grid-column: 1 / -1; }
-  .case-filters > :last-child { grid-column: 3; grid-row: 2; }
+  .case-filters { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; }
   .case-panel :deep(.el-table .cell) { padding-inline: 5px; }
-  .case-filters .el-input { grid-column: span 2; }
   .case-panel .mono { font-size: 12px; }
   .case-panel .el-table .case-title { margin-block: 5px; }
-  .case-filters .el-button:first-of-type { grid-area: 1 / 3; }
   .case-panel { padding: 12px; }
   .case-empty { min-height: 240px; padding: 22px 8px; }
-  .case-empty img { width: 88px; }
   .case-panel :deep(.el-dropdown) { margin-left: 0; }
 }
 
@@ -2717,39 +2732,26 @@ function compactRef(refStr: string): string {
   height: 100%;
   justify-content: center;
 }
-.row-actions { display: flex; align-items: center; justify-content: space-between; gap: 2px; cursor: default; }
-.row-actions.has-shortcuts {
-  display: grid;
-  grid-template-columns: 36px 54px 88px 36px 24px;
-  justify-items: center;
-}
-.row-actions .el-button { margin: 0; padding: 6px 4px; min-height: 32px; font-size: 13px; }
-.row-actions .el-button.is-disabled { color: var(--text-muted); pointer-events: none; }
-.row-actions .el-button:not(.is-disabled):hover { background: var(--bg-active); }
-.case-code .priority { margin-left: 6px; padding: 0 5px; line-height: 18px; }
-.row-actions > span { display: inline-flex; }
-.row-actions > span[tabindex] { cursor: not-allowed; }
-.row-actions > span:focus-visible { box-shadow: var(--ring-focus); border-radius: var(--radius-md); }
+.row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; cursor: default; }
+.row-actions .el-button { font-size: 13px; padding: 4px; }
+.row-actions .el-button:hover { background: var(--bg-active); }
 .case-panel .row-actions :deep(.el-dropdown) { margin-left: 0; }
 .single-case { line-height: 1.6; overflow-wrap: anywhere; }
 .single-case strong { margin-right: 8px; color: var(--primary); }
 .case-title {
-  font-weight: 550;
-  color: var(--text-strong);
+  font: inherit; font-weight: 500; padding: 0; border: 0; background: none; cursor: pointer;
+  width: 100%; text-align: left; line-height: 22px; color: var(--text-strong);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block;
 }
-
-.case-sub {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  overflow-wrap: anywhere;
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--text-muted);
-}
+.case-title:hover { color: var(--primary); }
+.case-sub { display: flex; align-items: center; gap: 6px; line-height: 18px; font-size: 12px; color: var(--text-muted); }
+.case-sub > :not(.module-name) { flex-shrink: 0; }
+.case-sub > span:last-child { flex-shrink: 1; overflow-wrap: anywhere; }
+.module-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.case-panel :deep(.el-table td.el-table__cell) { padding-block: 7px; }
 .case-sub svg { flex-shrink: 0; }
 .case-defects svg { margin-right: 5px; }
-.case-code { font-size: 12px; color: var(--text-muted); }
+
 .case-activity {
   display: grid;
   gap: 3px;

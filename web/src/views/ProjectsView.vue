@@ -253,8 +253,8 @@ const repoStatusRows = computed(() => {
       path,
       exists,
       isGit,
-      branch: r.branch || '-',
-      headShort: headRaw ? headRaw.slice(0, 8) : '-',
+      branch: r.branch || '',
+      headShort: headRaw.slice(0, 8),
       dirtyCount,
       isDirty,
       note: r.error || r.note || r.head_subject || r.commit_message || '',
@@ -1628,7 +1628,7 @@ watch(
 
       <div class="projects-layout">
         <!-- 左侧项目列表 -->
-        <aside class="project-list-pane" aria-label="项目清单">
+        <aside v-if="store.projects.length !== 1" class="project-list-pane" aria-label="项目清单">
           <div class="panel-header">
             <h2 class="panel-title">项目清单 ({{ store.projects.length }})</h2>
           </div>
@@ -1652,7 +1652,6 @@ watch(
             </button>
             <el-empty v-if="!store.projects.length" description="暂无项目，点击右上角新建" :image-size="60" />
           </div>
-          <img v-if="store.projects.length < 6" class="folder-bot" src="@/assets/mint/folder.webp" alt="" />
         </aside>
 
         <!-- 右侧项目配置详情与原生上下文状态 -->
@@ -2160,8 +2159,11 @@ watch(
                             </el-table-column>
                             <el-table-column label="代码分支 / 提交编号" width="180">
                               <template #default="{ row }">
-                                <span class="mono">{{ row.branch }}</span>
-                                <span class="mono ctx-inline-meta">@{{ row.headShort }}</span>
+                                <span v-if="!row.branch && !row.headShort" class="ctx-inline-meta">暂无版本信息</span>
+                                <template v-else>
+                                  <span v-if="row.branch" class="mono">{{ row.branch }}</span>
+                                  <span v-if="row.headShort" class="mono ctx-inline-meta">@{{ row.headShort }}</span>
+                                </template>
                               </template>
                             </el-table-column>
                             <el-table-column label="代码状态" width="160" align="center">
@@ -2175,9 +2177,11 @@ watch(
                                 <span v-else class="status-pill pill-success">无未提交的修改</span>
                               </template>
                             </el-table-column>
-                            <el-table-column label="代码位置 / 说明" min-width="220" show-overflow-tooltip>
+                            <el-table-column label="代码位置 / 说明" min-width="220">
                               <template #default="{ row }">
-                                <div v-if="row.path" class="mono">{{ row.path }}</div>
+                                <el-tooltip v-if="row.path" :content="row.path" :trigger="['hover', 'focus']" :show-after="350">
+                                  <div tabindex="0" class="mono ctx-path">{{ row.path }}</div>
+                                </el-tooltip>
                                 <div v-if="row.note" style="font-size: 12px; color: var(--text-muted)">{{ row.note }}</div>
                               </template>
                             </el-table-column>
@@ -2243,7 +2247,7 @@ watch(
               </el-tabs>
             </div>
           </template>
-          <el-empty v-else description="请在左侧选择一个项目进行配置" />
+          <el-empty v-else :description="store.projects.length ? '请选择项目以查看配置' : '尚无项目，请先新建项目'" />
         </section>
         </div>
       </div>
@@ -2992,7 +2996,7 @@ watch(
 <style scoped>
 .projects-layout {
   display: grid;
-  grid-template-columns: clamp(274px,26%,356px) minmax(0, 1fr);
+  grid-template-columns: clamp(244px,22%,316px) minmax(0, 1fr);
   align-items: start;
 }
 
@@ -3022,7 +3026,7 @@ watch(
   margin-bottom: 14px;
 }
 
-@media (max-width: 1240px) {
+@media (max-width: 959px) {
   .ctx-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .ctx-kpi-box {
@@ -3096,6 +3100,7 @@ watch(
   font-weight: 600;
 }
 
+.ctx-path { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; }
 .ctx-inline-meta {
   margin-left: 6px;
   font-size: 12px;
@@ -3133,21 +3138,21 @@ watch(
 .project-item-name, .project-item-meta { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .project-item-name { font-weight: 650; font-size: 16px; color: var(--text-strong); }
 .selected { margin-left: auto; flex-shrink: 0; color: var(--success); }
-.folder-bot { align-self: center; width: 72%; margin: auto 0 14px; }
-.project-head { margin: 14px 14px 0; border: 0; background: var(--primary-soft); border-radius: 15px; }
+.project-right-col:only-child { grid-column: 1 / -1; border: 0; }
+.project-right-col:only-child .project-editor-pane { width: 100%; max-width: 1280px; margin-inline: auto; }
+.project-head { margin: 0; border: 0; padding-block: 8px; }
+.project-head .icon-tile { width: 32px; height: 32px; border-radius: 6px; }
+.project-head .icon-tile svg { width: 18px; }
 .project-heading { flex: 1 1 218px; }
 .project-nav { display: flex; align-items: center; gap: clamp(6px, 1vw, 16px); flex-wrap: wrap; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
-.project-nav button { display: inline-flex; align-items: center; gap: 4px; background: none; color: var(--text); border: 0; border-bottom: 3px solid transparent; padding: 11px 6px; font-size: 14px; line-height: 20px; white-space: nowrap; cursor: pointer; }
+.project-nav button { display: inline-flex; align-items: center; gap: 4px; background: none; color: var(--text); border: 0; border-bottom: 2px solid transparent; padding: 11px 6px; font-size: 14px; line-height: 20px; white-space: nowrap; cursor: pointer; }
 .project-nav button:hover { color: var(--primary-hover); }
 .project-nav button[aria-pressed="true"] { border-color: var(--primary); font-weight: 650; color: var(--primary); }
 .project-tabs > :deep(.el-tabs__header) { display: none; }
 .advanced { margin-block: 0 16px; }
 .advanced summary { color: var(--primary); cursor: pointer; margin-bottom: 12px; }
 @media (min-width: 960px) {
-  .project-list-pane { min-height: calc(100dvh - 193px); position: sticky; top: 16px; }
-}
-@media (max-width: 959px), (max-height: 860px) {
-  .folder-bot { display: none; }
+  .project-list-pane { min-height: calc(100dvh - 193px); position: sticky; top: 68px; }
 }
 @media (max-width: 959px) {
   .project-right-col { border-left: 0; border-top: 1px solid var(--border-subtle); }

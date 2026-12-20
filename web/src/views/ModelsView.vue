@@ -241,7 +241,7 @@ const usageChartOption = computed<EChartsOption | null>(() => {
         type: 'bar',
         stack: 'tokens',
         barMaxWidth: 22,
-        itemStyle: { color: chartColor('mint-500') },
+        itemStyle: { color: chartColor('chart-line') },
         data: usageRows.value.map((r) => r.input_tokens),
       },
       {

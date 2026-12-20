@@ -86,7 +86,6 @@ defineExpose({
       <el-tab-pane label="调度队列" name="queue" lazy>
         <div class="queue-overview">
           <div class="queue-hero">
-            <img src="@/assets/mint/working.webp" alt="" />
             <div v-if="ops.task_counts">
               <h2>正在执行 <b class="num">{{ counts.running || 0 }}</b> 个任务</h2>
               <div class="totals num">
@@ -182,15 +181,14 @@ defineExpose({
 
 <style scoped>
 .operations { min-width: 0; min-height: 180px; }
-.queue-overview { display: grid; grid-template-columns: minmax(0,1.35fr) minmax(370px,1fr); gap: var(--gutter); margin-bottom: var(--gutter); }
-.queue-hero { background: var(--panel-mint); position: relative; padding: 24px 4%; display: flex; align-items: center; color: var(--text-strong); border-radius: var(--radius-lg); min-height: clamp(180px,13vw,228px); }
-.queue-hero img { height: 96%; max-width: 42%; object-fit: contain; position: absolute; right: 2%; bottom: 2%; }
-.queue-hero h2 { margin: 0 0 12px; font-size: clamp(19px,1.6vw,27px); }
-.queue-hero b { font-size: 2.1em; line-height: 1; vertical-align: middle; }
+.queue-overview { display: grid; grid-template-columns: minmax(280px,1fr) minmax(530px,1.4fr); gap: var(--gutter); margin-bottom: var(--gutter); }
+.queue-hero { display: flex; align-items: center; padding: 14px 18px; background: var(--bg-subtle); border-radius: var(--radius-md); }
+.queue-hero h2 { margin: 0 0 8px; font-size: 16px; }
+.queue-hero b { color: var(--primary); font-size: 24px; }
 .totals { display: flex; gap: 14px; flex-wrap: wrap; max-width: 100%; }
 .totals span { font-weight: 550; }
 .failed { color: var(--danger); }
-.quota { display: flex; flex-direction: column; gap: 16px; justify-content: center; padding: var(--gutter); }
+.quota { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: var(--gutter); }
 .quota strong { color: var(--primary); font-size: 20px; }
 .quota .el-input-number { width: 130px; }
 .quota .el-button { margin-left: auto; }
@@ -202,16 +200,12 @@ small { font-size: 13px; font-weight: 400; color: var(--text-muted); }
 @media (max-width: 959px) {
   .workflow .icon-tile { display: none; }
   .queue-overview { grid-template-columns: minmax(0,1fr); }
-  .queue-hero { min-height: 150px; }
-  .queue-hero > div { max-width: 58%; }
   .queue-hero h2 { font-size: 16px; text-wrap: balance; }
   .totals { gap: 8px; }
 }
 @media (max-width: 370px) {
   .queue-hero h2 { font-size: 14px; }
   .queue-hero b { font-size: 1.6em; }
-  .queue-hero > div { max-width: 63%; }
-  .queue-hero img { max-width: 36%; }
 }
 .schedule { margin: 16px 0; }
 </style>

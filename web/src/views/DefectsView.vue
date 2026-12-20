@@ -178,10 +178,14 @@ const matchingDefects = computed(() => {
   })
 })
 
-const filteredDefects = computed(() => filterStatus.value
-  ? matchingDefects.value.filter(d => d.status === filterStatus.value)
-  : matchingDefects.value
-)
+// 与驾驶舱的未解决缺陷保持一致，待确认也计入上线风险。
+const filteredDefects = computed(() => {
+  const status = filterStatus.value
+  if (!status) return matchingDefects.value
+  return matchingDefects.value.filter(d => status === 'unresolved'
+    ? d.status === 'pending_confirm' || d.status === 'open'
+    : d.status === status)
+})
 
 const defectPage = ref(1)
 const pageSize = ref(20)
@@ -259,9 +263,7 @@ async function loadMeta() {
 watch(
   () => route.query.status,
   (st) => {
-    if (typeof st === 'string') {
-      filterStatus.value = st
-    }
+    filterStatus.value = typeof st === 'string' && (st === 'unresolved' || Object.hasOwn(statusCounts.value, st)) ? st : ''
   },
   { immediate: true }
 )
@@ -661,7 +663,7 @@ async function submitCreate() {
       </template>
       <VersionWriteHint action="录入缺陷" />
 
-      <!-- 状态统计快捷胶囊 -->
+      <!-- 状态筛选 -->
       <div class="status-bar" role="group" aria-label="按缺陷状态快速筛选">
         <button
           type="button"
@@ -673,6 +675,13 @@ async function submitCreate() {
           <span>全部缺陷</span>
           <strong class="num">{{ matchingDefects.length }}</strong>
         </button>
+        <el-tooltip content="包含待确认和已确认未修复的缺陷，与概览统计一致" :trigger="['hover', 'focus']" :show-after="300">
+          <button type="button" class="stat-chip" :class="{ active: filterStatus === 'unresolved' }"
+            :aria-pressed="filterStatus === 'unresolved'" @click="filterStatus = 'unresolved'">
+            <span>未解决</span>
+            <strong class="num">{{ statusCounts.pending_confirm + statusCounts.open }}</strong>
+          </button>
+        </el-tooltip>
         <button
           type="button"
           class="stat-chip"
@@ -842,7 +851,7 @@ async function submitCreate() {
         :layout="narrow ? 'prev, pager, next, total' : 'total, sizes, ->, prev, pager, next'" />
     </section>
 
-    <el-drawer v-model="detailDrawer" title="缺陷详情" size="var(--drawer-detail)" destroy-on-close>
+    <el-drawer v-model="detailDrawer" title="缺陷详情" size="min(1060px, 92vw)" destroy-on-close>
       <div v-if="activeDefect" ref="detailBody" class="defect-drawer-body">
         <div class="defect-head">
           <div class="defect-tags">
@@ -906,6 +915,10 @@ async function submitCreate() {
           </div>
         </div>
 
+        <div v-if="store.canEdit" class="filter-group verify-actions">
+          <el-button :icon="Refresh" :loading="reproducing" @click="handleReproduceDefect">独立复现</el-button>
+          <el-button type="primary" :icon="VideoPlay" @click="openVerifyDialog">验证修复结果</el-button>
+        </div>
         <div class="compare-grid">
           <div class="compare-card">
             <div class="section-cap"><CircleCheck :size="18" /> 预期结果</div>
@@ -920,7 +933,6 @@ async function submitCreate() {
         </div>
 
         <div v-if="activeOrigin === 'ai'" class="assistant-note">
-          <img src="@/assets/mint/assistant.webp" alt="" />
           <div>
             <div class="section-cap">AI 原因分析 <span>推测</span></div>
             <MarkdownViewer ai :content="activeDefect.root_cause || '暂无原因分析'" />
@@ -944,10 +956,6 @@ async function submitCreate() {
           </div>
         </div>
 
-        <div v-if="store.canEdit" class="filter-group verify-actions">
-          <el-button :icon="Refresh" :loading="reproducing" @click="handleReproduceDefect">独立复现</el-button>
-          <el-button type="primary" :icon="VideoPlay" @click="openVerifyDialog">验证修复结果</el-button>
-        </div>
         <!-- AQA-08 首屏证据摘要卡 -->
         <div v-if="evidenceSummary" class="sub-box" style="background: var(--bg-subtle)">
           <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
@@ -1238,11 +1246,11 @@ async function submitCreate() {
 </template>
 
 <style scoped>
-.status-bar { display: flex; padding: 9px; gap: 8px; overflow-x: auto; }
-.stat-chip { flex: 1; display: inline-flex; gap: 7px; align-items: center; justify-content: center; min-height: 40px; white-space: nowrap; padding: 8px 16px; border: 0; border-radius: var(--radius-md); background: transparent; color: var(--text); font-size: 15px; cursor: pointer; }
-.stat-chip:hover { background: var(--bg-hover); }
-.stat-chip.active { background: var(--bg-active); color: var(--text-strong); font-weight: 650; }
-.defect-list { padding: 14px; }
+.status-bar { display: flex; gap: 24px; overflow-x: auto; border-bottom: 1px solid var(--border); }
+.stat-chip { display: flex; gap: 6px; align-items: center; white-space: nowrap; padding: 9px 2px; border: 0; border-bottom: 2px solid transparent; background: transparent; font: inherit; color: var(--text-muted); cursor: pointer; }
+.stat-chip:hover { color: var(--primary-hover); }
+.stat-chip.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
+.defect-list { border: 0; padding: 0; }
 .defect-list .filter-group { margin-bottom: 12px; }
 .filter-meta { margin-bottom: 6px; }
 .defect-list :deep(.el-dropdown) { vertical-align: middle; margin-left: 8px; }
@@ -1278,12 +1286,11 @@ async function submitCreate() {
 .case-list .mono { flex: none; max-width: 42%; }
 .origin.manual { color: var(--primary); }
 .origin.ai { color: var(--lavender-ink); }
-.assistant-note { display: flex; align-items: center; background: var(--lavender); border-radius: var(--radius-md); gap: 16px; padding: 12px 16px 12px 8px; min-height: 88px; }
-.assistant-note img { align-self: end; width: 78px; margin-bottom: -12px; }
+.assistant-note { background: var(--bg-subtle); border-radius: var(--radius-md); padding: 12px 16px; }
 .assistant-note > div { min-width: 0; }
 .assistant-note .md-prose, .compare-card .md-prose { margin-top: 6px; }
 .assistant-note span { color: var(--lavender-ink); font-size: 12px; }
-.verify-actions .el-button { flex: 1; }
+.verify-actions { justify-content: flex-end; }
 @media (max-width: 600px) {
   .defect-list { padding: 8px; }
   .defect-list .filter-group { gap: 6px; }
@@ -1327,6 +1334,7 @@ async function submitCreate() {
 
 .compare-grid {
   display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
   gap: 12px;
 }
 
@@ -1338,7 +1346,7 @@ async function submitCreate() {
   background: var(--bg-surface);
 }
 
-.compare-card { min-width: 0; background: var(--primary-soft); border: none; }
+.compare-card { min-width: 0; background: var(--bg-subtle); border: none; overflow-wrap: anywhere; }
 .compare-card svg { color: var(--success); vertical-align: middle; }
 .compare-actual { background: var(--danger-soft); }
 .compare-actual svg { color: var(--danger); }

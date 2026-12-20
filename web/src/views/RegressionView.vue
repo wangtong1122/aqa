@@ -24,6 +24,7 @@ import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 const router = useRouter()
 const store = useAppStore()
 const compactTable = useMedia('(max-width: 959px)')
+const inlineModule = useMedia('(max-width: 1239px)')
 const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
 // 核心回归始终属于项目基线版本，不跟顶部子版本切换器联动
@@ -284,6 +285,7 @@ function compactRef(refStr: string): string {
   <div v-loading="loading" class="page-wrap">
     <WorkspacePanel
       title="核心回归测试"
+      hint="回归清单由各子版本共用。仅可加入已评审且脚本验证通过的 P0 用例，请到「测试用例」维护脚本。"
       :icon="RotateCcw"
       refresh-label="刷新回归用例"
       @refresh="loadData()"
@@ -310,10 +312,6 @@ function compactRef(refStr: string): string {
           执行核心回归
         </el-button>
       </template>
-
-      <div class="baseline-note">
-        从子版本加入已评审、脚本已验证的 P0 用例。用例和脚本在「测试用例」中维护。
-      </div>
 
       <!-- 汇总指标条 -->
       <section class="summary-strip metric-strip workspace-body">
@@ -358,7 +356,7 @@ function compactRef(refStr: string): string {
           <el-table-column v-if="!compactTable" prop="code" label="用例编号" width="130">
             <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
           </el-table-column>
-          <el-table-column v-if="!compactTable" label="优先级" width="76" align="center">
+          <el-table-column v-if="!inlineModule" label="优先级" width="76" align="center">
             <template #default="{ row }">
               <el-tag :type="row.priority === 'P0' ? 'danger' : 'warning'" size="small" effect="plain">{{ row.priority }}</el-tag>
             </template>
@@ -370,7 +368,7 @@ function compactRef(refStr: string): string {
               </span>
             </template>
           </el-table-column>
-          <el-table-column v-if="!compactTable" label="维度 / 模块" width="128">
+          <el-table-column v-if="!inlineModule" label="维度 / 模块" width="128">
             <template #default="{ row }">
               <div>{{ DIMENSION_LABELS[row.dimension] || row.dimension }}</div>
               <div style="font-size: 12px; color: var(--text-muted)">{{ row.module || '-' }}</div>
@@ -378,62 +376,70 @@ function compactRef(refStr: string): string {
           </el-table-column>
           <el-table-column prop="title" label="用例标题" :min-width="compactTable ? 140 : 230">
             <template #default="{ row }">
-              <div>{{ row.title }}</div>
+              <small v-if="inlineModule" class="regression-meta">
+                {{ row.priority }} · {{ DIMENSION_LABELS[row.dimension] || row.dimension }} · {{ row.module || '未归类' }}
+              </small>
+              <el-tooltip :content="row.title" :trigger="['hover', 'focus']" :show-after="350" placement="top">
+                <div class="regression-title" tabindex="0">{{ row.title }}</div>
+              </el-tooltip>
               <small v-if="!row.baseline_readiness.runnable" class="blocked-reason">{{ row.baseline_readiness.reason }}</small>
               <template v-if="compactTable">
-                <small>{{ row.code }} · {{ row.priority }} · {{ row.regression_kind === 'api' ? '接口' : '页面' }}</small>
+                <small>{{ row.code }} · {{ row.regression_kind === 'api' ? '接口' : '页面' }}</small>
                 <div class="filter-group">
                   <el-button link type="primary" @click="goCaseDetail(row)">{{ row.baseline_readiness.runnable ? '查看用例' : '去维护' }}</el-button>
                   <el-button link type="danger" @click="removeFromRegression(row)">移出</el-button>
                 </div>
               </template>
-              <div v-if="hasTrace(row.trace)" class="trace-tags">
-                <span
-                  v-for="refItem in extractTraceTags(row.trace).codeRefs.slice(0, 2)"
-                  :key="`c-${refItem}`"
-                  class="trace-chip trace-chip-code mono"
-                  :title="`源码: ${refItem}`"
-                >
-                  源码 {{ compactRef(refItem) }}
-                </span>
-                <span
-                  v-if="extractTraceTags(row.trace).codeRefs.length > 2"
-                  class="trace-chip trace-chip-code mono"
-                  :title="extractTraceTags(row.trace).codeRefs.join('\n')"
-                >
-                  +{{ extractTraceTags(row.trace).codeRefs.length - 2 }}
-                </span>
-                <span
-                  v-for="ep in extractTraceTags(row.trace).apiEndpoints.slice(0, 2)"
-                  :key="`a-${ep}`"
-                  class="trace-chip trace-chip-api mono"
-                  :title="`接口: ${ep}`"
-                >
-                  {{ ep }}
-                </span>
-                <span
-                  v-if="extractTraceTags(row.trace).apiEndpoints.length > 2"
-                  class="trace-chip trace-chip-api mono"
-                  :title="extractTraceTags(row.trace).apiEndpoints.join('\n')"
-                >
-                  +{{ extractTraceTags(row.trace).apiEndpoints.length - 2 }}
-                </span>
-                <span
-                  v-for="tbl in extractTraceTags(row.trace).dbTables.slice(0, 2)"
-                  :key="`d-${tbl}`"
-                  class="trace-chip trace-chip-db mono"
-                  :title="`库表: ${tbl}`"
-                >
-                  表 {{ tbl }}
-                </span>
-                <span
-                  v-if="extractTraceTags(row.trace).dbTables.length > 2"
-                  class="trace-chip trace-chip-db mono"
-                  :title="extractTraceTags(row.trace).dbTables.join('\n')"
-                >
-                  +{{ extractTraceTags(row.trace).dbTables.length - 2 }}
-                </span>
-              </div>
+              <details v-if="hasTrace(row.trace)">
+                <summary class="trace-summary">查看关联源码、接口和数据表</summary>
+                <div class="trace-tags">
+                  <span
+                    v-for="refItem in extractTraceTags(row.trace).codeRefs.slice(0, 2)"
+                    :key="`c-${refItem}`"
+                    class="trace-chip trace-chip-code mono"
+                    :title="`源码: ${refItem}`"
+                  >
+                    源码 {{ compactRef(refItem) }}
+                  </span>
+                  <span
+                    v-if="extractTraceTags(row.trace).codeRefs.length > 2"
+                    class="trace-chip trace-chip-code mono"
+                    :title="extractTraceTags(row.trace).codeRefs.join('\n')"
+                  >
+                    +{{ extractTraceTags(row.trace).codeRefs.length - 2 }}
+                  </span>
+                  <span
+                    v-for="ep in extractTraceTags(row.trace).apiEndpoints.slice(0, 2)"
+                    :key="`a-${ep}`"
+                    class="trace-chip trace-chip-api mono"
+                    :title="`接口: ${ep}`"
+                  >
+                    {{ ep }}
+                  </span>
+                  <span
+                    v-if="extractTraceTags(row.trace).apiEndpoints.length > 2"
+                    class="trace-chip trace-chip-api mono"
+                    :title="extractTraceTags(row.trace).apiEndpoints.join('\n')"
+                  >
+                    +{{ extractTraceTags(row.trace).apiEndpoints.length - 2 }}
+                  </span>
+                  <span
+                    v-for="tbl in extractTraceTags(row.trace).dbTables.slice(0, 2)"
+                    :key="`d-${tbl}`"
+                    class="trace-chip trace-chip-db mono"
+                    :title="`库表: ${tbl}`"
+                  >
+                    表 {{ tbl }}
+                  </span>
+                  <span
+                    v-if="extractTraceTags(row.trace).dbTables.length > 2"
+                    class="trace-chip trace-chip-db mono"
+                    :title="extractTraceTags(row.trace).dbTables.join('\n')"
+                  >
+                    +{{ extractTraceTags(row.trace).dbTables.length - 2 }}
+                  </span>
+                </div>
+              </details>
             </template>
           </el-table-column>
           <el-table-column v-if="!compactTable" label="执行条件" width="165" align="center">
@@ -465,7 +471,8 @@ function compactRef(refStr: string): string {
         <h2 class="panel-title">近期回归记录与失败原因分析（{{ runs.length }}）</h2>
       </div>
       <div class="panel-body" style="padding: 0">
-        <el-table :data="runs" row-key="id" @expand-change="onRunExpandChange">
+        <el-table :data="runs" row-key="id" @expand-change="onRunExpandChange"
+          empty-text="暂无回归记录。执行核心回归后，可在这里查看批次结果和失败原因。">
           <el-table-column type="expand">
             <template #default="{ row }">
               <div v-loading="loadingRunDetailId === row.id" class="expand-inner">
@@ -692,7 +699,9 @@ function compactRef(refStr: string): string {
 
 <style scoped>
 .blocked-reason, .script-version { display: block; margin-top: 4px; font-size: 12px; color: var(--text-muted); }
-.baseline-note { padding: 12px var(--gutter) 0; color: var(--text-muted); font-size: 13px; overflow-wrap: anywhere; }
+.regression-meta { display: block; color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
+.regression-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.trace-summary { color: var(--text-muted); font-size: 12px; cursor: pointer; }
 .summary-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

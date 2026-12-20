@@ -38,6 +38,15 @@ const activeReport = computed(
   () => reports.value.find((r) => r.id === selectedReportId.value) || reports.value[0] || null
 )
 
+// 仅整理预览中与页头重复的标题及历史模板的空分数，保留原报告及导出内容。
+const previewMarkdown = computed(() => {
+  const report = activeReport.value
+  if (!report) return ''
+  const lines = report.content_md.split('\n')
+  if (/^#\s+/.test(lines[0]) && lines[0].slice(1).trim() === report.title.trim()) lines.shift()
+  return lines.join('\n').replace(/质量评分\s*[:：]?\s*(?:None|null)\s*\/\s*100/g, '质量评分未评估')
+})
+
 function gateSummary(gate?: ReleaseGate) {
   const decision = gate?.decision || 'UNASSESSED'
   const label = GATE_DECISION_MAP[decision]?.label || decision
@@ -283,7 +292,7 @@ async function saveTemplate() {
 
     <!-- 左右分栏：历史报告清单 + 在线渲染预览 -->
     <div class="reports-layout">
-      <aside class="panel report-list-pane">
+      <aside v-if="reports.length > 1" class="panel report-list-pane">
         <div class="panel-header">
           <h2 class="panel-title">本版本已生成报告（{{ reports.length }}）</h2>
         </div>
@@ -311,7 +320,6 @@ async function saveTemplate() {
             </div>
             <div class="report-item-by">生成人：{{ rep.created_by }}</div>
           </button>
-          <p v-if="!reports.length" class="page-desc">本版本还没有报告</p>
         </div>
       </aside>
 
@@ -325,18 +333,17 @@ async function saveTemplate() {
               </div>
             </div>
             <div class="filter-group">
-              <el-button size="small" :icon="Download" :loading="exporting" @click="handleExport('md')">
-                导出 Markdown
-              </el-button>
-              <el-button size="small" :icon="Download" :loading="exporting" @click="handleExport('html')">
-                导出网页 (HTML)
-              </el-button>
-              <el-button size="small" :icon="Printer" @click="handlePrintPdf">
-                打印 / 存 PDF
-              </el-button>
-              <el-button size="small" type="primary" :icon="Download" :loading="exporting" @click="handleExport('docx')">
-                导出 Word
-              </el-button>
+              <el-dropdown trigger="click">
+                <el-button :icon="Download" :loading="exporting">导出报告</el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item @click="handleExport('docx')">Word</el-dropdown-item>
+                    <el-dropdown-item @click="handleExport('md')">Markdown</el-dropdown-item>
+                    <el-dropdown-item @click="handleExport('html')">网页 HTML</el-dropdown-item>
+                    <el-dropdown-item :icon="Printer" divided @click="handlePrintPdf">打印 / 存 PDF</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
             </div>
           </div>
 
@@ -370,18 +377,17 @@ async function saveTemplate() {
               </strong>
             </div>
             <div class="r-kpi">
-              <span class="r-kpi-label">未修复缺陷</span>
+              <span class="r-kpi-label">未解决缺陷</span>
               <strong class="num" style="color: var(--danger)">{{ activeReport.stats.stats.defects_open }}</strong>
             </div>
           </div>
 
           <div class="panel-body report-render-box">
-            <MarkdownViewer :content="activeReport.content_md" />
+            <MarkdownViewer :content="previewMarkdown" />
           </div>
         </template>
         <div v-else class="panel-body">
           <div class="report-empty">
-            <img src="@/assets/mint/folder.webp" alt="" />
             <h2 class="panel-title">报告预览</h2>
             <p>生成或选择一份报告，即可在这里预览和导出。</p>
           </div>
@@ -450,7 +456,7 @@ async function saveTemplate() {
 </template>
 
 <style scoped>
-.report-generator { border: 0; padding: var(--gutter); }
+.report-generator { border: 0; padding: 0; }
 .report-generator .filter-group { gap: 14px; }
 .report-template { width: 260px; }
 .report-title-input { max-width: 340px; }
@@ -461,20 +467,30 @@ async function saveTemplate() {
   .report-generator .filter-group > * { width: 100%; max-width: none; }
 }
 .report-empty { padding: 36px 12px; text-align: center; color: var(--text-muted); }
-.report-empty img { display: block; width: 160px; margin: 0 auto 16px; }
 .reports-layout {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
+  grid-template-columns: 260px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
 
-/* 桌面两列共用可用高度，窄屏让报告正文随页面滚动。 */
+/* 只有一份报告时直接阅读，避免单条目录和嵌套纵向滚动。 */
+.report-preview-pane:only-child {
+  grid-column: 1 / -1;
+  width: 100%;
+  max-width: 1200px;
+  margin-inline: auto;
+  max-height: none;
+  overflow: visible;
+}
+.report-preview-pane:only-child .report-render-box { overflow-y: visible; }
+.report-preview-pane .panel-header > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+
 @media (min-width: 1041px) {
   .report-list-pane, .report-preview-pane {
     display: flex;
     flex-direction: column;
-    max-height: max(320px, calc(100dvh - 260px));
+    max-height: max(320px, calc(100dvh - 204px));
     overflow-y: auto;
   }
   .report-items { overflow-y: auto; }
@@ -546,7 +562,7 @@ async function saveTemplate() {
 .report-kpi-strip {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 8px 16px;
   flex-wrap: wrap;
   padding: 12px 18px;
   background: var(--bg-subtle);

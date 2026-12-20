@@ -2,7 +2,7 @@
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import { runKindLabel } from '@/utils/runHistory'
 import { chartColor } from '@/utils/theme'
-import { LayoutDashboard, Sparkles, Layers, ShieldCheck, Bug, CodeXml, TriangleAlert, ChevronRight } from '@lucide/vue'
+import { LayoutDashboard, Sparkles, Layers, ShieldCheck, Bug, TriangleAlert, ChevronRight } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -31,6 +31,8 @@ const data = ref<CockpitData | null>(null)
 const exporting = ref(false)
 
 // 门禁决策弹窗
+const showAllRuns = ref(false)
+const evidenceOpen = ref(false)
 const decisionDialog = ref(false)
 const decisionSummary = ref('')
 const recordingDecision = ref(false)
@@ -61,7 +63,12 @@ async function loadCockpit() {
 watch(
   () => [store.activeProjectId, store.activeVersionId, store.lastCompletedSeq],
   ([project, version], previous) => {
-    if (project !== previous?.[0] || version !== previous?.[1]) data.value = null
+    if (project !== previous?.[0] || version !== previous?.[1]) {
+      data.value = null
+      evidenceOpen.value = false
+      showAllRuns.value = false
+      decisionDialog.value = false
+    }
     void loadCockpit()
   },
   { immediate: true }
@@ -86,6 +93,19 @@ const totalTokens = computed(() => {
   return (u.input_tokens || 0) + (u.output_tokens || 0)
 })
 
+const evidenceGroups = computed(() => {
+  const gate = data.value?.gate
+  return [
+    { title: '失败的 P0 用例', items: gate?.failed_p0 || [] },
+    { title: '结果过期的 P0 用例', items: gate?.stale_p0 || [] },
+    { title: '未执行或未审批的 P0 用例', items: gate?.unexecuted_p0 || [] },
+  ].filter(group => group.items.length)
+})
+
+function percent(count: number, total: number) {
+  return total ? Math.min(100, Math.round(count * 1000 / total) / 10) : 0
+}
+
 const coverage = computed(() => data.value?.layered_coverage?.api)
 
 // ECharts 1: 缺陷级别与跨版本质量趋势图
@@ -99,7 +119,10 @@ const trendOption = computed<EChartsOption | null>(() => {
     },
     legend: {
       type: 'scroll',
-      selected: { 致命缺陷: false, 严重缺陷: false, 其他缺陷: false, 'P0/P1 回归通过率(%)': false },
+      selected: {
+        质量评分: list.some(x => x.quality_score != null),
+        'P0/P1 回归通过率(%)': list.some(x => x.reg_pass_rate != null),
+      },
       top: 0,
       textStyle: { fontSize: 12, color: chartColor('text') },
     },
@@ -163,9 +186,9 @@ const trendOption = computed<EChartsOption | null>(() => {
         label: { show: list.length <= 10, color: chartColor('text-strong'), fontWeight: 600 },
         smooth: true,
         connectNulls: false,
-        areaStyle: { color: chartColor('mint-100') },
-        lineStyle: { width: 3, color: chartColor('mint-500') },
-        itemStyle: { color: chartColor('mint-500') },
+        areaStyle: { color: chartColor('chart-fill'), opacity: 0.35 },
+        lineStyle: { width: 3, color: chartColor('chart-line') },
+        itemStyle: { color: chartColor('chart-line') },
         data: list.map((x) => x.quality_score),
       },
       {
@@ -220,9 +243,9 @@ const radarOption = computed<EChartsOption | null>(() => {
         type: 'radar',
         symbol: 'circle',
         symbolSize: 6,
-        areaStyle: { color: chartColor('mint-200') },
-        lineStyle: { color: chartColor('mint-500'), width: 2 },
-        itemStyle: { color: chartColor('mint-500') },
+        areaStyle: { color: chartColor('chart-fill') },
+        lineStyle: { color: chartColor('chart-line'), width: 2 },
+        itemStyle: { color: chartColor('chart-line') },
         data: [
           {
             value: list.map((r) => r.score),
@@ -328,170 +351,142 @@ function handleRunRowClick(row: { id: string }) {
       </el-empty>
 
       <template v-else-if="data && data.stats && data.gate">
-        <section class="summary-grid workspace-body">
-          <div class="gate-banner">
-            <img src="@/assets/mint/shield.webp" alt="" />
-            <div class="gate-info">
-              <h2>质量评分</h2>
-              <div class="score num" :class="{ pending: !hasQualityScore }">
-                {{ qualityScoreText }}<small v-if="hasQualityScore"> / 100</small>
-              </div>
-              <div class="gate-title-row">
-                <span class="status-pill" :class="gateMeta.pill">
-                  <ShieldCheck v-if="gateMeta.pill === 'pill-success'" /><TriangleAlert v-else />
-                  {{ gateMeta.label }}
-                </span>
-                <span v-if="data.gate.scope_level === 'partial'" class="status-pill pill-warning">局部结论</span>
-
-              </div>
-              <el-button :icon="Stamp" @click="openRecordDecision">记录上线结论 <ChevronRight :size="16" /></el-button>
-            </div>
-
-              <div
-                v-if="
-                  (data.gate.blocking_reasons && data.gate.blocking_reasons.length) ||
-                  (data.gate.unexecuted_p0 && data.gate.unexecuted_p0.length) ||
-                  (data.gate.stale_p0 && data.gate.stale_p0.length) ||
-                  (data.gate.failed_p0 && data.gate.failed_p0.length)
-                "
-                class="gate-evidence-gap"
-              >
-                <div v-if="data.gate.blocking_reasons?.length" class="gap-row">
-                  <span class="gap-title">阻断原因：</span>
-                  <span v-for="r in data.gate.blocking_reasons" :key="r.code" class="gap-chip gap-chip--danger">
-                    {{ r.label }}
-                  </span>
-                </div>
-                <div v-if="data.gate.failed_p0?.length" class="gap-row">
-                  <span class="gap-title">失败 P0（{{ data.gate.failed_p0.length }}）：</span>
-                  <span v-for="c in data.gate.failed_p0.slice(0, 8)" :key="c.id" class="gap-chip mono" :title="c.detail">
-                    {{ c.code }} {{ c.title }}
-                  </span>
-                </div>
-                <div v-if="data.gate.stale_p0?.length" class="gap-row">
-                  <span class="gap-title">过期 P0（{{ data.gate.stale_p0.length }}）：</span>
-                  <span v-for="c in data.gate.stale_p0.slice(0, 8)" :key="c.id" class="gap-chip mono" :title="c.detail">
-                    {{ c.code }} {{ c.title }}
-                  </span>
-                </div>
-                <div v-if="data.gate.unexecuted_p0?.length" class="gap-row">
-                  <span class="gap-title">未执行/未审批 P0（{{ data.gate.unexecuted_p0.length }}）：</span>
-                  <span v-for="c in data.gate.unexecuted_p0.slice(0, 8)" :key="c.id" class="gap-chip mono" :title="c.detail">
-                    {{ c.code }} {{ c.title }}
-                  </span>
-                </div>
-              </div>
-            <details class="gate-details">
-              <summary>查看评估依据</summary>
-              <p>{{ data.gate.summary }}</p>
-              <div class="gate-checks">
-                <div
-                  v-for="item in data.gate.checklist"
-                  :key="item.key"
-                  class="gate-check-pill"
-                  :class="item.passed ? 'check-ok' : 'check-fail'"
-                >
-                  <el-icon>
-                    <CircleCheck v-if="item.passed" />
-                    <CircleClose v-else />
-                  </el-icon>
-                  <span>{{ item.label }}</span>
-                  <span class="check-detail num">{{ item.detail }}</span>
-                </div>
-              </div>
-
-            </details>
+        <section class="gate-summary">
+          <div class="gate-info">
+            <h2 :class="gateMeta.pill">
+              <ShieldCheck v-if="gateMeta.pill === 'pill-success'" :size="23" />
+              <TriangleAlert v-else :size="23" />{{ gateMeta.label }}
+            </h2>
+            <span v-if="data.gate.scope_level === 'partial'" class="status-pill pill-warning">局部结论</span>
+            <span class="score num">
+              {{ hasQualityScore ? '质量评分 ' + qualityScoreText + ' / 100' : data.gate.evidence_sufficient === false ? '证据不足，暂未评分' : '质量评分未评估' }}
+            </span>
+            <el-button link type="primary" @click="evidenceOpen = true">查看评估依据 <ChevronRight :size="14" /></el-button>
+            <el-button class="record" :icon="Stamp" @click="openRecordDecision">记录上线结论</el-button>
           </div>
-          <div class="metrics">
-          <div
-            role="button"
-            tabindex="0"
-            class="kpi-card tone-lemon kpi-card--interactive"
-            @click="router.push('/test-cases')"
-            @keydown.enter.self="router.push('/test-cases')"
-            @keydown.space.prevent.self="router.push('/test-cases')"
-          >
-            <div class="kpi-label">
-              <Layers :size="23" /><span>已生效用例</span>
-              <el-icon class="kpi-arrow"><ArrowRight /></el-icon>
-            </div>
-            <div class="kpi-value num">
-              {{ data.stats.cases_approved }}
-              <span class="kpi-denom">/ {{ data.stats.cases_total }}</span>
-            </div>
-            <div class="kpi-sub">
-              <button
-                v-if="data.stats.cases_rule_changed > 0"
-                type="button"
-                class="warn-link"
-                @click.stop="router.push('/test-cases?status=rule_changed')"
-              >
-                <el-icon><WarningFilled /></el-icon>
-                规则已变需核对 {{ data.stats.cases_rule_changed }} 条
-              </button>
-              <span v-else class="num">
-                待评审 {{ data.stats.cases_in_review }} 条
-                <template v-if="data.stats.p0_summary && data.stats.p0_summary.total > 0">
-                  · P0 执行 {{ data.stats.p0_summary.executed }}/{{ data.stats.p0_summary.total }}，通过
-                  {{ data.stats.p0_summary.passed }}/{{ data.stats.p0_summary.executed }}
-                </template>
-                <template v-else-if="data.stats.exec_coverage"> · {{ data.stats.exec_coverage }}</template>
-              </span>
-            </div>
-          </div>
-
-          <button type="button" class="kpi-card tone-lavender kpi-card--interactive" @click="router.push('/regression')">
-            <div class="kpi-label">
-              <ShieldCheck :size="23" /><span>核心回归通过率</span>
-              <el-icon class="kpi-arrow"><ArrowRight /></el-icon>
-            </div>
-            <div
-              class="kpi-value num"
-              :style="{
-                color:
-                  data.stats.reg_pass_rate_num === null
-                    ? 'var(--text-muted)'
-                    : data.stats.reg_pass_rate_num >= 95
-                      ? 'var(--success)'
-                      : 'var(--warning)',
-              }"
-            >
-              {{ data.stats.reg_pass_rate_num !== null ? `${data.stats.reg_pass_rate_num}%` : '待执行' }}
-            </div>
-            <div class="kpi-sub num">
-              {{ data.stats.reg_coverage || `回归 ${data.stats.regression_total} 条` }} · 通过 {{ data.stats.reg_pass_rate }}
-            </div>
-          </button>
-
-          <button type="button" class="kpi-card tone-peach kpi-card--interactive" @click="router.push('/defects?status=open')">
-            <div class="kpi-label">
-              <Bug :size="23" /><span>未修复缺陷</span>
-              <el-icon class="kpi-arrow"><ArrowRight /></el-icon>
-            </div>
-            <div class="kpi-value num" :style="{ color: data.stats.defects_open > 0 ? 'var(--danger)' : 'var(--success)' }">
-              {{ data.stats.defects_open }}
-            </div>
-            <div class="kpi-sub">
-              <span class="sev-chip sev-critical num">致命 {{ data.stats.open_sev.critical }}</span>
-              <span class="sev-chip sev-major num">严重 {{ data.stats.open_sev.major }}</span>
-              <span class="num">已关闭 {{ data.stats.defects_closed }}</span>
-            </div>
-          </button>
-
-          <a class="kpi-card tone-sky kpi-card--interactive" href="#api-coverage" v-if="coverage">
-            <div class="kpi-label"><CodeXml :size="23" /><span>接口覆盖率</span></div>
-            <div class="kpi-value num">{{ coverage.total ? coverage.runtime_pct + '%' : '暂无数据' }}</div>
-            <div class="kpi-sub">实际调用 {{ coverage.runtime_visited }} / {{ coverage.total }}</div>
-            <el-progress :percentage="Math.min(100,coverage.runtime_pct)" :show-text="false" />
-          </a>
-          <div v-else class="kpi-card tone-sky"><div class="kpi-label"><CodeXml :size="23" /><span>接口覆盖率</span></div>暂无数据</div>
-          </div>
+          <p v-if="data.gate.blocking_reasons?.length" class="reasons">
+            {{ data.gate.blocking_reasons.map(reason => reason.label).join(' · ') }}
+          </p>
         </section>
+        <div class="brief">
+          <section>
+            <h2 class="panel-title">上线前检查</h2>
+            <button v-for="group in evidenceGroups" :key="group.title" class="brief-row" @click="evidenceOpen = true">
+              <TriangleAlert :size="18" class="alert-icon" />
+              <span>
+                <b>{{ group.title }} · {{ group.items.length }} 条</b>
+                <small>{{ group.items[0].code }}　{{ group.items[0].title }}</small>
+              </span>
+              <ChevronRight :size="16" />
+            </button>
+            <router-link v-if="!evidenceGroups.length" class="brief-row" to="/regression">
+              <ShieldCheck :size="18" />
+              <span><b>核心回归</b><small>{{ data.stats.reg_coverage || '查看回归执行情况' }}</small></span>
+              <ChevronRight :size="16" />
+            </router-link>
+            <router-link class="brief-row" to="/defects?status=unresolved">
+              <Bug :size="18" />
+              <span>
+                <b>未解决缺陷 · {{ data.stats.defects_open }} 个</b>
+                <small>待确认 {{ data.stats.defects_pending }}　致命 {{ data.stats.open_sev.critical }}　严重 {{ data.stats.open_sev.major }}　已关闭 {{ data.stats.defects_closed }}</small>
+              </span>
+              <ChevronRight :size="16" />
+            </router-link>
+            <router-link v-if="data.stats.cases_rule_changed" class="brief-row" to="/test-cases?status=rule_changed">
+              <Layers :size="18" /><b>规则已变，需核对 {{ data.stats.cases_rule_changed }} 条用例</b><ChevronRight :size="16" />
+            </router-link>
+          </section>
+          <section class="progress-list num">
+            <h2 class="panel-title">测试进度</h2>
+            <router-link to="/test-cases" class="progress-row">
+              <span>用例生效
+                <small>待评审 {{ data.stats.cases_in_review }} 条</small>
+                <small v-if="data.stats.p0_summary?.total">
+                  P0 执行 {{ data.stats.p0_summary.executed }}/{{ data.stats.p0_summary.total }}，通过 {{ data.stats.p0_summary.passed }} 条
+                </small>
+                <small v-else-if="data.stats.exec_coverage">{{ data.stats.exec_coverage }}</small>
+              </span>
+              <b>{{ data.stats.cases_approved }} / {{ data.stats.cases_total }}</b>
+              <el-progress :percentage="percent(data.stats.cases_approved, data.stats.cases_total)" :show-text="false" />
+            </router-link>
+            <router-link to="/regression" class="progress-row">
+              <span>核心回归 <small>{{ data.stats.reg_pass_rate_num == null ? '待执行' : '通过率 ' + data.stats.reg_pass_rate }}</small></span>
+              <b>{{ data.stats.reg_coverage || '共 ' + data.stats.regression_total + ' 条' }}</b>
+              <el-progress v-if="data.stats.reg_total" :percentage="percent(data.stats.reg_executed ?? 0, data.stats.reg_total)" :show-text="false" />
+            </router-link>
+            <a v-if="coverage" href="#api-coverage" class="progress-row">
+              <span>接口覆盖 <small>已调用 {{ coverage.runtime_visited }} / {{ coverage.total }}</small></span>
+              <b>{{ coverage.total ? coverage.runtime_pct + '%' : '暂无数据' }}</b>
+              <el-progress :percentage="Math.min(100, coverage.runtime_pct)" :show-text="false" color="var(--success)" />
+            </a>
+            <small v-if="data.layered_coverage?.is_unbounded_scope">覆盖范围待确认，仅统计已发现的接口。</small>
+          </section>
+        </div>
+
+        <el-drawer v-model="evidenceOpen" title="上线评估依据" size="min(680px, 90vw)" destroy-on-close>
+          <p class="evidence-summary">{{ data.gate.summary }}</p>
+          <div v-for="item in data.gate.checklist" :key="item.key" class="check">
+            <el-icon :color="item.passed ? 'var(--success)' : 'var(--danger)'">
+              <CircleCheck v-if="item.passed" /><CircleClose v-else />
+            </el-icon>
+            <span>{{ item.label }}<small>{{ item.detail }}</small></span>
+          </div>
+          <section v-for="group in evidenceGroups" :key="group.title" class="evidence-group">
+            <h3>{{ group.title }}（{{ group.items.length }}）</h3>
+            <div v-for="item in group.items" :key="item.id" class="evidence-case">
+              <router-link :to="{ path: '/test-cases', query: { case: item.id, tab: 'edit' } }">
+                <b>{{ item.code }}</b>　{{ item.title }}
+              </router-link>
+              <details v-if="item.detail && item.detail.length >= 96">
+                <summary>查看执行说明</summary>
+                <small>{{ item.detail }}</small>
+              </details>
+              <small v-else-if="item.detail">{{ item.detail }}</small>
+            </div>
+          </section>
+        </el-drawer>
       </template>
     </WorkspacePanel>
 
     <template v-if="data?.version && data.stats && data.gate">
-      <!-- 双栏图表区 -->
+      <div class="recent">
+        <div class="panel-header">
+          <h2 class="panel-title">近期测试执行记录</h2>
+          <el-button v-if="(data.recent_runs?.length || 0) > 4" link type="primary" @click="showAllRuns = !showAllRuns">
+            {{ showAllRuns ? '收起记录' : '查看全部 ' + data.recent_runs?.length + ' 条' }}
+          </el-button>
+        </div>
+        <div class="panel-body" style="padding: 0">
+          <el-table class="clickable-table" empty-text="该版本尚无执行记录" :data="data.recent_runs?.slice(0, showAllRuns ? undefined : 4) || []" @row-click="handleRunRowClick">
+            <el-table-column label="批次类型" min-width="150">
+              <template #default="{ row }">
+                <span class="status-pill" :class="row.kind === 'regression' ? 'pill-primary' : 'pill-muted'">
+                  {{ runKindLabel(row) }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="检查通过 / 未通过" min-width="160">
+              <template #default="{ row }">
+                <span class="num" style="color: var(--success); font-weight: 600">{{ row.summary?.passed ?? 0 }}</span>
+                <span style="margin: 0 4px; color: var(--text-muted)">/</span>
+                <span class="num" style="color: var(--danger); font-weight: 600">{{ row.summary?.failed ?? 0 }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="triggered_by" label="触发人" min-width="112" />
+            <el-table-column label="执行时间" min-width="136">
+              <template #default="{ row }">
+                <span class="num">{{ formatTime(row.started_at) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="76" align="right">
+              <template #default="{ row }">
+                <el-button text type="primary" size="small" @click.stop="openRunDetail(row.id)">详情</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+      </div>
+      <!-- 趋势、风险和测试维度 -->
       <section class="charts-grid">
         <div class="panel">
           <div class="panel-header">
@@ -511,13 +506,30 @@ function handleRunRowClick(row: { id: string }) {
           <div class="risk-list">
             <div v-for="(risk, i) in data.top_risks" :key="risk.module" class="risk">
               <b class="rank">{{ i + 1 }}</b>
-              <span class="icon-tile" :class="['tone-mint','tone-lavender','tone-sky'][i % 3]"><Layers /></span>
               <div><strong>{{ risk.module }}</strong><br />
                 <small>未修复 {{ risk.open_defects }} · 失败 {{ risk.failed }} · 需核对 {{ risk.rule_changed }}</small>
               </div>
               <span class="status-pill" :class="riskLevelPill(risk.level)">{{ riskLevelLabel(risk.level) }} · {{ risk.score }}</span>
             </div>
             <el-empty v-if="!data.top_risks?.length" description="暂无风险热点" :image-size="110" />
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">各类测试的覆盖情况</h2>
+            <span class="panel-note">按生效用例的最新执行结果统计</span>
+          </div>
+          <div class="panel-body">
+            <table v-if="data.radar?.length && !data.radar.some(r => r.score > 0)" class="dimension-table num">
+              <thead><tr><th>维度</th><th>用例</th><th>生效</th><th>通过</th></tr></thead>
+              <tbody>
+                <tr v-for="row in data.radar" :key="row.dimension">
+                  <td>{{ row.label }}</td><td>{{ row.total }}</td><td>{{ row.approved }}</td>
+                  <td>{{ row.approved ? row.passed : '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <EChartBox v-else :option="radarOption" height="300px" title="各类测试的覆盖情况" empty-text="本版本暂无各类用例的统计数据" />
           </div>
         </div>
       </section>
@@ -603,52 +615,7 @@ function handleRunRowClick(row: { id: string }) {
         </div>
       </section>
 
-      <section class="tables-grid">
-        <div class="panel">
-          <div class="panel-header">
-            <h2 class="panel-title">各类测试的覆盖情况</h2>
-            <span class="panel-note">按已生效用例最新执行通过率计算</span>
-          </div>
-          <div class="panel-body">
-            <EChartBox :option="radarOption" height="300px" title="各类测试的覆盖情况" empty-text="本版本暂无各类用例的统计数据" />
-          </div>
-        </div>
-        <div class="panel">
-          <div class="panel-header">
-            <h2 class="panel-title">近期测试执行记录</h2>
-            <el-button text type="primary" size="small" @click="router.push('/regression')">前往核心回归</el-button>
-          </div>
-          <div class="panel-body" style="padding: 0">
-            <el-table class="clickable-table" :data="data.recent_runs || []" stripe @row-click="handleRunRowClick">
-              <el-table-column label="批次类型" width="122">
-                <template #default="{ row }">
-                  <span class="status-pill" :class="row.kind === 'regression' ? 'pill-primary' : 'pill-muted'">
-                    {{ runKindLabel(row) }}
-                  </span>
-                </template>
-              </el-table-column>
-              <el-table-column label="检查通过 / 未通过" width="152">
-                <template #default="{ row }">
-                  <span class="num" style="color: var(--success); font-weight: 600">{{ row.summary?.passed ?? 0 }}</span>
-                  <span style="margin: 0 4px; color: var(--text-muted)">/</span>
-                  <span class="num" style="color: var(--danger); font-weight: 600">{{ row.summary?.failed ?? 0 }}</span>
-                </template>
-              </el-table-column>
-              <el-table-column prop="triggered_by" label="触发人" width="96" />
-              <el-table-column label="执行时间" min-width="136">
-                <template #default="{ row }">
-                  <span class="num">{{ formatTime(row.started_at) }}</span>
-                </template>
-              </el-table-column>
-              <el-table-column label="操作" width="76" align="right">
-                <template #default="{ row }">
-                  <el-button text type="primary" size="small" @click.stop="openRunDetail(row.id)">详情</el-button>
-                </template>
-              </el-table-column>
-            </el-table>
-          </div>
-        </div>
-      </section>
+
     </template>
 
     <!-- 记录门禁决策对话框 -->
@@ -680,38 +647,51 @@ function handleRunRowClick(row: { id: string }) {
 </template>
 
 <style scoped>
-.summary-grid, .metrics, .secondary-kpis, .api-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0,1fr));
-  gap: var(--gutter);
+.gate-summary { padding: 14px 0 18px; border-bottom: 1px solid var(--border); }
+.gate-info, .gate-info h2 { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.gate-info h2 { color: var(--text-strong); font-size: 21px; margin: 0; background: none; gap: 8px; }
+.gate-info .pill-danger { color: var(--danger); }
+.gate-info .pill-success { color: var(--success); }
+.gate-info .pill-warning { color: var(--warning); }
+.score { font-size: 14px; border-left: 1px solid var(--border); padding-left: 14px; color: var(--text-muted); }
+.gate-info .record { margin-left: auto; }
+.reasons { color: var(--text-muted); margin: 8px 0 0; overflow-wrap: anywhere; }
+.brief { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); padding: 20px 0 14px; gap: 32px; border-bottom: 1px solid var(--border); }
+.brief section { min-width: 0; }
+.brief h2 { margin-bottom: 6px; font-size: 17px; }
+.brief-row, .progress-row {
+  display: grid; align-items: center; gap: 12px; width: 100%; padding: 10px 4px;
+  color: var(--text); font: inherit; text-align: left; border: none; background: none;
+  text-decoration: none; cursor: pointer;
 }
-.gate-banner {
-  background: var(--panel-mint);
-  border-radius: var(--radius-lg);
-  position: relative;
-  padding: clamp(20px,1.7vw,32px);
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  color: var(--text-strong);
-}
-.gate-banner img { position: absolute; width: 54%; right: 0; top: 50%; transform: translateY(-50%); }
-.gate-banner:has(.gate-evidence-gap,details[open]) img { width: min(40%,215px); top: 10px; transform: none; }
-.gate-info { position: relative; }
-.gate-info h2 { font-size: 18px; margin: 0; }
-.score { font-size: clamp(52px,4.6vw,76px); font-weight: 750; line-height: 1.2; letter-spacing: -.04em; }
-.score.pending { font-size: 36px; margin-block: 16px; }
-.score small { font-size: .32em; letter-spacing: normal; }
-.gate-title-row .status-pill:first-child { font-size: 19px; font-weight: 650; border: none; padding: 0; background: transparent; }
-.gate-info .el-button { margin-top: 18px; border: none; }
-.gate-details { margin-top: 14px; font-size: 13px; position: relative; }
-.gate-details summary { cursor: pointer; width: fit-content; }
-.metrics { gap: 14px; }
-.metrics .kpi-card { background: var(--tone); border: none; padding: clamp(16px,1.5vw,26px); justify-content: center; gap: 10px; text-decoration: none; }
-.metrics .kpi-label { font-size: 14px; color: var(--text-strong); justify-content: flex-start; gap: 9px; font-weight: 600; }
-.metrics .kpi-label svg { color: var(--ink); }
-.metrics .kpi-value { font-size: clamp(24px,2.1vw,32px); font-weight: 750; }
-.metrics .kpi-sub { color: var(--text-muted); }
+.brief-row { grid-template-columns: 20px minmax(0,1fr) 16px; }
+.brief-row + .brief-row { border-top: 1px solid var(--border-subtle); }
+.brief-row:hover, .progress-row:hover, .evidence-case:hover { background: var(--bg-hover); color: var(--primary); }
+.brief-row svg:first-child { color: var(--primary); }
+.brief-row svg.alert-icon:first-child { color: var(--warning); }
+.brief b { font-weight: 550; }
+.brief small, .check small, .evidence-case small { color: var(--text-muted); font-size: 13px; }
+.brief-row small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.progress-list { border-left: 1px solid var(--border); padding-left: 32px; }
+.progress-row { grid-template-columns: 1fr auto; gap: 7px; }
+.progress-row small { margin-left: 8px; }
+.progress-row .el-progress { grid-column: 1 / -1; }
+.evidence-summary { margin: 0 0 14px; line-height: 1.8; }
+.check { display: flex; gap: 8px; align-items: baseline; padding: 6px 0; }
+.check small, .evidence-case small { display: block; }
+.evidence-group, .evidence-summary, .check { overflow-wrap: anywhere; }
+.evidence-case { display: block; color: var(--text); padding: 10px 0; text-decoration: none; border-top: 1px solid var(--border); }
+.evidence-case a { display: block; text-decoration: none; color: inherit; }
+.evidence-case summary { cursor: pointer; margin-top: 4px; font-size: 13px; }
+.evidence-case b, .evidence-case summary { color: var(--primary); }
+.dimension-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.dimension-table :is(th,td) { padding: 11px 8px; text-align: right; border-bottom: 1px solid var(--border-subtle); }
+.dimension-table th { color: var(--text-muted); font-weight: 500; background: var(--bg-subtle); }
+.dimension-table :is(th,td):first-child { text-align: left; }
+.recent .panel-header { padding: 4px 0 12px; border: 0; }
+.recent .panel-title { font-size: 17px; }
+.secondary-kpis, .api-grid { display: grid; gap: var(--gutter); }
+#api-coverage { scroll-margin-top: 68px; }
 .risk-list { padding: 0 var(--gutter); max-height: 330px; overflow: auto; }
 .risk { display: flex; align-items: center; gap: 12px; padding: 16px 0; border-bottom: 1px solid var(--border-subtle); overflow-wrap: anywhere; }
 .risk strong { font-size: 16px; }
@@ -721,162 +701,14 @@ function handleRunRowClick(row: { id: string }) {
 .risk:first-child .rank { background: var(--lemon); }
 .secondary-kpis { grid-template-columns: repeat(3,minmax(0,1fr)); }
 .api-grid { grid-template-columns: repeat(auto-fit,minmax(min(220px,100%),1fr)); }
-@media (max-width: 959px) {
-  .summary-grid, .secondary-kpis { grid-template-columns: minmax(0,1fr); }
-  .metrics { gap: 10px; }
-  .gate-banner img { max-width: 232px; }
-  .risk .icon-tile { display: none; }
-  .metrics .kpi-label { flex-wrap: wrap; }
-  .metrics .kpi-arrow { display: none; }
-  .metrics .kpi-card { padding: 13px; }
+.charts-grid { display: grid; grid-template-columns: minmax(0,1.4fr) repeat(2,minmax(0,1fr)); gap: var(--gutter); }
+.panel-note { color: var(--text-muted); font-size: 12px; }
+@media (max-width: 1200px) {
+  .charts-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .charts-grid > :first-child { grid-column: 1 / -1; }
 }
-.gate-title-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.gate-ver {
-  color: var(--text-muted);
-}
-
-.gate-summary {
-  margin: 8px 0 10px;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--text-strong);
-}
-
-.gate-checks {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.gate-check-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  font-size: 12px;
-}
-
-.check-ok {
-  background: var(--success-soft);
-  border-color: var(--success-border);
-  color: var(--success);
-}
-
-.check-fail {
-  background: var(--danger-soft);
-  border-color: var(--danger-border);
-  color: var(--danger);
-}
-
-.check-detail {
-  opacity: 0.88;
-}
-
-.kpi-denom {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--text-muted);
-}
-
-.warn-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0;
-  border: none;
-  background: transparent;
-  font-family: inherit;
-  font-size: 12px;
-  color: var(--warning);
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.warn-link:hover {
-  text-decoration: underline;
-}
-
-.sev-chip {
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-weight: 500;
-}
-
-.sev-critical {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.sev-major {
-  background: var(--warning-soft);
-  color: var(--warning);
-}
-
-.charts-grid,
-.tables-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-}
-
-@media (min-width: 1121px) {
-  .charts-grid { grid-template-columns: minmax(0,1.55fr) minmax(0,1fr); }
-}
-@media (max-width: 1120px) {
-  .charts-grid,
-  .tables-grid {
-    grid-template-columns: minmax(0,1fr);
-  }
-}
-
-.panel-note {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.gate-evidence-gap {
-  position: relative;
-  margin-top: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--danger-soft);
-  border: 1px solid var(--danger-border);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: 12px;
-}
-
-.gap-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.gap-title {
-  font-weight: 600;
-  color: var(--danger);
-}
-
-.gap-chip {
-  padding: 2px 7px;
-  border-radius: 4px;
-  background: #fff;
-  border: 1px solid var(--danger-border);
-  color: var(--text);
-}
-
-.gap-chip--danger {
-  color: var(--danger);
-  font-weight: 500;
+@media (max-width: 900px) {
+  .brief, .charts-grid, .secondary-kpis { grid-template-columns: minmax(0,1fr); gap: 12px; }
+  .progress-list { padding-left: 0; border: none; }
 }
 </style>
