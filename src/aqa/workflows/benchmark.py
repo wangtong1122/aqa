@@ -52,10 +52,11 @@ async def evaluate(task_id, project_id, payload):
             "workflow": plan.workflow,
             "arms": [],
         }
-        for tag, arm in zip(("A", "B"), plan.arms, strict=True):
-            with session_scope() as db:
-                if db.get(AgentTaskRow, task_id).status not in ("running", "queued"):
-                    return
+        with session_scope() as db:
+            if db.get(AgentTaskRow, task_id).status not in ("running", "queued"):
+                return
+
+        async def evaluate_arm(tag: str, arm: Arm):
             active = skills if arm.project_skills else SkillSet()
             system = "你是业务验收测试员。仅根据给出的观测判断，不调用任何工具。\n" + arm.prompt
             info = {
@@ -94,11 +95,14 @@ async def evaluate(task_id, project_id, payload):
                         info["error"] = "回答格式错误或样本不完整，未计分"
             except Exception as exc:  # noqa: BLE001 - 一组故障时仍保留另一组测量
                 info["error"] = f"调用失败（{type(exc).__name__}）"
-            result["arms"].append(info)
+            # 任一组先返回都可查看部分结果，最终保持 A、B 的显示顺序。
+            result["arms"] = sorted([*result["arms"], info], key=lambda item: item["tag"])
             with session_scope() as db:
                 row = db.get(AgentTaskRow, task_id, with_for_update=True)
                 if row.status in ("running", "queued"):
                     row.result = result
+
+        await asyncio.gather(*(evaluate_arm(tag, arm) for tag, arm in zip(("A", "B"), plan.arms, strict=True)))
         # 只要有一组未计分，对比就不完整。保留成功组的测量值，避免把调用失败当作零分。
         failed = any("error" in item for item in result["arms"])
         _finish_task(

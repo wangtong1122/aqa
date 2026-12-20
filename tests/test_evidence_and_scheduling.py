@@ -379,9 +379,16 @@ def test_scheduling_cache_reuse_parallel_budget_smoke_and_critic_status(
     design_targets: list[int] = []
     active_cnt = 0
     peak_cnt = 0
+    parallel_start = asyncio.Barrier(2)
+    finished = set()
+    pools = set()
+    limits = []
 
     async def _fake_design(child_id: str, pid: str, vid_: str, req_id: str | None, dims: list[str], target: int, model: str | None, **_kw: Any) -> None:
         nonlocal active_cnt, peak_cnt
+        assert finished == {"smoke", "rules"}
+        limits.append(_kw["case_design_concurrency"])
+        pools.add(_kw["shared_slots"])
         design_targets.append(target)
         active_cnt += 1
         peak_cnt = max(peak_cnt, active_cnt)
@@ -390,11 +397,16 @@ def test_scheduling_cache_reuse_parallel_budget_smoke_and_critic_status(
         _finish_task(child_id, "completed", {"created_case_ids": [], "critic_status": "failed", "critic_error": "boom"})
 
     async def _fake_rules(child_id: str, *_a: Any, **_kw: Any) -> None:
+        await asyncio.wait_for(parallel_start.wait(), timeout=3)
+        finished.add("rules")
         _finish_task(child_id, "completed", {"rules_created": [], "rules_updated": [], "contracts_saved": []})
 
     exec_calls: list[tuple[str, bool]] = []
 
     async def _fake_exec(child_id: str, pid: str, vid_: str, rid: str, cids: list[str], kind: str, auto_diag: bool, model: str | None) -> None:
+        if not auto_diag:
+            await asyncio.wait_for(parallel_start.wait(), timeout=3)
+            finished.add("smoke")
         exec_calls.append((rid, auto_diag))
         _finish_task(child_id, "completed", {"run_id": rid, "failed": 0, "defects": []})
 
@@ -410,6 +422,7 @@ def test_scheduling_cache_reuse_parallel_budget_smoke_and_critic_status(
             {
                 "target_cases": 9,
                 "req_concurrency": 3,
+                "case_design_concurrency": 2,
                 "run_smoke_first": True,
                 "run_case_review": False,
                 "run_exploration": False,
@@ -421,7 +434,8 @@ def test_scheduling_cache_reuse_parallel_budget_smoke_and_critic_status(
     )
     assert ctx_calls == [False]
     assert design_targets == [3, 3, 3]
-    assert peak_cnt >= 2
+    assert peak_cnt == 2 and len(pools) == 1
+    assert limits == [2, 2, 2]
     assert any(auto_diag is False for _, auto_diag in exec_calls)
     with session_scope() as db:
         m_row = db.get(AgentTaskRow, mid)

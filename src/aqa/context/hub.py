@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1239,6 +1240,54 @@ def _render_coverage_ledger_md(ledger: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _collect_sources(
+    cfg: ProjectConfig, repos: list[dict[str, Any]], project_id: str, dsn_overrides: dict[str, str],
+    map_dir: Path | None, db_dir: Path, *, force_refresh_map: bool = False,
+    force_refresh_db: bool = False, db_names: list[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """项目预热和任务上下文共用，代码图谱与只读数据库画像可独立采集。"""
+    def collect_map() -> dict[str, Any]:
+        if map_dir is None:
+            return {}
+        return collect_repo_code_map(
+            repos=repos, out_dir=map_dir, project_id=project_id,
+            base_urls=cfg.environment.base_urls, allowed_hosts=cfg.environment.allowed_hosts,
+            force_refresh=force_refresh_map,
+        )
+
+    def collect_schemas() -> list[dict[str, Any]]:
+        return collect_project_db_schemas(
+            cfg=cfg, dsn_overrides=dsn_overrides, out_dir=db_dir, project_id=project_id,
+            force_refresh=force_refresh_db, db_filter=db_names,
+        )
+
+    if map_dir is not None and cfg.databases and (repos or cfg.environment.base_urls):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            # 在原线程保留 contract_scope，多个智能体可继续共享接口文档请求。
+            pending_schemas = pool.submit(collect_schemas)
+            return collect_map(), pending_schemas.result()
+    return collect_map(), collect_schemas()
+
+
+def write_context_files(ctx_dir: Path, extra_files: dict[str, Any] | None) -> None:
+    """只在当前上下文目录内写入本次任务专属材料。"""
+    ctx_resolved = ctx_dir.resolve()
+    for rel_name, content in (extra_files or {}).items():
+        clean_rel = str(rel_name).lstrip("/")
+        if not clean_rel:
+            continue
+        dest = (ctx_dir / clean_rel).resolve()
+        if ctx_resolved not in dest.parents and dest != ctx_resolved:
+            raise ValueError(f"extra_files 路径不允许越出 .aqa-context/: {rel_name!r}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, (dict, list)):
+            dest.write_text(json.dumps(content, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif isinstance(content, bytes):
+            dest.write_bytes(content)
+        else:
+            dest.write_text(str(content), encoding="utf-8")
+
+
 def _count_context_files(ctx_dir: Path) -> tuple[int, int]:
     """统计 `.aqa-context/` 自身物化的文件数与字节数（不递归进入 repos/ 软链仓库）。"""
     total_files = 0
@@ -1405,23 +1454,9 @@ class ProjectContextHub:
             )
         (repos_dir / "README.md").write_text("\n".join(repo_readme_lines) + "\n", encoding="utf-8")
 
-        # 4. code_map/ 全仓无截断语义图谱（Commit 缓存复用 + 可选 OpenAPI 探测）
-        code_map_res = collect_repo_code_map(
-            repos=snap["repos"],
-            out_dir=ctx_dir / "code_map",
-            project_id=project_id,
-            base_urls=cfg.environment.base_urls,
-            allowed_hosts=cfg.environment.allowed_hosts,
-            force_refresh=False,
-        )
-
-        # 5. db/<db_name>/ 深层只读数据库画像
-        db_results = collect_project_db_schemas(
-            cfg=cfg,
-            dsn_overrides=dsn_overrides,
-            out_dir=ctx_dir / "db",
-            project_id=project_id,
-            force_refresh=force_refresh_db,
+        code_map_res, db_results = _collect_sources(
+            cfg, snap["repos"], project_id, dsn_overrides, ctx_dir / "code_map", ctx_dir / "db",
+            force_refresh_db=force_refresh_db,
         )
         valid_db_tables = sorted(
             {
@@ -1719,22 +1754,7 @@ class ProjectContextHub:
                 shutil.copytree(sp, evidence_base / _safe_slug(lbl, "ev"), dirs_exist_ok=True)
                 evidence_count += 1
 
-        # 12. extra_files 写入（防越界）
-        ctx_resolved = ctx_dir.resolve()
-        for rel_name, content in (extra_files or {}).items():
-            clean_rel = str(rel_name).lstrip("/")
-            if not clean_rel:
-                continue
-            dest = (ctx_dir / clean_rel).resolve()
-            if ctx_resolved not in dest.parents and dest != ctx_resolved:
-                raise ValueError(f"extra_files 路径不允许越出 .aqa-context/: {rel_name!r}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if isinstance(content, (dict, list)):
-                dest.write_text(json.dumps(content, ensure_ascii=False, indent=2), encoding="utf-8")
-            elif isinstance(content, bytes):
-                dest.write_bytes(content)
-            else:
-                dest.write_text(str(content), encoding="utf-8")
+        write_context_files(ctx_dir, extra_files)
 
         # 12b. 生成全仓接口/路由覆盖率账本与模块分片（code_map/coverage_ledger.json & .md）
         cm_dir = ctx_dir / "code_map"
@@ -1816,7 +1836,7 @@ class ProjectContextHub:
             "1. 先读 `requirements/CURRENT_REQUIREMENT.md`（若存在）与 `rules/all_rules.md` 确立业务真值；",
             "2. 查阅 `code_map/SUMMARY.md`、`backend_apis.md`、`frontend_routes.md` 定位准确接口、权限注解与组件源码；",
             "3. 查阅 `db/<db>/SUMMARY.md`、`account_data_map.md`、`dirty_data_report.md` 摸清数据归属与脏数据；",
-            "4. 若多仓源码庞大，使用 `Task` 子智能体按模块/仓库并行深挖源码细节，主智能体汇总决策。\n",
+            "4. 多仓、多模块的独立证据可并行读取。按当前会话的工具权限取证，汇总后核实冲突。\n",
         ]
         for repo in repos_manifest:
             if repo["snapshot_id"]:
@@ -2031,26 +2051,12 @@ class ProjectContextHub:
         with session_scope() as db:
             cfg, dsn_overrides, repos_info = _build_project_config_and_env(db, project_id, version_id)
 
-        code_map_refreshed: dict[str, Any] | None = None
-        if refresh_code_map:
-            latest_cm_dir = workspace_root() / "context_cache" / project_id / "code_map" / (version_id or "_latest")
-            code_map_refreshed = collect_repo_code_map(
-                repos=repos_info,
-                out_dir=latest_cm_dir,
-                project_id=project_id,
-                base_urls=cfg.environment.base_urls,
-                allowed_hosts=cfg.environment.allowed_hosts,
-                force_refresh=bool(force_refresh),
-            )
-
-        db_cache_root = workspace_root() / "context_cache" / project_id / "db"
-        db_results = collect_project_db_schemas(
-            cfg=cfg,
-            dsn_overrides=dsn_overrides,
-            out_dir=db_cache_root,
-            project_id=project_id,
-            force_refresh=bool(force_refresh),
-            db_filter=db_names,
+        cache = workspace_root() / "context_cache" / project_id
+        code_map_refreshed, db_results = _collect_sources(
+            cfg, repos_info, project_id, dsn_overrides,
+            cache / "code_map" / (version_id or "_latest") if refresh_code_map else None,
+            cache / "db", force_refresh_map=force_refresh, force_refresh_db=force_refresh,
+            db_names=db_names,
         )
 
         with session_scope() as db:

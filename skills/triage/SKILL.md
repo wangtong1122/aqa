@@ -71,7 +71,7 @@ description: 基于 .aqa-context/ 全量项目上下文、主运行与多次隔�
 
 ## 提交工具对照（以当前任务实际挂载工具为准）
 - **Web 平台工作流**：调用 `mcp__aqa__submit_diagnosis(category, root_cause, defect_type, severity, ...)`；
-  - `category == "script_issue"` 时同步提交经 `run_tests` 验证通过的 `healed_source_code`；
+  - `category == "script_issue"` 时优先传经 `run_tests` 验证通过的工作区脚本路径 `healed_file_path`，也可传 `healed_source_code`；
   - `category == "product_defect"` 时在 `root_cause` 首行写明 `[Route /具体路由] 具体控件/字段 + 精确症状`，并附精确 `repo:file:line`、疑似引入 Commit、复现率与 UI/API/DB 三角证据，`defect_type` 从 `参数校验未生效` / `接口直抛500` / `越权放行` / `数据不一致` / `状态流转异常` / `页面布局调整` / `操作交互优化` / `性能超时` / `其他` 中选取，`severity` 取 `critical` / `major` / `minor` / `trivial`。
 - **CLI 文件模式**：`script_issue` 先调 `mcp__aqa__submit_heal` 再调 `mcp__aqa__record_triage`；其他分类直接调用 `mcp__aqa__record_triage`。
 

@@ -1244,6 +1244,8 @@ export interface AutopilotTriggerPayload {
   generate_report?: boolean
   force_refresh_context?: boolean
   req_concurrency?: number
+  case_design_concurrency?: number
+  exploration_concurrency?: number
   budget_minutes?: number | null
   run_smoke_first?: boolean
   model?: string | null

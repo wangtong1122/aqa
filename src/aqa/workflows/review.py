@@ -582,6 +582,7 @@ async def run_case_review(
                 preferred_attr="CASE_REVIEW_SYSTEM",
             ),
             builtin_tools=ALL_BUILTIN_TOOLS,
+            evidence_subagents=settings.evidence_subagents,
             mcp_tools=[*base_tools, submit_review_tool],
             skills=["case-review"],
             max_turns=settings.max_turns_case_review,

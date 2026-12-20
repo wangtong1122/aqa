@@ -2,6 +2,7 @@
 import CaseStepSection from '@/components/CaseStepSection.vue'
 import { caseLines } from '@/utils/caseSteps'
 import VersionWriteHint from '@/components/VersionWriteHint.vue'
+import ConcurrencySelect from '@/components/ConcurrencySelect.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import { Bug, ChevronDown, ClipboardList, Ellipsis, Folder, ListFilter, Plus as Add, Sparkles, Upload } from '@lucide/vue'
 import { useMedia } from '@/utils/useMedia'
@@ -451,6 +452,7 @@ const genForm = reactive({
   requirement_id: '',
   custom_prompt: '',
   dimensions: ['functional', 'ux', 'unit', 'security', 'integration'] as CaseDimension[],
+  case_design_concurrency: 0,
   defer_review: false,
   model: '',
 })
@@ -468,6 +470,7 @@ function openGenerateDialog() {
   genForm.requirement_id = filterReq.value || ''
   genForm.custom_prompt = ''
   genForm.dimensions = ['functional', 'ux', 'unit', 'security', 'integration']
+  genForm.case_design_concurrency = 0
   genForm.defer_review = false
   genForm.model = ''
   genDialog.value = true
@@ -490,6 +493,7 @@ async function submitGenerate() {
       requirement_id: genForm.requirement_id || null,
       custom_prompt: genForm.custom_prompt.trim(),
       dimensions: genForm.dimensions,
+      case_design_concurrency: genForm.case_design_concurrency || undefined,
       defer_review: genForm.defer_review,
       model: genForm.model || null,
     })
@@ -1757,6 +1761,12 @@ function compactRef(refStr: string): string {
           <el-checkbox-group v-model="genForm.dimensions">
             <el-checkbox v-for="d in DIMENSION_OPTIONS" :key="d.value" :value="d.value">{{ d.label }}</el-checkbox>
           </el-checkbox-group>
+        </el-form-item>
+        <el-form-item label="用例生成并发上限">
+          <ConcurrencySelect v-model="genForm.case_design_concurrency" label="用例生成并发上限" />
+          <span style="margin-left: 12px; font-size: 12px; color: var(--text-muted)">
+            优先按业务模块分组。指定多路后，单模块也可按所选维度分组。
+          </span>
         </el-form-item>
         <el-form-item label="评审安排">
           <el-radio-group v-model="genForm.defer_review">

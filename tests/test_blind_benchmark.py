@@ -30,9 +30,11 @@ def test_run_comparison_in_dispatcher(client, monkeypatch):
     client.put("/api/v1/projects/orders/skills", json={**skills, "skills": [SKILL]}).raise_for_status()
     monkeypatch.setattr(benchmarks, "load_models", lambda: SimpleNamespace(models={"demo": {}}))
     prompts = []
+    barrier = asyncio.Barrier(2)
 
     async def model(task):
         prompts.append(task.prompt)
+        await asyncio.wait_for(barrier.wait(), timeout=3)
         assert not task.builtin_tools and not task.mcp_tools and not task.project.accounts
         samples = json.loads(task.prompt.splitlines()[-1])
         if task.project.agent_skills.for_workflow(task.workflow):
@@ -51,6 +53,7 @@ def test_run_comparison_in_dispatcher(client, monkeypatch):
     row = client.get(path).json()["runs"][0]
     assert len(prompts) == 2 and prompts[0] == prompts[1]
     a, b = row["result"]["arms"]
+    assert [a["tag"], b["tag"]] == ["A", "B"]
     assert row["status"] == "failed" and a["recall"] == 1 and a["false_positive_rate"] == 1
     assert "error" in b and "recall" not in b and b["skills"]
     assert client.get(path.replace("orders", "other")).json()["runs"] == []

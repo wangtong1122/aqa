@@ -60,11 +60,18 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
             repo_entries = collect_project_repos(db, project_id, version_id) if scan_repos else []
 
         scanned_docs: list[str] = []
-        for repo_item in repo_entries:
-            # 版本包由上下文直接读取，避免把某个版本的代码摘要写进项目共享知识库。
-            if not repo_item["local_path"] or repo_item.get("snapshot_id"):
-                continue
-            summary_md = await asyncio.to_thread(scan_local_repo_summary, Path(repo_item["local_path"]))
+        # 同一路径只扫描一次。版本包由上下文直接读取，不能写进项目共享知识库。
+        unique_repos = {
+            r["local_path"]: r for r in repo_entries if r["local_path"] and not r.get("snapshot_id")
+        }
+        scan_limit = asyncio.Semaphore(4)
+
+        async def scan(path: str) -> str:
+            async with scan_limit:
+                return await asyncio.to_thread(scan_local_repo_summary, Path(path))
+
+        summaries = await asyncio.gather(*(scan(path) for path in unique_repos))
+        for repo_item, summary_md in zip(unique_repos.values(), summaries, strict=True):
             with session_scope() as db:
                 existing_scan = db.scalar(
                     select(KnowledgeDocRow).where(
@@ -340,7 +347,7 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
                 "- 先阅读 `.aqa-context/INDEX.md` 掌握项目全貌；\n"
                 "- 重点精读 `.aqa-context/knowledge/`（全部历史需求/原型/文档全文及内嵌图）、`.aqa-context/code_map/`（全仓后端接口/权限注解/DTO 与前端路由指令）、"
                 "`.aqa-context/db/`（DDL、状态枚举分布、字典小表、账号数据归属）、`.aqa-context/rules/all_rules.md`（已有规则，避免重复）；\n"
-                "- 若项目含多仓库或大量模块，请积极使用 `Task` 子智能体按仓库/模块并行深挖，再由主智能体去重汇总；\n"
+                "- 按仓库或模块并行核实互相独立的证据，汇总后去重；\n"
                 "- 若遇到原型图或文档内嵌流程图需要视觉核验，调用 `mcp__aqa__inspect_image`。\n\n"
                 "## 输出要求（无数量上限，追求全面与精准）\n"
                 "1. 全面提炼业务规则（覆盖权限控制、计算口径、状态流转、参数校验、并发/幂等约束、跨端协同、安全隔离）；\n"
@@ -357,10 +364,11 @@ async def run_rule_extraction(task_id: str, project_id: str, knowledge_doc_ids: 
                 label="业务规则与契约提炼智能体",
                 prompt=prompt,
                 system_append=_compose_workflow_system_append(
-                    "你是资深业务架构与质量保障专家。请充分利用 .aqa-context/ 全量挂载资料与 Task 子智能体，"
+                    "你是资深业务架构与质量保障专家。请充分利用 .aqa-context/ 全量挂载资料，"
                     "建立全面、精准、可溯源且无重复的项目业务规则与多端契约。"
                 ),
                 builtin_tools=ALL_BUILTIN_TOOLS,
+                evidence_subagents=settings.evidence_subagents,
                 mcp_tools=[*base_tools, save_rules_batch_tool, create_rule_tool, save_surface_contracts_tool],
                 skills=[],
                 max_turns=settings.max_turns_rule_extraction,

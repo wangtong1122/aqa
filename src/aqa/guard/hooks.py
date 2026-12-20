@@ -46,6 +46,9 @@ BLOCKED_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 FILE_PATH_FIELDS = ("file_path", "path", "notebook_path", "directory", "target_file")
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 READ_TOOLS = {"Read", "Glob", "Grep", "LS"}
+EVIDENCE_AGENT = "aqa-evidence"
+EVIDENCE_TOOLS = ("Read", "Glob", "Grep")
+DELEGATION_TOOLS = {"Agent", "Task"}
 
 _GIT_OPTS_WITH_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
 _GIT_MUTATING_SUBCMDS = {
@@ -363,6 +366,8 @@ class GuardPolicy:
     cwd: Path
     events: list[dict[str, Any]] = field(default_factory=list)
     on_deny: Callable[[str, str, dict[str, Any]], None] | None = None
+    subagent_limit: int = 0
+    _dispatched: int = field(default=0, init=False)
 
     def _resolve(self, raw: str, base_cwd: Path | None = None) -> Path:
         p = Path(raw).expanduser()
@@ -547,11 +552,28 @@ class GuardPolicy:
                         return f"命令中引用了允许范围之外的路径：{tok}"
         return None
 
+    def _check_dispatch(self, tool_name: str, args: dict[str, Any], is_child: bool) -> str | None:
+        if is_child and tool_name not in EVIDENCE_TOOLS:
+            return "取证子智能体仅可使用 Read、Glob、Grep，不能再派发子任务"
+        if tool_name not in DELEGATION_TOOLS:
+            return None
+        if not self.subagent_limit or args.get("subagent_type") != EVIDENCE_AGENT:
+            return "当前会话未开放该子智能体，请由主智能体继续核实"
+        if args.get("run_in_background") or args.keys() - {"subagent_type", "description", "prompt", "run_in_background"}:
+            return "只允许前台取证，请使用默认模型，不可切换工作区或恢复其他会话"
+        if self._dispatched >= self.subagent_limit:
+            return "本次会话已达取证子任务上限，剩余证据由主智能体核实"
+        # 同一事件循环内检查并预留整次会话的派发次数，不依赖结束事件的到达顺序。
+        self._dispatched += 1
+        return None
+
     def make_hook(self):
         async def pre_tool_use(input_data: dict[str, Any], tool_use_id: str | None, context: Any) -> dict[str, Any]:
             tool_name = str(input_data.get("tool_name") or "")
             tool_input = input_data.get("tool_input") or {}
-            reason = self.evaluate(tool_name, tool_input if isinstance(tool_input, dict) else {})
+            args = tool_input if isinstance(tool_input, dict) else {}
+            is_child = bool(input_data.get("agent_id")) or input_data.get("agent_type") == EVIDENCE_AGENT
+            reason = self.evaluate(tool_name, args) or self._check_dispatch(tool_name, args, is_child)
             if reason:
                 input_dict = tool_input if isinstance(tool_input, dict) else {"raw": str(tool_input)}
                 self.events.append({"tool": tool_name, "reason": reason, "input": _preview(tool_input)})

@@ -69,7 +69,10 @@ def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
 
         repo_paths = [Path(r["local_path"]) for r in collect_project_repos(db, row.project_id) if r["local_path"]]
         secret_env: dict[str, str] = {}
-        for k in ("AQA_TASK_TOKEN_SECRET", "AQA_SECRET_KEY", "AQA_DISABLE_VIDEO", "AQA_KEEP_PASSED_VIDEO", "AQA_CALLBACK_BASE_URL"):
+        for k in (
+            "AQA_TASK_TOKEN_SECRET", "AQA_SECRET_KEY", "AQA_DISABLE_VIDEO", "AQA_KEEP_PASSED_VIDEO",
+            "AQA_CALLBACK_BASE_URL", "AQA_CASE_DESIGN_CONCURRENCY", "AQA_EVIDENCE_SUBAGENTS",
+        ):
             if os.environ.get(k):
                 secret_env[k] = os.environ[k]
         # 项目只读库 DSN（支持地址/用户名/密码自动组装与旧 DSN）与自定义鉴权插件引用的 *_env 环境变量
@@ -278,6 +281,7 @@ async def _execute_workflow(task_id: str) -> None:
             custom_prompt=str(p.get("custom_prompt") or ""),
             enable_kb_sharding=bool(p.get("enable_kb_sharding", True)),
             defer_review=bool(p.get("defer_review", False)),
+            case_design_concurrency=p.get("case_design_concurrency"),
         )
     elif wf == "case_import":
         await run_imported_case_design(

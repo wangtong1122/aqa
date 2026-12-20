@@ -96,6 +96,8 @@ def test_review_design_and_execution_respect_scope(tmp_path, monkeypatch):
 
     assert post("test-cases/generate", custom_prompt="支付").status_code == 200
     assert post("test-cases/generate", custom_prompt="支付").status_code == 409
+    assert post("test-cases/generate", custom_prompt="支付", case_design_concurrency=4).status_code == 409
+    assert post("test-cases/generate", custom_prompt="搜索", case_design_concurrency=5).status_code == 422
     assert post("test-cases/generate", custom_prompt="搜索").status_code == 200
     assert post("test-cases/review", requirement_id=req.id).status_code == 200
     assert post("test-cases/review", case_ids=[a.id]).status_code == 409

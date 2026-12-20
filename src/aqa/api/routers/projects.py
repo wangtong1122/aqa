@@ -173,6 +173,7 @@ class AutopilotTriggerReq(BaseModel):
     generate_report: bool = True
     force_refresh_context: bool = False
     req_concurrency: int = Field(default=2, ge=1, le=4)
+    case_design_concurrency: int | None = Field(default=None, ge=1, le=4)
     budget_minutes: int | None = Field(default=None, ge=1, le=240)
     run_smoke_first: bool = True
     model: str | None = None

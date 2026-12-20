@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useLatestRequest } from '@/utils/useLatestRequest'
 import { useMedia } from '@/utils/useMedia'
+import ConcurrencySelect from '@/components/ConcurrencySelect.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import { Ellipsis, Folder, Package, BriefcaseBusiness, Users, ChevronDown, CircleCheck } from '@lucide/vue'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
@@ -1295,10 +1296,12 @@ const autopilotForm = reactive({
   script_kind: 'executable' as 'executable' | 'regression_api',
   run_rule_extraction: true,
   run_case_review: true,
+  case_design_concurrency: 0,
   defer_review: false,
   run_script_and_execute: true,
   run_exploration: true,
   exploration_personas: ['flow_walker', 'boundary_breaker', 'security_auditor', 'ux_inspector'] as string[],
+  exploration_concurrency: 0,
   exploration_max_steps: 45,
   deep_mode: false,
   include_a11y_audit: false,
@@ -1445,10 +1448,12 @@ async function openAutopilotDialog() {
   autopilotForm.script_kind = 'executable'
   autopilotForm.run_rule_extraction = true
   autopilotForm.run_case_review = true
+  autopilotForm.case_design_concurrency = 0
   autopilotForm.defer_review = false
   autopilotForm.run_script_and_execute = true
   autopilotForm.run_exploration = true
   autopilotForm.exploration_personas = ['flow_walker', 'boundary_breaker', 'security_auditor', 'ux_inspector']
+  autopilotForm.exploration_concurrency = 0
   autopilotForm.exploration_max_steps = 45
   autopilotForm.deep_mode = false
   autopilotForm.include_a11y_audit = false
@@ -1509,12 +1514,14 @@ async function triggerAutopilotRequest(force = false) {
     run_rule_extraction: autopilotForm.run_rule_extraction,
     run_case_review: autopilotForm.run_case_review,
     // 推迟分片评审的前提是后续会统一评审。关闭综合评审时忽略表单里保留的延后选项。
+    case_design_concurrency: autopilotForm.case_design_concurrency || undefined,
     defer_review: autopilotForm.run_case_review && autopilotForm.defer_review,
     run_script_and_execute: autopilotForm.run_script_and_execute,
     run_exploration: autopilotForm.run_exploration,
     exploration_personas: autopilotForm.exploration_personas.length
       ? [...autopilotForm.exploration_personas]
       : ['flow_walker', 'boundary_breaker', 'security_auditor', 'ux_inspector'],
+    exploration_concurrency: autopilotForm.exploration_concurrency || undefined,
     exploration_max_steps: autopilotForm.exploration_max_steps,
     deep_mode: autopilotForm.deep_mode,
     include_a11y_audit: autopilotForm.include_a11y_audit,
@@ -2597,6 +2604,11 @@ watch(
                   <div class="autopilot-toggle-top">
                     <div class="autopilot-toggle-info">
                       <div class="autopilot-toggle-name"><span class="stage-idx-chip num">3</span>生成测试用例并补充遗漏的场景</div>
+                      <span class="tab-hint">不同需求共用并发上限。指定多路后，单模块可按所选维度分组。</span>
+                    </div>
+                    <div class="autopilot-inline-ctrl">
+                      <span class="autopilot-inline-label">生成并发上限</span>
+                      <ConcurrencySelect v-model="autopilotForm.case_design_concurrency" label="用例生成并发上限" size="small" />
                     </div>
                   </div>
                   <el-checkbox-group v-model="autopilotForm.dimensions" class="autopilot-dim-group">
@@ -2645,6 +2657,10 @@ watch(
                     <el-checkbox-group v-model="autopilotForm.exploration_personas" class="autopilot-dim-group">
                       <el-checkbox v-for="p in AUTOPILOT_PERSONA_OPTIONS" :key="p.id" :value="p.id">{{ p.label }}</el-checkbox>
                     </el-checkbox-group>
+                    <div class="autopilot-inline-ctrl">
+                      <span class="autopilot-inline-label">探索并发上限</span>
+                      <ConcurrencySelect v-model="autopilotForm.exploration_concurrency" label="探索并发上限" size="small" />
+                    </div>
                     <div class="autopilot-inline-ctrl">
                       <span class="autopilot-inline-label">每个角色最多操作几步</span>
                       <el-input-number v-model="autopilotForm.exploration_max_steps" :min="5" :max="500" size="small" style="width: 100px" />

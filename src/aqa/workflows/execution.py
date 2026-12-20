@@ -66,7 +66,6 @@ from aqa.workflows.runtime_bridge import (
     _copy_run_evidence,
     _finish_task,
     _make_context_setup,
-    _resolve_workdir_file,
     _run_pytest_locked,
     _run_pytest_with_project_cfg,
     _safe_format_expectations_text,
@@ -76,6 +75,7 @@ from aqa.workflows.runtime_bridge import (
     db_to_project_config,
     emit_task_event,
 )
+from aqa.workflows.script_trials import make_trial_tools, read_script, runtime_guide
 
 
 async def run_test_execution(
@@ -922,46 +922,14 @@ async def _ai_diagnose_failure(
         ev_dir = _copy_run_evidence(project_id, rec.id, ctx_state["workdir"])
         return rec, ev_dir
 
-    @tool(
-        "run_tests",
-        "沙箱隔离试跑修复后的自愈脚本（传 file_path 或 source_code），拷贝运行证据到 evidence/<run_id>/ 并核验运行期断言命中。",
-        {
-            "type": "object",
-            "properties": {
-                "file_path": {"type": "string"},
-                "source_code": {"type": "string"},
-            },
-        },
+    trial_tools = make_trial_tools(
+        task_id=task_id, tp=tp, filename=sc.filename, ctx_state=ctx_state,
+        execute=_exec_heal_source, last_runs=last_heal_run_by_hash, old_refs=old_refs,
     )
-    async def heal_run_tests_tool(args: dict[str, Any]) -> dict[str, Any]:
-        src = args.get("source_code")
-        if not src:
-            rel = str(args.get("file_path") or sc.filename).strip()
-            try:
-                fp = _resolve_workdir_file(ctx_state["workdir"], rel)
-            except ValueError:
-                return _text(f"文件路径越界：{rel}", is_error=True)
-            if not fp.exists():
-                return _text(f"未找到脚本文件：{rel}", is_error=True)
-            src = fp.read_text(encoding="utf-8")
-
-        rec, ev_dir = await _exec_heal_source(src, "script_trial")
-        last_heal_run_by_hash[_src_hash(src)] = rec
-        runtime_errs = verify_runtime_execution(tp, rec)
-        return _text(
-            {
-                "run_id": rec.id,
-                "exit_code": rec.exit_code,
-                "summary": rec.summary,
-                "runtime_errors": runtime_errs,
-                "evidence_dir": str(ev_dir),
-                "report": format_run_for_agent(rec),
-            }
-        )
 
     @tool(
         "submit_diagnosis",
-        "提交失败根因诊断；若为 script_issue 并提供 healed_source_code，须通过断言防篡改守卫 + 连续 2 次幂等实跑全绿方可保存自愈版本。",
+        "提交失败根因诊断；若为 script_issue 并提供 healed_file_path 或 healed_source_code，须通过断言防篡改守卫 + 连续 2 次幂等实跑全绿方可保存自愈版本。",
         {
             "type": "object",
             "properties": {
@@ -969,6 +937,7 @@ async def _ai_diagnose_failure(
                 "defect_type": {"type": "string"},
                 "severity": {"type": "string", "enum": ["critical", "major", "minor", "trivial"]},
                 "root_cause": {"type": "string"},
+                "healed_file_path": {"type": "string", "description": "已试跑的工作区脚本路径"},
                 "healed_source_code": {"type": "string"},
             },
             "required": ["category", "root_cause"],
@@ -976,8 +945,14 @@ async def _ai_diagnose_failure(
     )
     async def submit_diag(args: dict[str, Any]) -> dict[str, Any]:
         healed_ver: int | None = None
-        if args["category"] == "script_issue" and args.get("healed_source_code"):
-            healed_src = str(args["healed_source_code"])
+        if args["category"] == "script_issue" and (args.get("healed_source_code") or args.get("healed_file_path")):
+            try:
+                healed_src = read_script(
+                    {"source_code": args.get("healed_source_code"), "file_path": args.get("healed_file_path")},
+                    ctx_state["workdir"],
+                )
+            except (OSError, ValueError) as exc:
+                return _text({"accepted": False, "errors": [str(exc)]}, is_error=True)
             new_analysis = analyze_script(healed_src, tp)
             if not new_analysis.ok:
                 emit_task_event(
@@ -1099,10 +1074,11 @@ async def _ai_diagnose_failure(
 {sc.source_code}
 ```
 
+{runtime_guide(browser="ui" in tp.kinds)}
 ## 诊断与自愈步骤
 1. 先精读 `.aqa-context/failure_context.json` 中的 `trace_dissection` 与 `frontend_invariants`；如需解剖 `.aqa-context/evidence/` 中其他复现轮次的 `trace-*.zip` 或提取关键帧图片，直接调用 `mcp__aqa__dissect_playwright_trace`，再结合 `http.jsonl` / `db.jsonl` 与 `mcp__aqa__inspect_image` 核验；
 2. 调用 `mcp__aqa__git_inspect`（`log`/`diff`/`blame`）与 `query_readonly_db` 定位到具体代码行 `repo:file:line` 或引入 Commit；
-3. 若判定为 `script_issue`（如定位器变更、数据准备问题），修复脚本并先用 `mcp__aqa__run_tests` 验证通过，再调用 `mcp__aqa__submit_diagnosis` 提交 `healed_source_code`（不得修改任何断言，且平台将自动执行连续 2 次幂等双跑校验）；
+3. 若判定为 `script_issue`（如定位器变更、数据准备问题），修复脚本并先用 `mcp__aqa__run_tests` 验证通过，再调用 `mcp__aqa__submit_diagnosis` 优先提交 `healed_file_path`，也可提供 `healed_source_code`（不得修改任何断言，且平台将自动执行连续 2 次幂等双跑校验）；
 4. 若判定为 `product_defect` / `env_issue` / `expectation_outdated`，直接调用 `mcp__aqa__submit_diagnosis` 给出精准代码级根因。
 """
     task = AgentTask(
@@ -1116,7 +1092,7 @@ async def _ai_diagnose_failure(
             "你是资深测试失败根因诊断与自愈专家，遵循 triage 与 pytest-script 技能，善用 .aqa-context/ 证据、inspect_image 与 git_inspect 精准归因。"
         ),
         builtin_tools=ALL_BUILTIN_TOOLS,
-        mcp_tools=[*base_tools, heal_run_tests_tool, submit_diag],
+        mcp_tools=[*base_tools, *trial_tools, submit_diag],
         skills=["triage", "pytest-script"],
         max_turns=settings.max_turns_failure_triage,
         extra_read_roots=extra_read_roots,

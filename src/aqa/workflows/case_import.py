@@ -41,6 +41,7 @@ from aqa.workflows.runtime_bridge import (
     _VALID_DIMENSIONS,
     _VALID_PRIORITIES,
     ALL_BUILTIN_TOOLS,
+    BatchContext,
     _build_agent_telemetry,
     _build_rule_code_map,
     _build_web_ui_e2e_design_mandate,
@@ -713,43 +714,6 @@ async def run_imported_case_design(
                 f"导入历史用例共 {imported_count} 条，已按模块/需求自动拆分为 {len(shards)} 个分片（并发 {_IMPORT_SHARD_CONCURRENCY}）执行 AI 源码级转化…",
                 {"shards_total": len(shards), "imported_count": imported_count, "concurrency": _IMPORT_SHARD_CONCURRENCY},
             )
-            warmup_ctx, warmup_hook, _, _ = _make_context_setup(
-                project_id=project_id,
-                cfg=cfg,
-                extra_env=extra_env,
-                sub_task_id=f"{task_id}-warmup",
-                task_id=task_id,
-                workflow="case_import",
-                model=alias,
-                version_id=version_id,
-                requirement_id=requirement_id,
-                extra_files={},
-                spec_conflicts=spec_conflicts,
-            )
-            warm_backend_apis: list[dict[str, Any]] = []
-            warm_frontend_routes: list[dict[str, Any]] = []
-            with tempfile.TemporaryDirectory(prefix="aqa-import-warm-") as warm_tmp:
-                await warmup_hook(Path(warm_tmp))
-                warm_cm = Path(warm_tmp) / ".aqa-context" / "code_map"
-                b_json = warm_cm / "backend_apis.json"
-                f_json = warm_cm / "frontend_routes.json"
-                if b_json.exists():
-                    try:
-                        loaded_b = json.loads(b_json.read_text(encoding="utf-8"))
-                        if isinstance(loaded_b, list):
-                            warm_backend_apis = loaded_b
-                    except Exception:  # noqa: BLE001
-                        warm_backend_apis = []
-                if f_json.exists():
-                    try:
-                        loaded_f = json.loads(f_json.read_text(encoding="utf-8"))
-                        if isinstance(loaded_f, list):
-                            warm_frontend_routes = loaded_f
-                    except Exception:  # noqa: BLE001
-                        warm_frontend_routes = []
-            final_manifest = warmup_ctx["manifest"]
-            warm_valid_db_tables = sorted(warmup_ctx.get("valid_db_tables") or set())
-
             shard_sem = asyncio.Semaphore(_IMPORT_SHARD_CONCURRENCY)
             agent_runs: list[tuple[str, AgentResult]] = []
             shard_errors: list[str] = []
@@ -806,6 +770,7 @@ async def run_imported_case_design(
                         model=alias,
                         version_id=version_id,
                         requirement_id=requirement_id,
+                        batch_context=batch,
                         extra_files=s_extra_files,
                         spec_conflicts=spec_conflicts,
                     )
@@ -885,6 +850,7 @@ async def run_imported_case_design(
                             model=alias,
                             version_id=version_id,
                             requirement_id=requirement_id,
+                            batch_context=batch,
                             extra_files={
                                 "imported_cases/legacy_cases.json": gap_report.to_dict(),
                                 "imported_cases/legacy_cases.md": gap_md,
@@ -957,12 +923,33 @@ async def run_imported_case_design(
                         },
                     )
 
-            await asyncio.gather(*(_run_one_import_shard(sh) for sh in shards))
+            # 所有分片共享同一次预热的索引和库表信息，各自保留输入与定向补漏清单。
+            with tempfile.TemporaryDirectory(prefix="aqa-import-") as tmp:
+                batch = BatchContext(Path(tmp), project_id, version_id, requirement_id)
+                final_manifest = await batch.prepare()
+                warm_valid_db_tables = sorted(final_manifest.get("valid_db_tables") or [])
 
-            all_created_ids = list(created_ids) + [
-                cid for cid in supplemented_ids_shared if cid not in set(created_ids)
-            ]
-            final_status = "completed" if len(all_created_ids) > 0 else "failed"
+                def load_index(name: str) -> list[dict[str, Any]]:
+                    path = batch.root / ".aqa-context" / "code_map" / name
+                    try:
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                        return data if isinstance(data, list) else []
+                    except (OSError, ValueError):
+                        return []
+
+                warm_backend_apis = load_index("backend_apis.json")
+                warm_frontend_routes = load_index("frontend_routes.json")
+                outcomes = await asyncio.gather(
+                    *(_run_one_import_shard(shard) for shard in shards), return_exceptions=True,
+                )
+                for index, outcome in enumerate(outcomes, 1):
+                    if isinstance(outcome, asyncio.CancelledError):
+                        raise outcome
+                    if isinstance(outcome, Exception):
+                        shard_errors.append(f"分片{index}：{type(outcome).__name__}: {outcome}")
+
+            all_created_ids = list(dict.fromkeys([*created_ids, *supplemented_ids_shared]))
+            final_status = "completed" if all_created_ids and completed_shards_count == len(shards) else "failed"
             err_text = "" if final_status == "completed" else ("; ".join(shard_errors) or "所有分片均未成功生成测试用例")
             _finish_task(
                 task_id,
@@ -1043,6 +1030,7 @@ async def run_imported_case_design(
                 preferred_attr="CASE_IMPORT_DESIGN_SYSTEM",
             ),
             builtin_tools=ALL_BUILTIN_TOOLS,
+            evidence_subagents=settings.evidence_subagents,
             mcp_tools=[*base_tools1, save_imported_test_cases_tool],
             skills=["test-design"],
             max_turns=settings.max_turns_case_design,
@@ -1190,6 +1178,7 @@ async def run_imported_case_design(
                     preferred_attr="CASE_REVIEW_SYSTEM",
                 ),
                 builtin_tools=ALL_BUILTIN_TOOLS,
+                evidence_subagents=settings.evidence_subagents,
                 mcp_tools=[*base_tools2, critic_submit_tool],
                 skills=["case-review"],
                 max_turns=settings.max_turns_case_review,

@@ -21,6 +21,7 @@ from aqa.agent.runner import AgentTask
 from aqa.case_modes import check_errors, regression_kind
 from aqa.common import clip_str
 from aqa.config import RuntimeSettings, load_models
+from aqa.context.hub import _normalize_cov_path
 from aqa.db.session import session_scope, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -30,9 +31,6 @@ from aqa.db.tables import (
     ProjectRow,
     TestCaseRow,
     TestScriptRow,
-)
-from aqa.db.utils import (
-    collect_project_repos,
 )
 from aqa.execution import format_run_for_agent
 from aqa.exploration import PERSONA_PROMPTS
@@ -63,7 +61,6 @@ from aqa.workflows.runtime_bridge import (
     _compose_workflow_system_append,
     _copy_run_evidence,
     _finish_task,
-    _load_project_coverage_ledger,
     _make_context_setup,
     _next_code,
     _repair_case_expectations_in_memory,
@@ -623,32 +620,6 @@ async def run_exploration(
             with actor_session_lock(project_id, actor):
                 return browser_session.start(actor=actor, start_path=start_path)
 
-        init_snap = await loop.run_in_executor(pool, _start_locked)
-
-        step_logs: list[dict[str, Any]] = []
-
-        def _sync_progress(intent: dict[str, Any] | None = None) -> None:
-            assert browser_session is not None
-            with session_scope() as db2:
-                row = db2.get(ExplorationSessionRow, session_id)
-                if row:
-                    row.steps_executed = len(browser_session.steps)
-                    row.pages_visited = list(browser_session.visited_urls)
-                    # 追加新步骤，批量工具产生的多个快照共享本次操作目标。
-                    for step in browser_session.steps[len(step_logs):]:
-                        entry = step.to_dict()
-                        previous = step_logs[-1] if step_logs else None
-                        entry["review"] = review_step(entry, previous, intent or {})
-                        step_logs.append(entry)
-                    row.step_logs = list(step_logs)
-
-        _sync_progress({"purpose": "打开探索起点", "expected": "显示目标系统页面"})
-        emit_task_event(
-            task_id,
-            "step",
-            f"第 1 步已进入：{init_snap['url']}（发现 {len(init_snap.get('interactive_elements') or [])} 个可交互控件）",
-        )
-
         defect_ids: list[str] = []
         case_ids: list[str] = []
         spec_conflicts: list[dict[str, Any]] = []
@@ -675,6 +646,35 @@ async def run_exploration(
         )
         if shot_dir not in extra_read_roots:
             extra_read_roots.append(shot_dir)
+
+        # 登录与准备只读上下文彼此独立，浏览器操作始终在同一专用线程上执行。
+        init_snap, manifest = await asyncio.gather(
+            loop.run_in_executor(pool, _start_locked), prepare_hook(ctx_state["workdir"]),
+        )
+
+        step_logs: list[dict[str, Any]] = []
+
+        def _sync_progress(intent: dict[str, Any] | None = None) -> None:
+            assert browser_session is not None
+            with session_scope() as db2:
+                row = db2.get(ExplorationSessionRow, session_id)
+                if row:
+                    row.steps_executed = len(browser_session.steps)
+                    row.pages_visited = list(browser_session.visited_urls)
+                    # 追加新步骤，批量工具产生的多个快照共享本次操作目标。
+                    for step in browser_session.steps[len(step_logs):]:
+                        entry = step.to_dict()
+                        previous = step_logs[-1] if step_logs else None
+                        entry["review"] = review_step(entry, previous, intent or {})
+                        step_logs.append(entry)
+                    row.step_logs = list(step_logs)
+
+        _sync_progress({"purpose": "打开探索起点", "expected": "显示目标系统页面"})
+        emit_task_event(
+            task_id,
+            "step",
+            f"第 1 步已进入：{init_snap['url']}（发现 {len(init_snap.get('interactive_elements') or [])} 个可交互控件）",
+        )
 
         browser_lock = asyncio.Lock()
 
@@ -1490,18 +1490,19 @@ async def run_exploration(
         route_guide_section = ""
         with contextlib.suppress(Exception):
             with session_scope() as db_rg:
-                prior_es = db_rg.scalars(
-                    select(ExplorationSessionRow).where(
+                prior_pages = db_rg.scalars(
+                    select(ExplorationSessionRow.pages_visited).where(
                         ExplorationSessionRow.project_id == project_id,
                         ExplorationSessionRow.version_id == version_id,
                     )
                 ).all()
-                visited_all = [u for row in prior_es for u in (row.pages_visited or []) if u]
-                repos_rg = collect_project_repos(db_rg, project_id, version_id)
-            ledger_rg = await asyncio.to_thread(
-                _load_project_coverage_ledger, project_id, cfg, repos_rg, visited_urls=visited_all
-            )
-            all_uncovered_fe = list(ledger_rg.get("uncovered_frontend_routes") or [])
+                visited = {_normalize_cov_path(str(u)) for pages in prior_pages for u in (pages or []) if u}
+            # 当前版本的账本已在准备上下文时生成，只需扣除已实际访问的路由。
+            ledger_file = ctx_state["workdir"] / ".aqa-context/code_map/coverage_ledger.json"
+            ledger_rg = json.loads(await asyncio.to_thread(ledger_file.read_text, encoding="utf-8"))
+            all_uncovered_fe = [
+                route for route in ledger_rg["uncovered_frontend_routes"] if route["norm_path"] not in visited
+            ]
             clean_start_for_filter = start_path.strip().removeprefix("/#").removeprefix("#").rstrip("/")
             if clean_start_for_filter and clean_start_for_filter != "/":
                 area_prefix = "/" + clean_start_for_filter.lstrip("/").split("/")[0].lower()
@@ -1586,7 +1587,7 @@ async def run_exploration(
             skills=["exploration"],
             max_turns=max(settings.max_turns_exploration, max_steps * 3),
             extra_read_roots=extra_read_roots,
-            prepare_workdir_hook=prepare_hook,
+            context_manifest=manifest,
             on_event=lambda k, m, d: emit_task_event(task_id, k, m, d),
         )
         emit_task_event(task_id, "agent_running", f"模型 {alias} 开始深度灰盒自主探索…")

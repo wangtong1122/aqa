@@ -342,11 +342,11 @@ def test_guest_checkout_inline_signin_and_stale_tab_conflict(page_as, api, aqa):
 - **纯接口回归脚本**：仅当用例明确属于纯后端鉴权矩阵、批量赋值、SQL/参数畸形边界或并发突发时，直接采用 `api(...)` + `db.query(...)` 不起浏览器，保持极速稳定。
 
 ## 实跑调试与三态门禁提交流程
-1. 在工作目录编写 `test_<case_id小写>.py`，调用 `mcp__aqa__run_tests` 实跑。
+1. 在工作目录编写 `test_<case_id小写>.py`。按任务内的夹具签名和示例调用框架，不要写临时 pytest 测试探测框架源码。只检查断言时调用 `mcp__aqa__preflight_script`。完整脚本直接调用 `mcp__aqa__run_tests`，它会先做相同预检，通过后才启动 pytest。预检不能代替实跑。
 2. 每次运行后查看 `evidence/<run_id>/`（含 `http.jsonl`、`db.jsonl`、`trace-*.zip`、`frontend_invariants.jsonl`、`screenshot-*.png`、`dom-*.html`、`outcomes.json`）：
    - 若失败：UI 脚本优先调用 `mcp__aqa__dissect_playwright_trace` 解剖 `trace-*.zip`，结合 `http.jsonl`、`frontend_invariants.jsonl` 及 `mcp__aqa__inspect_image` 查看 `screenshot-*.png`，准确区分**脚本写法问题**与**真实产品缺陷**；
    - 若为脚本问题：修正定位器/等待/数据准备后重新调用 `mcp__aqa__run_tests` 直至通过。
-3. **三态准入提交**（平台工作流调用 `mcp__aqa__save_verified_script`；CLI 文件模式调用 `mcp__aqa__submit_script`）：
+3. **三态准入提交**（平台工作流调用 `mcp__aqa__save_verified_script`，优先传已试跑脚本的 `file_path`；CLI 文件模式调用 `mcp__aqa__submit_script`）：
    - **`verdict="passed"`**：最近一次实跑全绿、全部预期 `E1..En` 命中且清理零报错 → 平台自动执行第 2 次连续幂等实跑；
    - **`verdict="product_defect"`**：脚本自身无语法/收集/定位错误，且在 `check()`/`check_ui()` 断言处确凿捕获产品违背预期 → 写清 `defect`（标题必须遵循 **`[Route /具体路由] 具体控件/字段 + 精确症状`** 一洞一单规范，连同严重度、步骤、预期、实际、根因与 `repo:file:line` 代码定位），平台自动执行隔离复现；
    - **`verdict="unverified"`**：仅当被测环境离线/不可达导致客观无法实跑时降级使用。

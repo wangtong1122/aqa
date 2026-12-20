@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from aqa.config import ProjectConfig, load_models
+from aqa.config import ProjectConfig, RuntimeSettings, load_models
 from aqa.context import ProjectContextHub
 from aqa.context.code_map_collector import collect_repo_code_map
 from aqa.coordination.dedup import ensure_execution_available, ensure_task_available
@@ -63,6 +63,7 @@ from aqa.quality_gates import (
 )
 from aqa.reports import render_version_report
 from aqa.runtime.auth import AuthManager
+from aqa.runtime.db import actor_session_lock
 from aqa.workflows import design as _wf_design
 from aqa.workflows import execution as _wf_execution
 from aqa.workflows import exploration as _wf_exploration
@@ -1110,6 +1111,52 @@ def _discover_functional_areas(
                     existing_area["key_scope"].append(ks)
 
     return deduped_areas
+
+
+def _exploration_map(cfg: ProjectConfig, repos: list[dict[str, Any]]) -> dict[str, Any]:
+    if repos:
+        with contextlib.suppress(Exception), tempfile.TemporaryDirectory(prefix="aqa-exp-cm-") as tmp:
+            out = Path(tmp) / "code_map"
+            collect_repo_code_map(
+                repos=repos, out_dir=out, project_id=cfg.id,
+                base_urls=cfg.environment.base_urls, allowed_hosts=cfg.environment.allowed_hosts,
+                force_refresh=False,
+            )
+            result = {}
+            for name in ("frontend_routes", "backend_apis"):
+                path = out / f"{name}.json"
+                result[name] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+            return result
+    return {"frontend_routes": [], "backend_apis": []}
+
+
+async def _check_exploration_accounts(
+    cfg: ProjectConfig, aliases: list[str], concurrency: int,
+) -> dict[str, str]:
+    """独立账号限流预检，同一账号仍受会话锁保护。返回各失败账号的原因。"""
+    if not aliases:
+        return {}
+    auth = AuthManager(cfg)
+    # 短信接收通道和自定义插件可能有共享状态。
+    strategies = {cfg.auth.strategy, *((a.auth_override or {}).get("strategy") for a in cfg.accounts)}
+    serial = cfg.auth.plugin or strategies.intersection({"custom_plugin", "phone_sms"})
+    limit = asyncio.Semaphore(1 if serial else max(1, min(3, concurrency)))
+
+    def login(alias: str) -> None:
+        with actor_session_lock(cfg.id, alias):
+            auth.api_session(alias)
+
+    async def check(alias: str) -> str:
+        async with limit:
+            try:
+                await asyncio.to_thread(login, alias)
+                return ""
+            except Exception as exc:  # noqa: BLE001
+                return f"{type(exc).__name__}: {str(exc)[:180]}"
+
+    names = list(dict.fromkeys(a for a in aliases if a))
+    results = await asyncio.gather(*(check(name) for name in names))
+    return {name: err for name, err in zip(names, results, strict=True) if err}
 
 
 def _plan_exploration_missions(
@@ -2285,102 +2332,116 @@ async def run_full_auto_pipeline(
             )
         stage_timings_ms["context_refresh"] = int((time.monotonic() - s1_t0) * 1000)
 
-        # ---- 前置冒烟（AQA-10）：若当前范围已有合格脚本，优先快速跑通以缩短首条结果时间（TTFR）
-        if (
-            not resume_from
-            and options.get("run_smoke_first", True)
-            and options.get("run_script_and_execute", True)
-            and not _is_budget_exhausted()
-        ):
-            smoke_t0 = time.monotonic()
-            with session_scope() as db_sm:
-                sm_stmt = approved_query(project_id, resolved_version_id, scope_case_ids or None)
-                if not scope_case_ids and req_filter:
-                    sm_stmt = sm_stmt.where(TestCaseRow.requirement_id.in_(req_filter))
-                sm_cases = list(db_sm.scalars(sm_stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all())
-                sel_sm = select_executable_scripts(db_sm, sm_cases) if sm_cases else None
-                smoke_case_ids = [c.id for c in sm_cases if sel_sm is not None and c.id in sel_sm.ready][:20]
-            if smoke_case_ids:
-                smoke_run_id, sm_child_id = _create_execution(smoke_case_ids, smoke=True)
-                sm_status, sm_res, sm_err = await _run_child_stage(
-                    task_id,
-                    "test_execution",
-                    "前置冒烟执行",
-                    sm_child_id,
-                    _wf_execution.run_test_execution(
+        async def _run_smoke() -> None:
+            nonlocal ttfr_ms, smoke_run_id
+            # ---- 前置冒烟（AQA-10）：若当前范围已有合格脚本，优先快速跑通以缩短首条结果时间（TTFR）
+            if (
+                not resume_from
+                and options.get("run_smoke_first", True)
+                and options.get("run_script_and_execute", True)
+                and not _is_budget_exhausted()
+            ):
+                smoke_t0 = time.monotonic()
+                with session_scope() as db_sm:
+                    sm_stmt = approved_query(project_id, resolved_version_id, scope_case_ids or None)
+                    if not scope_case_ids and req_filter:
+                        sm_stmt = sm_stmt.where(TestCaseRow.requirement_id.in_(req_filter))
+                    sm_cases = list(db_sm.scalars(sm_stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all())
+                    sel_sm = select_executable_scripts(db_sm, sm_cases) if sm_cases else None
+                    smoke_case_ids = [c.id for c in sm_cases if sel_sm is not None and c.id in sel_sm.ready][:20]
+                if smoke_case_ids:
+                    smoke_run_id, sm_child_id = _create_execution(smoke_case_ids, smoke=True)
+                    sm_status, sm_res, sm_err = await _run_child_stage(
+                        task_id,
+                        "test_execution",
+                        "前置冒烟执行",
                         sm_child_id,
-                        project_id,
-                        resolved_version_id,
-                        smoke_run_id,
-                        smoke_case_ids,
-                        "requirement",
-                        False,
-                        model,
-                    ),
-                    stage_index=1,
+                        _wf_execution.run_test_execution(
+                            sm_child_id,
+                            project_id,
+                            resolved_version_id,
+                            smoke_run_id,
+                            smoke_case_ids,
+                            "requirement",
+                            False,
+                            model,
+                        ),
+                        stage_index=1,
+                        project_id=project_id,
+                        version_id=resolved_version_id,
+                    )
+                    ttfr_ms = int((time.monotonic() - started_mono) * 1000)
+                    stage_timings_ms["smoke_first"] = int((time.monotonic() - smoke_t0) * 1000)
+                    emit_task_event(
+                        task_id,
+                        "smoke_result",
+                        f"已有脚本的快速测试已完成（{len(smoke_case_ids)} 条合格脚本，状态 {sm_status}，首个结果用时 {ttfr_ms} 毫秒）",
+                        {
+                            "smoke_run_id": smoke_run_id,
+                            "status": sm_status,
+                            "case_count": len(smoke_case_ids),
+                            "ttfr_ms": ttfr_ms,
+                            "error": sm_err,
+                            "result": sm_res,
+                        },
+                    )
+
+        async def _extract_rules() -> None:
+            # ---- Stage 2: 业务规则与多端契约提炼
+            if start <= 2 and options.get("run_rule_extraction", True):
+                rule_child_id = _create_child_task(
+                    "rule_extraction",
+                    {"knowledge_doc_ids": [], "scan_repos": True},
+                    created_by,
+                )
+                _update_stage(1, "running", "正在从代码和知识库整理业务规则和各端之间的交互要求…", child_task_id=rule_child_id)
+                r_status, r_res, r_err = await _run_child_stage(
+                    task_id,
+                    "rule_extraction",
+                    stages[1]["label"],
+                    rule_child_id,
+                    _wf_rules.run_rule_extraction(rule_child_id, project_id, [], True, model),
+                    stage_index=2,
                     project_id=project_id,
                     version_id=resolved_version_id,
                 )
-                ttfr_ms = int((time.monotonic() - started_mono) * 1000)
-                stage_timings_ms["smoke_first"] = int((time.monotonic() - smoke_t0) * 1000)
-                emit_task_event(
-                    task_id,
-                    "smoke_result",
-                    f"已有脚本的快速测试已完成（{len(smoke_case_ids)} 条合格脚本，状态 {sm_status}，首个结果用时 {ttfr_ms} 毫秒）",
-                    {
-                        "smoke_run_id": smoke_run_id,
-                        "status": sm_status,
-                        "case_count": len(smoke_case_ids),
-                        "ttfr_ms": ttfr_ms,
-                        "error": sm_err,
-                        "result": sm_res,
-                    },
-                )
-
-        # ---- Stage 2: 业务规则与多端契约提炼
-        if start <= 2 and options.get("run_rule_extraction", True):
-            rule_child_id = _create_child_task(
-                "rule_extraction",
-                {"knowledge_doc_ids": [], "scan_repos": True},
-                created_by,
-            )
-            _update_stage(1, "running", "正在从代码和知识库整理业务规则和各端之间的交互要求…", child_task_id=rule_child_id)
-            r_status, r_res, r_err = await _run_child_stage(
-                task_id,
-                "rule_extraction",
-                stages[1]["label"],
-                rule_child_id,
-                _wf_rules.run_rule_extraction(rule_child_id, project_id, [], True, model),
-                stage_index=2,
-                project_id=project_id,
-                version_id=resolved_version_id,
-            )
-            r_created = len(r_res.get("rules_created") or [])
-            r_updated = len(r_res.get("rules_updated") or [])
-            c_saved = len(r_res.get("contracts_saved") or [])
-            if r_status == "completed":
-                _update_stage(
-                    1,
-                    "completed",
-                    f"规则提炼完成：新增 {r_created} 条、更新 {r_updated} 条、各端之间的交互规则 {c_saved} 条",
-                    child_task_id=rule_child_id,
-                    metrics={"rules_created": r_created, "rules_updated": r_updated, "contracts_saved": c_saved},
-                )
+                r_created = len(r_res.get("rules_created") or [])
+                r_updated = len(r_res.get("rules_updated") or [])
+                c_saved = len(r_res.get("contracts_saved") or [])
+                if r_status == "completed":
+                    _update_stage(
+                        1,
+                        "completed",
+                        f"规则提炼完成：新增 {r_created} 条、更新 {r_updated} 条、各端之间的交互规则 {c_saved} 条",
+                        child_task_id=rule_child_id,
+                        metrics={"rules_created": r_created, "rules_updated": r_updated, "contracts_saved": c_saved},
+                    )
+                else:
+                    _update_stage(
+                        1,
+                        "warning",
+                        f"规则提炼阶段存在告警（已新增 {r_created} 条），继续后续用例设计：{r_err[:160]}",
+                        child_task_id=rule_child_id,
+                        metrics={"rules_created": r_created, "rules_updated": r_updated, "contracts_saved": c_saved, "error": r_err},
+                    )
             else:
-                _update_stage(
-                    1,
-                    "warning",
-                    f"规则提炼阶段存在告警（已新增 {r_created} 条），继续后续用例设计：{r_err[:160]}",
-                    child_task_id=rule_child_id,
-                    metrics={"rules_created": r_created, "rules_updated": r_updated, "contracts_saved": c_saved, "error": r_err},
-                )
-        else:
-            _update_stage(1, "skipped", "已按设置跳过业务规则和交互要求的整理")
+                _update_stage(1, "skipped", "已按设置跳过业务规则和交互要求的整理")
+
+        # 冒烟仅执行已审批、已验证的脚本且关闭 AI 诊断，规则提炼读取已准备的项目资料。
+        # 两路都结束后再设计用例。异常或取消时同步结束另一条分支。
+        async with asyncio.TaskGroup() as jobs:
+            smoke = jobs.create_task(_run_smoke())
+            extraction = jobs.create_task(_extract_rules())
+        if smoke.cancelled() or extraction.cancelled():
+            raise asyncio.CancelledError()
 
         # ---- Stage 3: 五维用例生成与红蓝对抗补漏
         dimensions = list(options.get("dimensions") or ["functional", "ux", "unit", "security", "integration"])
         target_cases = int(options.get("target_cases") or options.get("target") or 0)
         max_shards = max(1, min(20, int(options.get("max_shards") or 6)))
+        design_limit = options.get("case_design_concurrency")
+        if design_limit is not None:
+            design_limit = max(1, min(4, int(design_limit)))
         custom_prompt = str(options.get("custom_prompt") or "").strip()
 
         with session_scope() as db:
@@ -2411,7 +2472,9 @@ async def run_full_auto_pipeline(
         if start > 3:
             stage3_coverage = previous.get("coverage")
         elif req_targets:
-            req_conc = max(1, min(4, int(options.get("req_concurrency") or 2)))
+            req_conc = max(1, min(design_limit or 4, int(options.get("req_concurrency") or 2)))
+            total_slots = design_limit or max(req_conc, RuntimeSettings().case_design_concurrency)
+            shared_slots = asyncio.Semaphore(total_slots) if len(req_targets) > 1 and req_conc > 1 else None
             per_req_target = (
                 max(1, (target_cases + len(req_targets) - 1) // len(req_targets))
                 if target_cases > 0
@@ -2427,6 +2490,7 @@ async def run_full_auto_pipeline(
                             "requirement_id": req_id,
                             "dimensions": dimensions,
                             "target": per_req_target,
+                            "case_design_concurrency": design_limit,
                             "custom_prompt": custom_prompt,
                         },
                         created_by,
@@ -2435,7 +2499,7 @@ async def run_full_auto_pipeline(
                     _update_stage(
                         2,
                         "running",
-                        f"正在为需求 [{req_idx}/{len(req_targets)}]「{req_title}」设计测试用例，{review_plan}（并发 {req_conc}）…",
+                        f"正在为需求 [{req_idx}/{len(req_targets)}]「{req_title}」设计测试用例，{review_plan}（需求并发 {req_conc}，设计总并发上限 {total_slots}）…",
                         child_task_id=design_child_id,
                     )
                     d_status, d_res, d_err = await _run_child_stage(
@@ -2452,6 +2516,8 @@ async def run_full_auto_pipeline(
                             per_req_target,
                             model,
                             custom_prompt=custom_prompt,
+                            case_design_concurrency=design_limit,
+                            shared_slots=shared_slots,
                             defer_review=defer_review,
                         ),
                         stage_index=3,
@@ -2487,7 +2553,9 @@ async def run_full_auto_pipeline(
                     with session_scope() as db_sh:
                         cfg_sh, _ = db_to_project_config(db_sh, project_id, resolved_version_id)
                         repos_sh = collect_project_repos(db_sh, project_id, resolved_version_id)
-                    ledger_sh = await asyncio.to_thread(_load_project_coverage_ledger, project_id, cfg_sh, repos_sh)
+                    ledger_sh = await asyncio.to_thread(
+                        _load_project_coverage_ledger, project_id, cfg_sh, repos_sh, version_id=resolved_version_id,
+                    )
                     stateful_flows = list(ledger_sh.get("stateful_flows") or [])
                     uncovered_fe_for_shards = list(ledger_sh.get("uncovered_frontend_routes") or [])
                     uncovered_shards = [
@@ -2502,12 +2570,13 @@ async def run_full_auto_pipeline(
                     if target_cases > 0
                     else 0
                 )
-                shard_sem = asyncio.Semaphore(4)
+                shard_limit = min(design_limit or 4, len(picked_shards))
+                shard_sem = asyncio.Semaphore(shard_limit)
                 shard_names = [s["module_key"] for s in picked_shards]
                 _update_stage(
                     2,
                     "running",
-                    f"未上传版本需求，已启用覆盖率驱动模块分片模式（{len(picked_shards)} 片并行：{', '.join(shard_names)}）…",
+                    f"未上传版本需求，已启用覆盖率驱动模块分片模式（{len(picked_shards)} 片，并发 {shard_limit}：{', '.join(shard_names)}）…",
                 )
 
                 async def _run_one_shard(s_idx: int, shard: dict[str, Any]) -> tuple[list[str], str | None]:
@@ -2555,6 +2624,7 @@ async def run_full_auto_pipeline(
                         {
                             "requirement_id": None,
                             "module_shard": mk,
+                            "enable_kb_sharding": False,
                             "dimensions": dimensions,
                             "target": per_shard_target,
                             "custom_prompt": shard_prompt,
@@ -2605,6 +2675,7 @@ async def run_full_auto_pipeline(
                         "dimensions": dimensions,
                         "target": target_cases,
                         "custom_prompt": full_auto_prompt,
+                        "case_design_concurrency": design_limit,
                     },
                     created_by,
                 )
@@ -2629,6 +2700,8 @@ async def run_full_auto_pipeline(
                         target_cases,
                         model,
                         custom_prompt=full_auto_prompt,
+                        project_wide=not custom_prompt,
+                        case_design_concurrency=design_limit,
                         defer_review=defer_review,
                     ),
                     stage_index=3,
@@ -3141,60 +3214,17 @@ async def run_full_auto_pipeline(
                     exploration_sub_status = "skipped"
                     exploration_note = "未选择可用的探索角色，已跳过浏览器探索"
                 else:
-                    code_map_exp: dict[str, Any] = {"frontend_routes": [], "backend_apis": []}
-                    if repos_exp:
-                        with contextlib.suppress(Exception):
-                            def _load_exp_code_map() -> dict[str, Any]:
-                                with tempfile.TemporaryDirectory(prefix="aqa-exp-cm-") as tmp_cm:
-                                    cm_out = Path(tmp_cm) / "code_map"
-                                    collect_repo_code_map(
-                                        repos=repos_exp,
-                                        out_dir=cm_out,
-                                        project_id=project_id,
-                                        base_urls=cfg_exp.environment.base_urls,
-                                        allowed_hosts=cfg_exp.environment.allowed_hosts,
-                                        force_refresh=False,
-                                    )
-                                    fe_r = (
-                                        json.loads((cm_out / "frontend_routes.json").read_text(encoding="utf-8"))
-                                        if (cm_out / "frontend_routes.json").exists()
-                                        else []
-                                    )
-                                    be_a = (
-                                        json.loads((cm_out / "backend_apis.json").read_text(encoding="utf-8"))
-                                        if (cm_out / "backend_apis.json").exists()
-                                        else []
-                                    )
-                                    return {"frontend_routes": fe_r, "backend_apis": be_a}
-
-                            code_map_exp = await asyncio.to_thread(_load_exp_code_map)
-
-                    # 探索前置账号登录体检：探测可用账号集合，失效时告警并自动回退至健康账号
+                    # 路由图谱与登录预检互不依赖。实时爬取仍要等健康账号选定。
+                    code_map_exp, actor_login_err = await asyncio.gather(
+                        asyncio.to_thread(_exploration_map, cfg_exp, repos_exp),
+                        _check_exploration_accounts(
+                            cfg_exp, [a.alias for a in accounts], int(options.get("exploration_concurrency") or 2),
+                        ),
+                    )
                     healthy_actors: set[str] | None = None
                     if accounts:
-                        auth_mgr = AuthManager(cfg_exp)
-                        actor_login_ok: dict[str, bool] = {}
-                        actor_login_err: dict[str, str] = {}
-
-                        async def _check_actor_login(alias_name: str) -> bool:
-                            if not alias_name:
-                                return True
-                            if alias_name in actor_login_ok:
-                                return actor_login_ok[alias_name]
-                            try:
-                                await asyncio.to_thread(auth_mgr.api_session, alias_name)
-                                actor_login_ok[alias_name] = True
-                                return True
-                            except Exception as exc:  # noqa: BLE001
-                                actor_login_ok[alias_name] = False
-                                actor_login_err[alias_name] = f"{type(exc).__name__}: {str(exc)[:180]}"
-                                return False
-
-                        for acc in accounts:
-                            await _check_actor_login(acc.alias)
-
-                        ok_set = {al for al, is_ok in actor_login_ok.items() if is_ok}
-                        failed_aliases = [a.alias for a in accounts if not actor_login_ok.get(a.alias, True)]
+                        ok_set = {a.alias for a in accounts if a.alias and a.alias not in actor_login_err}
+                        failed_aliases = list(actor_login_err)
                         if ok_set:
                             healthy_actors = ok_set
                         for bad_alias in failed_aliases:
@@ -3244,10 +3274,7 @@ async def run_full_auto_pipeline(
                     )
 
                     raw_conc = options.get("exploration_concurrency")
-                    if deep_mode:
-                        base_conc = max(3, int(raw_conc or 3))
-                    else:
-                        base_conc = int(raw_conc or (3 if len(missions) > 4 else 2))
+                    base_conc = int(raw_conc or (3 if deep_mode or len(missions) > 4 else 2))
                     exp_concurrency = max(1, min(4, base_conc))
                     exp_sem = asyncio.Semaphore(exp_concurrency)
                     area_missions_cnt = sum(1 for m in missions if m.get("area_key"))

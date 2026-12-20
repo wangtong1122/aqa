@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from aqa.workflows.runtime_bridge import (
     _VALID_DIMENSIONS,
     _VALID_PRIORITIES,
     ALL_BUILTIN_TOOLS,
+    BatchContext,
     _build_agent_telemetry,
     _build_web_ui_e2e_design_mandate,
     _case_to_test_point,
@@ -495,6 +497,7 @@ async def _run_kb_sharded_rule_extraction(
                 version_id=version_id,
                 model=alias,
                 extra_files=extra_files,
+                batch_context=shard_context,
                 spec_conflicts=spec_conflicts,
             )
             save_tool_s, create_tool_s = _make_rule_save_tools(
@@ -608,7 +611,9 @@ async def _run_kb_sharded_rule_extraction(
             },
         )
 
-    await asyncio.gather(*(_run_one_shard(sh) for sh in shards))
+    with tempfile.TemporaryDirectory(prefix="aqa-kb-") as tmp:
+        shard_context = BatchContext(Path(tmp), project_id, version_id, None)
+        await asyncio.gather(*(_run_one_shard(sh) for sh in shards))
 
     def _coverage_now() -> dict[str, Any]:
         touched = list(dict.fromkeys([*state["rules_created"], *state["rules_updated"]]))
@@ -1579,6 +1584,7 @@ async def _run_kb_shard_critic(
     case_ids: list[str],
     review_saved: dict[str, Any],
     db_lock: asyncio.Lock,
+    batch_context: BatchContext,
     settings: RuntimeSettings,
 ) -> tuple[AgentResult | None, dict[str, Any] | None]:
     if not case_ids:
@@ -1658,6 +1664,7 @@ async def _run_kb_shard_critic(
         version_id=version_id,
         requirement_id=requirement_id,
         extra_files={"review_input.json": review_input},
+        batch_context=batch_context,
         spec_conflicts=spec_conflicts,
     )
     submit_review_tool = _make_submit_review_tool(
@@ -1756,7 +1763,9 @@ async def _run_kb_sharded_case_design(
     spec_conflicts: list[dict[str, Any]],
     settings: RuntimeSettings,
     defer_review: bool = False,
+    concurrency: int | None = None,
 ) -> None:
+    limit = concurrency or _KB_SHARD_CONCURRENCY
     docs_by_ref = {d["doc_ref"]: d for d in docs_catalog}
     rules_by_id = {r["id"]: r for r in rules_meta}
     doc_alias_map = _build_knowledge_doc_alias_map(docs_catalog)
@@ -1766,7 +1775,7 @@ async def _run_kb_sharded_case_design(
     emit_task_event(
         task_id,
         "kb_sharding_started",
-        f"知识库共 {len(docs_catalog)} 份文档，已拆分为 {shards_total} 个分片（每片约 8–12 份，并发 {_KB_SHARD_CONCURRENCY}）执行全量生成…",
+        f"知识库共 {len(docs_catalog)} 份文档，已拆分为 {shards_total} 个分片（每片约 8–12 份，并发 {limit}）执行全量生成…",
         {
             "docs_total": len(docs_catalog),
             "shards_total": shards_total,
@@ -1789,7 +1798,7 @@ async def _run_kb_sharded_case_design(
     custom_prompt = custom_prompt_clean or "生成项目全量测试用例，覆盖业务功能、交互体验、边界异常、权限安全、跨端集成。"
     rules_quick = _format_rules_quick_list(rules_meta)
     web_ui_mandate_design = _build_web_ui_e2e_design_mandate(ui_surfaces, stage="case_design")
-    shard_sem = asyncio.Semaphore(_KB_SHARD_CONCURRENCY)
+    shard_sem = asyncio.Semaphore(limit)
 
     async def _run_one_shard(shard: dict[str, Any]) -> None:
         s_idx = int(shard["shard_index"])
@@ -1828,6 +1837,7 @@ async def _run_kb_sharded_case_design(
                 version_id=version_id,
                 requirement_id=None,
                 extra_files=extra_files,
+                batch_context=shard_context,
                 spec_conflicts=spec_conflicts,
             )
             save_tool = _make_kb_case_save_tool(
@@ -1956,7 +1966,9 @@ async def _run_kb_sharded_case_design(
             },
         )
 
-    await asyncio.gather(*(_run_one_shard(sh) for sh in shards))
+    with tempfile.TemporaryDirectory(prefix="aqa-kb-") as tmp:
+        shard_context = BatchContext(Path(tmp), project_id, version_id, None)
+        await asyncio.gather(*(_run_one_shard(sh) for sh in shards))
 
     stage1_ids: list[str] = []
     for s_idx in sorted(shard_case_ids):
@@ -1976,7 +1988,7 @@ async def _run_kb_sharded_case_design(
 
     critic_alias = "" if defer_review else load_models().model_for("case_review", model)
     critic_reviews: dict[int, dict[str, Any]] = {}
-    critic_sem = asyncio.Semaphore(_KB_SHARD_CONCURRENCY)
+    critic_sem = asyncio.Semaphore(limit)
     critic_db_lock = asyncio.Lock()
 
     async def _run_one_critic(shard: dict[str, Any]) -> None:
@@ -2022,6 +2034,7 @@ async def _run_kb_sharded_case_design(
                     case_ids=cids,
                     review_saved=review_saved,
                     db_lock=critic_db_lock,
+                    batch_context=review_context,
                     settings=settings,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -2050,7 +2063,10 @@ async def _run_kb_sharded_case_design(
     if not defer_review and stage1_ids:
         covered_after_stage1, _, _, _ = _collect_kb_coverage_sets(stage1_ids, doc_alias_map, rule_alias_map)
         emit_task_event(task_id, "critic_started", f"启动逐分片红蓝对抗评审与补漏（模型 {critic_alias}）…")
-        await asyncio.gather(*(_run_one_critic(sh) for sh in shards))
+        # 重新采集评审资料，确保包含刚生成的全部用例。
+        with tempfile.TemporaryDirectory(prefix="aqa-kb-review-") as tmp:
+            review_context = BatchContext(Path(tmp), project_id, version_id, None)
+            await asyncio.gather(*(_run_one_critic(sh) for sh in shards))
 
     review_ids: list[str] = []
     supplemented_ids: list[str] = []
@@ -2166,7 +2182,7 @@ async def _run_kb_sharded_case_design(
             },
         )
         before_count = len(gap_fill_ids)
-        gap_sem = asyncio.Semaphore(_KB_SHARD_CONCURRENCY)
+        gap_sem = asyncio.Semaphore(limit)
         round_errors: list[str] = []
 
         async def _run_one_gap(

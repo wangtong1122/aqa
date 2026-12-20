@@ -117,7 +117,7 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.14" },
     { name = "beautifulsoup4", specifier = ">=4.12" },
-    { name = "claude-agent-sdk", specifier = ">=0.1.0" },
+    { name = "claude-agent-sdk", specifier = ">=0.2.190" },
     { name = "croniter", specifier = ">=5" },
     { name = "cryptography", specifier = ">=42" },
     { name = "defusedxml", specifier = ">=0.7" },

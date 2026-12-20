@@ -116,6 +116,7 @@ class TestCaseIn(BaseModel):
 
 
 class GenerateReq(BaseModel):
+    case_design_concurrency: int | None = Field(default=None, ge=1, le=4)
     defer_review: bool = False
     requirement_id: str | None = None
     custom_prompt: str = ""

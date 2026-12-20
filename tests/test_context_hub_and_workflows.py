@@ -19,6 +19,7 @@ from claude_agent_sdk import (
     AssistantMessage,
     ResultMessage,
     TextBlock,
+    ToolUseBlock,
 )
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -940,6 +941,13 @@ async def test_guard_policy_readonly_git_symlink_write_block_and_runner_task_ena
 
     class _MinimalClient:
         def __init__(self, options: Any) -> None:
+            assert options.tools == ["Read", "Agent"]
+            readers = options.agents
+            assert list(readers) == ["aqa-evidence"]
+            assert readers["aqa-evidence"].tools == ["Read"]
+            assert readers["aqa-evidence"].model == "inherit"
+            assert readers["aqa-evidence"].maxTurns == 8
+            assert options.env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
             self.options = options
 
         async def __aenter__(self) -> Self:
@@ -952,6 +960,14 @@ async def test_guard_policy_readonly_git_symlink_write_block_and_runner_task_ena
             return None
 
         async def receive_response(self):
+            yield AssistantMessage(
+                content=[ToolUseBlock(id="a", name="Agent", input={"subagent_type": "aqa-evidence"})],
+                model="GLM-5.1",
+            )
+            yield AssistantMessage(
+                content=[ToolUseBlock(id="b", name="Read", input={"file_path": "a.md"})],
+                model="GLM-5.1", parent_tool_use_id="a",
+            )
             yield AssistantMessage(content=[TextBlock(text="ok")], model="GLM-5.1")
             yield ResultMessage(
                 subtype="success",
@@ -1005,6 +1021,10 @@ async def test_guard_policy_readonly_git_symlink_write_block_and_runner_task_ena
     assert res.context_manifest and res.context_manifest["total_files"] == 5
     init_ev = next(d for k, _, d in events if k == "agent_init")
     assert init_ev["context_manifest"]["counts"]["rules"] == 2
+    assert init_ev["evidence_subagents"] == 2
+    calls = [d for k, _, d in events if k == "tool_call"]
+    assert calls[1]["agent_label"].endswith("取证 1")
+    assert calls[0]["turn"] == calls[1]["turn"] == 1
     assert str(extra_dir.resolve()) in init_ev["read_roots"]
     claude_md = (Path(res.session_dir) / "work" / "CLAUDE.md").read_text(encoding="utf-8")
     assert "Task" in claude_md and ".aqa-context" in claude_md
@@ -1535,9 +1555,21 @@ async def test_script_generation_three_state_idempotency_and_repro_gates(
                     '    r = api("user_a").get("/admin/secret")\n'
                     '    check("E1", r.status_code, "==", 403)\n'
                 )
+                assert "preflight_script" in task.prompt
+                script = work / "test_secret.py"
+                script.write_text(bug_src, encoding="utf-8")
+                static = await tools["preflight_script"]({"file_path": script.name})
+                assert json.loads(static["content"][0]["text"])["executed"] is False
+                for invalid in ("def test_probe(): pass", bug_src.replace("403", "200"), "bad syntax!"):
+                    blocked = await tools["run_tests"]({"source_code": invalid})
+                    assert blocked["is_error"] and json.loads(blocked["content"][0]["text"])["executed"] is False
+                assert state["secret_hits"] == 0
+                trial = await tools["run_tests"]({"file_path": script.name})
+                assert json.loads(trial["content"][0]["text"])["executed"] is True
+                assert state["secret_hits"] == 1
                 r_def = await save_fn(
                     {
-                        "source_code": bug_src,
+                        "file_path": script.name,
                         "verdict": "product_defect",
                         "defect": {"title": "普通用户越权读取管理秘密", "severity": "critical"},
                     }

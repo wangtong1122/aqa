@@ -86,6 +86,11 @@ def ensure_task_available(db: Session, task: AgentTaskRow) -> None:
         elif workflow == "case_import":
             if payload["batch_id"] == other.get("batch_id"):
                 raise TaskConflict(tid, status, "该批次的导入")
+        elif workflow == "case_design":
+            # 调整并发度不会改变测试目标，也不能绕过已有任务的防重。
+            ignored = {"case_design_concurrency", "session_id"}
+            if {k: v for k, v in payload.items() if k not in ignored} == {k: v for k, v in other.items() if k not in ignored}:
+                raise TaskConflict(tid, status, "相同参数的")
         elif payload == {k: v for k, v in other.items() if k != "session_id"}:
             raise TaskConflict(tid, status, "相同参数的")
 

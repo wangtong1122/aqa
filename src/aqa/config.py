@@ -262,6 +262,8 @@ class RuntimeSettings(BaseSettings):
     claude_cli_path: str | None = None
     max_turns_rule_extraction: int = 240
     max_turns_case_design: int = 260
+    case_design_concurrency: int = Field(default=3, ge=1, le=4)
+    evidence_subagents: int = Field(default=2, ge=0, le=2)
     max_turns_case_review: int = 200
     max_turns_script_generation: int = 220
     max_turns_failure_triage: int = 180

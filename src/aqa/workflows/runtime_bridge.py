@@ -28,7 +28,7 @@ from aqa.common import mcp_text
 from aqa.config import ProjectConfig
 from aqa.context import ProjectContextHub, verify_asset_trace
 from aqa.context.code_map_collector import collect_repo_code_map
-from aqa.context.hub import build_coverage_ledger
+from aqa.context.hub import build_coverage_ledger, write_context_files
 from aqa.db.session import session_scope, storage_root
 from aqa.db.tables import (
     AgentTaskRow,
@@ -51,7 +51,7 @@ from aqa.runtime.db import execution_accounts
 from aqa.sandbox_driver.base import EVENT_LINE_PREFIX
 from aqa.store import Store
 
-ALL_BUILTIN_TOOLS = ["Read", "Grep", "Glob", "Bash", "Write", "Edit", "Task"]
+ALL_BUILTIN_TOOLS = ["Read", "Grep", "Glob", "Bash", "Write", "Edit"]
 
 
 def _compose_workflow_system_append(base_system: str, *, preferred_attr: str = "") -> str:
@@ -833,6 +833,40 @@ def _record_spec_conflict_lazy(*args: Any, **kwargs: Any) -> dict[str, Any]:
     return _record_spec_conflict(*args, **kwargs)
 
 
+class BatchContext:
+    """同一批、同一项目版本与需求共用一次采集。模板不暴露给智能体，每个工作区拥有独立副本。"""
+
+    def __init__(self, root: Path, project_id: str, version_id: str | None, requirement_id: str | None):
+        self.root = root
+        self.scope = (project_id, version_id, requirement_id)
+        self._lock = asyncio.Lock()
+        self._manifest: dict[str, Any] | None = None
+
+    async def prepare(self) -> dict[str, Any]:
+        async with self._lock:
+            if self._manifest is None:
+                project_id, version_id, requirement_id = self.scope
+                self._manifest = await asyncio.to_thread(
+                    ProjectContextHub.materialize_task_context, project_id=project_id, workdir=self.root,
+                    version_id=version_id, requirement_id=requirement_id,
+                )
+            return self._manifest
+
+    def copy_to(self, work: Path, extra_files: dict[str, Any] | None) -> dict[str, Any]:
+        assert self._manifest is not None
+        dest = work / ".aqa-context"
+        shutil.copytree(self.root / ".aqa-context", dest, symlinks=True)
+        write_context_files(dest, extra_files)
+        manifest = {**self._manifest, "context_dir": str(dest)}
+        if extra_files:
+            for name in extra_files:
+                path = dest / name
+                manifest["total_files"] += 1
+                manifest["total_bytes"] += path.stat().st_size
+        (dest / "MANIFEST.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return manifest
+
+
 def _make_context_setup(
     *,
     project_id: str,
@@ -847,6 +881,7 @@ def _make_context_setup(
     evidence_run_ids: list[str] | None = None,
     evidence_dirs: dict[str, Path] | None = None,
     extra_files: dict[str, Any] | None = None,
+    batch_context: BatchContext | None = None,
     extra_allowed_roots: list[Path] | None = None,
     spec_conflicts: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], Callable[[Path], Any], list[Any], list[Path]]:
@@ -869,16 +904,22 @@ def _make_context_setup(
         ctx_state["workdir"] = actual_work
         if actual_work not in allowed_roots:
             allowed_roots.append(actual_work)
-        manifest = await asyncio.to_thread(
-            ProjectContextHub.materialize_task_context,
-            project_id=project_id,
-            workdir=actual_work,
-            version_id=version_id,
-            requirement_id=requirement_id,
-            evidence_run_ids=evidence_run_ids,
-            evidence_dirs=evidence_dirs,
-            extra_files=extra_files,
-        )
+        if batch_context and not (actual_work / ".aqa-context").exists():
+            if batch_context.scope != (project_id, version_id, requirement_id) or evidence_dirs or evidence_run_ids:
+                raise ValueError("批次上下文只可在同一项目、版本和需求内复用，运行证据必须独立采集")
+            await batch_context.prepare()
+            manifest = await asyncio.to_thread(batch_context.copy_to, actual_work, extra_files)
+        else:
+            manifest = await asyncio.to_thread(
+                ProjectContextHub.materialize_task_context,
+                project_id=project_id,
+                workdir=actual_work,
+                version_id=version_id,
+                requirement_id=requirement_id,
+                evidence_run_ids=evidence_run_ids,
+                evidence_dirs=evidence_dirs,
+                extra_files=extra_files,
+            )
         ctx_state["manifest"] = manifest
         ctx_state["valid_db_tables"] = set(manifest.get("valid_db_tables") or [])
         for raw_root in manifest.get("extra_read_roots") or []:

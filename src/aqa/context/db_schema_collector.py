@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -918,11 +919,10 @@ def collect_project_db_schemas(
     out_base = Path(out_dir)
     out_base.mkdir(parents=True, exist_ok=True)
     wanted = set(db_filter) if db_filter else None
-    results: list[dict[str, Any]] = []
-    for db_name in cfg.databases:
-        if wanted is not None and db_name not in wanted:
-            continue
-        res = collect_database_schema(
+    names = [name for name in cfg.databases if wanted is None or name in wanted]
+
+    def collect(db_name: str) -> dict[str, Any]:
+        return collect_database_schema(
             cfg=cfg,
             db_name=db_name,
             dsn_overrides=dsn_overrides,
@@ -930,8 +930,12 @@ def collect_project_db_schemas(
             project_id=project_id,
             force_refresh=force_refresh,
         )
-        results.append(res)
-    return results
+
+    # 路径清洗后可能重名，避免并行写入同一个缓存目录。map 保持配置顺序。
+    if len(names) < 2 or len({_safe_name(name).casefold() for name in names}) < len(names):
+        return [collect(name) for name in names]
+    with ThreadPoolExecutor(max_workers=min(3, len(names))) as pool:
+        return list(pool.map(collect, names))
 
 
 def get_db_cache_status(project_id: str, db_names: list[str]) -> list[dict[str, Any]]:

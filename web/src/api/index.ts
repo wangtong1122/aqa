@@ -500,6 +500,7 @@ export const testCasesApi = {
       dimensions: CaseDimension[]
       target?: number
       defer_review?: boolean
+      case_design_concurrency?: number
       model?: string | null
     }
   ) =>
