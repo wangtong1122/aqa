@@ -76,7 +76,7 @@ def normalize_database_url(raw: str) -> str:
 
 
 def database_environment() -> dict[str, str]:
-    """迁移和运行服务共用分项配置，任务沙箱只接收平台库连接所需字段。"""
+    """控制面和沙箱使用同一套 AQA 平台库连接配置。"""
     url = os.getenv("AQA_DATABASE_URL", "").strip()
     names = [f"AQA_DATABASE_{field}" for field in _DATABASE_FIELDS]
     # 保留显式 SQLite 测试库和只传 DSN 的调用方。存量 Secret 中的旧 URL 不覆盖新配置。
@@ -264,16 +264,25 @@ def init_db(url: str | None = None, *, run_migrations: bool = True) -> Engine:
     return eng
 
 
+def _new_session() -> Session:
+    if _session_factory is None:
+        get_engine()
+    assert _session_factory is not None
+    db = _session_factory()
+    if os.getenv("AQA_SANDBOX") == "1":
+        from aqa.db.sandbox_scope import restrict_session
+
+        restrict_session(db, os.getenv("AQA_SANDBOX_PROJECT_ID", ""))
+    return db
+
+
 def get_session() -> Generator[Session, None, None]:
     """FastAPI 请求级数据库会话依赖（正常结束自动关闭，异常由连接池回滚）。
 
     注意：SSE 流式接口等长生命周期端点**不要**直接依赖 `get_session`，
     应改用短事务 `session_scope()` 及时归还连接，避免耗尽 MySQL 连接池。
     """
-    if _session_factory is None:
-        get_engine()
-    assert _session_factory is not None
-    db = _session_factory()
+    db = _new_session()
     try:
         yield db
     finally:
@@ -283,10 +292,7 @@ def get_session() -> Generator[Session, None, None]:
 @contextmanager
 def session_scope() -> Generator[Session, None, None]:
     """短事务上下文管理器：正常退出自动 `commit`，异常自动 `rollback` 并关闭会话。"""
-    if _session_factory is None:
-        get_engine()
-    assert _session_factory is not None
-    db = _session_factory()
+    db = _new_session()
     try:
         yield db
         db.commit()

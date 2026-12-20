@@ -21,9 +21,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from aqa.config import workspace_root
 from aqa.context.contracts import contract_scope
 from aqa.context.git_collector import inspect_repo_git
+from aqa.store import context_cache
 
 logger = logging.getLogger(__name__)
 
@@ -1289,7 +1289,7 @@ def _render_summary_md(
 
 
 def _code_map_cache_root(project_id: str) -> Path:
-    return workspace_root() / "context_cache" / project_id / "code_map"
+    return context_cache(project_id) / "code_map"
 
 
 def collect_repo_code_map(

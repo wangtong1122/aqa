@@ -22,7 +22,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from aqa.config import ProjectConfig, workspace_root
+from aqa.config import ProjectConfig
 from aqa.context.code_map_collector import collect_repo_code_map, get_code_map_cache_status
 from aqa.context.db_schema_collector import collect_project_db_schemas, get_db_cache_status
 from aqa.context.git_collector import collect_repo_git_snapshot, inspect_repo_git
@@ -46,7 +46,7 @@ from aqa.db.tables import (
 )
 from aqa.db.utils import build_project_config, collect_project_repos
 from aqa.ingest.parser import IMAGE_EXTENSIONS
-from aqa.store import Store
+from aqa.store import Store, context_cache
 
 
 def _safe_slug(name: str, fallback: str = "item") -> str:
@@ -2051,7 +2051,7 @@ class ProjectContextHub:
         with session_scope() as db:
             cfg, dsn_overrides, repos_info = _build_project_config_and_env(db, project_id, version_id)
 
-        cache = workspace_root() / "context_cache" / project_id
+        cache = context_cache(project_id)
         code_map_refreshed, db_results = _collect_sources(
             cfg, repos_info, project_id, dsn_overrides,
             cache / "code_map" / (version_id or "_latest") if refresh_code_map else None,

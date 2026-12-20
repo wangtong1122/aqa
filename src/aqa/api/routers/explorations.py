@@ -14,7 +14,7 @@ from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
 from aqa.coordination.dedup import ensure_task_available
 from aqa.coordination.queue import enqueue_many
-from aqa.db.session import get_session, storage_root
+from aqa.db.session import get_session
 from aqa.db.tables import (
     AgentTaskRow,
     AppSurfaceRow,
@@ -28,6 +28,7 @@ from aqa.db.tables import (
     TestCaseRow,
     UserRow,
 )
+from aqa.store import exploration_directory
 
 router = APIRouter(prefix="/projects/{project_id}/versions/{version_id}/explorations", tags=["AI Exploration"])
 
@@ -244,8 +245,9 @@ def get_screenshot(
     if not row or row.project_id != project_id or not scope_contains(scope, row.version_id):
         raise HTTPException(status_code=404, detail="探索会话不存在")
     # 基线视图下 session 可能属于任一子版本，必须用会话自身 version_id 拼截图路径
-    shot_path = (storage_root() / project_id / row.version_id / "explorations" / session_id / filename).resolve()
-    if not shot_path.exists():
+    base = exploration_directory(row)
+    shot_path = (base / filename).resolve()
+    if not shot_path.is_relative_to(base) or not shot_path.is_file():
         raise HTTPException(status_code=404, detail="截图不存在")
     return FileResponse(str(shot_path), media_type="image/png")
 

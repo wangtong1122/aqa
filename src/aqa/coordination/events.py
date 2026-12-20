@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 
 from sqlalchemy import select
 
@@ -11,6 +12,9 @@ from aqa.db.tables import AgentTaskRow, TaskEventRow
 
 
 def signal(channel):
+    # 沙箱只写 MySQL 事件。API 的 SSE 循环每次超时都会按游标补读。
+    if os.getenv("AQA_SANDBOX") == "1":
+        return
     stream = key(channel)
     with cache().pipeline(transaction=False) as pipe:
         pipe.xadd(stream, {"changed": 1}, maxlen=128)

@@ -114,7 +114,7 @@ flowchart TB
 | `aqa-web` | Vue 3 + Element Plus + ECharts 控制台（11 页完整工作台，全站通俗化中文表达，见 §7） |
 | `aqa-provider-proxy` | 模型协议转换代理（Node，复用 `data-agent`）：Anthropic ⇄ OpenAI、苍穹签名、`enc:v1:` 加密 API Key 解密、配置文件热重载、用量与脱敏 trace |
 | `aqa-ingest` | 多格式文档与原型图解析（`doc/docx/xlsx/md/csv/pdf/png/jpg/webp/html`），支持附件重新解析 |
-| `aqa-sandbox-driver` | Worker 领取 MySQL 任务后启动沙箱（`docker` / `kubernetes`）、`aqa worker-exec` 容器内执行入口、Redis Stream 唤醒 SSE 与任务强制终止销毁容器 |
+| `aqa-sandbox-driver` | Worker 领取 MySQL 任务后启动沙箱（`docker` / `kubernetes`）、`aqa worker-exec` 容器内执行入口、MySQL 事件游标补读 与任务强制终止销毁容器 |
 | `aqa-agent` | Claude Agent SDK 封装：按工作流配置 Prompt、5 套 Skills、工具白名单、Hooks；全过程事件落盘并写入任务遥测（供页面任务工作台展示推理/工具轨迹、提示词与 Token 统计） |
 | `aqa-exploration` | AI 自主探索浏览器会话引擎（Playwright 无头控制、去重、防误删护栏、JS/HTTP 500 捕获、步进截图与发现沉淀） |
 | `aqa-guard` | 确定性硬守卫：预期哈希锁、断言防削弱 AST 检查、SQL 只读 AST 检查、出口域名白名单 |
@@ -369,13 +369,13 @@ erDiagram
 | 经验 | data-agent 出处 | 在 AQA 中怎么用 |
 | :--- | :--- | :--- |
 | **Anthropic ⇄ OpenAI 协议转换与苍穹签名** | `apps/api/src/modules/agent/provider-proxy/anthropic-chat-translator.ts`、`cangqiong-openai-auth.ts` | 已抽出为独立服务 `services/provider-proxy`（含完整单测），替代 LiteLLM |
-| **密钥不进容器** | Provider Proxy 动态注入 | 沙箱只拿 Proxy 地址 + 按任务签发短效 token；测试账号与模型密钥均不进 Agent 上下文 |
+| **模型供应商密钥隔离** | Provider Proxy 动态注入 | 沙箱复用平台库连接，ORM 按项目过滤。被测库使用项目配置的只读账号，沙箱接收任务签名与解密所需密钥，模型调用使用代理和短效 token。详见[沙箱数据库访问](../deploy/k8s/README.md#沙箱数据库访问) |
 | **子进程环境变量白名单** | `deploy/coding-runtime/src/env-sanitizer.ts` | 白名单透传；封死所有模型档位到当前路由；关闭遥测与自动升级 |
 | **PreToolUse 安全守卫** | `deploy/coding-runtime/hooks/pre-tool-guard.mjs` | 已改写为 Python Hook（`aqa/guard/hooks.py`），叠加禁止写库、禁止直接跑 pytest、禁止越界读写 |
 | **镜像加固** | `deploy/coding-runtime/Dockerfile` | 非 root `10000:10000`、`readOnlyRootFilesystem`、`capabilities.drop: [ALL]`、移除 `curl`/`wget`、锁定 CLI 版本 |
-| **双命名空间 + 最小 RBAC + 默认拒绝网络策略** | `deploy/k8s/prod/runtime-manager-rbac.yaml`、`lui-api-network-policy.yaml` | 控制面与沙箱分命名空间；沙箱默认拒绝全部出入站，仅放通 DNS、API、Proxy、平台 MySQL、Redis 及项目被测环境网段 |
+| **双命名空间 + 最小 RBAC + 默认拒绝网络策略** | `deploy/k8s/prod/runtime-manager-rbac.yaml`、`lui-api-network-policy.yaml` | 控制面与沙箱分命名空间；沙箱默认拒绝全部出入站，仅放通 DNS、API、Proxy、AQA 平台库 及被测环境网段 |
 | **配额与默认限制** | `deploy/k8s/prod/runtime-storage-policy.yaml` | 沙箱命名空间配 `ResourceQuota` + `LimitRange`（带浏览器 Pod 建议 2 CPU / 2 GiB） |
-| **独立容器驱动 + 实时事件转发** | `runtime/*-runtime.driver.ts`、`sse-protocol.ts` | 已实现 `src/aqa/sandbox_driver/`（`docker` / `kubernetes`），沙箱内执行 `aqa worker-exec --task-id <id>`，通过 Redis Stream 唤醒 API，控制台按 MySQL 事件游标接收 SSE 实时进度，支持任务取消即刻销毁容器与临时 Secret |
+| **独立容器驱动 + 实时事件转发** | `runtime/*-runtime.driver.ts`、`sse-protocol.ts` | 已实现 `src/aqa/sandbox_driver/`（`docker` / `kubernetes`），沙箱内执行 `aqa worker-exec --task-id <id>`，通过项目内的任务事件追加进度，控制台按 MySQL 事件游标接收 SSE 实时进度，支持任务取消即刻销毁容器与临时 Secret |
 | **模型请求追踪** | Provider trace JSONL | Proxy 支持按日输出脱敏 JSONL，M0 排障与模型对比必开 |
 
 ---

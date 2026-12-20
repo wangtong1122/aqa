@@ -2,7 +2,7 @@
 
 运维从下表选择**一个环境**，直接修改该目录下的 YAML，按下文顺序逐份执行 kubectl。无需生成清单或安装 Helm。不要直接对目录执行 `kubectl apply -f .`，先完成数据库迁移，再创建 05 预检 Job。只有预检成功后才能发布应用。
 
-**首次部署**请先读[数据库初始化或升级](#数据库初始化或升级)。DBA 创建空库，运维执行 `aqa-migrate-job` 建表，DBA 执行 `init_data.sql` 初始化管理员和默认数据。后续升级通常只需迁移和核验。
+**首次部署**请先读[数据库初始化或升级](#数据库初始化或升级)。运维在 AQA 专用空库执行 `aqa-migrate-job` 建表，再执行 `init_data.sql` 初始化管理员和默认数据。接入被测业务库只需配置[只读账号](#沙箱数据库访问)。
 
 | 清单目录 | 控制面 | 沙箱 | 拉取凭据 | Web Service |
 |---|---|---|---|---|
@@ -25,13 +25,13 @@
 | 文件 | 上线前需核对的值 |
 |---|---|
 | `00-namespaces-rbac.yaml`、`02-quota-limitrange.yaml` | 两个命名空间、跨空间 ServiceAccount 绑定、沙箱配额和默认限制 |
-| `01-network-policy.yaml` | 将 `192.0.2.10/32` 替换为平台 MySQL 地址，`192.0.2.11/32` 替换为 Redis 入口或所有集群节点网段，`198.51.100.0/28` 替换为获准测试网段，分别核对 TCP 端口。保持默认拒绝。使用 NodeLocal DNS 或集群内数据库时按实际 DNS、命名空间及 Pod 标签调整规则 |
+| `01-network-policy.yaml` | 将 `192.0.2.10/32` 替换为平台 MySQL 地址，`198.51.100.0/28` 替换为获准测试网段，分别核对 TCP 端口。保持默认拒绝。使用 NodeLocal DNS 或集群内数据库时按实际 DNS、命名空间及 Pod 标签调整规则 |
 | `03-storage.yaml` | 两个 PV 的 `storage.example.com` 和导出路径。两份 PV 必须指向同一份环境专用 NFS 目录。若已有同源 PVC，跳过整个文件 |
 | `04-configmap.yaml` | 替换 MySQL、Redis 示例地址，核对库名和用户名。`AQA_SANDBOX_IMAGE` 填本次沙箱镜像，核对沙箱空间、PVC、代理地址及 `AQA_K8S_PULL_SECRET` |
 | `aqa-migrate-job.yaml`、`05-preflight-job.yaml`、`06` 到 `10` | 替换所有 `registry.example.com/team/...` 及 `REPLACE_TAG`，使四个镜像使用同一固定版本。迁移、预检、API、Worker、Scheduler 共用同一个 API 镜像。检查每份 `imagePullSecrets` |
 | `10-web.yaml` | 默认 ClusterIP。若要求 NodePort，只将 Web Service 改为 NodePort，并在 `spec.ports[0]` 写入分配的 `nodePort`。不要直接暴露代理和数据库 |
 
-集群 CNI 须支持 NetworkPolicy。控制面能访问 Kubernetes API、MySQL、Redis 和模型服务。沙箱需要访问平台 MySQL 和 Redis，Redis Cluster 的种子节点和拓扑返回地址都要可达。所有相关节点支持 NFS，UID/GID 10000 对共享目录有读写权限。静态 PV 使用 RWX、50Gi、Retain，实际配额由存储端管理。两个空间各有一个 `aqa-data-pvc`，分别申请两块独立动态盘会导致任务找不到源码和证据。
+集群 CNI 须支持 NetworkPolicy。控制面能访问 Kubernetes API、MySQL、Redis 和模型服务。沙箱需要访问AQA 平台库及任务获准访问的被测业务库。控制面使用 Redis Cluster 时，种子节点和拓扑返回地址都要可达。所有相关节点支持 NFS，UID/GID 10000 对共享目录有读写权限。静态 PV 使用 RWX、50Gi、Retain，实际配额由存储端管理。两个空间各有一个 `aqa-data-pvc`，分别申请两块独立动态盘会导致任务找不到源码和证据。
 
 以下命令在选定环境的清单目录执行。先进入目录，再设置实际集群上下文。下列两组参数**只选择一组**，从仓库根目录开始。独立交付时直接进入对应环境目录。
 
@@ -74,7 +74,7 @@ kubectl --context "$CTX" -n "$NS" get pvc aqa-data-pvc
 kubectl --context "$CTX" -n "$SB" get pvc aqa-data-pvc
 ```
 
-确认两个 PVC 都是 `Bound`。API、Worker 和 Scheduler 使用 `aqa-orchestrator` 管理沙箱 Job 和临时 Secret，进度由沙箱直接通过 Redis 通知 API。Web、代理、预检及沙箱 Pod 不挂载服务账号令牌。
+确认两个 PVC 都是 `Bound`。API、Worker 和 Scheduler 使用 `aqa-orchestrator` 管理沙箱 Job 和临时 Secret，沙箱将进度写入项目任务事件表。Web、代理、预检及沙箱 Pod 不挂载服务账号令牌。
 
 ### 配置 MySQL 和 Redis
 
@@ -86,7 +86,7 @@ kubectl --context "$CTX" -n "$SB" get pvc aqa-data-pvc
 | Redis | `AQA_REDIS_CLUSTER_NODES`，逗号分隔的 `host:port`，示例端口 7001、7002、7003 | `AQA_REDIS_HOST` 和 `AQA_REDIS_PORT`，示例端口 31000 |
 | 键前缀 `AQA_PREFIX` | `aqa_test` | `aqa_prod` |
 
-Redis 两种连接方式互斥。默认 `AQA_REDIS_TIMEOUT=3s`。代理按模型别名跨副本共享额度，`AQA_MODEL_LIMITS` 默认 `{"*":8}`，可设置为 `{"*":8,"model-a":4}`。沙箱 Job 通过一次性 Secret 继承平台库和 Redis 连接信息，核对沙箱命名空间的出站策略。
+Redis 两种连接方式互斥。默认 `AQA_REDIS_TIMEOUT=3s`。代理按模型别名跨副本共享额度，`AQA_MODEL_LIMITS` 默认 `{"*":8}`，可设置为 `{"*":8,"model-a":4}`。沙箱 Job 使用一次性 Secret 接收平台库连接配置，无需放通 Redis 端口。
 
 ```bash
 kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f 04-configmap.yaml
@@ -121,7 +121,7 @@ kubectl --context "$CTX" -n "$NS" get secret aqa-secrets -o name
 
 | 当前状态 | 运维操作 |
 |---|---|
-| 首次部署，数据库尚不存在 | DBA 建空库并授权 → 迁移建表 → 初始化基础数据 → 核验 → 05 预检 |
+| 首次部署，数据库尚不存在 | 准备 AQA 专用空库和可用账号 → 迁移建表 → 初始化基础数据 → 核验 → 05 预检 |
 | 已有空库 | 跳过建库，从迁移建表开始 |
 | 已有表，版本低于 `0014` | 按第 4 节停发、排空并备份 → 迁移到目标版本 → 核验 → 05 预检。无需重放基础数据 |
 | 已是 `0014` | 可跳过迁移。若刚建完表还未初始化，先完成基础数据初始化 |
@@ -129,7 +129,7 @@ kubectl --context "$CTX" -n "$NS" get secret aqa-secrets -o name
 
 #### 首次建库与连接检查
 
-DBA 在目标 MySQL 8.0 实例上执行。两份清单默认库名均为 `aqa_platform`，若调整了 `AQA_DATABASE_NAME`，下面的 SQL 和连接命令也要同步替换。仅在库不存在时执行建库语句。
+有建库权限的运维人员在 AQA 专用 MySQL 8.0 实例上执行。两份清单默认库名均为 `aqa_platform`，若调整了 `AQA_DATABASE_NAME`，下面的 SQL 和连接命令也要同步替换。仅在库不存在时执行建库语句。
 
 ```sql
 CREATE DATABASE aqa_platform
@@ -207,7 +207,7 @@ SELECT DATABASE() AS db_name, version_num FROM alembic_version;
 
 **新库首次初始化**使用 [init_data.sql](../../docs/sql/init_data.sql)。该脚本创建缺失的 `admin` 账号，并补齐默认评审清单、报告模板和全局配额。已有管理员的密码不会重置。共享测试环境和生产环境均不要导入 `dev_users.sql`。
 
-1. 在可信终端的仓库根目录生成管理员密码哈希。使用独立强密码，交互输入两次。运维机没有源码或 uv 时，可由构建人员在可信终端执行这一步。仅将完整哈希安全交给 DBA，不要把密码或哈希写入 YAML、工单或仓库。
+1. 在可信终端的仓库根目录生成管理员密码哈希。使用独立强密码，交互输入两次。运维机没有源码或 uv 时，可由构建人员在可信终端执行这一步。仅通过安全渠道传递完整哈希，不要把密码或哈希写入 YAML、工单或仓库。
 
 ```bash
 uv run --locked python - <<'PY'
@@ -223,7 +223,7 @@ print(hash_password(password))
 PY
 ```
 
-2. DBA 在另一个终端从仓库根目录启动 MySQL 客户端，将 `HOST`、`3306` 和 `USER` 换成实际值。下方 `SOURCE` 路径相对于客户端的启动目录，也可改为交付文件的绝对路径。
+2. 运维在另一个终端从仓库根目录启动 MySQL 客户端，将 `HOST`、`3306` 和 `USER` 换成实际值。下方 `SOURCE` 路径相对于客户端的启动目录，也可改为交付文件的绝对路径。
 
 ```bash
 MYSQL_HISTFILE=/dev/null mysql -h HOST -P 3306 -u USER -p --default-character-set=utf8mb4 aqa_platform
@@ -251,6 +251,41 @@ WHERE project_id IS NULL AND is_default = 1;
 新库应有一个启用的 `admin` 管理员、一条默认容量为 4 的全局配额、一份含 6 项的默认评审清单和一份内容非空的默认报告模板。确认后回到环境清单目录执行第 3 节预检。服务上线后再实际登录验证权限，API 就绪检查无法确认管理员是否已创建。
 
 **存量升级**保留原账号和业务配置，不例行执行 `init_data.sql`。旧项目缺基线时按[数据库初始化说明](../../docs/database-init.md)核查，再按需执行 [backfill_baselines.sql](../../docs/sql/backfill_baselines.sql)。
+
+### 沙箱数据库访问
+
+| 数据库 | 运维和项目人员的操作 |
+|---|---|
+| AQA 平台库 `aqa_platform` | 首次部署按上文建表并初始化。Worker 复用 `aqa-config` 和 `aqa-secrets` 中的连接配置，向任务下发平台库连接。新增项目无需新建库、视图、账号或 K8s Secret。 |
+| 被测系统业务库 | 需要数据库分析时，DBA 只需提供已有的只读账号。项目人员在 AQA 项目配置里填写地址、端口、库名、用户名和密码。保存后新任务直接使用，无需重启 Worker。 |
+
+**禁止将迁移 Job、建库或初始化 SQL 指向被测业务库。** 被测库保持原有结构和数据。账号只需对分析所需的表有 `SELECT` 权限。智能体可见的表和数据受该账号权限限制。多个项目使用同一个业务库账号时，连接权限范围相同。
+
+接入时确认沙箱到目标库的网络和端口已放通，按需调整 `01-network-policy.yaml`。运行一次需要数据库分析的任务，核对上下文中的表结构、只读查询结果和任务报告。若缺少表，先核对目标库名和账号能查询的表。
+
+沙箱内 AQA 的 ORM 会话按项目过滤读写，默认报告模板和评审清单可跨项目只读。**平台库账号由各项目共用，直接使用该账号连接 MySQL 会绕过应用层过滤。** 沙箱还需平台解密和签名密钥，仅运行受信任的代码。
+
+本地 Docker 使用上传的源码包时无需额外配置。若挂载本机仓库，在 `AQA_SANDBOX_REPOS` 中按项目列出允许的仓库绝对路径。
+
+#### 挂载与验收
+
+沿用同一环境的共享 NFS 和两个同源 PVC。Worker 在派发前创建目录，沙箱不挂载 PVC 根目录。常规任务只挂载下列子目录，盲测任务省略项目输入和源码。上传源码包时需保持快照目录完整，缺失时任务会失败。
+
+| 沙箱挂载点 | 权限 | 范围 |
+|---|---|---|
+| `/data/storage/<项目ID>` | 只读 | 项目文件、需求附件及历史输入，包含项目内其他版本 |
+| `/data/storage/_sources/<快照ID>` | 只读 | 当前版本和任务关联用例涉及的版本，逐个快照挂载 |
+| `/data/workspace/<项目ID>/tasks/<任务ID>` | 读写 | 会话、索引缓存、运行证据及探索截图。全自动子任务共用父任务目录 |
+| `/opt/aqa/skills` | 只读 | 公共技能 |
+
+启动两个不同项目的任务，检查下方输出中的 `subPath` 和 `readOnly`。同一项目两个并发任务的写目录也应不同。任务完成后在控制台检查进度、报告和截图下载，同时核验旧批次的证据链接。新产物保存在任务目录，备份和清理策略需覆盖该目录。
+
+```bash
+kubectl --context "$CTX" -n "$SB" get pods -l app.kubernetes.io/name=aqa-sandbox-worker \
+  -o custom-columns='POD:.metadata.name,SUBPATH:.spec.containers[0].volumeMounts[*].subPath,RO:.spec.containers[0].volumeMounts[*].readOnly'
+```
+
+沙箱不接收 Redis 凭据，直接读取挂载的源码索引。API 在 Redis 等待超时后按 MySQL 游标补读进度，默认等待约 650 毫秒。
 
 ## 3. 手动发布与验收
 
@@ -333,6 +368,7 @@ kubectl --context "$CTX" -n "$SB" get events --sort-by=.metadata.creationTimesta
 |---|---|
 | ImagePullBackOff | 当前空间的仓库 Secret、仓库项目、标签与节点架构 |
 | 预检失败或 API 503 | Job 日志、密钥格式、数据库连接及 0014 表结构、NFS 目录写权限 |
+| 任务连不上数据库 | 平台库检查 aqa-config 和 aqa-secrets。被测库检查项目内的只读连接、账号权限和沙箱出站规则 |
 | 沙箱创建 403 或 Pending | 跨空间 RoleBinding、Job/Secret 权限、配额、PVC 和调度事件 |
 | 任务启动后访问超时 | DNS 标签、NetworkPolicy 目标 IP 与端口、平台库地址、模型代理 |
 | 页面 413、进度延迟、视频不能拖动 | 网关请求体、SSE 缓冲和超时、Range 头 |

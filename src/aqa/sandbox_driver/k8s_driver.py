@@ -4,7 +4,7 @@
 - 仅在 `aqa-sandbox` 命名空间创建一次性 Secret（存本任务所需环境变量）+ batch/v1 Job；
 - Pod 强安全上下文：runAsNonRoot=true、uid/gid 10000、readOnlyRootFilesystem=true、drop ALL、seccomp RuntimeDefault；
 - `/tmp` 与 `/dev/shm` 使用 emptyDir 承接（支持 Playwright Chromium）；
-- 沙箱直接发 Redis 事件，Worker 仅轮询 Job 状态；
+- 沙箱写入项目任务事件，Worker 轮询 Job 状态；
 - 任务完成、失败或取消时自动清理临时 Secret（取消/超时同时删除 Job 及其 Pod）。
 """
 
@@ -19,9 +19,9 @@ from typing import Any
 import httpx
 
 from aqa.common import sandbox_resource_name
-from aqa.coordination.redis_client import redis_environment
-from aqa.db.session import database_environment
+from aqa.sandbox_driver.access import sandbox_environment
 from aqa.sandbox_driver.base import SandboxConfig, SandboxDriver, TaskLaunchSpec
+from aqa.sandbox_driver.mounts import task_mounts
 
 SA_TOKEN_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 _job_name = sandbox_resource_name
@@ -59,15 +59,11 @@ class KubernetesSandboxDriver(SandboxDriver):
 
     def build_secret_manifest(self, spec: TaskLaunchSpec, name: str) -> dict[str, Any]:
         data: dict[str, str] = {
-            **database_environment(),
-            **redis_environment(),
+            **sandbox_environment(spec),
             "AQA_PROXY_URL": spec.proxy_url or os.environ.get("AQA_PROXY_URL", "http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790"),
             "AQA_SANDBOX": "1",
             "TZ": os.environ.get("TZ", "UTC"),
         }
-        for k, v in spec.secret_env.items():
-            if v:
-                data[k] = v
         return {
             "apiVersion": "v1",
             "kind": "Secret",
@@ -89,27 +85,14 @@ class KubernetesSandboxDriver(SandboxDriver):
             {"name": "tmp", "mountPath": "/tmp"},
             {"name": "dshm", "mountPath": "/dev/shm"},
         ]
-        if self.cfg.k8s_data_pvc:
-            # API 与 Job 使用相同绝对路径，数据库内的附件引用和执行证据在 Pod 退出后仍可用。
-            volumes.append({"name": "data", "persistentVolumeClaim": {"claimName": self.cfg.k8s_data_pvc}})
-            for folder in ("storage", "workspace"):
-                mounts.append({"name": "data", "mountPath": f"/data/{folder}", "subPath": folder})
-            mounts.append({
-                "name": "data", "mountPath": "/data/storage/_sources",
-                "subPath": "storage/_sources", "readOnly": True,
-            })
-            for folder in ("config", "skills"):
-                mounts.append({
-                    "name": "data", "mountPath": f"/opt/aqa/{folder}", "subPath": folder, "readOnly": True,
-                })
-        else:
-            # 兼容无持久盘的临时环境，根文件系统只读，仍需提供可写目录。
-            for folder in ("storage", "workspace"):
-                volumes.append({"name": folder, "emptyDir": {"sizeLimit": "2Gi"}})
-                mounts.append({"name": folder, "mountPath": f"/data/{folder}"})
-            if self.cfg.k8s_models_configmap:
-                volumes.append({"name": "models-cfg", "configMap": {"name": self.cfg.k8s_models_configmap}})
-                mounts.append({"name": "models-cfg", "mountPath": "/opt/aqa/config", "readOnly": True})
+        if not self.cfg.k8s_data_pvc:
+            raise ValueError("K8s 沙箱需要配置 AQA_K8S_DATA_PVC")
+        volumes.append({"name": "data", "persistentVolumeClaim": {"claimName": self.cfg.k8s_data_pvc}})
+        for mount in task_mounts(spec):
+            relative = f"{mount.area}/{mount.relative}"
+            mounts.append({"name": "data", "mountPath": f"/data/{relative}",
+                           "subPath": relative, "readOnly": mount.readonly})
+        mounts.append({"name": "data", "mountPath": "/opt/aqa/skills", "subPath": "skills", "readOnly": True})
 
         return {
             "apiVersion": "batch/v1",
@@ -183,6 +166,9 @@ class KubernetesSandboxDriver(SandboxDriver):
         base = self._api_base()
         if not base:
             raise RuntimeError("K8s 模式未检测到集群环境（KUBERNETES_SERVICE_HOST 或 AQA_K8S_API_URL 为空）")
+        job = self.build_job_manifest(spec, _job_name(spec.task_id))
+        for mount in task_mounts(spec):
+            mount.prepare()
         ns = self.cfg.k8s_namespace
         name = _job_name(spec.task_id)
         ref = f"{ns}/{name}"
@@ -194,7 +180,6 @@ class KubernetesSandboxDriver(SandboxDriver):
                 raise RuntimeError(f"创建 K8s 临时 Secret 失败: HTTP {response.status_code}")
             self._active[spec.task_id] = ref
             try:
-                job = self.build_job_manifest(spec, name)
                 r_job = await client.post(f"/apis/batch/v1/namespaces/{ns}/jobs", json=job)
                 if r_job.status_code not in (200, 201):
                     raise RuntimeError(f"创建 K8s 沙箱 Job 失败: HTTP {r_job.status_code} {r_job.text[:200]}")

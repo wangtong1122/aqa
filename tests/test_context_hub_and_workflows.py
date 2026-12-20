@@ -2056,6 +2056,7 @@ def test_browser_explorer_http_200_business_error_and_docker_git_safe_directory(
 
     # 2) DockerSandboxDriver 注入 GIT_CONFIG_* safe.directory=*
     repo = tmp_path / "dock-repo"
+    monkeypatch.setenv("AQA_SANDBOX_REPOS", json.dumps({"finops": [str(repo)]}))
     repo.mkdir()
     ws = tmp_path / "dock-ws"
     ws.mkdir()

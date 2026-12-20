@@ -442,7 +442,7 @@ async def run_test_execution(
             primary_aid = extract_failed_assertion_id(res_row.expectation_results, res_row.error_message or "")
             primary_dt = classify_diff_type("", "", res_row.error_message or "")
             primary_outcome = classify_attempt_outcome(res_row.outcome, res_row.error_message or "")
-            primary_att_id = f"run:{run_id}:exec:{exec_rec.id}:case:{tc.id}:pk:{pk_res}:att:1"
+            primary_att_id = f"run:{run_id}:exec:{exec_rec.id.partition('--')[0]}:case:{tc.id}:pk:{pk_res}:att:1"
             primary_attempt: dict[str, Any] = {
                 "attempt_id": primary_att_id,
                 "run_id": run_id,
@@ -608,7 +608,7 @@ async def run_test_execution(
                         merged_evidence.append(run_tag)
                     attempts_list.append(
                         {
-                            "attempt_id": f"run:{run_id}:repro:{r_rec.id}:case:{tc.id}:pk:{pk_res}:att:{attempt}",
+                            "attempt_id": f"run:{run_id}:repro:{r_rec.id.partition('--')[0]}:case:{tc.id}:pk:{pk_res}:att:{attempt}",
                             "run_id": run_id,
                             "build_id": build_id,
                             "outcome": r_outcome,

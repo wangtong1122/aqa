@@ -23,7 +23,6 @@ from aqa.api.version_scope import (
     version_label,
     version_scope,
 )
-from aqa.config import workspace_root
 from aqa.coordination.dedup import ensure_execution_available
 from aqa.coordination.queue import enqueue_many
 from aqa.db.repositories.lists import (
@@ -34,7 +33,7 @@ from aqa.db.repositories.lists import (
     result_contexts,
     scoped_rows,
 )
-from aqa.db.session import get_session, storage_root
+from aqa.db.session import get_session
 from aqa.db.tables import (
     AgentTaskRow,
     DefectCaseLinkRow,
@@ -61,6 +60,7 @@ from aqa.quality_gates import (
     resolve_scope_requirements,
     select_executable_scripts,
 )
+from aqa.store import exploration_directory, run_directory
 from aqa.workflows.defects import (
     defect_verification_to_view,
     split_defect,
@@ -1072,7 +1072,6 @@ def get_defect_evidence_summary(
     video_statuses: set[str] = set()
     save_errors: list[str] = []
     http_log_paths: list[Path] = []
-    runs_root = workspace_root() / project_id / "runs"
 
     def _add_artifact(item: dict[str, Any]) -> None:
         key = f"{item['source']}:{item['kind']}:{item.get('rel_path') or item['name']}:{item['status']}"
@@ -1103,7 +1102,7 @@ def get_defect_evidence_summary(
 
     def add_file(source: str, folder: Path, rel: str) -> None:
         fp = folder / rel
-        if not _evidence_ref(f"{source}/{rel}")[0] or not fp.resolve().is_relative_to(folder.resolve()):
+        if not _evidence_ref(f"{source}/{rel}")[0] or not fp.resolve().is_relative_to(folder):
             return
         kind = _classify_artifact_kind(rel)
         origin, source_id = source.split(":", 1)
@@ -1143,8 +1142,8 @@ def get_defect_evidence_summary(
         if not source.startswith("run:"):
             continue
         erid = source[4:]
-        rdir = runs_root / erid
-        if rdir.is_symlink():
+        rdir = run_directory(project_id, erid)
+        if rdir.resolve() != rdir or (rdir / "run.json").is_symlink():
             continue
         run = runs_by_source.get(source)
         try:
@@ -1165,7 +1164,7 @@ def get_defect_evidence_summary(
         paths = {path for o in matches for path in o.evidence}
         scoped = bool(matches and record and len(matches) < len(record.outcomes))
         meta_obj = run.artifacts_meta if run and isinstance(run.artifacts_meta, dict) else {}
-        if not meta_obj and (rdir / "artifacts_meta.json").is_file():
+        if not meta_obj and not (rdir / "artifacts_meta.json").is_symlink() and (rdir / "artifacts_meta.json").is_file():
             try:
                 meta_obj = json.loads((rdir / "artifacts_meta.json").read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
@@ -1179,14 +1178,15 @@ def get_defect_evidence_summary(
             video_paths.add(rel)
             st = str(v.get("status") or "missing")
             f_url, _ = _run_urls(erid, rel, "video")
+            exists = (rdir / rel).resolve().is_relative_to(rdir) and (rdir / rel).is_file()
             _add_artifact(
                 {
                     "kind": "video",
                     "source": f"run:{erid}",
                     "name": str(v.get("name") or Path(rel).name),
                     "rel_path": rel,
-                    "status": st if (st != "available" or (rdir / rel).is_file()) else "missing",
-                    "url": f_url if (st == "available" and (rdir / rel).is_file()) else "",
+                    "status": st if (st != "available" or exists) else "missing",
+                    "url": f_url if (st == "available" and exists) else "",
                     "size_bytes": v.get("size_bytes"),
                     "sha256": v.get("sha256"),
                     "reason": str(v.get("reason") or ""),
@@ -1210,7 +1210,7 @@ def get_defect_evidence_summary(
             exp_rows[er.id] = er
             add_source(f"exploration:{er.id}", "exploration", er.started_at)
     for sid, er in exp_rows.items():
-        edir = storage_root() / project_id / er.version_id / "explorations" / sid
+        edir = exploration_directory(er)
         source = f"exploration:{sid}"
         for rel in sorted(files_by_source[source]):
             add_file(source, edir, rel)
@@ -1220,7 +1220,7 @@ def get_defect_evidence_summary(
             rel = str(v.get("rel_path") or "")
             st = str(v.get("status") or "missing")
             f_url, _ = _exp_urls(sid, rel, "video")
-            exists = bool(rel) and (edir / rel).is_file()
+            exists = bool(rel) and (edir / rel).resolve().is_relative_to(edir) and (edir / rel).is_file()
             _add_artifact(
                 {
                     "kind": "video",
@@ -1235,7 +1235,7 @@ def get_defect_evidence_summary(
             )
         for tr in ameta.get("traces") or []:
             rel = str(tr.get("rel_path") or "")
-            exists = bool(rel) and (edir / rel).is_file()
+            exists = bool(rel) and (edir / rel).resolve().is_relative_to(edir) and (edir / rel).is_file()
             f_url, t_url = _exp_urls(sid, rel, "trace")
             _add_artifact(
                 {

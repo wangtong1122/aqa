@@ -15,7 +15,7 @@ from aqa.sandbox_driver.base import SandboxConfig, TaskLaunchSpec
 from aqa.sandbox_driver.k8s_driver import KubernetesSandboxDriver
 
 
-def test_database_fields_and_cluster_reach_job(monkeypatch):
+def test_platform_database_fields_reach_job_but_redis_stays_on_worker(monkeypatch):
     database = {
         "AQA_DATABASE_HOST": "mysql",
         "AQA_DATABASE_PORT": "3312",
@@ -50,10 +50,8 @@ def test_database_fields_and_cluster_reach_job(monkeypatch):
     secret = KubernetesSandboxDriver(SandboxConfig(mode="kubernetes")).build_secret_manifest(spec, "job")
     data = secret["stringData"]
     assert database.items() <= data.items()
-    assert "AQA_DATABASE_URL" not in data and "AQA_REDIS_HOST" not in data
-    assert data["AQA_REDIS_CLUSTER_NODES"] == nodes
-    assert data["AQA_REDIS_PASSWORD"] == args["password"]
-    assert data["AQA_PREFIX"] == "aqa_unit"
+    assert "AQA_DATABASE_URL" not in data
+    assert "AQA_PREFIX" not in data and not any(k.startswith("AQA_REDIS_") for k in data)
 
 
 @pytest.mark.parametrize("name", ["AQA_REDIS_HOST", "AQA_REDIS_PORT", "AQA_REDIS_PASSWORD", "AQA_PREFIX"])

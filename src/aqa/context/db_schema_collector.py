@@ -23,8 +23,9 @@ from typing import Any
 from sqlalchemy.engine import make_url
 
 from aqa.common import md_table, safe_slug
-from aqa.config import ProjectConfig, workspace_root
+from aqa.config import ProjectConfig
 from aqa.runtime.db import ReadonlyDB, open_readonly_sqlite
+from aqa.store import context_cache
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,7 @@ def _safe_name(name: str) -> str:
 
 
 def _db_cache_dir(project_id: str, db_name: str) -> Path:
-    return workspace_root() / "context_cache" / project_id / "db" / _safe_name(db_name)
+    return context_cache(project_id) / "db" / _safe_name(db_name)
 
 
 def is_sensitive_column(col_name: str) -> bool:

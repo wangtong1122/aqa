@@ -1,4 +1,4 @@
-"""API、Worker 和任务沙箱共用的 Redis 连接与键空间。"""
+"""控制面使用的 Redis 连接与键空间。"""
 
 import os
 import re
@@ -15,7 +15,7 @@ def key(suffix: str) -> str:
 
 
 def redis_environment() -> dict[str, str]:
-    """只向沙箱传递所用连接模式的字段。集群节点使用逗号分隔的 host:port。"""
+    """只返回所用连接模式的字段。集群节点使用逗号分隔的 host:port。"""
     names = ["AQA_REDIS_PASSWORD", "AQA_PREFIX"]
     if os.getenv("AQA_REDIS_CLUSTER_NODES", "").strip():
         if os.getenv("AQA_REDIS_HOST") or os.getenv("AQA_REDIS_PORT"):

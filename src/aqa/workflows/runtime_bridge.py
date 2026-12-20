@@ -185,7 +185,7 @@ def _append_task_event(session: Session, task_id: str, ev: dict[str, Any]) -> No
 def emit_task_event(
     task_id: str, kind: str, message: str, data: dict[str, Any] | None = None, *, db: Session | None = None
 ) -> None:
-    """将任务事件持久化，通过 Redis Stream 唤醒 SSE 订阅者。"""
+    """事件写入 MySQL，控制面额外通过 Redis Stream 唤醒 SSE 订阅者。"""
     ev = {"type": kind, "message": message, "data": data or {}, "ts": datetime.now(UTC).isoformat()}
     # 调用方传入会话时，事件与业务变更一起提交。此时唤醒信号可能先到，订阅端仍需按游标补读。
     if db is not None:

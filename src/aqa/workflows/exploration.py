@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import os
 import re
 import tempfile
 from datetime import UTC, datetime
@@ -22,7 +23,7 @@ from aqa.case_modes import check_errors, regression_kind
 from aqa.common import clip_str
 from aqa.config import RuntimeSettings, load_models
 from aqa.context.hub import _normalize_cov_path
-from aqa.db.session import session_scope, storage_root
+from aqa.db.session import session_scope
 from aqa.db.tables import (
     AgentTaskRow,
     BusinessRuleRow,
@@ -37,6 +38,7 @@ from aqa.exploration import PERSONA_PROMPTS
 from aqa.guard.assertions import analyze_script, verify_runtime_execution
 from aqa.quality_gates import compute_script_hash, effective_expected_hash
 from aqa.runtime.db import actor_session_lock
+from aqa.store import exploration_directory
 from aqa.workflows.defects import (
     _auto_record_auth_replay_defects,
     _classify_a11y_subtype,
@@ -578,6 +580,9 @@ async def run_exploration(
                 select(BusinessRuleRow).where(BusinessRuleRow.project_id == es.project_id, BusinessRuleRow.status == "active")
             ).all()
 
+            if owner := os.getenv("AQA_SANDBOX_TASK_ID"):
+                es.artifacts_meta = {**(es.artifacts_meta or {}), "sandbox_task_id": owner}
+            shot_dir = exploration_directory(es)
             project_id, project_code, version_id = es.project_id, proj.code, es.version_id
             req_id = es.requirement_id
             surface_code, actor, start_path = es.surface_code, es.actor or None, es.start_path or "/"
@@ -595,7 +600,6 @@ async def run_exploration(
                 task_payload.get("include_a11y_audit") or task_payload.get("include_a11y", False)
             )
 
-        shot_dir = storage_root() / project_id / version_id / "explorations" / session_id
         session_kwargs: dict[str, Any] = {
             "max_steps": max_steps,
             "allow_destructive": allow_destructive,
@@ -1680,7 +1684,7 @@ async def run_exploration(
                 with contextlib.suppress(Exception), session_scope() as db_am:
                     row_am = db_am.get(ExplorationSessionRow, session_id)
                     if row_am:
-                        row_am.artifacts_meta = ameta
+                        row_am.artifacts_meta = {**ameta, **({"sandbox_task_id": owner} if owner else {})}
         pool.shutdown(wait=False)
 
     # Playwright 关闭上下文后才完成 WebM 封装。先保存索引，再发 done，避免首屏漏掉录像。

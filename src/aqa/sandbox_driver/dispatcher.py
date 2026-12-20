@@ -12,9 +12,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from aqa.config import RuntimeSettings, normalize_workflow
 from aqa.context.contracts import contract_scope
+from aqa.db.model_configs import read_models
 from aqa.db.session import session_scope
 from aqa.db.tables import (
     AgentTaskRow,
@@ -22,9 +24,13 @@ from aqa.db.tables import (
     OutboxRow,
     ProjectDatabaseRow,
     ProjectRow,
+    SourceSnapshotRow,
+    TestCaseRow,
     TestRunRow,
+    VersionRow,
 )
-from aqa.db.utils import build_database_dsn, collect_project_repos, db_env_key
+from aqa.db.utils import collect_project_repos, db_env_key
+from aqa.sandbox_driver.access import RUNTIME_SETTINGS, project_secret, project_variable
 from aqa.sandbox_driver.base import SUPPORTED_EXECUTION_MODES, SandboxConfig, SandboxDriver, TaskLaunchSpec
 from aqa.sandbox_driver.docker_driver import DockerSandboxDriver
 from aqa.sandbox_driver.k8s_driver import KubernetesSandboxDriver
@@ -51,45 +57,62 @@ def reset_sandbox_driver() -> None:
     _driver_singleton = None
 
 
-def _build_launch_spec(task_id: str) -> TaskLaunchSpec:
+def _build_launch_spec(db: Session, row: AgentTaskRow) -> TaskLaunchSpec:
     settings = RuntimeSettings()
-    with session_scope() as db:
-        row = db.get(AgentTaskRow, task_id)
-        if not row:
-            raise KeyError(f"任务不存在: {task_id}")
-        if row.workflow == "benchmark":
-            # 盲测只使用内置本地业务样本，无需挂载项目仓库、业务凭据和只读库。
-            env = {}
-            if os.environ.get("AQA_TASK_TOKEN_SECRET"):
-                env["AQA_TASK_TOKEN_SECRET"] = os.environ["AQA_TASK_TOKEN_SECRET"]
-            return TaskLaunchSpec(task_id=task_id, project_id=row.project_id, workflow=row.workflow,
-                                  repo_paths=[], secret_env=env, proxy_url=settings.proxy_url)
-        proj = db.get(ProjectRow, row.project_id)
-        dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == row.project_id)).all()
+    task_id = row.id
+    models = read_models(db).model_dump_json(include={
+        "providers": {"__all__": {"protocol", "type"}},
+        "models": {"__all__": {"provider", "upstream_model", "model", "protocol", "supports_vision"}},
+        "routes": True,
+    })
+    if row.workflow == "benchmark":
+        # 盲测只使用内置本地业务样本，无需挂载项目仓库、业务凭据和只读库。
+        env = {}
+        if os.environ.get("AQA_TASK_TOKEN_SECRET"):
+            env["AQA_TASK_TOKEN_SECRET"] = os.environ["AQA_TASK_TOKEN_SECRET"]
+        return TaskLaunchSpec(task_id=task_id, project_id=row.project_id, workflow=row.workflow,
+                              repo_paths=[], secret_env=env, proxy_url=settings.proxy_url, models=models)
+    proj = db.get(ProjectRow, row.project_id)
+    dbs = db.scalars(select(ProjectDatabaseRow).where(ProjectDatabaseRow.project_id == row.project_id)).all()
 
-        repo_paths = [Path(r["local_path"]) for r in collect_project_repos(db, row.project_id) if r["local_path"]]
-        secret_env: dict[str, str] = {}
-        for k in (
-            "AQA_TASK_TOKEN_SECRET", "AQA_SECRET_KEY", "AQA_DISABLE_VIDEO", "AQA_KEEP_PASSED_VIDEO",
-            "AQA_CALLBACK_BASE_URL", "AQA_CASE_DESIGN_CONCURRENCY", "AQA_EVIDENCE_SUBAGENTS",
-        ):
-            if os.environ.get(k):
-                secret_env[k] = os.environ[k]
-        # 项目只读库 DSN（支持地址/用户名/密码自动组装与旧 DSN）与自定义鉴权插件引用的 *_env 环境变量
-        for d in dbs:
-            env_key = db_env_key(d)
-            resolved_dsn = build_database_dsn(d)
-            if resolved_dsn:
-                secret_env[env_key] = resolved_dsn
-        if proj and isinstance(proj.default_auth, dict):
-            for k, v in (proj.default_auth.get("options") or {}).items():
-                if k.endswith("_env") and isinstance(v, str) and os.environ.get(v):
-                    secret_env[v] = os.environ[v]
+    versions = {row.version_id} if row.version_id else set()
+    payload = row.payload or {}
+    if row.workflow == "full_auto" and not versions:
+        from aqa.workflows.autopilot import _resolve_target_version
+        row.version_id = _resolve_target_version(db, row.project_id, payload.get("version_id") or "").id
+        versions.add(row.version_id)
+    if row.workflow in {"script_generation", "test_execution", "case_review", "full_auto"} and payload.get("case_ids"):
+        versions.update(db.scalars(select(TestCaseRow.version_id).where(
+            TestCaseRow.project_id == row.project_id, TestCaseRow.id.in_(payload["case_ids"])
+        )))
+    sources = db.scalars(select(SourceSnapshotRow).join(VersionRow).where(
+        VersionRow.project_id == row.project_id, VersionRow.id.in_(versions)
+    )).all()
+    # 源码包自带差异清单，比较不需要再挂载历史版本。
+    overridden = {snap.name.casefold() for snap in sources} if len(versions) == 1 else set()
+    repo_paths = [
+        Path(r["local_path"]) for r in collect_project_repos(db, row.project_id)
+        if r["local_path"] and r["name"].casefold() not in overridden
+    ]
+    secret_env = {k: os.environ[k] for k in RUNTIME_SETTINGS if os.getenv(k)}
+    # 沙箱从 AQA 项目配置读取结构化账号，仅外部凭据需要 Worker 转发。
+    for d in dbs:
+        env_key = db_env_key(d)
+        if not project_variable(env_key, row.project_id):
+            raise ValueError("只读数据库必须使用 AQA_DB_<名称>_DSN")
+        if not d.host and not d.dsn_encrypted and d.dsn_env and (value := project_secret(row.project_id, env_key)):
+            secret_env[env_key] = value
+    if proj and isinstance(proj.default_auth, dict):
+        for k, v in (proj.default_auth.get("options") or {}).items():
+            if k.endswith("_env") and isinstance(v, str) and v and (value := project_secret(row.project_id, v)):
+                secret_env[v] = value
 
-        return TaskLaunchSpec(
-            task_id=task_id, project_id=row.project_id, workflow=row.workflow,
-            repo_paths=repo_paths, secret_env=secret_env, proxy_url=settings.proxy_url,
-        )
+    return TaskLaunchSpec(
+        task_id=task_id, project_id=row.project_id, workflow=row.workflow,
+        repo_paths=repo_paths,
+        snapshot_ids=[snap.id for snap in sources],
+        models=models, secret_env=secret_env, proxy_url=settings.proxy_url,
+    )
 
 
 async def dispatch_task(task_id: str, *, generation: int) -> None:
@@ -99,7 +122,6 @@ async def dispatch_task(task_id: str, *, generation: int) -> None:
     try:
         # 镜像配置、任务参数解析也可能失败，必须走同一套失败收尾逻辑。
         drv = get_sandbox_driver()
-        spec = _build_launch_spec(task_id)
         with session_scope() as db:
             lease = db.get(OutboxRow, task_id, with_for_update=True)
             if not lease or lease.state != "leased" or lease.generation != generation:
@@ -107,6 +129,7 @@ async def dispatch_task(task_id: str, *, generation: int) -> None:
             row = db.get(AgentTaskRow, task_id, with_for_update=True)
             if not row or row.status != "running":
                 return
+            spec = _build_launch_spec(db, row)
             # 启动前先提交可预测的容器引用。Worker 中途退出时，调度器据此查找原沙箱，避免重复执行。
             row.execution_mode = drv.mode
             if drv.mode == "docker":
@@ -265,6 +288,10 @@ async def _execute_workflow(task_id: str) -> None:
             raise KeyError(f"任务不存在: {task_id}")
         if row.status != "running":
             return
+        if os.getenv("AQA_SANDBOX") == "1" and (
+            row.id != os.getenv("AQA_SANDBOX_TASK_ID") or row.project_id != os.getenv("AQA_SANDBOX_PROJECT_ID")
+        ):
+            raise PermissionError("任务或项目与沙箱授权不匹配")
         wf = normalize_workflow(row.workflow)
         pid = row.project_id
         vid = row.version_id or ""

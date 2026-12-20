@@ -42,14 +42,13 @@ from aqa.config import (
     RuntimeSettings,
     aqa_home,
     normalize_workflow,
-    workspace_root,
 )
 from aqa.coordination.dedup import ensure_execution_available, ensure_task_available
 from aqa.coordination.events import recent_batch, recent_with_cursor, stream
 from aqa.coordination.queue import enqueue_many
 from aqa.db.auth_hash import decode_access_token
 from aqa.db.model_configs import SCOPE, encode_models, read_models
-from aqa.db.session import get_session, session_scope, storage_root
+from aqa.db.session import get_session, session_scope
 from aqa.db.tables import (
     AgentTaskRow,
     BusinessRuleRow,
@@ -86,6 +85,7 @@ from aqa.reports import (
 from aqa.runtime.trace_dissector import dissect_trace_zip
 from aqa.sandbox_driver import cancel_dispatched_task, get_sandbox_driver
 from aqa.secrets import SecretError, decrypt_value
+from aqa.store import exploration_directory, run_directory
 from aqa.workflows import match_case_trace
 from aqa.workflows.defects import defect_verification_to_view, start_defect_verification
 
@@ -140,6 +140,8 @@ def _safe_contained_file(base_dir: Path, rel_path: str) -> Path:
     if any(p in (".", "..") for p in parts):
         raise HTTPException(status_code=400, detail="禁止路径穿越")
     root_resolved = base_dir.resolve()
+    if root_resolved != base_dir:
+        raise HTTPException(status_code=400, detail="非法产物目录")
     target = (root_resolved / Path(*parts)).resolve()
     try:
         target.relative_to(root_resolved)
@@ -153,6 +155,8 @@ def _safe_contained_file(base_dir: Path, rel_path: str) -> Path:
 def _validate_single_segment(seg: str, label: str) -> str:
     decoded = unquote(str(seg or "")).strip()
     if not decoded or "/" in decoded or "\\" in decoded or ".." in decoded or decoded in (".", "..") or "\x00" in decoded:
+        raise HTTPException(status_code=400, detail=f"非法{label}")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", decoded):
         raise HTTPException(status_code=400, detail=f"非法{label}")
     return decoded
 
@@ -208,7 +212,7 @@ def get_run_artifact_file(
     user = _resolve_artifact_user(request, db)
     assert_project_access(db, user, project_id)
     safe_rid = _validate_single_segment(exec_run_id, "运行 ID")
-    base_dir = workspace_root() / project_id / "runs" / safe_rid
+    base_dir = run_directory(project_id, safe_rid)
     target = _safe_contained_file(base_dir, rel_path)
     media_type = _ARTIFACT_MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
     return FileResponse(
@@ -230,7 +234,7 @@ def get_run_trace_info(
     user = _resolve_artifact_user(request, db)
     assert_project_access(db, user, project_id)
     safe_rid = _validate_single_segment(exec_run_id, "运行 ID")
-    base_dir = workspace_root() / project_id / "runs" / safe_rid
+    base_dir = run_directory(project_id, safe_rid)
     target = _safe_contained_file(base_dir, rel_path)
     dl_url = f"/api/v1/projects/{quote(project_id)}/artifacts/run/{quote(safe_rid)}/{quote(unquote(rel_path), safe='/')}"
     return _build_trace_info_response(target, dl_url)
@@ -251,7 +255,7 @@ def get_exploration_artifact_file(
     row = db.get(ExplorationSessionRow, safe_sid)
     if not row or row.project_id != project_id:
         raise HTTPException(status_code=404, detail="探索会话不存在")
-    base_dir = storage_root() / project_id / row.version_id / "explorations" / safe_sid
+    base_dir = exploration_directory(row)
     target = _safe_contained_file(base_dir, rel_path)
     media_type = _ARTIFACT_MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
     return FileResponse(
@@ -276,7 +280,7 @@ def get_exploration_trace_info(
     row = db.get(ExplorationSessionRow, safe_sid)
     if not row or row.project_id != project_id:
         raise HTTPException(status_code=404, detail="探索会话不存在")
-    base_dir = storage_root() / project_id / row.version_id / "explorations" / safe_sid
+    base_dir = exploration_directory(row)
     target = _safe_contained_file(base_dir, rel_path)
     dl_url = f"/api/v1/projects/{quote(project_id)}/artifacts/exploration/{quote(safe_sid)}/{quote(unquote(rel_path), safe='/')}"
     return _build_trace_info_response(target, dl_url)

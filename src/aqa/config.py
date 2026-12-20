@@ -241,10 +241,12 @@ class ModelsConfig(BaseModel):
 
 
 def load_models() -> ModelsConfig:
-    """按次读取主库，长驻 Worker 无需重启即可使用新路由。"""
+    """控制面按次读取主库，沙箱仅使用本次派发的模型路由及非敏感元数据。"""
     from aqa.db.model_configs import read_models
     from aqa.db.session import session_scope
 
+    if os.getenv("AQA_SANDBOX") == "1":
+        return ModelsConfig.model_validate_json(os.environ["AQA_SANDBOX_MODELS"])
     with session_scope() as db:
         return read_models(db)
 

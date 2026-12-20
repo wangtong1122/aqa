@@ -31,6 +31,7 @@ from tests.helpers import seed_demo_projects
 
 def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = tmp_path / "demo-repo"
+    monkeypatch.setenv("AQA_SANDBOX_REPOS", json.dumps({"finops": [str(repo)]}))
     repo.mkdir()
     ws = tmp_path / "workspace"
     ws.mkdir()
@@ -70,14 +71,18 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
     assert f"{repo}:{repo}:ro" in cmd
     assert f"AQA_WORKSPACE={ws.resolve()}" in cmd
     source_dir = (tmp_path / "storage/_sources").resolve()
-    assert f"{source_dir}:{source_dir}:ro" in cmd
+    assert not any(arg.startswith((f"{source_dir}:", f"{ws}:", f"{source_dir.parent}:")) for arg in cmd)
+    task = ws / "finops/tasks/task-abc123456789"
+    assert f"{task}:{task}:rw" in cmd
+    inputs = tmp_path / "storage/finops"
+    assert f"{inputs}:{inputs}:ro" in cmd
     assert "AQA_REWRITE_LOCALHOST=host.docker.internal" in cmd
     assert "AQA_PROXY_URL=http://host.docker.internal:8790" in cmd
     assert "AQA_DATABASE_HOST=host.docker.internal" in cmd and "AQA_DATABASE_PORT=3309" in cmd
-    assert "AQA_REDIS_HOST=host.docker.internal" in cmd and "AQA_REDIS_PORT=6379" in cmd
-    assert "AQA_DATABASE_PASSWORD" in cmd and "AQA_REDIS_PASSWORD" in cmd
+    assert "AQA_DATABASE_USERNAME=aqa" in cmd and "AQA_DATABASE_NAME=aqa_platform" in cmd
+    assert "AQA_DATABASE_PASSWORD" in cmd and not any("AQA_REDIS" in arg for arg in cmd)
     assert not any("PASSWORD=" in value for value in cmd)
-    assert "AQA_DB_MAIN_DSN=mysql+pymysql://u:p@host.docker.internal:3306/app?charset=utf8mb4" in cmd
+    assert "AQA_DB_MAIN_DSN" in cmd and not any("sec-123" in arg or "u:p@" in arg for arg in cmd)
     assert cmd[-4:] == ["aqa-sandbox:test", "worker-exec", "--task-id", "task-abc123456789"]
 
 
@@ -149,6 +154,7 @@ async def test_k8s_driver_lifecycle_and_cancel(tmp_path: Path, monkeypatch: pyte
             k8s_namespace="aqa-sandbox",
             k8s_api_url=f"http://127.0.0.1:{port}",
             k8s_token="test-sa-token",
+            k8s_data_pvc="aqa-data-pvc",
             k8s_ca_file="",
         )
         drv = KubernetesSandboxDriver(cfg)
@@ -172,8 +178,8 @@ async def test_k8s_driver_lifecycle_and_cancel(tmp_path: Path, monkeypatch: pyte
         sec = recorded["secret"]
         assert sec is not None
         assert sec["stringData"]["AQA_TASK_TOKEN_SECRET"] == "k8s-secret"
-        assert sec["stringData"]["AQA_REDIS_PASSWORD"] == "test-password"
-        assert sec["stringData"]["AQA_PREFIX"] == "aqa_unit"
+        assert "AQA_REDIS_PASSWORD" not in sec["stringData"]
+        assert sec["stringData"]["AQA_SANDBOX_TASK_ID"] == task_id
 
         job = recorded["job"]
         assert job is not None

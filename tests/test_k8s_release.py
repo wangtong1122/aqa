@@ -85,7 +85,7 @@ def test_namespaces_rbac_and_storage(manifests):
         if svc["metadata"]["name"] in ("aqa-api", "aqa-provider-proxy")
     }
     egress = policies["aqa-sandbox-allow-sut-template"]["egress"]
-    assert ports <= {p["port"] for rule in egress for p in rule["ports"]}
+    assert ports.isdisjoint({p["port"] for rule in egress for p in rule["ports"]})
     for rule in egress:
         assert rule["ports"]
         assert all(ip_network(target["ipBlock"]["cidr"]).prefixlen for target in rule["to"])

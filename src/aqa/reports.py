@@ -23,9 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from aqa.api.version_scope import version_label
-from aqa.config import workspace_root
 from aqa.context.hub import _normalize_cov_path, build_coverage_ledger
-from aqa.db.session import storage_root
 from aqa.db.tables import (
     AgentTaskRow,
     BusinessRuleRow,
@@ -49,7 +47,7 @@ from aqa.quality_gates import (
     is_baseline_version_row,
     is_result_stale,
 )
-from aqa.store import Store
+from aqa.store import context_cache, exploration_directory, run_directory
 
 __all__ = [
     "DECISION_CN",
@@ -152,7 +150,7 @@ def _parse_endpoint_spec(raw: Any) -> tuple[str, str] | None:
 
 def _read_http_jsonl_hits(path: Path) -> set[tuple[str, str]]:
     hits: set[tuple[str, str]] = set()
-    if not path.is_file():
+    if path.resolve() != path or not path.is_file():
         return hits
     try:
         with path.open("r", encoding="utf-8", errors="ignore") as fh:
@@ -178,7 +176,7 @@ def _read_http_jsonl_hits(path: Path) -> set[tuple[str, str]]:
 
 def _coverage_map(db: Session, project_id: str, version_id: str) -> dict:
     """只读取和当前版本源码一致的图谱。未使用 ZIP 的项目可沿用项目缓存。"""
-    root = workspace_root() / "context_cache" / project_id / "code_map"
+    root = context_cache(project_id) / "code_map"
     folder = root / version_id
     snapshots = db.scalars(select(SourceSnapshotRow).filter_by(version_id=version_id)).all()
     if not snapshots and not folder.is_dir():
@@ -309,9 +307,8 @@ def collect_layered_coverage(
                 if rid:
                     exec_run_ids.add(rid)
 
-    store_runs_root = Store(project_id).path("runs")
     for erid in exec_run_ids:
-        rdir = store_runs_root / erid
+        rdir = run_directory(project_id, erid)
         if not rdir.is_dir():
             continue
         for hlog in rdir.rglob("http.jsonl"):
@@ -320,7 +317,7 @@ def collect_layered_coverage(
     visited_urls: list[str] = []
     for exp in exps:
         visited_urls.extend(str(u) for u in (exp.pages_visited or []) if u)
-        exp_hlog = storage_root() / project_id / exp.version_id / "explorations" / exp.id / "http.jsonl"
+        exp_hlog = exploration_directory(exp) / "http.jsonl"
         runtime_hits.update(_read_http_jsonl_hits(exp_hlog))
 
     # 2. 收集未过期有效结果的断言命中与断言通过

@@ -40,7 +40,6 @@ class SandboxConfig(BaseSettings):
         validation_alias="AQA_K8S_CA_FILE",
     )
     k8s_data_pvc: str = Field(default="", validation_alias="AQA_K8S_DATA_PVC")
-    k8s_models_configmap: str = Field(default="aqa-models-config", validation_alias="AQA_K8S_MODELS_CONFIGMAP")
     k8s_pull_secret: str = Field(default="", validation_alias="AQA_K8S_PULL_SECRET")
     k8s_image_pull_policy: str = Field(default="IfNotPresent", validation_alias="AQA_K8S_PULL_POLICY")
     k8s_ttl_seconds: int = Field(default=120, validation_alias="AQA_K8S_JOB_TTL_S")
@@ -68,8 +67,10 @@ class TaskLaunchSpec:
     project_id: str
     workflow: str
     repo_paths: list[Path] = field(default_factory=list)
-    secret_env: dict[str, str] = field(default_factory=dict)
+    secret_env: dict[str, str] = field(default_factory=dict, repr=False)
     proxy_url: str = ""
+    snapshot_ids: list[str] = field(default_factory=list)
+    models: str = '{"models":{}}'
 
 
 class SandboxDriver(ABC):

@@ -62,7 +62,8 @@ def test_job_and_control_share_data_paths():
     assert pod["imagePullSecrets"] == [{"name": "registry"}]
     worker = pod["containers"][0]
     mounts = {m["mountPath"]: m for m in worker["volumeMounts"]}
-    assert mounts["/opt/aqa/config"]["readOnly"] and mounts["/opt/aqa/skills"]["readOnly"]
-    assert mounts["/data/storage/_sources"]["readOnly"]
-    for item in worker["env"]:
-        assert mounts[item["value"]]["name"] == "data"
+    assert mounts["/opt/aqa/skills"]["readOnly"]
+    assert "/opt/aqa/config" not in mounts
+    assert mounts["/data/storage/orders"]["readOnly"]
+    assert mounts["/data/workspace/orders/tasks/abc"]["subPath"] == "workspace/orders/tasks/abc"
+    assert not {"/data/workspace", "/data/storage", "/data/storage/_sources"} & mounts.keys()
