@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import CaseStepSection from '@/components/CaseStepSection.vue'
+import { caseLines } from '@/utils/caseSteps'
 import VersionWriteHint from '@/components/VersionWriteHint.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import { ChevronDown, ClipboardList, Ellipsis, ListFilter, Plus as Add, Sparkles, Upload } from '@lucide/vue'
@@ -974,6 +976,13 @@ const isNewCase = ref(false)
 const drawerCase = ref<TestCaseItem | null>(null)
 const savingCase = ref(false)
 
+const stepSections = [
+  { field: 'preconditions_text', title: '前置条件', placeholder: '执行前需要满足的条件' },
+  { field: 'setup_steps_text', title: '测试数据准备', placeholder: '通过业务接口准备测试数据，统一带项目前缀' },
+  { field: 'steps_text', title: '测试操作步骤', placeholder: '按执行顺序填写操作步骤' },
+  { field: 'teardown_steps_text', title: '测试数据清理', placeholder: '执行后自动调用删除接口，清理本次测试数据' },
+] as const
+
 const caseForm = reactive({
   requirement_id: '' as string | null,
   title: '',
@@ -1127,16 +1136,9 @@ function removeExpectation(idx: number) {
   caseForm.expectations.splice(idx, 1)
 }
 
-function lines(text: string): string[] {
-  return text
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
-}
-
 async function saveCase() {
   if (!store.activeProjectId || !store.activeVersionId) return
-  const steps = lines(caseForm.steps_text)
+  const steps = caseLines(caseForm.steps_text)
   if (!caseForm.title.trim() || !steps.length) {
     ElMessage.warning('请填写用例标题和至少一条操作步骤')
     return
@@ -1149,7 +1151,7 @@ async function saveCase() {
       check: e.check || 'api',
       text: e.text.trim(),
       key_values: e.key_values_text
-        .split(/[,，]+/)
+        .split(/[,，\n]+/)
         .map((s) => s.trim())
         .filter(Boolean),
     }))
@@ -1168,10 +1170,10 @@ async function saveCase() {
     surfaces: caseForm.surfaces,
     actor: caseForm.actor,
     actors: caseForm.actor ? [caseForm.actor] : [],
-    preconditions: lines(caseForm.preconditions_text),
-    setup_steps: lines(caseForm.setup_steps_text),
+    preconditions: caseLines(caseForm.preconditions_text),
+    setup_steps: caseLines(caseForm.setup_steps_text),
     steps,
-    teardown_steps: lines(caseForm.teardown_steps_text),
+    teardown_steps: caseLines(caseForm.teardown_steps_text),
     expectations,
     rule_ids: caseForm.rule_ids,
     ...(isNewCase.value || !drawerCase.value?.trace ? {} : { trace: drawerCase.value.trace }),
@@ -2116,27 +2118,19 @@ function compactRef(refStr: string): string {
               </el-form-item>
             </div>
 
-            <div class="two-col">
-              <el-form-item label="前置条件（每行一条）">
-                <el-input v-model="caseForm.preconditions_text" type="textarea" :rows="2" />
-              </el-form-item>
-              <el-form-item label="测试数据准备（每行一条）">
-                <el-input v-model="caseForm.setup_steps_text" type="textarea" :rows="2" placeholder="通过业务接口准备测试数据，统一带项目前缀" />
-              </el-form-item>
-            </div>
-
-            <div class="two-col">
-              <el-form-item label="测试操作步骤（每行一条）" required>
-                <el-input v-model="caseForm.steps_text" type="textarea" :rows="4" />
-              </el-form-item>
-              <el-form-item label="测试数据清理（每行一条）">
-                <el-input v-model="caseForm.teardown_steps_text" type="textarea" :rows="4" placeholder="执行后自动调用删除接口，清理本次测试数据" />
-              </el-form-item>
+            <div :key="drawerCase?.id" class="case-flow">
+              <CaseStepSection
+                v-for="section in stepSections" :key="section.field"
+                v-model="caseForm[section.field]"
+                :title="section.title" :placeholder="section.placeholder"
+                :numbered="section.field === 'steps_text'"
+                :editable="store.canEdit" :start-editing="isNewCase"
+              />
             </div>
 
             <div class="section-row">
-              <span class="section-label">预期结果与关键校验值（写清楚怎么算通过）</span>
-              <el-button size="small" :icon="Plus" @click="addExpectation">添加预期</el-button>
+              <span class="section-label">预期结果与关键校验值</span>
+              <el-button v-if="store.canEdit" size="small" :icon="Plus" @click="addExpectation">添加预期</el-button>
             </div>
             <div class="exp-list">
               <div v-for="(exp, idx) in caseForm.expectations" :key="idx" class="exp-card">
@@ -2148,9 +2142,17 @@ function compactRef(refStr: string): string {
                     <el-option label="页面 UI" value="ui" />
                     <el-option label="只读库对账" value="db" />
                   </el-select>
-                  <el-input v-model="exp.text" size="small" aria-label="预期结果" placeholder="客观可判定的预期结果描述" />
-                  <el-input v-model="exp.key_values_text" size="small" aria-label="关键值" placeholder="关键值(逗号隔开, 如 403)" />
-                  <el-button text type="danger" size="small" :icon="Delete" aria-label="移除预期" :disabled="caseForm.expectations.length <= 1" @click="removeExpectation(idx)" />
+                  <el-button v-if="store.canEdit" text type="danger" size="small" :icon="Delete" aria-label="移除预期" :disabled="caseForm.expectations.length <= 1" @click="removeExpectation(idx)" />
+                </div>
+                <div class="exp-fields">
+                  <label>
+                    预期结果
+                    <el-input v-model="exp.text" type="textarea" autosize resize="none" aria-label="预期结果" placeholder="写清楚什么结果算通过" />
+                  </label>
+                  <label>
+                    关键校验值
+                    <el-input v-model="exp.key_values_text" type="textarea" autosize resize="none" aria-label="关键值" placeholder="多个值用逗号或换行隔开" />
+                  </label>
                 </div>
               </div>
             </div>
@@ -2187,11 +2189,6 @@ function compactRef(refStr: string): string {
                   源历史用例: {{ lc }}
                 </span>
               </div>
-            </div>
-
-            <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px">
-              <el-button :disabled="false" @click="caseDrawerOpen = false">关闭</el-button>
-              <el-button type="primary" :icon="Check" :loading="savingCase" @click="saveCase">保存测试用例</el-button>
             </div>
           </el-form>
         </el-tab-pane>
@@ -2313,6 +2310,10 @@ function compactRef(refStr: string): string {
           </div>
         </el-tab-pane>
       </el-tabs>
+      <template v-if="caseDrawerTab === 'edit'" #footer>
+        <el-button @click="caseDrawerOpen = false">关闭</el-button>
+        <el-button v-if="store.canEdit" type="primary" :icon="Check" :loading="savingCase" @click="saveCase">保存测试用例</el-button>
+      </template>
     </el-drawer>
 
     <!-- 完整执行批次详情抽屉 -->
@@ -2623,6 +2624,12 @@ function compactRef(refStr: string): string {
   color: var(--text-strong);
 }
 
+.case-flow {
+  margin-bottom: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
 .exp-list,
 .ck-items-list {
   display: flex;
@@ -2639,14 +2646,33 @@ function compactRef(refStr: string): string {
 }
 
 .exp-row, .ck-item-top { display: grid; align-items: center; gap: 8px; }
-.exp-row { grid-template-columns: 68px 110px minmax(0, 1fr) 170px 30px; }
+.exp-row { grid-template-columns: 68px minmax(0, 128px) 1fr; }
+.exp-row > .el-button { justify-self: end; }
+.exp-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 8px 12px;
+  margin-top: 8px;
+}
+.exp-fields label { min-width: 0; color: var(--text-muted); font-size: 12px; }
+.exp-fields .el-textarea { margin-top: 4px; display: block; font-size: 14px; }
+/* 窗口变窄或分栏切换时，输入框也要随文字重新排版。 */
+.case-flow :deep(.el-textarea__inner),
+.exp-fields :deep(.el-textarea__inner) {
+  overflow-wrap: anywhere;
+  @supports (field-sizing: content) {
+    field-sizing: content;
+    height: auto !important;
+  }
+}
+.exp-fields :deep(.is-disabled textarea) { -webkit-text-fill-color: var(--text); color: var(--text); }
 .ck-item-top { grid-template-columns: 84px minmax(0, 1fr) 108px auto 30px; }
 .exp-row > *, .ck-item-top > * { min-width: 0; }
 @media (max-width: 720px) {
-  .exp-row { grid-template-columns: 68px minmax(0, 1fr) 30px; }
+  .exp-fields { grid-template-columns: minmax(0, 1fr); }
   .ck-item-top { grid-template-columns: 56px minmax(0,1fr) auto 30px; }
-  .exp-row > :nth-child(3), .exp-row > :nth-child(4), .ck-item-top > :nth-child(2) { grid-column: 1 / -1; }
-  .exp-row > .el-button, .ck-item-top > .el-button { grid-area: 1 / -2; }
+  .ck-item-top > :nth-child(2) { grid-column: 1 / -1; }
+  .ck-item-top > .el-button { grid-area: 1 / -2; }
   .ck-item-top > .el-select { grid-area: 1 / 2; }
   .ck-item-top > .el-switch { grid-area: 1 / 3; }
 }
