@@ -1,91 +1,161 @@
-# AQA 公司环境上线操作单
+# AQA Kubernetes 部署与回滚操作单
 
-沿用工作号配置仓的 Deployment + ClusterIP Service、滚动发布、资源限额与探针。参照招采卫士相关工程 data-agent 的测试环境清单，分离运行配置、凭据、共享文件和任务权限。这里不含公司地址、真实 Secret 或业务数据。
+构建机生成一个版本目录，DBA 审核离线 SQL，运维用包内的 `release.sh` 操作指定集群。沿用工作号的工作负载命名与探针、KRE 的发布前 Job 和独立配置、LUI 的 Web 与执行环境隔离方式。AQA 只使用自己的命名空间。仓库内的 YAML 是模板，**不要直接对整个目录执行 kubectl apply**，其中有示例 Secret 和按次创建的 Job。
 
-## 1. 备齐三个镜像与发布目录
+## 1. 确认资源和环境
 
-在仓库根目录执行。示例域名和网段需要换成运维分配值。每个环境独占 NFS 目录，提前授权 UID/GID 10000 读写，并建好 config、skills、.aqa、workspace、storage/_sources 子目录。初始化容器会补齐缺失目录。镜像仓库需要认证时，在两个命名空间分别准备同名拉取 Secret。
+| `--environment` | 控制面 | 沙箱 | Deployment 示例 | 默认镜像拉取 Secret |
+|---|---|---|---|---|
+| `test` | `aqa-test` | `aqa-sandbox-test` | `test-aqa-api-deployment` | `lingji-docker` |
+| `prod` | `aqa-prod` | `aqa-sandbox-prod` | `aqa-api-deployment` | `cmic-harbor` |
+| `standalone`（兼容原命令，省略参数时使用） | `aqa-control` | `aqa-sandbox` | `aqa-api` | 无，私仓须传 `--pull-secret` |
+
+测试环境每个常驻服务 1 副本。生产和 standalone 的 API、Worker、Provider Proxy、Web 各 2 副本，滚动更新时额外需要 1 个副本的资源。Scheduler 单副本，使用 Recreate。升级老环境继续用原环境名，不要让两套调度器连接同一库。
+
+| 镜像 | 构建入口 | 用途与入口 |
+|---|---|---|
+| `aqa-v2-web` | `deploy/Dockerfile.web` | Web 服务 80 → Nginx 8080，`/healthz` |
+| `aqa-v2-api` | `deploy/Dockerfile.api` | API 服务 `aqa-api:4810`，Worker、Scheduler 和预检 Job 复用 |
+| `aqa-v2-provider-proxy` | `services/provider-proxy/Dockerfile` | 内部模型代理 `aqa-provider-proxy:8790`，`/health` |
+| `aqa-v2-sandbox` | `sandbox/Dockerfile` | Worker 每次执行创建临时 Secret 与 Job，无常驻服务 |
+
+上线前准备以下资源。
+
+- 每个环境独立的 MySQL 8.0 库（InnoDB、utf8mb4、建议 `max_allowed_packet=64M`）、数据库账号、模型配置、镜像仓库和网关。Redis 可选。控制面能访问 Kubernetes API、MySQL 和模型服务，沙箱能访问 DNS、内部代理、平台库与获准测试目标。
+- 一个环境一份专用 NFS 目录，节点支持 NFS，UID/GID 10000 可读写。生成器在两个空间各绑定一个 `aqa-data-pvc`，两个静态 PV 预留同一导出目录，RWX、50Gi、Retain。容量标注不等于目录配额。若运维已提供同源 PVC，改用 `--existing-pvc`，省去 PV 创建权限。分别申请两块动态盘会导致任务找不到源码和证据。
+- 集群 CNI 需执行 NetworkPolicy。沙箱默认拒绝出入站，只放通指定 DNS、API、代理和外部白名单。若集群使用 NodeLocal DNS、不同 DNS 标签或集群内数据库，按实际 DNS 及数据库 Pod/命名空间调整生成的 `01-network-policy.yaml` 并复核。不要把生产业务网段整体开放给沙箱。
+
+## 2. 构建和交付
+
+构建机需要 Bash、Docker BuildKit、Git、uv 和 Python 3.11+。清单校验使用 kubeconform，离线环境预置对应版本的 schemas。以下域名、路径、IP 均为示例，换成运维分配值。在仓库根目录运行，先登录目标仓库。
 
 ```bash
-REG=registry.example.com/qa
-TAG=$(git rev-parse --short=12 HEAD)
-docker build -t "$REG/aqa-v2-provider-proxy:$TAG" services/provider-proxy
-docker build -f deploy/Dockerfile.api -t "$REG/aqa-v2-api:$TAG" .
-docker build -f sandbox/Dockerfile -t "$REG/aqa-v2-sandbox:$TAG" .
-# 三个镜像由公司流水线推送至 REG
+export ENVIRONMENT=test
+export REGISTRY=registry.example.com/team/aqa-test
+export TAG="${imageversion:-$(git rev-parse --short=12 HEAD)}"
+export OUT="dist/$ENVIRONMENT/$TAG"
+
+bash scripts/k8s-images.sh build
+# 检查镜像后由有推送权限的流水线执行
+bash scripts/k8s-images.sh push
+
 uv run --locked python scripts/prepare_release.py \
-  --registry "$REG" --tag "$TAG" --pull-secret registry \
-  --nfs-host storage.example.com --nfs-path /exports/aqa-test \
-  --cidr 192.0.2.0/24 --output "dist/$TAG"
-cd "dist/$TAG"
-kubeconform -strict -summary .
+  --environment "$ENVIRONMENT" --registry "$REGISTRY" --tag "$TAG" \
+  --nfs-host storage.example.com --nfs-path "/exports/aqa/$ENVIRONMENT" \
+  --cidr 192.0.2.10/32 --cidr 198.51.100.0/28 \
+  --output "$OUT"
+bash "$OUT/release.sh" validate
 ```
 
-可重复传入 `--cidr`，仅填写已授权的被测环境和外部数据库目标网段。网络策略模板允许 80、443、3306、9000，其他端口须按实际情况调整。平台 MySQL、入口网关、私有仓库及 NFS 由公司现有基础设施提供。
+- 生产设置 `ENVIRONMENT=prod`，使用生产仓库、独立目录和白名单，重新计算 `OUT`。保留上一版目录。生成器拒绝覆盖已有目录和使用 `latest`；四个镜像的标签应一致。构建默认 `linux/amd64`，可通过 `PLATFORM` 覆盖。只处理单个组件可在 build 或 push 后追加 `api`、`provider-proxy`、`sandbox` 或 `web`。
+- 前端单独推送时设置 `WEB_REGISTRY`，生成时追加 `--web-registry "$WEB_REGISTRY" --web-pull-secret <前端拉取凭据名>`。默认 Web 与后端共用仓库和凭据。后端也可通过 `--pull-secret` 覆盖表中默认值。
+- `--cidr` 可重复，示例第一个地址为平台 MySQL，第二段为被测环境。默认放通 TCP 80、443、3306、9000。添加 `--port 443 --port 3306` 会替换整组端口，作用于所有给定网段。若数据库与被测环境的端口要求不同，拆成独立 egress 规则后审核。
+- Web 默认 ClusterIP，使用 NodePort 时生成命令追加 `--web-node-port <已分配端口>`。只给 Web 分配入口。不要复用其他项目的端口。
+- 将整个 `$OUT` 归档交付。保留 `release.info`、脚本、清单和 SQL，不打包真实 Secret。运维端只需 Bash 和 kubectl，配置 `BASE_URL` 验收时还需 curl。
 
-前端通过公司前端流水线单独发布。在仓库根目录执行 `npm --prefix web ci && npm --prefix web run build`，发布 `web/dist/` 中的文件。前端使用同源相对路径请求 API，网关按以下规则分流。
+## 3. 首次安装
 
-- `/api/` 转发到 `aqa-api:4810`，保留路径前缀，放行至少 101 MiB 请求体。SSE 关闭缓冲并配置长超时，视频保留 Range 头。无需对外暴露模型代理或数据库。
-- 站点根路径及静态资源由前端服务提供。前端页面路由回退到 `index.html`，确保直接访问或刷新 `/projects` 能打开控制台。API 的 404 响应原样返回。
-
-## 2. 数据库和配置
-
-发布脚本固定生成两个 API、两个 Worker、一个 Scheduler 和两个模型代理。Worker 与 Scheduler 共用 API 镜像、平台 MySQL 和共享目录。请使用生成的 `04-deployments.yaml`，仓库中的同名文件仅为模板。
-
-### 任务调度与恢复
-
-- 任务和 `task_outbox` 记录在同一个事务内提交。Worker 每 0.5 秒轮询到期的 `pending` 任务，通过行锁校验轮次、状态及并发额度。默认全局并发 4、每项目 2。
-- Worker 领取任务后每 15 秒续租，租约有效期 60 秒。Scheduler 检查过期租约和定时计划。没有容器引用的中断任务可重新排队。已有引用时先核对容器，仍在运行就继续监控，已消失且无结果则标记失败，需核实被测数据后再发起。
-- 上线后检查 API、Worker、Scheduler 和代理日志。单独启动命令为 `python -m aqa.coordination.service worker` 和 `python -m aqa.coordination.service scheduler`。执行节点须能访问平台数据库、共享目录和沙箱控制面。
-- Redis 可选。需要跨实例唤醒、共享缓存或模型限流时，通过 `aqa-secrets` 设置 `AQA_REDIS_URL` 和独立的环境前缀 `AQA_PREFIX`。模型代理的 `AQA_MODEL_LIMITS` 可设为 `{"*":8,"design":3}`。未启用 Redis 时，Worker 仍从 MySQL 领取任务，SSE 通过数据库游标补读事件。
-- 监控最老排队任务的等待时间、`task_attempts` 心跳、代理 429/503、MySQL 存储和 NFS 剩余容量。启用 Redis 限流后，Redis 故障可能导致模型请求失败。
-
-### 升级前检查
-
-暂停定时计划和新提交，先用旧版服务处理完队列。曾使用消息队列的环境要核查 `task_outbox` 中的 `sending`、`sent`、`dead` 记录，在旧版确认重投或取消，再停止旧进程。新 Worker 只领取 `pending`，不会重放旧消息。数据库已经是 `0013` 时无需改表。
-
-### 准备数据库和发布
-
-- 空库使用 init.sql。旧库按当前修订号选择 upgrade-from-0004.sql、upgrade-from-0005.sql、upgrade-from-0006.sql、upgrade-from-0011.sql 或 upgrade-from-0012.sql。只执行其中一份，DBA 审核后执行。核查 `SELECT version_num FROM alembic_version`。服务启动不执行 DDL。
-- 新库建表后按 `init_data.sql` 文件头的说明生成管理员密码哈希，在同一连接设置 `@aqa_admin_hash` 并执行该脚本。存量项目先查缺失基线，再按需执行 `backfill_baselines.sql`。详细核验步骤见仓库中的 `docs/database-init.md`。
-- 确认 kubectl 上下文，按顺序应用以下文件。首次申请双 PV 需要集群存储管理员权限。已有存储时可由运维提供同名的两份 RWX PVC，必须映射同一目录。禁止为两者分别动态分配空盘。
-- 将 03-secret.example.yaml 交给密钥管理系统填写并以 aqa-secrets 下发至 aqa-control，严禁直接应用示例。密钥轮换前备份加密配置。API 启动不创建账号或模板。
-- 模型表可以为空。管理员登录后在「AI 模型」页面配置模型及路由，代理通过 `AQA_PROXY_DATABASE_URL` 可使用主库的只读账号。
+在发布目录执行。下面以测试为例。生产将 `ENVIRONMENT`、`CTX`、`NS` 和 `SB` 一起替换为生产值。脚本要求环境与包匹配，每条 kubectl 命令显式传入上下文。人工确认上下文所指的集群。
 
 ```bash
-kubectl apply -f 00-namespaces-rbac.yaml
-kubectl apply -f 01-network-policy.yaml
-kubectl apply -f 02-quota-limitrange.yaml
-kubectl apply -f 03-storage.yaml
-# 确认 aqa-secrets、镜像拉取 Secret 和 PVC 已就绪后再发布
-kubectl apply -f 04-deployments.yaml
-kubectl -n aqa-control rollout status deploy/aqa-api --timeout=5m
-kubectl -n aqa-control rollout status deploy/aqa-worker --timeout=5m
-kubectl -n aqa-control rollout status deploy/aqa-scheduler --timeout=5m
-kubectl -n aqa-control rollout status deploy/aqa-provider-proxy --timeout=5m
+cd "$OUT"
+export ENVIRONMENT=test CTX=your-test-context NS=aqa-test SB=aqa-sandbox-test
+kubectl config get-contexts "$CTX"
+cat release.info
+bash release.sh infra "$ENVIRONMENT" "$CTX"
 ```
 
-## 3. 验收、升级与回滚
+`infra` 依次应用 00 命名空间与 RBAC、01 网络策略、02 沙箱配额和可选的 03 存储。首次安装由有相应权限的管理员执行。已有 PVC 模式需在两个空间就绪后由存储管理员绑定。API、Worker 和 Scheduler 使用 `aqa-orchestrator` 管理沙箱 Job、临时 Secret 和读取 Pod 日志。Web、代理、预检及沙箱 Pod 均不挂载服务账号令牌。
 
-1. 检查 /api/v1/health 和 /api/v1/ready。前者查进程，后者确认数据库可查询源码快照表和项目技能列。到模型管理页测连通。
-2. 上传一个测试 ZIP，跑一条受控用例。看 aqa-sandbox 中 Job 的日志与状态，Pod 退出后验证源码、截图、录像仍可读。缺失时分别核查两个 PVC 的 NFS server/path、子目录权限与空间。API 读写 /data，沙箱仅写 workspace 和 storage，技能和源码快照只读挂载。
-3. 升级时先停发并等待任务结束，备份 MySQL 与共享目录，记录当前镜像版本。初始化只补缺失文件，团队修改过的技能和模型不会被镜像覆盖。升级内置技能时对比 SKILL.md 后按需在控制台发布。
-4. 回滚时用上一版 04-deployments.yaml 同步恢复 API、代理和沙箱镜像。回滚到 0012 或更早版本时，旧服务只读 YAML，需先将升级后修改的模型配置同步回旧文件。确认数据库兼容后恢复流量，涉及破坏性迁移时由 DBA 按备份恢复。不要删除 PVC。监控存储增长，按团队留存周期清理过期证据，保留在用版本及缺陷引用。
+### 下发凭据
 
-沙箱 Job 默认 2 核、2 GiB、1800 秒。可在 Worker 环境中调整 AQA_SANDBOX_CPU、AQA_SANDBOX_MEMORY、AQA_SANDBOX_TIMEOUT_S 和 AQA_AUTOPILOT_TIMEOUT_S。Worker 可按并发需求扩容。测试与生产使用不同集群或另行隔离命名空间及 PV 名称。
-
-## 4. 发布前在本机验收队列
-
-在仓库根目录执行。准备 Bash、OpenSSL、Docker 和上一节构建的 API、代理镜像。Docker 还需能取得 mysql:8.4.9。模型表保持为空，测试过程不会请求模型。
+镜像拉取 Secret 按命名空间隔离。在 **两个空间** 分别下发同名仓库凭据。Web 专属凭据只需在控制面。业务 Secret `aqa-secrets` 只下发到控制面。通过公司密钥管理系统参考 `03-secret.example.yaml` 填写，或使用仓库外的受限文件，例如在新环境执行以下命令。文件必须与目标仓库和环境匹配。
 
 ```bash
-API_IMAGE="$REG/aqa-v2-api:$TAG" PROXY_IMAGE="$REG/aqa-v2-provider-proxy:$TAG" \
-  bash scripts/smoke_enterprise.sh "dist/$TAG/init.sql"
+export PULL=lingji-docker
+for ns in "$NS" "$SB"; do
+  kubectl --context "$CTX" -n "$ns" create secret generic "$PULL" \
+    --type=kubernetes.io/dockerconfigjson \
+    --from-file=.dockerconfigjson=/secure/aqa/registry.json
+done
+kubectl --context "$CTX" -n "$NS" create secret generic aqa-secrets \
+  --from-env-file=/secure/aqa/platform.env
 ```
 
-脚本在独立的 Docker 内网新建空库和临时账号，不映射宿主端口，结束时移除本次容器和网络。只传入本次发布生成的空库脚本。测试用管理账号新建项目和版本，上传包含改名 Git 目录的源码，核对提交说明，再连续提交 30 份异步报告，由两个 Worker 并发领取，检查标题、数量和租约释放情况。输出的提交时间包含 HTTP 接口和数据库入队，整批耗时包含轮询等待。模型生成质量、真实沙箱和集群网络需要按第 3 节单独验收。
+`platform.env` 每行 `KEY=VALUE`，不用 shell 引号。已有 Secret 由原管理渠道更新。这些值不能放进镜像、ConfigMap、版本目录或工单日志。
 
-## 5. 物料与外部通知接入
+| 必填键 | 取值 |
+|---|---|
+| `AQA_DATABASE_URL` | `mysql+pymysql://aqa:<URL编码的密码>@mysql.example.com:3306/aqa_platform?charset=utf8mb4`，使用跨空间可解析地址 |
+| `AQA_SECRET_KEY` | 32 字节主密钥的 Base64 值，新环境可用 `openssl rand -base64 32`。存量环境沿用原值，随数据库备份单独保管 |
+| `AQA_TASK_TOKEN_SECRET`、`AQA_JWT_SECRET` | 分别独立执行 `openssl rand -hex 32`，每项至少 32 字符 |
+
+可选 `AQA_PROXY_DATABASE_URL` 为代理连接同一库的只读账号，至少可查 `model_configs`。模型表可为空，管理员登录后在「AI 模型」配置模型和路由。供应商环境变量按模型引用单独注入。沙箱任务需要数据库和部分任务密钥，仅运行受信任的测试任务。
+
+### DBA 初始化或升级
+
+1. 先核对 `SELECT DATABASE();`。空库只执行 `init.sql`。已有库查 `SELECT version_num FROM alembic_version;`，按起点选一份 `upgrade-from-XXXX.sql`。随包提供 0004、0005、0006、0011、0012，目标为 0013。已到目标跳过。其他起点在仓库用 `uv run --locked aqa db sql 0009:0013 > upgrade-from-0009.sql` 按实际版本生成并审核。
+2. 新库按仓库 `docs/database-init.md` 生成管理员 Argon2id 哈希。在同一个 MySQL 会话执行 `SET @aqa_admin_hash = '完整哈希';` 后执行 `SOURCE init_data.sql`，核对管理员、默认清单、报告模板和并发配额。存量项目缺基线时按需运行 `backfill_baselines.sql`。不要导入开发账号。
+3. 再次查询版本号。应用启动和预检均不会执行 DDL 或创建管理员。
+
+### 发布与验收
+
+```bash
+bash release.sh check "$ENVIRONMENT" "$CTX"
+bash release.sh deploy "$ENVIRONMENT" "$CTX"
+bash release.sh status "$ENVIRONMENT" "$CTX"
+```
+
+`check` 等待两个 PVC 绑定、确认 Secret 存在，并对应用和预检 Job 执行服务端 dry-run。`deploy` 自动重复这些检查，用 `kubectl create` 创建独立预检 Job，检查必填项、数据库修订号和共享目录读写，补齐缺失技能。失败时停止发布。成功后应用 `04-deployments.yaml` 中的 ConfigMap、后端和服务，等待 API 就绪，再应用 `05-web.yaml` 并检查五个 Deployment 的发布状态和镜像标签。默认每次等待 600 秒，可设置 `ROLLOUT_TIMEOUT=900s`。没有流水线时也可按上述顺序逐份操作，务必等预检成功。
+
+网关将站点根路径转发到测试 `test-aqa-web-deployment:80` 或生产 `aqa-web-deployment:80`，TLS 在网关终止。放行 110 MiB 请求体，关闭 SSE 缓冲、保留 Range 头并配置长连接超时。Web 会保留 `/api/` 路径转发给 API，页面刷新回退到 index.html。可先在单独终端执行下列端口转发，再执行验收。
+
+```bash
+kubectl --context "$CTX" -n "$NS" port-forward service/test-aqa-web-deployment 18080:80
+# 另一终端在发布目录执行，网关就绪后 BASE_URL 改为正式站点根地址
+BASE_URL=http://127.0.0.1:18080 bash release.sh verify test your-test-context
+```
+
+检查 `/healthz`、`/api/v1/health` 和 `/api/v1/ready`。不设置 `BASE_URL` 时仅验证集群发布状态和服务。浏览器刷新 `/projects`、登录、测模型连通、上传测试 ZIP、跑一条受控用例。观察沙箱 Job 和任务实时进度。任务结束后确认截图、录像、源码和报告仍可读，临时 Secret 已清理。Job 默认完成后保留 120 秒。
+
+## 4. 日常发布、回滚与故障处理
+
+- **升级**　暂停计划与新任务，等旧队列和沙箱清空，备份 MySQL、NFS、密钥及上一版发布包。涉及不兼容迁移时先停旧进程。旧消息队列迁移须先核对 `task_outbox` 中的 sending、sent、dead。仅基础设施有变更时重审并运行 `infra`。DBA 完成所需迁移后，用新包执行 `check`、`deploy` 和验收。技能初始化只补缺，已定制技能升级需单独对比发布。
+- **仅变更配置**　`aqa-config` 和 `aqa-secrets` 通过环境变量注入。更新后对受影响的 Deployment 逐一执行 `kubectl --context "$CTX" -n "$NS" rollout restart deployment/<名称>` 并等待就绪。任务进行中不要轮换密钥。切换沙箱版本时随控制面同步发布。
+- **回滚**　停发、排空任务，核对上一版要求的库版本。若版本不同，由 DBA 按恢复方案处理数据和版本，禁止直接改版本号。回到 0012 或更早时还需恢复旧版模型 YAML。核对对应密钥和共享目录，进入上一版目录，重新执行 `bash release.sh deploy "$ENVIRONMENT" "$CTX"` 及验收。没有脚本的旧包按旧操作单恢复整组清单。若有网关、网络策略改动，按变更单恢复。不要删除 PVC、PV 或命名空间。
+- **队列**　Worker 从 MySQL 每 0.5 秒领取任务，租约 60 秒，每 15 秒续租。Scheduler 恢复过期租约并触发计划。已有容器引用会先查原任务，未确认被测系统状态前避免重复下发。默认全局并发 4、单项目 2。可选 `AQA_REDIS_URL`、独立 `AQA_PREFIX` 和代理限流 `AQA_MODEL_LIMITS`。监控最老排队时间、任务心跳、代理 429/503、MySQL 和 NFS 容量。
+- **容量**　沙箱默认 2 核、2 GiB、临时盘上限 2 GiB、普通任务 1800 秒、全自动任务至少 7200 秒。可在控制面配置中调整 `AQA_SANDBOX_CPU`、`AQA_SANDBOX_MEMORY`、`AQA_SANDBOX_TIMEOUT_S` 和 `AQA_AUTOPILOT_TIMEOUT_S`，同步复核配额及限额。
+
+```bash
+kubectl --context "$CTX" -n "$NS" get pods,jobs,pvc
+kubectl --context "$CTX" -n "$NS" logs job/<预检任务名>
+kubectl --context "$CTX" -n "$NS" logs deployment/test-aqa-worker-deployment --tail=100
+kubectl --context "$CTX" -n "$SB" get jobs,pods,pvc
+kubectl --context "$CTX" -n "$SB" describe pod <沙箱Pod名>
+kubectl --context "$CTX" -n "$SB" get events --sort-by=.metadata.creationTimestamp
+```
+
+| 现象 | 检查 |
+|---|---|
+| ImagePullBackOff | 当前空间的仓库 Secret、仓库项目、标签与节点架构 |
+| 预检失败或 API 503 | Job 日志、密钥格式、数据库连接及 0013 表结构、NFS 目录写权限 |
+| 沙箱创建 403 或 Pending | 跨空间 RoleBinding、Job/Secret 权限、配额、PVC 和调度事件 |
+| 任务启动后访问超时 | DNS 标签、NetworkPolicy 目标 IP 与端口、平台库地址、模型代理 |
+| 页面 413、进度延迟、视频不能拖动 | 网关请求体、SSE 缓冲和超时、Range 头 |
+
+## 5. 构建机离线验收
+
+在仓库根目录可选执行。需要 Docker、OpenSSL、Bash 和本地可用的 `mysql:8.4.9`，无需连接公司服务。
+
+```bash
+API_IMAGE="$REGISTRY/aqa-v2-api:$TAG" PROXY_IMAGE="$REGISTRY/aqa-v2-provider-proxy:$TAG" \
+  WEB_IMAGE="${WEB_REGISTRY:-$REGISTRY}/aqa-v2-web:$TAG" \
+  bash scripts/smoke_enterprise.sh "$OUT/init.sql"
+```
+
+脚本在独立 Docker 内网使用临时账号和空库，检查 Web 页面回退与 API 转发，上传带 Git 历史的源码，通过两个 Worker 处理一次索引和 30 份报告，核对结果和租约释放。退出时清理临时容器和网络。模型调用、真实集群网络和沙箱调度仍需上线验收。
+
+## 6. 物料与外部通知接入
 
 平台库目标版本为 `0013`。从 `0012` 升级只执行 `upgrade-from-0012.sql`，新增模型配置表 `model_configs`。从 `0011` 升级只执行 `upgrade-from-0011.sql`。新表 `case_materials` 保存历史文件原文，`callback_tickets` 保存收件状态和短时密文。数据库和备份按项目数据要求管理。MySQL 的 `max_allowed_packet` 需容纳 8 MiB 文件和插入语句，网关需允许 multipart 开销。为沙箱按一批用例的生效文件总量预留临时盘，账号互斥会为每个执行中的 pytest 批次占用一个专用 MySQL 连接。
 

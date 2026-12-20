@@ -334,17 +334,17 @@ ORDER BY i.priority, i.test_case_code, i.param_key, r.created_at DESC;
 ```mermaid
 flowchart TB
     USER[浏览器] --> GW[公司网关]
-    subgraph CTRL[aqa-control]
+    subgraph CTRL[aqa-prod]
+        WEB[Web Nginx 8080]
         API[aqa-api 双副本 4810]
         PROXY[aqa-provider-proxy 8790]
         PVC1[控制面 PVC]
     end
-    subgraph SB[aqa-sandbox]
+    subgraph SB[aqa-sandbox-prod]
         JOB[任务 Job 与临时 Secret]
         PVC2[执行面 PVC]
     end
-    GW -->|页面和静态资源| WEB[独立前端服务]
-    GW -->|API SSE 视频| API
+    GW --> WEB -->|API SSE 视频| API
     SCH[Scheduler] -->|定时入队与租约恢复| DB
     DB -->|轮询领取| W[Worker] -->|创建与跟踪| JOB
     W --> R[(可选 Redis)] --> API
@@ -360,10 +360,10 @@ flowchart TB
     JOB --> ENV[授权测试环境]
 ```
 
-沿用工作号项目的 Deployment、ClusterIP、探针和资源配置方式，参考招采卫士相关工程的独立配置与共享文件部署。前端单独部署，网关把 `/api/` 转给 API，其余路径转给前端服务。任务统一通过 MySQL 排队，任务状态和事件保存在 MySQL，可选的 Redis 负责跨实例唤醒、模型限流与小型源码索引缓存。两个命名空间各有 PVC，底层必须指到同一目录。平台 MySQL 存管理和测试记录，被测业务数据库另配只读访问。
+沿用工作号项目的 Deployment、ClusterIP、探针和资源配置方式，参考招采卫士相关工程的独立配置与共享文件部署。上图为生产环境。网关把站点转给 Web 服务，Web 内的 Nginx 将 `/api/` 转给 API。任务统一通过 MySQL 排队，任务状态和事件保存在 MySQL，可选的 Redis 负责跨实例唤醒、模型限流与小型源码索引缓存。两个命名空间各有 PVC，底层必须指到同一目录。平台 MySQL 存管理和测试记录，被测业务数据库另配只读访问。
 
 - **本地开发**　按[根目录启动步骤](../README.md)启动 MySQL、在宿主机运行 API、Worker、Scheduler、模型代理和 Web，由 Worker 调用宿主 Docker 启动沙箱。Compose 默认只启动 MySQL，`preview` 配置可额外启动 API 和模型代理，控制台仍需单独启动，其 API 容器没有连接宿主 Docker，无法直接启动测试容器。
-- **公司测试环境**　按[部署操作单](../deploy/k8s/README.md)准备三份固定版本镜像、共享盘、模型配置及密钥，生成发布目录。空库用 `init.sql`，旧库按当前修订号选择 `upgrade-from-0004.sql` 、`upgrade-from-0005.sql` 或 `upgrade-from-0006.sql`。只执行其中一份。脚本由 [prepare_release.py](../scripts/prepare_release.py) 生成。
+- **公司测试环境**　按[部署操作单](../deploy/k8s/README.md)准备四个固定版本镜像、共享盘、模型配置及密钥，通过 [prepare_release.py](../scripts/prepare_release.py) 加 `--environment test` 生成发布目录。空库用 `init.sql`，旧库按当前修订号选择一份增量脚本。运维使用包内的 `release.sh` 部署到 `aqa-test` 和 `aqa-sandbox-test`。
 - **发布验收**　先核对健康和就绪接口，再测模型连通。建两个测试版本，上传带一个变化的包，跑一条有明确业务断言的用例和一次探索。确认任务容器退出后仍能看视频、截图、清单和报告。最后验证已知失败不会变成绿色成功。
 
 |现象|先查哪里|

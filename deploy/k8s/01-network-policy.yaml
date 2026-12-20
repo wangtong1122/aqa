@@ -48,8 +48,6 @@ spec:
           port: 8790
         - protocol: TCP
           port: 4810
-        - protocol: TCP
-          port: 3306
 ---
 # 按需修改为被测测试环境网段（例如公司内网测试集群 CIDR）
 apiVersion: networking.k8s.io/v1
@@ -63,7 +61,7 @@ spec:
   egress:
     - to:
         - ipBlock:
-            cidr: 10.0.0.0/8
+            cidr: 192.0.2.0/24
       ports:
         - protocol: TCP
           port: 80

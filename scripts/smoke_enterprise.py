@@ -85,6 +85,15 @@ def check_reports(client: httpx.Client, version: str):
 if __name__ == "__main__":
     base = "http://127.0.0.1:4810/api/v1/"
     wait_ready("http://proxy:8790/health")
+    if os.getenv("CHECK_WEB"):
+        wait_ready("http://web:8080/healthz")
+        with httpx.Client(base_url="http://web:8080") as web:
+            page = web.get("/projects").raise_for_status()
+            assert 'id="app"' in page.text
+            assert web.get("/api/v1/missing").status_code == 404
+            assert web.get("/api/v1/health").raise_for_status().json()["ok"]
+        base = "http://web:8080/api/v1/"
+        print("Web 页面回退、API 代理与 404 透传通过")
     wait_ready(base + "ready")
     with httpx.Client(base_url=base) as api:
         credentials = {"username": "admin", "password": os.environ["AQA_ADMIN_PASSWORD"]}

@@ -6,14 +6,15 @@ sql="${1:?请传入发布目录中的 init.sql}"
 test -s "$sql" || { echo "找不到建库脚本 $sql" >&2; exit 1; }
 network="aqa-smoke-$(openssl rand -hex 6)"
 cleanup() {
-    for id in "${api:-}" "${proxy:-}" "${db:-}"; do
+    for id in "${web:-}" "${api:-}" "${proxy:-}" "${db:-}"; do
         if [[ -n "$id" ]]; then docker rm -f -v "$id" >/dev/null 2>&1 || true; fi
     done
     docker network rm "$network" >/dev/null
 }
 # 每次随机生成凭据，只传给相关容器。
-export AQA_ADMIN_PASSWORD AQA_TASK_TOKEN_SECRET AQA_SECRET_KEY MYSQL_PASSWORD MYSQL_ROOT_PASSWORD
+export AQA_ADMIN_PASSWORD AQA_JWT_SECRET AQA_TASK_TOKEN_SECRET AQA_SECRET_KEY MYSQL_PASSWORD MYSQL_ROOT_PASSWORD
 AQA_ADMIN_PASSWORD="$(openssl rand -hex 18)"
+AQA_JWT_SECRET="$(openssl rand -hex 32)"
 AQA_TASK_TOKEN_SECRET="$(openssl rand -hex 32)"
 AQA_SECRET_KEY="$(openssl rand -base64 32)"
 MYSQL_PASSWORD="$(openssl rand -hex 12)"
@@ -32,6 +33,14 @@ done
 docker exec -i "$db" sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -uaqa aqa' < "$sql"
 common=(--network "$network" --read-only --tmpfs "/data:uid=10000,gid=10000" --tmpfs /tmp
     -e AQA_TASK_TOKEN_SECRET -e AQA_SECRET_KEY)
+# 以真实镜像和临时库运行仓库预检命令，同时检查只读根目录下的共享盘初始化。
+docker run --rm -i --network "$network" --read-only --tmpfs "/data:uid=10000,gid=10000" \
+    -e AQA_DATABASE_URL -e AQA_SECRET_KEY -e AQA_TASK_TOKEN_SECRET -e AQA_JWT_SECRET \
+    "${API_IMAGE:-aqa-v2-api:enterprise}" python -c '
+import os, sys, yaml
+check = yaml.safe_load(sys.stdin)["spec"]["template"]["spec"]["containers"][0]
+os.execv("/bin/sh", ["/bin/sh", "-ec", check["args"][0]])
+' < deploy/k8s/03-preflight.yaml
 docker run --rm "${common[@]}" -e AQA_PROFILE=production -e AQA_DATABASE_URL -e AQA_ADMIN_PASSWORD \
     "${API_IMAGE:-aqa-v2-api:enterprise}" python -c '
 from aqa.db.seed import ensure_defaults
@@ -39,7 +48,7 @@ from aqa.db.session import session_scope
 with session_scope() as db:
     ensure_defaults(db)
 '
-api=$(docker run -d "${common[@]}" -e AQA_PROFILE=production -e AQA_DATABASE_URL -e AQA_ADMIN_PASSWORD \
+api=$(docker run -d "${common[@]}" --network-alias aqa-api -e AQA_PROFILE=production -e AQA_DATABASE_URL -e AQA_ADMIN_PASSWORD \
     -e AQA_PROXY_URL=http://proxy:8790 \
     "${API_IMAGE:-aqa-v2-api:enterprise}")
 for ((n=0; n<60; n++)); do
@@ -48,12 +57,18 @@ for ((n=0; n<60; n++)); do
 done
 proxy=$(docker run -d "${common[@]}" --network-alias proxy -e AQA_PROXY_HOST=0.0.0.0 \
     -e AQA_DATABASE_URL "${PROXY_IMAGE:-aqa-v2-provider-proxy:enterprise}")
+# 可选 Web 验收，按 K8s 的 UID、只读根文件系统与服务 DNS 运行。
+if [[ -n ${WEB_IMAGE:-} ]]; then
+    web=$(docker run -d --network "$network" --network-alias web --read-only --tmpfs /tmp \
+        --user 10000:10000 --cap-drop ALL "$WEB_IMAGE")
+fi
 # 两个独立 Worker 竞争同一批任务，验证数据库租约可防止重复执行。
 for role in worker-1 worker-2 scheduler; do
     docker exec -d "$api" sh -c "python -m aqa.coordination.service ${role%-*} >/tmp/$role.log 2>&1"
 done
-if ! docker exec -i "$api" python - < scripts/smoke_enterprise.py; then
+if ! docker exec -i -e "CHECK_WEB=${WEB_IMAGE:+1}" "$api" python - < scripts/smoke_enterprise.py; then
     docker exec "$api" sh -c 'tail -n 20 /tmp/worker-*.log /tmp/scheduler.log' || true
+    if [[ -n ${web:-} ]]; then docker logs --tail 20 "$web"; fi
     docker logs --tail 20 "$api"
     exit 1
 fi
