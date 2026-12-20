@@ -603,6 +603,9 @@ export const testCasesApi = {
       body: payload,
     }),
 
+  generatingCases: (projectId: string) =>
+    request<string[]>(`/projects/${projectId}/scripts/generating`),
+
   generateScripts: (
     projectId: string,
     versionId: string,

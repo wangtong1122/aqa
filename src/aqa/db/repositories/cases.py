@@ -3,6 +3,7 @@
 from collections.abc import Collection
 
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from aqa.db.tables import TestCaseRow
 
@@ -26,3 +27,20 @@ def review_candidates(project_id: str, version_id: str, case_ids: Collection[str
     return version_cases(project_id, version_id, case_ids).where(
         TestCaseRow.status.in_(("in_review", "draft", "rule_changed"))
     )
+
+
+def review_scope(
+    db: Session,
+    project_id: str,
+    version_id: str,
+    requirement_id: str | None,
+    case_ids: Collection[str] | None,
+):
+    """独立评审和提交前的冲突检查共用范围。未指定范围时优先评审待审用例。"""
+    cases = version_cases(project_id, version_id, case_ids).where(TestCaseRow.status != "deprecated")
+    if case_ids is not None:
+        return cases
+    if requirement_id:
+        return cases.where(TestCaseRow.requirement_id == requirement_id)
+    pending = review_candidates(project_id, version_id)
+    return pending if db.scalar(pending.with_only_columns(TestCaseRow.id).limit(1)) else cases

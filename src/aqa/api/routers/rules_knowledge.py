@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version
 from aqa.common import clip_str, resolve_vision_route, safe_upload_filename
+from aqa.coordination.dedup import ensure_task_available
 from aqa.coordination.queue import enqueue_many
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import AgentTaskRow, BusinessRuleRow, KnowledgeDocRow, TestCaseRow, UserRow
@@ -213,6 +214,7 @@ def trigger_cold_start(
         project_id=project_id, workflow="rule_extraction", model=body.model or "",
         payload=body.model_dump(), created_by=user.username,
     )
+    ensure_task_available(db, task)
     db.add(task)
     enqueue_many(db, task)
     db.commit()

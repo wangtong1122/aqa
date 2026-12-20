@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from aqa.common import clip_str
 from aqa.config import ProjectConfig, RuntimeSettings
+from aqa.coordination.dedup import ensure_execution_available
 from aqa.db.session import session_scope
 from aqa.db.tables import (
     AgentTaskRow,
@@ -2575,6 +2576,11 @@ def start_defect_verification(
             },
         )
 
+    runnable_ids = [c.id for c in all_cases if c.id in sel.runnable]
+    ensure_execution_available(
+        db, defect.project_id, defect.version_id, "repro", runnable_ids, norm_fix_build, norm_env,
+        defect_id=defect.id, verification=True,
+    )
     origin_map = {c.id: "scope" for c in primary_cases}
     for rc in regression_cases:
         origin_map[rc.id] = "regression"
@@ -2598,7 +2604,6 @@ def start_defect_verification(
             mit.execution_status = "blocked"
     refresh_manifest_summary(db, manifest, items=m_items)
 
-    runnable_ids = [c.id for c in all_cases if c.id in sel.runnable]
     reg_runnable_ids = [c.id for c in regression_cases if c.id in sel.runnable]
     ver = DefectVerificationRow(
         defect_id=defect.id,

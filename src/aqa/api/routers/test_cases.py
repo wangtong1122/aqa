@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, load_only
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, version_label, version_scope
 from aqa.case_modes import CHECK_KINDS, regression_kind, requires_browser
+from aqa.coordination.dedup import ensure_execution_available, ensure_task_available, generating_case_ids
 from aqa.coordination.queue import enqueue_many
 from aqa.db.repositories.lists import (
     CASE_COLUMNS,
@@ -567,6 +568,7 @@ def trigger_generate(
         project_id=project_id, version_id=version_id, workflow="case_design",
         model=body.model or "", payload=payload, created_by=user.username,
     )
+    ensure_task_available(db, task)
     db.add(task)
     enqueue_many(db, task)
     db.commit()
@@ -707,6 +709,12 @@ def trigger_import_generate(
     if not filtered.cases and not filtered.unstructured_docs:
         raise HTTPException(status_code=400, detail="请至少勾选一条历史测试用例，或确认上传文件包含有效内容")
 
+    # 同一批次共用 selected_report.json，写文件和同步需求前先检查。
+    task = AgentTaskRow(
+        project_id=project_id, version_id=version_id, workflow="case_import",
+        model=body.model or "", payload={"batch_id": batch_id}, created_by=user.username,
+    )
+    ensure_task_available(db, task)
     selected_md = render_legacy_cases_markdown(filtered)
     (batch_dir / "selected_report.json").write_text(
         json.dumps(filtered.to_dict(), ensure_ascii=False, indent=2),
@@ -848,14 +856,7 @@ def trigger_import_generate(
         "custom_prompt": (body.custom_prompt or "").strip(),
         "model": body.model or None,
     }
-    task = AgentTaskRow(
-        project_id=project_id,
-        version_id=version_id,
-        workflow="case_import",
-        model=body.model or "",
-        payload=task_payload,
-        created_by=user.username,
-    )
+    task.payload = task_payload
     db.add(task)
     enqueue_many(db, task)
     db.commit()
@@ -887,6 +888,7 @@ def trigger_review(
         project_id=project_id, version_id=version_id, workflow="case_review",
         model=body.model or "", payload=payload, created_by=user.username,
     )
+    ensure_task_available(db, task)
     db.add(task)
     enqueue_many(db, task)
     db.commit()
@@ -1330,6 +1332,7 @@ def generate_baseline_regression_cases(
         },
         created_by=user.username,
     )
+    ensure_task_available(db, task)
     db.add(task)
     enqueue_many(db, task)
     db.commit()
@@ -1377,6 +1380,8 @@ def run_baseline_regression(
         )
     build_id = (body.build_id or "").strip()[:128]
     environment = (body.environment or "default").strip()[:64] or "default"
+    case_ids = [c.id for c in cases if c.id in sel.runnable]
+    ensure_execution_available(db, project_id, baseline.id, "regression", case_ids, build_id, environment)
     manifest, m_items = create_run_manifest(
         db,
         project_id=project_id,
@@ -1396,7 +1401,6 @@ def run_baseline_regression(
         if mit.test_case_id in blocked_ids:
             mit.execution_status = "blocked"
     refresh_manifest_summary(db, manifest, items=m_items)
-    case_ids = [c.id for c in cases if c.id in sel.runnable]
     run = TestRunRow(
         project_id=project_id,
         version_id=baseline.id,
@@ -1451,6 +1455,14 @@ def run_baseline_regression(
 
 
 # ---- 自动化脚本生成与手动编辑（均走断言守卫）
+@router.get("/scripts/generating")
+def list_generating_cases(
+    project_id: str, user: UserRow = Depends(get_current_user), db: Session = Depends(get_session),
+) -> list[str]:
+    assert_project_access(db, user, project_id)
+    return generating_case_ids(db, project_id)
+
+
 @router.post("/versions/{version_id}/scripts/generate")
 def trigger_script_gen(
     project_id: str, version_id: str, body: ScriptGenReq,
@@ -1475,8 +1487,9 @@ def trigger_script_gen(
         raise HTTPException(400, "所选用例中有未生效的用例，请先确认生效后再生成脚本")
     task = AgentTaskRow(
         project_id=project_id, version_id=version_id, workflow="script_generation",
-        model=body.model or "", payload=body.model_dump(), created_by=user.username,
+        model=body.model or "", payload={**body.model_dump(), "case_ids": case_ids}, created_by=user.username,
     )
+    ensure_task_available(db, task)
     db.add(task)
     enqueue_many(db, task)
     db.commit()

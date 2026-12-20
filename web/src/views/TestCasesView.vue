@@ -5,6 +5,7 @@ import VersionWriteHint from '@/components/VersionWriteHint.vue'
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import { Bug, ChevronDown, ClipboardList, Ellipsis, Folder, ListFilter, Plus as Add, Sparkles, Upload } from '@lucide/vue'
 import { useMedia } from '@/utils/useMedia'
+import { useScriptGeneration } from '@/utils/useScriptGeneration'
 import CaseMaterials from "@/components/CaseMaterials.vue"
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -70,6 +71,7 @@ const store = useAppStore()
 const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null)
 
 function onTaskDone() {
+  void refreshGeneration()
   void loadMeta()
   void loadCases(true)
   if (reviewHistoryDrawer.value) void loadReviews()
@@ -478,6 +480,7 @@ async function submitGenerate() {
     ElMessage.warning('请至少选择一个测试维度')
     return
   }
+  if (generating.value) return
   generating.value = true
   try {
     const res = await testCasesApi.generate(store.activeProjectId, store.activeVersionId, {
@@ -718,6 +721,7 @@ async function submitImportGenerate() {
     ElMessage.warning('请至少选择一个覆盖维度')
     return
   }
+  if (importSubmitting.value) return
   importSubmitting.value = true
   try {
     // 全选时交给服务端处理整批。部分选择传原始条目编号，不能用筛选后的表格行号。
@@ -863,6 +867,7 @@ async function submitReview() {
     ElMessage.warning('请先选择项目与版本')
     return
   }
+  if (triggeringReview.value) return
   triggeringReview.value = true
   try {
     const res = await testCasesApi.review(store.activeProjectId, store.activeVersionId, {
@@ -942,20 +947,26 @@ async function handleApproveSelected() {
 
 // ---- 生成可执行脚本
 const generatingScripts = ref(false)
+const { generatingIds, scriptBusyReason, markGenerating, refreshGeneration } = useScriptGeneration(
+  () => store.activeProjectId, () => selectedCases.value,
+)
 
 async function handleGenerateScripts() {
   if (!store.activeProjectId || !store.activeVersionId) return
   const ids = selectedCases.value.map((c) => c.id)
-  if (generationReason.value) return
+  if (generatingScripts.value || generationReason.value) return
+  const project = store.activeProjectId
   generatingScripts.value = true
   try {
-    const res = await testCasesApi.generateScripts(store.activeProjectId, store.activeVersionId, {
+    const res = await testCasesApi.generateScripts(project, store.activeVersionId, {
       case_ids: ids,
       kind: 'executable',
     })
+    markGenerating(project, ids)
     ElMessage.success(`已开始生成自动化脚本（共 ${ids.length} 条用例）`)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
+    void refreshGeneration()
     ElMessage.error(err instanceof Error ? err.message : '启动脚本生成失败')
   } finally {
     generatingScripts.value = false
@@ -1004,7 +1015,7 @@ const checkReason = computed(() => accessReason.value || (!checkScope.value ? '�
 const approvalReason = computed(() => selectionReason.value || checkReason.value
   || (!runCheck.value?.unapproved ? '所选用例已全部生效' : ''))
 const generationReason = computed(() => selectionReason.value || checkReason.value
-  || (runCheck.value?.unapproved ? `请先确认生效（${runCheck.value.unapproved} 条未生效）` : ''))
+  || (runCheck.value?.unapproved ? `请先确认生效（${runCheck.value.unapproved} 条未生效）` : scriptBusyReason.value))
 const executionReason = computed(() => {
   const result = runCheck.value
   if (checkReason.value || !result) return checkReason.value
@@ -1036,7 +1047,7 @@ const flowSteps = computed(() => {
       reason: approvalReason.value, action: handleApproveSelected, busy: approving.value,
     },
     {
-      label: '生成脚本', hint: check?.unapproved ? '请先确认生效' : 'AI 编写并试跑脚本',
+      label: '生成脚本', hint: scriptBusyReason.value ? '已有脚本生成任务' : check?.unapproved ? '请先确认生效' : 'AI 编写并试跑脚本',
       reason: generationReason.value, action: handleGenerateScripts, busy: generatingScripts.value,
     },
     {
@@ -1054,7 +1065,7 @@ function openRunDialog() {
 }
 
 async function submitRun() {
-  if (executionReason.value || !runCheck.value || !checkScope.value) return
+  if (triggeringRun.value || executionReason.value || !runCheck.value || !checkScope.value) return
   const payload = { kind: 'requirement' as const, ...checkScope.value, auto_diagnose: runAutoDiagnose.value }
   triggeringRun.value = true
   try {
@@ -1478,7 +1489,7 @@ function compactRef(refStr: string): string {
           </el-select>
           <el-button :icon="ListFilter" :aria-expanded="moreFilters" aria-label="更多筛选与列设置" title="更多筛选与列设置"
             :type="moreFilters || filterReq ? 'primary' : 'default'" @click="moreFilters = !moreFilters" />
-          <el-button :icon="Refresh" aria-label="刷新用例" title="刷新用例" @click="loadCases()" />
+          <el-button :icon="Refresh" aria-label="刷新用例" title="刷新用例" @click="refreshGeneration(); loadCases()" />
         </div>
         <div v-if="moreFilters || filterReq || hasActiveFilters" class="filter-group">
           <el-select v-if="moreFilters || filterReq" v-model="filterReq" clearable placeholder="按需求筛选" style="width: 210px">
@@ -1650,7 +1661,8 @@ function compactRef(refStr: string): string {
           </el-table-column>
           <el-table-column label="自动化脚本" width="150">
             <template #default="{ row }">
-              <button v-if="row.latest_script" type="button" class="case-activity"
+              <span v-if="generatingIds.has(row.id)" class="status-pill pill-primary">脚本生成中</span>
+              <button v-else-if="row.latest_script" type="button" class="case-activity"
                 :aria-label="`查看 ${row.code} 的脚本 v${row.latest_script.version}，生成于 ${formatTime(row.latest_script.created_at)}`"
                 @click.stop="openCaseDrawer(row, 'script')">
                 <span>已生成 · v{{ row.latest_script.version }}</span>

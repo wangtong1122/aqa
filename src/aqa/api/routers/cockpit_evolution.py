@@ -44,6 +44,7 @@ from aqa.config import (
     normalize_workflow,
     workspace_root,
 )
+from aqa.coordination.dedup import ensure_execution_available, ensure_task_available
 from aqa.coordination.events import recent_batch, recent_with_cursor, stream
 from aqa.coordination.queue import enqueue_many
 from aqa.db.auth_hash import decode_access_token
@@ -692,6 +693,7 @@ def generate_report(
             payload=body.model_dump(),
             created_by=user.username,
         )
+        ensure_task_available(db, task)
         db.add(task)
         enqueue_many(db, task)
         db.commit()
@@ -1142,6 +1144,8 @@ def webhook_trigger_run(
         )
     build_id = (body.build_id or "").strip()[:128]
     environment = (body.environment or "default").strip()[:64] or "default"
+    runnable_ids = [c.id for c in selected_cases if c.id in sel.runnable]
+    ensure_execution_available(db, body.project_id, ver.id, body.kind, runnable_ids, build_id, environment)
     manifest, m_items = create_run_manifest(
         db,
         project_id=body.project_id,
@@ -1160,7 +1164,6 @@ def webhook_trigger_run(
         if mit.test_case_id in blocked_ids:
             mit.execution_status = "blocked"
     refresh_manifest_summary(db, manifest, items=m_items)
-    runnable_ids = [c.id for c in selected_cases if c.id in sel.runnable]
 
     run = TestRunRow(
         project_id=body.project_id, version_id=ver.id, manifest_id=manifest.id,

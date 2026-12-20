@@ -596,3 +596,54 @@ test('project execution history ignores stale pages and starts each version on p
   assert.equal(view.total.value, 1)
   assert.equal(view.loading.value, false)
 })
+
+test('script generation blocks double clicks, overlapping selections and active tasks after reload', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  t.mock.method(ElMessage, 'success', () => {})
+  t.mock.method(api.runsApi, 'check', async (_, __, { case_ids }) => ({ total: case_ids.length, unapproved: 0 }))
+  let active = ['a']
+  t.mock.method(api.testCasesApi, 'generatingCases', async () => active)
+  const calls = defer(t, api.testCasesApi, 'generateScripts')
+  const view = await setup(t, 'views/TestCasesView')
+  view.store.user = { role: 'qa' }
+  view.store.activeProjectId = 'shop'
+  view.store.activeVersionId = 'v1'
+  view.store.versions = [{ id: 'v1' }]
+  await tick()
+  view.selectedCases.value = [{ id: 'a' }, { id: 'b' }]
+  await tick()
+  assert.match(view.generationReason.value, /1 条用例已有脚本生成任务/)
+  await view.handleGenerateScripts()
+  assert.equal(calls.length, 0)
+  view.selectedCases.value = [{ id: 'b' }]
+  await tick()
+  const pending = view.handleGenerateScripts()
+  await view.handleGenerateScripts()
+  assert.equal(calls.length, 1)
+  active = ['a', 'b']
+  calls[0].resolve({ task_id: 'one' })
+  await pending
+  await view.handleGenerateScripts()
+  assert.equal(calls.length, 1)
+  active = ['a']
+  await view.refreshGeneration()
+  assert.equal(view.generationReason.value, '')
+})
+
+test('core regression checks the entire pool when no cases are selected', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  t.mock.method(ElMessage, 'success', () => {})
+  t.mock.method(api.testCasesApi, 'baselineRegression', async () => ({ items: [{ id: 'a' }, { id: 'b' }], candidates: [] }))
+  t.mock.method(api.testCasesApi, 'generatingCases', async () => ['a'])
+  const generate = t.mock.method(api.testCasesApi, 'generateScripts', async () => ({ task_id: 'one' }))
+  const view = await setup(t, 'views/RegressionView')
+  view.store.activeProjectId = 'shop'
+  view.store.versions = [{ id: 'base', is_baseline: true }]
+  await tick()
+  await view.handleGenerateRegressionScripts()
+  assert.match(view.scriptBusyReason.value, /1 条用例/)
+  assert.equal(generate.mock.callCount(), 0)
+  view.selectedCases.value = [{ id: 'b' }]
+  await view.handleGenerateRegressionScripts()
+  assert.deepEqual(generate.mock.calls[0].arguments, ['shop', 'base', { case_ids: ['b'], kind: 'regression_api' }])
+})

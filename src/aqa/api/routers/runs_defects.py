@@ -24,6 +24,7 @@ from aqa.api.version_scope import (
     version_scope,
 )
 from aqa.config import workspace_root
+from aqa.coordination.dedup import ensure_execution_available
 from aqa.coordination.queue import enqueue_many
 from aqa.db.repositories.lists import (
     DEFECT_COLUMNS,
@@ -327,6 +328,11 @@ def trigger_run(
         body.environment if "environment" in body.model_fields_set else None,
     )
     blocked_ids = {i.case_id for i in [*sel.missing, *sel.stale]}
+    # 清单保留全部必测项，防重只检查实际派发的用例。
+    case_ids = [c.id for c in cases if c.id in sel.runnable]
+    if manifest is not None:
+        build_id, environment = manifest.build_id, manifest.environment
+    ensure_execution_available(db, project_id, version_id, body.kind, case_ids, build_id, environment)
     if manifest is None:
         manifest, m_items = create_run_manifest(
             db,
@@ -349,14 +355,11 @@ def trigger_run(
         # 参数化用例可能占多行。复用清单时按用例集合比较，逐参数对账留给执行阶段。
         if {c.id for c in cases} != {item.test_case_id for item in m_items}:
             raise HTTPException(409, "执行范围与原清单不一致，请新建清单")
-        build_id, environment = manifest.build_id, manifest.environment
     for mit in m_items:
         if mit.test_case_id in blocked_ids:
             mit.execution_status = "blocked"
     refresh_manifest_summary(db, manifest, items=m_items)
 
-    # 清单保留全部必测项，实际派发只带可运行的用例，缺失或过期脚本仍会体现在门禁里。
-    case_ids = [c.id for c in cases if c.id in sel.runnable]
     run = TestRunRow(
         project_id=project_id, version_id=version_id, manifest_id=manifest.id,
         build_id=build_id, environment=environment, kind=body.kind,
@@ -1386,6 +1389,7 @@ def reproduce_defect_endpoint(
         )
     build_id = (req.build_id or d.build_id or "").strip()[:128]
     env_name = (req.environment or "default").strip()[:64] or "default"
+    ensure_execution_available(db, project_id, d.version_id, "repro", runnable_ids, build_id, env_name, defect_id=d.id)
     manifest, m_items = create_run_manifest(
         db,
         project_id=project_id,

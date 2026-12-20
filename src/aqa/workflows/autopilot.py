@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from aqa.config import ProjectConfig, load_models
 from aqa.context import ProjectContextHub
 from aqa.context.code_map_collector import collect_repo_code_map
+from aqa.coordination.dedup import ensure_execution_available, ensure_task_available
 from aqa.db.repositories.cases import approved_cases as approved_query
 from aqa.db.repositories.cases import review_candidates, version_cases
 from aqa.db.session import session_scope
@@ -2056,13 +2057,6 @@ async def run_full_auto_pipeline(
     ) -> str:
         """主任务已终止时禁止派生新任务。执行批次和子任务一起提交，取消时才不会遗漏。"""
         with session_scope() as db:
-            parent = db.get(AgentTaskRow, task_id, with_for_update=True)
-            if not parent or parent.status not in ("queued", "running"):
-                raise asyncio.CancelledError()
-            if run is not None:
-                db.add(run)
-                db.flush()
-                payload = {**payload, "run_id": run.id}
             child = AgentTaskRow(
                 project_id=project_id,
                 version_id=resolved_version_id,
@@ -2072,6 +2066,20 @@ async def run_full_auto_pipeline(
                 payload={**payload, "parent_task_id": task_id},
                 created_by=created_by_val,
             )
+            # 与手动触发保持同一锁顺序，先检查项目内冲突，再锁定父任务。
+            if workflow_name in ("script_generation", "case_review"):
+                ensure_task_available(db, child)
+            if run is not None:
+                ensure_execution_available(
+                    db, project_id, resolved_version_id, run.kind, payload["case_ids"], run.build_id, run.environment,
+                )
+            parent = db.get(AgentTaskRow, task_id, with_for_update=True)
+            if not parent or parent.status not in ("queued", "running"):
+                raise asyncio.CancelledError()
+            if run is not None:
+                db.add(run)
+                db.flush()
+                child.payload = {**child.payload, "run_id": run.id}
             db.add(child)
         child_task_ids.append(child.id)
         return child.id

@@ -15,6 +15,7 @@ from aqa.case_modes import check_errors, regression_kind
 from aqa.common import clip_str
 from aqa.config import RuntimeSettings, load_models
 from aqa.db.case_batch import CaseBatch
+from aqa.db.repositories.cases import review_scope
 from aqa.db.session import session_scope
 from aqa.db.tables import (
     BusinessRuleRow,
@@ -439,39 +440,7 @@ async def run_case_review(
                     (ReviewChecklistRow.project_id == project_id) | (ReviewChecklistRow.project_id.is_(None))
                 ).order_by(ReviewChecklistRow.project_id.desc(), ReviewChecklistRow.is_default.desc())
             )
-            if case_ids is not None:
-                cases = (
-                    db.scalars(
-                        select(TestCaseRow).where(
-                            TestCaseRow.project_id == project_id,
-                            TestCaseRow.version_id == version_id,
-                            TestCaseRow.id.in_(case_ids),
-                            TestCaseRow.status != "deprecated",
-                        )
-                    ).all()
-                    if case_ids
-                    else []
-                )
-            elif requirement_id:
-                cases = db.scalars(
-                    select(TestCaseRow).where(TestCaseRow.requirement_id == requirement_id, TestCaseRow.status != "deprecated")
-                ).all()
-            else:
-                cases = db.scalars(
-                    select(TestCaseRow).where(
-                        TestCaseRow.project_id == project_id,
-                        TestCaseRow.version_id == version_id,
-                        TestCaseRow.status.in_(["in_review", "draft", "rule_changed"]),
-                    )
-                ).all()
-                if not cases:
-                    cases = db.scalars(
-                        select(TestCaseRow).where(
-                            TestCaseRow.project_id == project_id,
-                            TestCaseRow.version_id == version_id,
-                            TestCaseRow.status != "deprecated",
-                        )
-                    ).all()
+            cases = db.scalars(review_scope(db, project_id, version_id, requirement_id, case_ids)).all()
             rules = db.scalars(select(BusinessRuleRow).where(BusinessRuleRow.project_id == project_id, BusinessRuleRow.status == "active")).all()
             cfg, extra_env = db_to_project_config(db, project_id, version_id)
             ui_surfaces = _collect_active_web_ui_surfaces(db, project_id)

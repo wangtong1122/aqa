@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.config import load_models
+from aqa.coordination.dedup import ensure_task_available
 from aqa.coordination.queue import enqueue_many
 from aqa.db.session import get_session
 from aqa.db.tables import AgentTaskRow, UserRow
@@ -51,6 +52,7 @@ def start_comparison(
         payload=body.model_dump(),
         created_by=user.username,
     )
+    ensure_task_available(db, task)
     db.add(task)
     enqueue_many(db, task)
     db.commit()

@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -29,6 +30,7 @@ from aqa.api.routers import (
     test_cases,
 )
 from aqa.config import aqa_home
+from aqa.coordination.dedup import TaskConflict
 from aqa.db.session import get_engine
 
 
@@ -56,6 +58,12 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(TaskConflict)
+    async def task_conflict(request: Request, exc: TaskConflict):
+        return JSONResponse(status_code=409, content={
+            "detail": {"message": str(exc), "task_id": exc.task_id, "status": exc.status},
+        })
 
     @app.middleware("http")
     async def audit_mutation(request: Request, call_next):

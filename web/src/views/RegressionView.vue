@@ -2,6 +2,7 @@
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
 import { RotateCcw, Sparkles } from '@lucide/vue'
 import { useMedia } from '@/utils/useMedia'
+import { useScriptGeneration } from '@/utils/useScriptGeneration'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -57,6 +58,10 @@ const runDrawerOpen = ref(false)
 const activeRunId = ref('')
 
 const generatingScripts = ref(false)
+const scriptTargets = computed(() => selectedCases.value.length ? selectedCases.value : cases.value)
+const { generatingIds, scriptBusyReason, markGenerating, refreshGeneration } = useScriptGeneration(
+  () => store.activeProjectId, () => scriptTargets.value,
+)
 const runningRegression = ref(false)
 
 // 按代码改动智能圈选回归范围弹窗
@@ -105,6 +110,7 @@ async function runDiffSelect() {
 async function runDiffMatchedCases() {
   // 基线执行接口把空列表解释为全量执行。没有命中时必须在这里停止，避免意外跑完整个回归池。
   if (!store.activeProjectId || !baselineVersionId.value || !diffResult.value?.matched_case_ids.length) return
+  if (runningRegression.value) return
   runningRegression.value = true
   try {
     const res = await runsApi.triggerBaselineRegression(store.activeProjectId, {
@@ -178,6 +184,7 @@ async function submitAiGen() {
     ElMessage.warning('请选择生成目标子版本')
     return
   }
+  if (aiGenerating.value) return
   aiGenerating.value = true
   try {
     const res = await testCasesApi.generateBaselineRegression(store.activeProjectId, {
@@ -269,22 +276,25 @@ function onRunExpandChange(row: TestRunSummary, expandedRows: TestRunSummary[]) 
 
 async function handleGenerateRegressionScripts() {
   if (!store.activeProjectId || !baselineVersionId.value) return
-  const targets = selectedCases.value.length
-    ? selectedCases.value
-    : cases.value
+  if (generatingScripts.value || scriptBusyReason.value) return
+  const project = store.activeProjectId
+  const targets = scriptTargets.value
   if (!targets.length) {
     ElMessage.warning('没有可生成回归脚本的 P0 核心回归用例')
     return
   }
   generatingScripts.value = true
   try {
-    const res = await testCasesApi.generateScripts(store.activeProjectId, baselineVersionId.value, {
-      case_ids: targets.map((c) => c.id),
+    const ids = targets.map(c => c.id)
+    const res = await testCasesApi.generateScripts(project, baselineVersionId.value, {
+      case_ids: ids,
       kind: 'regression_api',
     })
+    markGenerating(project, ids)
     ElMessage.success(`已启动核心回归脚本生成任务（共 ${targets.length} 条）`)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
+    void refreshGeneration()
     ElMessage.error(err instanceof Error ? err.message : '触发批量生成脚本失败')
   } finally {
     generatingScripts.value = false
@@ -297,6 +307,7 @@ async function handleRunRegression() {
     ElMessage.warning('核心回归列表为空，请先从子版本 P0 用例中手动加入')
     return
   }
+  if (runningRegression.value) return
   runningRegression.value = true
   try {
     // 手动执行允许不勾选用例，此时传空数组表示执行整个核心回归池。
@@ -366,7 +377,7 @@ function compactRef(refStr: string): string {
       title="核心回归测试"
       :icon="RotateCcw"
       refresh-label="刷新回归用例"
-      @refresh="loadData"
+      @refresh="refreshGeneration(); loadData()"
     >
       <template #tasks>
         <PageTaskWorkbench
@@ -375,7 +386,7 @@ function compactRef(refStr: string): string {
           :version-id="baselineVersionId"
           scope="regression"
           title="回归 AI 任务"
-          @task-completed="loadData"
+          @task-completed="refreshGeneration(); loadData()"
         />
       </template>
       <template #actions>
@@ -427,9 +438,9 @@ function compactRef(refStr: string): string {
         <h2 class="panel-title">核心回归用例列表（{{ cases.length }}）</h2>
         <div class="filter-group">
           <el-button :icon="Filter" :disabled="!cases.length" @click="openDiffDialog">按代码改动选择用例</el-button>
-          <el-button :icon="Cpu" :loading="generatingScripts" :disabled="!cases.length" @click="handleGenerateRegressionScripts">批量生成回归脚本</el-button>
+          <el-button :icon="Cpu" :loading="generatingScripts" :disabled="!cases.length || !!scriptBusyReason" @click="handleGenerateRegressionScripts">批量生成回归脚本</el-button>
         </div>
-        <div class="page-desc">生成脚本与执行范围 · {{ selectedCases.length ? '已选 ' + selectedCases.length : '全部 ' + cases.length }} 条用例</div>
+        <div class="page-desc">生成脚本与执行范围 · {{ selectedCases.length ? '已选 ' + selectedCases.length : '全部 ' + cases.length }} 条用例{{ scriptBusyReason ? ' · ' + scriptBusyReason : '' }}</div>
       </div>
       <div class="panel-body" style="padding: 0">
         <el-table :data="cases" stripe row-key="id" @selection-change="(rows: CaseListItem[]) => (selectedCases = rows)">
@@ -516,7 +527,8 @@ function compactRef(refStr: string): string {
           </el-table-column>
           <el-table-column v-if="!compactTable" label="脚本状态" width="155" align="center">
             <template #default="{ row }">
-              <div v-if="row.latest_script" style="display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: center; align-items: center">
+              <span v-if="generatingIds.has(row.id)" class="status-pill pill-primary">脚本生成中</span>
+              <div v-else-if="row.latest_script" style="display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: center; align-items: center">
                 <span class="status-pill pill-muted mono">v{{ row.latest_script.version }}</span>
                 <el-tooltip
                   :disabled="!row.latest_script.verification_note"

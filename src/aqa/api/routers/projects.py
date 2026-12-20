@@ -22,6 +22,7 @@ from aqa.api.version_scope import BASELINE_NAME, assert_writable_version, ensure
 from aqa.common import clip_str, normalize_optional_model
 from aqa.config import ProjectCode, ProjectId
 from aqa.context import ProjectContextHub
+from aqa.coordination.dedup import active_pipeline_id
 from aqa.coordination.queue import enqueue_many
 from aqa.db.session import get_session
 from aqa.db.sources import delete_with_snapshots
@@ -516,21 +517,13 @@ def start_project_autopilot(
                 },
             )
 
-    db.get(ProjectRow, project_id, with_for_update=True)
-    # 3. 并发保护：默认禁止同一项目并发执行多个全自动流水线
-    if not req.force:
-        running_task = db.scalar(
-            select(AgentTaskRow).where(
-                AgentTaskRow.project_id == project_id,
-                AgentTaskRow.workflow == "full_auto",
-                AgentTaskRow.status.in_(["queued","running"]),
-            ).with_for_update()
+    # 手动、续跑和计划任务共用同一个项目锁。
+    running_id = active_pipeline_id(db, project_id)
+    if running_id and not req.force:
+        raise HTTPException(
+            status_code=409,
+            detail=f"当前项目已有正在运行的全自动 AI 测试流水线（任务 {running_id}），请等待完成或勾选强制启动。",
         )
-        if running_task:
-            raise HTTPException(
-                status_code=409,
-                detail=f"当前项目已有正在运行的全自动 AI 测试流水线（任务 {running_task.id}），请等待完成或勾选强制启动。",
-            )
 
     norm_model = (req.model or "").strip() or None
     task = AgentTaskRow(
@@ -577,9 +570,7 @@ def resume_autopilot(
         raise HTTPException(422, "仅第 7 阶段可选择只生成报告")
     if not body.report_only and not body.confirm_effects:
         raise HTTPException(409, "续跑可能新增用例、执行脚本或点击业务页面，请明确确认")
-    if db.scalar(select(AgentTaskRow.id).filter_by(project_id=project_id, workflow="full_auto").where(
-        AgentTaskRow.status.in_(("queued", "running"))
-    ).with_for_update()):
+    if active_pipeline_id(db, project_id):
         raise HTTPException(409, "已有进行中的全自动任务")
     # 入队时尽早报告失效原因。排队期间输入仍可能变化，流水线启动时会再次检查。
     try:

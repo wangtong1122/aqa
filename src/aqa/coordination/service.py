@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from sqlalchemy import func, select
 
 from aqa.config import aqa_home
+from aqa.coordination.dedup import active_pipeline_id
 from aqa.coordination.queue import claim, due, enqueue, heartbeat
 from aqa.db.session import session_scope
 from aqa.db.tables import (
@@ -67,11 +68,7 @@ def schedule():
                 plan.enabled = False
                 plan.note = "版本或创建人权限变化，已暂停"
                 continue
-            if db.scalar(
-                select(AgentTaskRow.id)
-                .filter_by(project_id=version.project_id, workflow="full_auto")
-                .where(AgentTaskRow.status.in_(["running", "queued"]))
-            ):
+            if active_pipeline_id(db, version.project_id):
                 plan.note = "跳过重叠执行"
                 continue
             task = AgentTaskRow(

@@ -460,7 +460,19 @@ def test_import_preview_and_generate_api_validation_and_requirement_sync(
     synced_codes = {r["code"] for r in gdata["synced_requirements"]}
     assert synced_codes == {"IR20261119716691", "US20261203727753"}
 
-    # 二次触发同一批次：幂等复用已同步的需求与知识库文档，不重复创建
+    # 任务排队时改选其他用例，不得覆盖后台即将读取的批次文件。
+    report = storage_root() / "worknumber" / "imported_cases" / batch_id / "selected_report.json"
+    original = report.read_bytes()
+    conflict = client.post(
+        f"/api/v1/projects/worknumber/versions/{vid}/test-cases/import-generate",
+        headers=headers, json={"batch_id": batch_id, "selected_indices": [2]},
+    )
+    assert conflict.status_code == 409 and conflict.json()["detail"]["task_id"] == gdata["task_id"]
+    assert report.read_bytes() == original
+    with session_scope() as db:
+        db.get(AgentTaskRow, gdata["task_id"]).status = "completed"
+
+    # 任务结束后可再次触发，复用已同步的需求与知识库文档。
     gen_resp2 = client.post(
         f"/api/v1/projects/worknumber/versions/{vid}/test-cases/import-generate",
         headers=headers,

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
+from aqa.coordination.dedup import ensure_task_available
 from aqa.coordination.queue import enqueue_many
 from aqa.db.session import get_session, storage_root
 from aqa.db.tables import (
@@ -197,6 +198,7 @@ def start_exploration(
         project_id=project_id, version_id=version_id, workflow="exploration",
         model=body.model or "", payload=body.model_dump(), created_by=user.username,
     )
+    ensure_task_available(db, task)
     db.add(task)
     # 两次 flush 分别取得任务和会话 ID，补齐双向引用后再与队列记录一起提交，保证领取时能找到会话。
     db.flush()
