@@ -258,10 +258,10 @@ def test_task_scope_filtering_delete_and_cleanup_api(tmp_path: Path, monkeypatch
     assert rules_list[0]["workflow"] == "rule_extraction"
 
     tc_list = client.get(f"/api/v1/tasks?project_id=finops&version_id={vid}&scope=test_cases", headers=headers).json()
-    assert {x["id"] for x in tc_list} == {ids["tc_design"], ids["tc_review"], ids["tc_script"], ids["tc_run"]}
+    assert {x["id"] for x in tc_list} == {ids["tc_design"], ids["tc_review"], ids["tc_script"], ids["tc_run"], ids["reg_script"]}
 
     reg_list = client.get(f"/api/v1/tasks?project_id=finops&version_id={vid}&scope=regression", headers=headers).json()
-    assert {x["id"] for x in reg_list} == {ids["reg_script"], ids["reg_run"]}
+    assert {x["id"] for x in reg_list} == {ids["reg_run"]}
 
     exp_list = client.get(f"/api/v1/tasks?project_id=finops&version_id={vid}&scope=exploration", headers=headers).json()
     assert [x["id"] for x in exp_list] == [ids["exp"]]
@@ -308,10 +308,10 @@ def test_task_scope_filtering_delete_and_cleanup_api(tmp_path: Path, monkeypatch
         json={"project_id": "finops", "version_id": vid, "scope": "test_cases"},
     )
     assert cleanup.status_code == 200
-    assert cleanup.json()["deleted_count"] == 1  # tc_script
+    assert cleanup.json()["deleted_count"] == 2  # tc_script 和 reg_script
 
     tc_after = client.get(f"/api/v1/tasks?project_id=finops&version_id={vid}&scope=test_cases", headers=headers).json()
     assert [x["id"] for x in tc_after] == [ids["tc_review"]]
 
     reg_after = client.get(f"/api/v1/tasks?project_id=finops&version_id={vid}&scope=regression", headers=headers).json()
-    assert len(reg_after) == 2
+    assert [x["id"] for x in reg_after] == [ids["reg_run"]]

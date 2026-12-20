@@ -17,6 +17,7 @@ from PIL import Image
 from aqa.config import Account, AuthConfig, EnvironmentConfig, ProjectConfig, RepoConfig
 from aqa.db.seed import ensure_defaults
 from aqa.db.session import init_db, reset_engine, session_scope
+from aqa.db.tables import TestScriptRow as Script
 from aqa.ingest.parser import parse_file
 from aqa.runtime.auth import AuthManager
 from tests.helpers import seed_demo_projects
@@ -381,7 +382,13 @@ def test_baseline_version_and_regression_lifecycle(tmp_path: Path, monkeypatch: 
             base_cases = client.get(f"/api/v1/projects/basep/versions/{bid}/test-cases", headers=headers).json()
             assert {c["id"] for c in base_cases} == {p0["id"], p2["id"]}
 
-            # 审批通过的 P0 出现在候选列表，加入后出现在基线核心回归池
+            # 评审通过还需要有效且已经验证的脚本。
+            endpoint = "/api/v1/projects/basep/baseline-regression"
+            assert client.get(endpoint, headers=headers).json()["candidates"] == []
+            assert client.patch(f"{endpoint}/{p0['id']}", headers=headers, json={"enabled": True}).status_code == 400
+            with session_scope() as db:
+                db.add(Script(test_case_id=p0["id"], filename="test_pay.py", source_code="def test_pay(): pass",
+                              verification_status="passed"))
             pool0 = client.get("/api/v1/projects/basep/baseline-regression", headers=headers).json()
             assert [c["id"] for c in pool0["candidates"]] == [p0["id"]]
             assert pool0["items"] == []

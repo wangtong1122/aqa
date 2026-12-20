@@ -630,20 +630,32 @@ test('script generation blocks double clicks, overlapping selections and active 
   assert.equal(view.generationReason.value, '')
 })
 
-test('core regression checks the entire pool when no cases are selected', async t => {
+test('core regression reuses verified scripts and never runs an empty recommendation as the full pool', async t => {
   t.mock.method(globalThis, 'fetch', async () => Response.json([]))
   t.mock.method(ElMessage, 'success', () => {})
-  t.mock.method(api.testCasesApi, 'baselineRegression', async () => ({ items: [{ id: 'a' }, { id: 'b' }], candidates: [] }))
-  t.mock.method(api.testCasesApi, 'generatingCases', async () => ['a'])
-  const generate = t.mock.method(api.testCasesApi, 'generateScripts', async () => ({ task_id: 'one' }))
+  const warn = t.mock.method(ElMessage, 'warning', () => {})
+  const items = ['ready', 'product_defect', 'stale'].map((status, i) => ({
+    id: String(i), baseline_readiness: { status, runnable: status !== 'stale' },
+  }))
+  t.mock.method(api.testCasesApi, 'baselineRegression', async () => ({ items, candidates: [] }))
+  const run = t.mock.method(api.runsApi, 'triggerBaselineRegression', async (_, { case_ids }) =>
+    ({ case_count: case_ids.length || 2, skipped_count: case_ids.length ? 0 : 1, task_id: 'one' }))
   const view = await setup(t, 'views/RegressionView')
   view.store.activeProjectId = 'shop'
   view.store.versions = [{ id: 'base', is_baseline: true }]
   await tick()
-  await view.handleGenerateRegressionScripts()
-  assert.match(view.scriptBusyReason.value, /1 条用例/)
-  assert.equal(generate.mock.callCount(), 0)
-  view.selectedCases.value = [{ id: 'b' }]
-  await view.handleGenerateRegressionScripts()
-  assert.deepEqual(generate.mock.calls[0].arguments, ['shop', 'base', { case_ids: ['b'], kind: 'regression_api' }])
+  assert.equal(view.handleGenerateRegressionScripts, undefined)
+  assert.equal(view.openAiGenDialog, undefined)
+  assert.equal(view.runnableCount.value, 2)
+  await view.handleRunRegression()
+  assert.match(warn.mock.calls[0].arguments[0], /跳过 1 条/)
+  view.selectedCases.value = [items[1]]
+  await view.handleRunRegression()
+  view.selectedCases.value = [items[2]]
+  await view.handleRunRegression()
+  for (const ids of [[], ['2'], ['0']]) {
+    view.diffResult.value = { matched_case_ids: ids }
+    await view.handleRunRegression(true)
+  }
+  assert.deepEqual(run.mock.calls.map(c => c.arguments[1].case_ids), [[], ['1'], ['0']])
 })

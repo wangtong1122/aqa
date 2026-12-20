@@ -100,17 +100,21 @@ def test_case_list_and_baseline_are_batched(client):
     assert sum("FROM test_scripts" in s for s in sql) == 1
     with queries() as sql:
         pool = client.get(ROOT + "/baseline-regression").json()
-    assert len(pool["items"]) == 1 and len(pool["candidates"]) == 12
+    assert len(pool["items"]) == 1 and len(pool["candidates"]) == 10
+    assert not {"c2", "c12"} & {row["id"] for row in pool["candidates"]}
     short = client.get(ROOT + "/baseline-regression", params={"summary": True}).json()
     assert "source_code" not in short["items"][0]["latest_script"]
     assert "steps" not in short["candidates"][0]
-    assert sum("FROM test_scripts" in s for s in sql) == 1
+    # 兼容脚本的元数据和最新脚本分别批量读取，避免逐用例查询。
+    assert sum("FROM test_scripts" in s for s in sql) == 2
     with queries() as sql:
         page = client.get(path, params={"limit": 3, "offset": 1, "summary": True}).json()
     assert [r["id"] for r in page] == ["c1", "c2", "c3"]
     assert "steps" not in page[0] and "source_code" not in page[0]["latest_script"]
     # 同时检查 SQL 投影，避免接口仅在序列化时隐藏大字段，数据库仍加载完整脚本和步骤。
-    assert all("test_scripts.source_code" not in s and "test_cases.steps" not in s for s in sql)
+    # 校验脚本时 WHERE 仅检查源码非空，SELECT 仍不读取源码。
+    assert all("test_scripts.source_code" not in s.split("WHERE")[0] and "test_cases.steps" not in s for s in sql)
+    assert [r["baseline_readiness"]["status"] for r in page] == ["ready", "missing", "ready"]
     with queries() as sql:
         index = client.get(path, params={"index_only": True}).json()
     assert len(index) == 12 and set(index[0]) == {"id", "code", "title", "module", "requirement_id"}

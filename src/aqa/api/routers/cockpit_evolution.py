@@ -1249,10 +1249,10 @@ def _scoped_tasks(db: Session, version_id: str | None, scope: TaskScope | None) 
         script = workflow == "script_generation"
         execution = workflow == "test_execution"
         if scope == "regression":
-            return stmt.where((script & (kind == "regression_api")) | (execution & (kind == "regression")))
+            return stmt.where(execution & (kind == "regression"))
         return stmt.where(
             workflow.in_(("case_design", "case_import", "case_review"))
-            | (script & (kind != "regression_api"))
+            | script
             | (execution & (kind != "regression"))
         )
     return stmt

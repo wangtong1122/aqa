@@ -392,7 +392,10 @@ async function loadCases(background = false) {
     if (!background && typeof route.query.case === 'string' && route.query.case) {
       const target = cases.value.find((c) => c.id === route.query.case || c.code === route.query.case)
       if (target && (!drawerCase.value || drawerCase.value.id !== target.id)) {
-        void openCaseDrawer(target)
+        if (route.query.tab === 'script' || route.query.tab === 'edit') {
+          casePage.value = Math.floor(cases.value.indexOf(target) / pageSize.value) + 1
+        }
+        void openCaseDrawer(target, route.query.tab === 'script' ? 'script' : 'edit')
       }
     }
   } catch (err) {
@@ -1334,13 +1337,25 @@ async function saveScript() {
   }
 }
 
+function regressionAction(row: CaseListItem) {
+  if (row.baseline_regression) return '移出核心回归'
+  const state = row.baseline_readiness
+  if (state?.runnable) return '加入核心回归'
+  const reason = state?.status === 'missing' ? '缺少脚本' : state?.status === 'stale' ? '脚本已失效' : '脚本待验证'
+  return `加入核心回归（${reason}）`
+}
+
 async function toggleRegression(row: CaseListItem) {
   if (!store.activeProjectId) return
-  if (row.status !== 'approved' || row.priority !== 'P0') {
+  if (!row.baseline_regression && (row.status !== 'approved' || row.priority !== 'P0')) {
     ElMessage.warning('只有已评审通过的 P0 用例才能加入核心回归列表')
     return
   }
   const next = !row.baseline_regression
+  if (next && !row.baseline_readiness?.runnable) {
+    ElMessage.warning(row.baseline_readiness?.reason || '请先验证自动化脚本')
+    return
+  }
   try {
     await testCasesApi.toggleBaselineRegression(store.activeProjectId, row.id, next)
     await loadCases()
@@ -1701,8 +1716,9 @@ function compactRef(refStr: string): string {
                 <template #dropdown>
                   <el-dropdown-menu>
                     <el-dropdown-item v-if="narrow" :icon="Edit" @click="openCaseDrawer(row)">查看详情</el-dropdown-item>
-                    <el-dropdown-item v-if="row.status === 'approved' && row.priority === 'P0'" @click="toggleRegression(row)">
-                      {{ row.baseline_regression ? '移出核心回归' : '加入核心回归' }}
+                    <el-dropdown-item v-if="row.baseline_regression || (row.status === 'approved' && row.priority === 'P0')"
+                      :disabled="!row.baseline_regression && !row.baseline_readiness?.runnable" @click="toggleRegression(row)">
+                      {{ regressionAction(row) }}
                     </el-dropdown-item>
                     <el-dropdown-item :icon="Delete" @click="deleteCase(row)">删除</el-dropdown-item>
                   </el-dropdown-menu>
@@ -2350,6 +2366,9 @@ function compactRef(refStr: string): string {
           <CaseMaterials v-if="drawerCase" :key="drawerCase.id" :project="store.activeProjectId" :version="drawerCase.version_id" :case-id="drawerCase.id" @changed="loadCases(true)" />
         </el-tab-pane>
         <el-tab-pane label="自动化脚本与检查点保护" name="script" :disabled="isNewCase">
+          <div v-if="route.query.tab === 'script' && route.query.case === drawerCase?.id" class="callout-box callout-info">
+            如需重新生成脚本，请关闭详情，勾选 {{ drawerCase?.code }}，点击「生成脚本」。脚本验证通过后即可继续回归。
+          </div>
           <div
             v-if="drawerCase?.latest_script"
             class="callout-box"

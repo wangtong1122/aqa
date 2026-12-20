@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
-import { RotateCcw, Sparkles } from '@lucide/vue'
+import { RotateCcw } from '@lucide/vue'
 import { useMedia } from '@/utils/useMedia'
-import { useScriptGeneration } from '@/utils/useScriptGeneration'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -11,14 +10,12 @@ import {
   CircleClose,
   Cpu,
   Filter,
-  Remove,
   VideoPlay,
-  View,
 } from '@element-plus/icons-vue'
 import { runsApi, testCasesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
-import type { DiffSelectResp, CaseListItem, TestRunDetail, TestRunSummary } from '@/types/api'
-import { CASE_STATUS_MAP, DIMENSION_LABELS, SCRIPT_VERIFICATION_MAP, VERSION_STATUS_MAP, formatTime } from '@/utils/labels'
+import type { DiffSelectResp, BaselineCase, TestRunDetail, TestRunSummary } from '@/types/api'
+import { DIMENSION_LABELS, formatTime } from '@/utils/labels'
 import { diagnosisLabel, resultStatus, runStates } from '@/utils/runHistory'
 import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
@@ -31,26 +28,18 @@ const taskWorkbenchRef = ref<InstanceType<typeof PageTaskWorkbench> | null>(null
 // 核心回归始终属于项目基线版本，不跟顶部子版本切换器联动
 const baselineVersion = computed(() => store.versions.find((v) => v.is_baseline) || null)
 const baselineVersionId = computed(() => baselineVersion.value?.id || '')
-const subVersions = computed(() => store.versions.filter((v) => !v.is_baseline))
 
+const versionNames = computed(() => new Map(store.versions.map(v => [v.id, v.name])))
 const loading = ref(false)
-const cases = ref<CaseListItem[]>([])
-const candidates = ref<CaseListItem[]>([])
+const cases = ref<BaselineCase[]>([])
+const candidates = ref<BaselineCase[]>([])
 const runs = ref<TestRunSummary[]>([])
-const selectedCases = ref<CaseListItem[]>([])
+const selectedCases = ref<BaselineCase[]>([])
 
 // 可加入核心回归的 P0 候选
 const candidateDialog = ref(false)
 const selectedCandidateIds = ref<string[]>([])
 const addingCandidates = ref(false)
-
-// AI 生成核心回归用例
-const aiGenDialog = ref(false)
-const aiGenerating = ref(false)
-const aiGenForm = reactive({
-  version_id: '',
-  custom_prompt: '',
-})
 
 // 展开某批次时按需加载逐用例结果
 const runDetailsCache = ref<Record<string, TestRunDetail>>({})
@@ -58,11 +47,6 @@ const loadingRunDetailId = ref('')
 const runDrawerOpen = ref(false)
 const activeRunId = ref('')
 
-const generatingScripts = ref(false)
-const scriptTargets = computed(() => selectedCases.value.length ? selectedCases.value : cases.value)
-const { generatingIds, scriptBusyReason, markGenerating, refreshGeneration } = useScriptGeneration(
-  () => store.activeProjectId, () => scriptTargets.value,
-)
 const runningRegression = ref(false)
 
 // 按代码改动智能圈选回归范围弹窗
@@ -108,27 +92,37 @@ async function runDiffSelect() {
   }
 }
 
-async function runDiffMatchedCases() {
-  // 基线执行接口把空列表解释为全量执行。没有命中时必须在这里停止，避免意外跑完整个回归池。
-  if (!store.activeProjectId || !baselineVersionId.value || !diffResult.value?.matched_case_ids.length) return
-  if (runningRegression.value) return
+const readinessLabels = {
+  ready: '可执行', product_defect: '可执行', missing: '缺少脚本',
+  stale: '脚本已失效', unverified: '脚本待验证', unapproved: '待评审', not_p0: '非 P0',
+}
+const runnableIds = computed(() => new Set(cases.value.filter(c => c.baseline_readiness.runnable).map(c => c.id)))
+const scopeCases = computed(() => selectedCases.value.length ? selectedCases.value : cases.value)
+const runnableCount = computed(() => scopeCases.value.filter(c => runnableIds.value.has(c.id)).length)
+const diffRunnableCount = computed(() => diffResult.value?.matched_case_ids.filter(id => runnableIds.value.has(id)).length || 0)
+
+async function handleRunRegression(byDiff = false) {
+  if (!store.activeProjectId || !baselineVersionId.value || runningRegression.value) return
+  // 空数组表示全量。推荐为空时不能提交，也不能丢掉需登记为受阻的用例。
+  if (byDiff ? !diffRunnableCount.value : !runnableCount.value) return
+  const ids = byDiff ? diffResult.value!.matched_case_ids : selectedCases.value.map(c => c.id)
   runningRegression.value = true
   try {
-    const res = await runsApi.triggerBaselineRegression(store.activeProjectId, {
-      case_ids: diffResult.value.matched_case_ids,
-      auto_diagnose: true,
-    })
-    diffDialog.value = false
-    ElMessage.success(`已根据代码改动选出并开始执行 ${res.case_count} 条核心回归用例`)
+    const res = await runsApi.triggerBaselineRegression(store.activeProjectId, { case_ids: ids, auto_diagnose: true })
+    if (byDiff) diffDialog.value = false
+    const message = `已启动 ${res.case_count} 条核心回归用例`
+    if (res.skipped_count) ElMessage.warning(`${message}，跳过 ${res.skipped_count} 条暂不可执行的用例`)
+    else ElMessage.success(message)
     await taskWorkbenchRef.value?.watchTask(res.task_id)
   } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '按代码改动启动回归测试失败')
+    ElMessage.error(err instanceof Error ? err.message : '启动核心回归失败')
+    await loadData()
   } finally {
     runningRegression.value = false
   }
 }
 
-async function removeFromRegression(row: CaseListItem) {
+async function removeFromRegression(row: BaselineCase) {
   if (!store.activeProjectId) return
   try {
     await ElMessageBox.confirm(
@@ -164,47 +158,14 @@ async function addSelectedCandidates() {
     await loadData()
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '加入核心回归列表失败')
+    await loadData()
   } finally {
     addingCandidates.value = false
   }
 }
 
-function openAiGenDialog() {
-  const preferred = subVersions.value.find((v) => v.status === 'active') || subVersions.value[0]
-  if (!preferred) {
-    ElMessage.warning('请先在版本目录新建一个子版本，再生成核心回归用例')
-    return
-  }
-  aiGenForm.version_id = preferred.id
-  aiGenForm.custom_prompt = ''
-  aiGenDialog.value = true
-}
-
-async function submitAiGen() {
-  if (!store.activeProjectId || !aiGenForm.version_id) {
-    ElMessage.warning('请选择生成目标子版本')
-    return
-  }
-  if (aiGenerating.value) return
-  aiGenerating.value = true
-  try {
-    const res = await testCasesApi.generateBaselineRegression(store.activeProjectId, {
-      version_id: aiGenForm.version_id,
-      custom_prompt: aiGenForm.custom_prompt.trim(),
-    })
-    aiGenDialog.value = false
-    ElMessage.success(`已启动核心回归用例 AI 生成（目标子版本 ${res.version_name}）`)
-    await taskWorkbenchRef.value?.watchTask(res.task_id)
-  } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '启动核心回归用例生成失败')
-  } finally {
-    aiGenerating.value = false
-  }
-}
-
 const apiCasesCount = computed(() => cases.value.filter((c) => c.regression_kind === 'api').length)
 const uiCasesCount = computed(() => cases.value.filter((c) => c.regression_kind === 'ui').length)
-const scriptedCount = computed(() => cases.value.filter((c) => Boolean(c.latest_script)).length)
 
 const latestPassRateText = computed(() => {
   const latest = runs.value[0]
@@ -275,69 +236,15 @@ function onRunExpandChange(row: TestRunSummary, expandedRows: TestRunSummary[]) 
   }
 }
 
-async function handleGenerateRegressionScripts() {
-  if (!store.activeProjectId || !baselineVersionId.value) return
-  if (generatingScripts.value || scriptBusyReason.value) return
-  const project = store.activeProjectId
-  const targets = scriptTargets.value
-  if (!targets.length) {
-    ElMessage.warning('没有可生成回归脚本的 P0 核心回归用例')
-    return
-  }
-  generatingScripts.value = true
-  try {
-    const ids = targets.map(c => c.id)
-    const res = await testCasesApi.generateScripts(project, baselineVersionId.value, {
-      case_ids: ids,
-      kind: 'regression_api',
-    })
-    markGenerating(project, ids)
-    ElMessage.success(`已启动核心回归脚本生成任务（共 ${targets.length} 条）`)
-    await taskWorkbenchRef.value?.watchTask(res.task_id)
-  } catch (err) {
-    void refreshGeneration()
-    ElMessage.error(err instanceof Error ? err.message : '触发批量生成脚本失败')
-  } finally {
-    generatingScripts.value = false
-  }
-}
-
-async function handleRunRegression() {
-  if (!store.activeProjectId || !baselineVersionId.value) return
-  if (!cases.value.length) {
-    ElMessage.warning('核心回归列表为空，请先从子版本 P0 用例中手动加入')
-    return
-  }
-  if (runningRegression.value) return
-  runningRegression.value = true
-  try {
-    // 手动执行允许不勾选用例，此时传空数组表示执行整个核心回归池。
-    const res = await runsApi.triggerBaselineRegression(store.activeProjectId, {
-      case_ids: selectedCases.value.length ? selectedCases.value.map((c) => c.id) : [],
-      auto_diagnose: true,
-    })
-    ElMessage.success(`已触发核心回归执行（共 ${res.case_count} 条用例）`)
-    await taskWorkbenchRef.value?.watchTask(res.task_id)
-  } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : '触发核心回归失败')
-  } finally {
-    runningRegression.value = false
-  }
-}
-
-function goCaseDetail(caseId: string) {
-  void router.push({ path: '/test-cases', query: { case: caseId } })
+function goCaseDetail(row: BaselineCase) {
+  // 核心回归跨版本展示，维护脚本时回到用例所属的子版本。
+  store.selectVersion(row.version_id)
+  const editCase = row.baseline_readiness.runnable || ['unapproved', 'not_p0'].includes(row.baseline_readiness.status)
+  void router.push({ path: '/test-cases', query: { case: row.id, tab: editCase ? 'edit' : 'script' } })
 }
 
 function allCleanupsPassed(items?: Array<{ ok?: boolean }>): boolean {
   return Boolean(items?.length) && items!.every((c) => c.ok !== false)
-}
-
-function scriptVerificationMeta(status?: string): { label: string; pill: string } {
-  if (status && SCRIPT_VERIFICATION_MAP[status]) {
-    return SCRIPT_VERIFICATION_MAP[status]
-  }
-  return SCRIPT_VERIFICATION_MAP.passed
 }
 
 function toStringList(v: unknown): string[] {
@@ -378,7 +285,7 @@ function compactRef(refStr: string): string {
       title="核心回归测试"
       :icon="RotateCcw"
       refresh-label="刷新回归用例"
-      @refresh="refreshGeneration(); loadData()"
+      @refresh="loadData()"
     >
       <template #tasks>
         <PageTaskWorkbench
@@ -386,26 +293,25 @@ function compactRef(refStr: string): string {
           :project-id="store.activeProjectId"
           :version-id="baselineVersionId"
           scope="regression"
-          title="回归 AI 任务"
-          @task-completed="refreshGeneration(); loadData()"
+          title="回归执行任务"
+          @task-completed="loadData()"
         />
       </template>
       <template #actions>
         <el-button :icon="Cpu" @click="openCandidateDialog">从子版本加入 P0（{{ candidates.length }}）</el-button>
-        <el-button :icon="Sparkles" @click="openAiGenDialog">AI 生成回归用例</el-button>
         <el-button
           type="primary"
           :icon="VideoPlay"
           :loading="runningRegression"
-          :disabled="!cases.length"
-          @click="handleRunRegression"
+          :disabled="!runnableCount"
+          @click="handleRunRegression()"
         >
           执行核心回归
         </el-button>
       </template>
 
       <div class="baseline-note">
-        所有子版本共用这份核心回归列表，执行记录统一保存在「全部版本」下。
+        从子版本加入已评审、脚本已验证的 P0 用例。用例和脚本在「测试用例」中维护。
       </div>
 
       <!-- 汇总指标条 -->
@@ -413,17 +319,17 @@ function compactRef(refStr: string): string {
         <div class="kpi-card">
           <div class="kpi-label">核心回归用例数</div>
           <div class="kpi-value num">{{ cases.length }}</div>
-          <div class="kpi-sub">从子版本 P0 用例手动加入</div>
+          <div class="kpi-sub">所有子版本共用这份列表</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">接口自动化 / 页面回归</div>
           <div class="kpi-value num">{{ apiCasesCount }} <span class="denom">/ {{ uiCasesCount }}</span></div>
-          <div class="kpi-sub">按用例的回归方式生成脚本</div>
+          <div class="kpi-sub">复用原用例的自动化脚本</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">自动化脚本覆盖</div>
-          <div class="kpi-value num">{{ scriptedCount }} <span class="denom">/ {{ cases.length }}</span></div>
-          <div class="kpi-sub">所有脚本均受检查点防篡改保护</div>
+          <div class="kpi-label">可执行用例</div>
+          <div class="kpi-value num">{{ runnableIds.size }} <span class="denom">/ {{ cases.length }}</span></div>
+          <div class="kpi-sub">{{ cases.length > runnableIds.size ? (cases.length - runnableIds.size) + ' 条暂不可执行，请检查用例和脚本' : '仅执行已验证的脚本' }}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">最近一次回归通过率</div>
@@ -439,13 +345,15 @@ function compactRef(refStr: string): string {
         <h2 class="panel-title">核心回归用例列表（{{ cases.length }}）</h2>
         <div class="filter-group">
           <el-button :icon="Filter" :disabled="!cases.length" @click="openDiffDialog">按代码改动选择用例</el-button>
-          <el-button :icon="Cpu" :loading="generatingScripts" :disabled="!cases.length || !!scriptBusyReason" @click="handleGenerateRegressionScripts">批量生成回归脚本</el-button>
         </div>
-        <div class="page-desc">生成脚本与执行范围 · {{ selectedCases.length ? '已选 ' + selectedCases.length : '全部 ' + cases.length }} 条用例{{ scriptBusyReason ? ' · ' + scriptBusyReason : '' }}</div>
+        <div class="page-desc">
+          {{ selectedCases.length ? '已选' : '全部' }} {{ scopeCases.length }} 条，可执行 {{ runnableCount }} 条
+          <span v-if="scopeCases.length > runnableCount">，将跳过 {{ scopeCases.length - runnableCount }} 条</span>
+        </div>
       </div>
       <div class="panel-body" style="padding: 0">
-        <el-table :data="cases" stripe row-key="id" @selection-change="(rows: CaseListItem[]) => (selectedCases = rows)">
-          <el-table-column type="selection" width="44" />
+        <el-table :data="cases" stripe row-key="id" @selection-change="(rows: BaselineCase[]) => (selectedCases = rows)">
+          <el-table-column type="selection" width="44" :selectable="(row: BaselineCase) => row.baseline_readiness.runnable" />
           <el-table-column v-if="!compactTable" prop="code" label="用例编号" width="130">
             <template #default="{ row }"><span class="mono" style="font-weight: 600">{{ row.code }}</span></template>
           </el-table-column>
@@ -470,10 +378,11 @@ function compactRef(refStr: string): string {
           <el-table-column prop="title" label="用例标题" :min-width="compactTable ? 140 : 230">
             <template #default="{ row }">
               <div>{{ row.title }}</div>
+              <small v-if="!row.baseline_readiness.runnable" class="blocked-reason">{{ row.baseline_readiness.reason }}</small>
               <template v-if="compactTable">
                 <small>{{ row.code }} · {{ row.priority }} · {{ row.regression_kind === 'api' ? '接口' : '页面' }}</small>
                 <div class="filter-group">
-                  <el-button link type="primary" @click="goCaseDetail(row.id)">查看脚本</el-button>
+                  <el-button link type="primary" @click="goCaseDetail(row)">{{ row.baseline_readiness.runnable ? '查看用例' : '去维护' }}</el-button>
                   <el-button link type="danger" @click="removeFromRegression(row)">移出</el-button>
                 </div>
               </template>
@@ -526,39 +435,23 @@ function compactRef(refStr: string): string {
               </div>
             </template>
           </el-table-column>
-          <el-table-column v-if="!compactTable" label="脚本状态" width="155" align="center">
-            <template #default="{ row }">
-              <span v-if="generatingIds.has(row.id)" class="status-pill pill-primary">脚本生成中</span>
-              <div v-else-if="row.latest_script" style="display: inline-flex; gap: 6px; flex-wrap: wrap; justify-content: center; align-items: center">
-                <span class="status-pill pill-muted mono">v{{ row.latest_script.version }}</span>
-                <el-tooltip
-                  :disabled="!row.latest_script.verification_note"
-                  :content="row.latest_script.verification_note || ''"
-                  placement="top"
-                >
-                  <span
-                    class="status-pill"
-                    :class="scriptVerificationMeta(row.latest_script.verification_status).pill"
-                    :title="row.latest_script.verification_note || scriptVerificationMeta(row.latest_script.verification_status).label"
-                  >
-                    {{ scriptVerificationMeta(row.latest_script.verification_status).label }}
-                  </span>
-                </el-tooltip>
-              </div>
-              <span v-else class="status-pill pill-muted">待生成</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="用例状态" width="108" align="center">
-            <template #default="{ row }">
-              <span class="status-pill" :class="CASE_STATUS_MAP[row.status]?.pill || 'pill-muted'">
-                {{ CASE_STATUS_MAP[row.status]?.label || row.status }}
+          <el-table-column v-if="!compactTable" label="执行条件" width="165" align="center">
+            <template #default="{ row }: { row: BaselineCase }">
+              <span class="status-pill" :class="row.baseline_readiness.runnable ? 'pill-success' : 'pill-warning'">
+                {{ readinessLabels[row.baseline_readiness.status] }}
               </span>
+              <div v-if="row.baseline_readiness.runnable" class="script-version">
+                脚本 v{{ row.baseline_readiness.script_version }}{{ row.baseline_readiness.status === 'product_defect' ? ' · 曾发现缺陷' : '' }}
+              </div>
             </template>
           </el-table-column>
-          <el-table-column v-if="!compactTable" label="操作" width="160" align="right">
+          <el-table-column label="所属子版本" width="115" align="center" show-overflow-tooltip>
+            <template #default="{ row }">{{ versionNames.get(row.version_id) || row.version_id }}</template>
+          </el-table-column>
+          <el-table-column v-if="!compactTable" label="操作" width="140" align="right">
             <template #default="{ row }">
-              <el-button text type="primary" size="small" :icon="View" @click="goCaseDetail(row.id)">查看脚本</el-button>
-              <el-button text type="danger" size="small" :icon="Remove" @click="removeFromRegression(row)">移出</el-button>
+              <el-button link type="primary" @click="goCaseDetail(row)">{{ row.baseline_readiness.runnable ? '查看用例' : '去维护' }}</el-button>
+              <el-button link type="danger" @click="removeFromRegression(row)">移出</el-button>
             </template>
           </el-table-column>
         </el-table>
@@ -667,65 +560,38 @@ function compactRef(refStr: string): string {
     <!-- 从子版本 P0 用例加入核心回归池 -->
     <el-dialog v-model="candidateDialog" title="从子版本 P0 用例加入核心回归列表" width="var(--dialog-table)" destroy-on-close>
       <div class="callout-box callout-info" style="margin-bottom: 14px">
-        这里列出所有子版本中已评审通过、但尚未加入核心回归列表的 P0 用例。勾选后点击「加入核心回归列表」。
+        仅列出已评审通过、脚本有效且已验证的 P0 用例。脚本运行时发现产品缺陷的用例也可以加入。
       </div>
       <el-table
         :data="candidates"
+        empty-text="暂无符合条件的 P0 用例，请先在「测试用例」中完成评审和脚本验证"
         size="small"
         border
         max-height="420"
-        @selection-change="(rows: CaseListItem[]) => (selectedCandidateIds = rows.map((r) => r.id))"
+        @selection-change="(rows: BaselineCase[]) => (selectedCandidateIds = rows.map((r) => r.id))"
       >
         <el-table-column type="selection" width="44" />
         <el-table-column prop="code" label="用例编号" width="130">
           <template #default="{ row }"><span class="mono">{{ row.code }}</span></template>
         </el-table-column>
-        <el-table-column prop="priority" label="优先级" width="72" align="center" />
+        <el-table-column label="回归脚本" width="176">
+          <template #default="{ row }">
+            v{{ row.baseline_readiness.script_version }} · {{ row.baseline_readiness.status === 'product_defect' ? '运行时发现缺陷' : '已验证' }}
+          </template>
+        </el-table-column>
         <el-table-column prop="title" label="用例标题" min-width="260" />
         <el-table-column label="所属子版本 / 模块" min-width="200">
           <template #default="{ row }">
-            <div>{{ store.versions.find((v) => v.id === row.version_id)?.name || row.version_id }}</div>
+            <div>{{ versionNames.get(row.version_id) || row.version_id }}</div>
             <div style="font-size: 12px; color: var(--text-muted)">{{ row.module || '-' }}</div>
           </template>
         </el-table-column>
       </el-table>
-      <el-empty v-if="!candidates.length" description="暂无待加入的 P0 候选用例（需先在子版本评审通过 P0 用例）" :image-size="48" />
       <template #footer>
         <el-button @click="candidateDialog = false">取消</el-button>
         <el-button type="primary" :loading="addingCandidates" :disabled="!selectedCandidateIds.length" @click="addSelectedCandidates">
           加入核心回归列表（{{ selectedCandidateIds.length }}）
         </el-button>
-      </template>
-    </el-dialog>
-
-    <!-- AI 生成核心回归用例 -->
-    <el-dialog v-model="aiGenDialog" title="AI 生成核心回归用例" width="var(--dialog-form)" destroy-on-close>
-      <el-form label-position="top">
-        <div class="callout-box callout-info" style="margin-bottom: 14px">
-          AI 会把生成的 P0 用例保存到所选子版本。评审通过后，点击「从子版本 P0 加入」，把需要反复测试的用例加入核心回归列表。
-        </div>
-        <el-form-item label="生成目标子版本" required>
-          <el-select v-model="aiGenForm.version_id" placeholder="选择子版本" style="width: 100%">
-            <el-option
-              v-for="v in subVersions"
-              :key="v.id"
-              :label="`${v.name}（${VERSION_STATUS_MAP[v.status]?.label || v.status}）`"
-              :value="v.id"
-            />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="补充生成目标（可选）">
-          <el-input
-            v-model="aiGenForm.custom_prompt"
-            type="textarea"
-            :rows="4"
-            placeholder="例如：检查支付通知、审批状态变化、跨部门访问权限和收支金额是否一致。用例数量不限。"
-          />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="aiGenDialog = false">取消</el-button>
-        <el-button type="primary" :loading="aiGenerating" @click="submitAiGen">开始生成</el-button>
       </template>
     </el-dialog>
 
@@ -785,7 +651,8 @@ function compactRef(refStr: string): string {
           {{ diffResult.repo_notes.join(' · ') }}
         </div>
         <div style="font-size: 13px; font-weight: 600; margin-bottom: 8px">
-          推荐执行 {{ diffResult.items.length }} / {{ diffResult.total_regression }} 条回归用例
+          推荐 {{ diffResult.items.length }} / {{ diffResult.total_regression }} 条回归用例，可执行 {{ diffRunnableCount }} 条
+          <span v-if="diffResult.matched_case_ids.length > diffRunnableCount">，其余用例将跳过</span>
         </div>
         <el-table v-if="diffResult.items.length" :data="diffResult.items" size="small" border max-height="260">
           <el-table-column prop="code" label="编号" width="130">
@@ -794,7 +661,7 @@ function compactRef(refStr: string): string {
           <el-table-column prop="priority" label="优先级" width="76" align="center" />
           <el-table-column prop="title" label="用例标题" min-width="200" />
           <el-table-column label="推荐原因" min-width="180">
-            <template #default="{ row }">{{ row.reasons.join('；') }}</template>
+            <template #default="{ row }"><span v-if="!runnableIds.has(row.case_id)" class="status-pill pill-warning">暂不可执行</span> {{ row.reasons.join('；') }}</template>
           </el-table-column>
         </el-table>
         <el-empty v-else description="没有找到相关用例。可开启「同时包含所有 P0 核心必跑用例」，或运行全部回归用例。" :image-size="48" />
@@ -806,10 +673,10 @@ function compactRef(refStr: string): string {
           type="primary"
           :icon="VideoPlay"
           :loading="runningRegression"
-          :disabled="!diffResult?.matched_case_ids.length"
-          @click="runDiffMatchedCases"
+          :disabled="!diffRunnableCount"
+          @click="handleRunRegression(true)"
         >
-          立即执行推荐的 {{ diffResult?.matched_case_ids.length || 0 }} 条用例
+          执行推荐的 {{ diffRunnableCount }} 条用例
         </el-button>
       </template>
     </el-dialog>
@@ -825,6 +692,7 @@ function compactRef(refStr: string): string {
 </template>
 
 <style scoped>
+.blocked-reason, .script-version { display: block; margin-top: 4px; font-size: 12px; color: var(--text-muted); }
 .baseline-note { padding: 12px var(--gutter) 0; color: var(--text-muted); font-size: 13px; overflow-wrap: anywhere; }
 .summary-strip {
   display: grid;

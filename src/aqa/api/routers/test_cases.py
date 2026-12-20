@@ -65,6 +65,7 @@ from aqa.ingest.legacy_cases import (
 )
 from aqa.materials import by_case, filenames
 from aqa.quality_gates import (
+    ScriptSelectionResult,
     compute_script_hash,
     create_run_manifest,
     effective_expected_hash,
@@ -222,6 +223,9 @@ class SelectByDiffReq(BaseModel):
     include_p0: bool = True
 
 
+_CASE_SUMMARY_COLUMNS = (*CASE_COLUMNS, TestCaseRow.expectations, TestCaseRow.kinds, TestCaseRow.locked_hash)
+
+
 def _case_views(
     db: Session, rows: Sequence[TestCaseRow], scope: list[str] | None, *, summary: bool = False
 ) -> list[dict[str, Any]]:
@@ -377,9 +381,16 @@ def list_test_cases(
         )
         return [dict(r) for r in db.execute(index).mappings()]
     if summary:
-        stmt = stmt.options(load_only(*CASE_COLUMNS, raiseload=True))
+        stmt = stmt.options(load_only(*_CASE_SUMMARY_COLUMNS, raiseload=True))
     rows = db.scalars(stmt).all()
-    return _case_views(db, rows, scope, summary=summary)
+    views = _case_views(db, rows, scope, summary=summary)
+    if summary:
+        candidates = [c for c in rows if c.priority == "P0" and c.status == "approved" and not c.baseline_regression]
+        readiness = _check_baseline_candidates(db, candidates)
+        for view in views:
+            if view["id"] in readiness:
+                view["baseline_readiness"] = readiness[view["id"]]
+    return views
 
 
 @router.get("/versions/{version_id}/test-cases/export-options")
@@ -1206,6 +1217,43 @@ def _baseline_version_for_project(db: Session, project_id: str) -> VersionRow:
     return v
 
 
+def _check_baseline_candidates(db: Session, cases: list[TestCaseRow]) -> dict[str, dict]:
+    selection = select_executable_scripts(db, cases, preferred_kind="regression_api", metadata_only=True)
+    return _baseline_readiness(cases, selection)
+
+
+def _baseline_readiness(cases: Sequence[TestCaseRow], selection: ScriptSelectionResult) -> dict[str, dict]:
+    """候选、加入和执行共用准入规则。脚本能验证产品缺陷也属于可用。"""
+    issues = {i.case_id: i for i in [*selection.missing, *selection.stale]}
+    result = {}
+    for tc in cases:
+        script = selection.ready.get(tc.id)
+        if tc.status != "approved":
+            status, reason = "unapproved", "用例待评审，请先在「测试用例」中确认生效"
+        elif tc.priority != "P0":
+            status, reason = "not_p0", "只有 P0 用例可以加入核心回归"
+        elif tc.id in issues:
+            issue = issues[tc.id]
+            status = "missing" if issue.reason_code == "SCRIPT_MISSING" else "stale"
+            reason = {
+                "SCRIPT_MISSING": "请在「测试用例」中生成并验证脚本",
+                "SCRIPT_STALE_KIND": "用例需要页面操作，请更新为浏览器脚本",
+                "SCRIPT_STALE_HASH": "预期结果已变更，请更新并验证脚本",
+                "SCRIPT_STALE_MATERIALS": "测试文件已变更，请更新并验证脚本",
+                "SCRIPT_STALE_VERSION": "用例已更新，请重新验证对应版本的脚本",
+            }.get(issue.reason_code, issue.detail)
+        elif not script or script.verification_status not in {"passed", "product_defect"}:
+            status, reason = "unverified", "脚本尚未通过运行验证，请前往「测试用例」完成验证"
+        else:
+            status = "product_defect" if script.verification_status == "product_defect" else "ready"
+            reason = ""
+        result[tc.id] = {
+            "runnable": not reason, "status": status, "reason": reason,
+            "script_version": script.version if script and not reason else None,
+        }
+    return result
+
+
 @router.get("/baseline-regression")
 def list_baseline_regression(
     project_id: str,
@@ -1218,7 +1266,7 @@ def list_baseline_regression(
     baseline = _baseline_version_for_project(db, project_id)
     stmt = select(TestCaseRow)
     if summary:
-        stmt = stmt.options(load_only(*CASE_COLUMNS, raiseload=True))
+        stmt = stmt.options(load_only(*_CASE_SUMMARY_COLUMNS, raiseload=True))
     items = db.scalars(
         stmt
         .where(
@@ -1231,14 +1279,20 @@ def list_baseline_regression(
         stmt
         .where(
             TestCaseRow.project_id == project_id,
+            TestCaseRow.version_id != baseline.id,
             TestCaseRow.priority == "P0",
             TestCaseRow.status == "approved",
             TestCaseRow.baseline_regression.is_(False),
         )
         .order_by(TestCaseRow.created_at.desc())
-        .limit(300)
     ).all()
-    views = _case_views(db, [*items, *candidates], None, summary=summary)
+    rows = [*items, *candidates]
+    readiness = _check_baseline_candidates(db, rows)
+    # 先核验再截取，避免未就绪的用例占满候选名额。
+    eligible = [tc for tc in candidates if readiness[tc.id]["runnable"]][:300]
+    views = _case_views(db, [*items, *eligible], None, summary=summary)
+    for view in views:
+        view["baseline_readiness"] = readiness[view["id"]]
     return {
         "baseline_version": {"id": baseline.id, "name": baseline.name},
         "items": views[:len(items)],
@@ -1259,10 +1313,11 @@ def toggle_baseline_regression(
     if not tc or tc.project_id != project_id:
         raise HTTPException(status_code=404, detail="测试用例不存在")
     if body.enabled:
-        if tc.status != "approved":
-            raise HTTPException(status_code=400, detail="只有已评审通过的用例才能加入核心回归")
-        if tc.priority != "P0":
-            raise HTTPException(status_code=400, detail="只有最高优先级（P0）的用例才能加入核心回归列表。")
+        if tc.version_id == _baseline_version_for_project(db, project_id).id:
+            raise HTTPException(400, "只能从子版本加入核心回归用例")
+        state = _check_baseline_candidates(db, [tc])[tc.id]
+        if not state["runnable"]:
+            raise HTTPException(400, state["reason"])
     tc.baseline_regression = body.enabled
     db.commit()
     return _case_views(db, [tc], None)[0]
@@ -1359,28 +1414,29 @@ def run_baseline_regression(
     stmt = select(TestCaseRow).where(
         TestCaseRow.project_id == project_id,
         TestCaseRow.baseline_regression.is_(True),
-        TestCaseRow.status == "approved",
     )
     if body.case_ids:
         stmt = stmt.where(TestCaseRow.id.in_(list(dict.fromkeys(body.case_ids))))
     cases = list(db.scalars(stmt.order_by(TestCaseRow.priority, TestCaseRow.code)).all())
     if not cases:
-        raise HTTPException(status_code=400, detail="核心回归列表为空。请先从子版本中加入已通过评审的 P0 用例。")
+        raise HTTPException(status_code=400, detail="请先从子版本加入已评审且脚本已验证的 P0 用例。")
     sel = select_executable_scripts(db, cases, preferred_kind="regression_api")
     missing_dicts = [i.to_dict() for i in sel.missing]
     stale_dicts = [i.to_dict() for i in sel.stale]
-    if not sel.runnable:
+    readiness = _baseline_readiness(cases, sel)
+    case_ids = [c.id for c in cases if readiness[c.id]["runnable"]]
+    blocked_ids = {cid for cid, state in readiness.items() if not state["runnable"]}
+    if not case_ids:
         raise HTTPException(
             status_code=400,
             detail={
-                "message": "核心回归列表中没有适用于当前版本和预期结果的脚本，请先生成脚本。",
+                "message": "所选用例均不可执行，请前往「测试用例」检查评审状态和脚本。",
                 "missing_scripts": missing_dicts,
                 "stale_scripts": stale_dicts,
             },
         )
     build_id = (body.build_id or "").strip()[:128]
     environment = (body.environment or "default").strip()[:64] or "default"
-    case_ids = [c.id for c in cases if c.id in sel.runnable]
     ensure_execution_available(db, project_id, baseline.id, "regression", case_ids, build_id, environment)
     manifest, m_items = create_run_manifest(
         db,
@@ -1396,10 +1452,18 @@ def run_baseline_regression(
         is_baseline=True,
         preferred_kind="regression_api",
     )
-    blocked_ids = {i.case_id for i in [*sel.missing, *sel.stale]}
     for mit in m_items:
         if mit.test_case_id in blocked_ids:
             mit.execution_status = "blocked"
+            state = readiness[mit.test_case_id]
+            reason_code = {
+                "unapproved": "CASE_UNAPPROVED",
+                "not_p0": "CASE_NOT_P0",
+                "unverified": "SCRIPT_UNVERIFIED",
+            }.get(state["status"])
+            if reason_code:
+                mit.reason_code = reason_code
+                mit.reason_detail = state["reason"]
     refresh_manifest_summary(db, manifest, items=m_items)
     run = TestRunRow(
         project_id=project_id,
@@ -1412,6 +1476,7 @@ def run_baseline_regression(
             "case_ids": case_ids,
             "planned_case_ids": [c.id for c in cases],
             "baseline_regression": True,
+            "require_verified": True,
             "manifest_id": manifest.id,
             "missing_scripts": missing_dicts,
             "stale_scripts": stale_dicts,

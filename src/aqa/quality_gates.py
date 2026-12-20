@@ -355,11 +355,11 @@ def select_executable_scripts(
             )
             continue
 
-        # 仅在兼容脚本中排序。先看脚本类型和验证状态，两者相同时才选版本号更大的脚本。
-        def _sort_key(s: TestScriptRow) -> tuple[int, int, int]:
+        # 待验证的接口脚本不能挤掉已经验证过的普通执行脚本。
+        def _sort_key(s: TestScriptRow) -> tuple[bool, int, int, int]:
             kind_pen = 0 if (not preferred_kind or s.kind == preferred_kind) else 1
             st_pen = status_rank.get(str(s.verification_status or "passed"), 3)
-            return (kind_pen, st_pen, -int(s.version or 0))
+            return (st_pen >= 2, kind_pen, st_pen, -int(s.version or 0))
 
         best = min(compatible, key=_sort_key)
         if str(best.verification_status or "passed") == "unverified":

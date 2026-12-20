@@ -464,8 +464,18 @@ export type CaseListItem = Pick<TestCaseItem,
   'dimension' | 'priority' | 'trace' | 'status' | 'in_regression' | 'baseline_regression' |
   'regression_kind' | 'version' | 'defect_count' | 'latest_run'
 > & {
+  baseline_readiness?: BaselineReadiness
   latest_script: Pick<TestScriptSummary, 'id' | 'version' | 'created_at' | 'verification_status' | 'verification_note'> | null
 }
+
+export interface BaselineReadiness {
+  runnable: boolean
+  status: 'ready' | 'product_defect' | 'missing' | 'stale' | 'unverified' | 'unapproved' | 'not_p0'
+  reason: string
+  script_version: number | null
+}
+
+export type BaselineCase = CaseListItem & { baseline_readiness: BaselineReadiness }
 
 export interface ChecklistItemDef {
   id: string

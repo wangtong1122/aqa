@@ -51,6 +51,7 @@ import type {
   SurfaceContract,
   TaskScope,
   TestCaseItem,
+  BaselineCase,
   CaseListItem,
   CaseIndexItem,
   TestReportItem,
@@ -563,8 +564,8 @@ export const testCasesApi = {
   baselineRegression: (projectId: string) =>
     request<{
       baseline_version: { id: string; name: string }
-      items: CaseListItem[]
-      candidates: CaseListItem[]
+      items: BaselineCase[]
+      candidates: BaselineCase[]
     }>(`/projects/${projectId}/baseline-regression`, { query: { summary: true } }),
 
   toggleBaselineRegression: (projectId: string, caseId: string, enabled: boolean) =>
@@ -572,15 +573,6 @@ export const testCasesApi = {
       method: 'PATCH',
       body: { enabled },
     }),
-
-  generateBaselineRegression: (
-    projectId: string,
-    payload: { version_id?: string | null; requirement_id?: string | null; custom_prompt?: string; model?: string | null }
-  ) =>
-    request<{ task_id: string; status: string; version_id: string; version_name: string; baseline_version_id: string }>(
-      `/projects/${projectId}/baseline-regression/generate`,
-      { method: 'POST', body: payload }
-    ),
 
   toggleRegression: (
     projectId: string,
@@ -677,7 +669,7 @@ export const runsApi = {
     projectId: string,
     payload: { case_ids?: string[]; auto_diagnose?: boolean; model?: string | null }
   ) =>
-    request<{ run_id: string; task_id: string; case_count: number; baseline_version_id: string; status: string }>(
+    request<{ run_id: string; task_id: string; case_count: number; skipped_count: number; baseline_version_id: string; status: string }>(
       `/projects/${projectId}/baseline-regression/run`,
       { method: 'POST', body: payload }
     ),
