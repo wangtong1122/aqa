@@ -1,0 +1,52 @@
+# 仅迁移 AQA 平台库。使用与 07-api.yaml 一致的镜像，在 05 预检之前手动创建。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: aqa-migrate-job
+  namespace: aqa-test
+  labels:
+    app: aqa-migrate
+    app.kubernetes.io/component: migration
+    app.kubernetes.io/part-of: aqa
+spec:
+  # MySQL DDL 可能已部分提交。失败时先核对库结构，避免自动重试。
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: aqa-migrate
+        app.kubernetes.io/component: migration
+        app.kubernetes.io/part-of: aqa
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: lingji-docker
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: registry.example.com/team/aqa-test/aqa-v2-api:REPLACE_TAG
+          imagePullPolicy: Always
+          workingDir: /opt/aqa
+          command: ["alembic", "upgrade", "head"]
+          env:
+            - name: AQA_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: aqa-secrets
+                  key: AQA_DATABASE_URL
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}

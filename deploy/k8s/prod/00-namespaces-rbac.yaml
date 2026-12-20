@@ -1,17 +1,16 @@
-# 双命名空间隔离 + 最小权限 RBAC（复用 data-agent 生产安全基线）
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: aqa-control
+  name: aqa-prod
   labels:
-    app.kubernetes.io/name: aqa-control
+    app.kubernetes.io/name: aqa-prod
 ---
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: aqa-sandbox
+  name: aqa-sandbox-prod
   labels:
-    app.kubernetes.io/name: aqa-sandbox
+    app.kubernetes.io/name: aqa-sandbox-prod
     pod-security.kubernetes.io/enforce: baseline
     pod-security.kubernetes.io/warn: restricted
     pod-security.kubernetes.io/audit: restricted
@@ -20,29 +19,46 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: aqa-orchestrator
-  namespace: aqa-control
+  namespace: aqa-prod
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: aqa-sandbox-job-manager
-  namespace: aqa-sandbox
+  namespace: aqa-sandbox-prod
 rules:
-  - apiGroups: ["batch"]
-    resources: ["jobs"]
-    verbs: ["get", "list", "watch", "create", "delete"]
-  - apiGroups: [""]
-    resources: ["pods", "pods/log"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["create", "delete"]
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - delete
+  - apiGroups:
+      - ''
+    resources:
+      - pods
+      - pods/log
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - ''
+    resources:
+      - secrets
+    verbs:
+      - create
+      - delete
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: aqa-orchestrator-sandbox-binding
-  namespace: aqa-sandbox
+  namespace: aqa-sandbox-prod
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -50,4 +66,4 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: aqa-orchestrator
-    namespace: aqa-control
+    namespace: aqa-prod

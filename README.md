@@ -159,7 +159,7 @@ docker build -f sandbox/Dockerfile -t aqa-v2-sandbox:latest .
 docker compose --profile preview up -d --build
 ```
 
-Kubernetes 部署使用 [镜像脚本](scripts/k8s-images.sh) 构建四个镜像，由 [发布脚本](scripts/prepare_release.py) 生成清单、离线 SQL 和 `release.sh`。测试与生产分别使用 `aqa-test`、`aqa-prod` 及各自的沙箱空间。详见 [部署与回滚操作单](deploy/k8s/README.md)。
+Kubernetes 由运维按[部署与回滚操作单](deploy/k8s/README.md)手动应用[测试清单](deploy/k8s/test/)或[生产清单](deploy/k8s/prod/)。测试与生产分别使用 `aqa-test`、`aqa-prod` 及各自的沙箱空间。
 
 ---
 

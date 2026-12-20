@@ -1,0 +1,88 @@
+# 最后两条出站规则分别替换为平台 MySQL 和获准测试目标的实际网段及端口。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aqa-sandbox-default-deny
+  namespace: aqa-sandbox-prod
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aqa-sandbox-allow-dns
+  namespace: aqa-sandbox-prod
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aqa-sandbox-allow-control-plane
+  namespace: aqa-sandbox-prod
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aqa-prod
+          podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - aqa-api
+                  - aqa-provider-proxy
+      ports:
+        - protocol: TCP
+          port: 8790
+        - protocol: TCP
+          port: 4810
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aqa-sandbox-allow-sut-template
+  namespace: aqa-sandbox-prod
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 192.0.2.10/32
+      ports:
+        - protocol: TCP
+          port: 3306
+    - to:
+        - ipBlock:
+            cidr: 198.51.100.0/28
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 9000

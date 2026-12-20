@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 在一次性内网验证发布包的建库 SQL、API、MySQL 入队与领取。无宿主端口，不使用公司服务。
+# 在一次性内网验证建库 SQL、API、MySQL 入队与领取。无宿主端口，不使用公司服务。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-sql="${1:?请传入发布目录中的 init.sql}"
+sql="${1:?请传入离线导出的 init.sql 路径}"
 test -s "$sql" || { echo "找不到建库脚本 $sql" >&2; exit 1; }
 network="aqa-smoke-$(openssl rand -hex 6)"
 cleanup() {
@@ -29,7 +29,7 @@ for ((n=0; n<80; n++)); do
     if docker exec "$db" sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql --protocol tcp -h127.0.0.1 -uaqa aqa -e "select 1"' >/dev/null 2>&1; then break; fi
     sleep 1
 done
-# 先导入待发布的建库 SQL，再单独初始化账号，确保验证的是发布包提供的表结构。
+# 先导入待发布的建库 SQL，再单独初始化账号。
 docker exec -i "$db" sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -uaqa aqa' < "$sql"
 common=(--network "$network" --read-only --tmpfs "/data:uid=10000,gid=10000" --tmpfs /tmp
     -e AQA_TASK_TOKEN_SECRET -e AQA_SECRET_KEY)
@@ -40,7 +40,7 @@ docker run --rm -i --network "$network" --read-only --tmpfs "/data:uid=10000,gid
 import os, sys, yaml
 check = yaml.safe_load(sys.stdin)["spec"]["template"]["spec"]["containers"][0]
 os.execv("/bin/sh", ["/bin/sh", "-ec", check["args"][0]])
-' < deploy/k8s/03-preflight.yaml
+' < deploy/k8s/test/05-preflight-job.yaml
 docker run --rm "${common[@]}" -e AQA_PROFILE=production -e AQA_DATABASE_URL -e AQA_ADMIN_PASSWORD \
     "${API_IMAGE:-aqa-v2-api:enterprise}" python -c '
 from aqa.db.seed import ensure_defaults

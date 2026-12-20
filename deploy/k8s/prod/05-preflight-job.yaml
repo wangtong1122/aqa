@@ -1,16 +1,17 @@
-# 由 release.sh 用 create 提交。只读核验 DBA 已完成的迁移，成功后初始化共享目录。
+# 每次发布使用 kubectl create 创建新 Job，确认 Complete 后再更新应用。
 apiVersion: batch/v1
 kind: Job
 metadata:
   generateName: aqa-preflight-
-  namespace: aqa-control
+  namespace: aqa-prod
 spec:
   ttlSecondsAfterFinished: 3600
   backoffLimit: 0
   activeDeadlineSeconds: 240
   template:
     metadata:
-      labels: {app: aqa-preflight}
+      labels:
+        app: aqa-preflight
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
@@ -19,13 +20,17 @@ spec:
         runAsUser: 10000
         runAsGroup: 10000
         fsGroup: 10000
-        seccompProfile: {type: RuntimeDefault}
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: preflight
-          image: aqa-v2-api:latest
+          image: registry.example.com/team/aqa-prod/aqa-v2-api:REPLACE_TAG
           envFrom:
-            - secretRef: {name: aqa-secrets}
-          command: ["/bin/sh", "-ec"]
+            - secretRef:
+                name: aqa-secrets
+          command:
+            - /bin/sh
+            - -ec
           args:
             - |
               python - <<'PY'
@@ -59,12 +64,22 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
-              drop: ["ALL"]
+              drop:
+                - ALL
           resources:
-            requests: {cpu: 100m, memory: 128Mi}
-            limits: {cpu: "1", memory: 512Mi}
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: '1'
+              memory: 512Mi
           volumeMounts:
-            - {name: data, mountPath: /data}
+            - name: data
+              mountPath: /data
+          imagePullPolicy: Always
       volumes:
         - name: data
-          persistentVolumeClaim: {claimName: aqa-data-pvc}
+          persistentVolumeClaim:
+            claimName: aqa-data-pvc
+      imagePullSecrets:
+        - name: cmic-harbor

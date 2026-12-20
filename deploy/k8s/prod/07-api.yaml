@@ -1,0 +1,104 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: aqa-api
+  namespace: aqa-prod
+  labels:
+    app: aqa-api
+    kind: service
+    workload: aqa-api-svc
+spec:
+  type: ClusterIP
+  selector:
+    app: aqa-api
+  ports:
+    - port: 4810
+      targetPort: 4810
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aqa-api-deployment
+  namespace: aqa-prod
+  labels:
+    app: aqa-api
+    kind: deployment
+    workload: aqa-api-deployment
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  replicas: 2
+  selector:
+    matchLabels:
+      app: aqa-api
+  template:
+    metadata:
+      labels:
+        app: aqa-api
+        kind: deployment
+        workload: aqa-api-deployment
+    spec:
+      serviceAccountName: aqa-orchestrator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        fsGroup: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: api
+          image: registry.example.com/team/aqa-prod/aqa-v2-api:REPLACE_TAG
+          ports:
+            - containerPort: 4810
+          envFrom:
+            - secretRef:
+                name: aqa-secrets
+            - configMapRef:
+                name: aqa-config
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: data
+              mountPath: /opt/aqa/skills
+              subPath: skills
+            - name: data
+              mountPath: /opt/aqa/.aqa
+              subPath: .aqa
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 4810
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /api/v1/ready
+              port: 4810
+            initialDelaySeconds: 8
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: '2'
+              memory: 2Gi
+          imagePullPolicy: Always
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: aqa-data-pvc
+      imagePullSecrets:
+        - name: cmic-harbor
+  revisionHistoryLimit: 3

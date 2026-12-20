@@ -1,0 +1,78 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: test-aqa-worker-deployment
+  namespace: aqa-test
+  labels:
+    app: test-aqa-worker
+    kind: deployment
+    workload: test-aqa-worker-deployment
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  replicas: 1
+  selector:
+    matchLabels:
+      app: test-aqa-worker
+  template:
+    metadata:
+      labels:
+        app: test-aqa-worker
+        kind: deployment
+        workload: test-aqa-worker-deployment
+    spec:
+      serviceAccountName: aqa-orchestrator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        fsGroup: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: worker
+          image: registry.example.com/team/aqa-test/aqa-v2-api:REPLACE_TAG
+          envFrom:
+            - secretRef:
+                name: aqa-secrets
+            - configMapRef:
+                name: aqa-config
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: data
+              mountPath: /opt/aqa/skills
+              subPath: skills
+            - name: data
+              mountPath: /opt/aqa/.aqa
+              subPath: .aqa
+              readOnly: true
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: '2'
+              memory: 2Gi
+          command:
+            - python
+            - -m
+            - aqa.coordination.service
+            - worker
+          imagePullPolicy: Always
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: aqa-data-pvc
+      imagePullSecrets:
+        - name: lingji-docker
+  revisionHistoryLimit: 3

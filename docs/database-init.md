@@ -13,7 +13,9 @@ API 启动只加载配置和初始化连接池。建表、创建初始账号、�
 
 ## 1. 建表或升级
 
-空库可在仓库根目录生成离线 DDL，审核后用 MySQL 客户端执行。发布目录已包含 `init.sql` 时直接使用该文件。
+Kubernetes 环境可由运维按[部署操作单](../deploy/k8s/README.md)手动创建 `aqa-migrate-job`，复用 API 镜像执行 `alembic upgrade head`。迁移成功后直接核验版本并按需初始化基础数据，不再执行下方 DDL。
+
+选择 DBA 离线迁移时，空库可在仓库根目录生成离线 DDL，审核后用 MySQL 客户端执行。发布目录已包含 `init.sql` 时直接使用该文件。
 
 ```bash
 uv run --locked aqa db sql > init.sql

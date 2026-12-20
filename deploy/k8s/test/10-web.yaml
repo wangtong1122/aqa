@@ -1,0 +1,92 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: test-aqa-web-deployment
+  namespace: aqa-test
+  labels:
+    app: test-aqa-web
+    kind: service
+    workload: test-aqa-web-svc
+spec:
+  type: ClusterIP
+  selector:
+    app: test-aqa-web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: test-aqa-web-deployment
+  namespace: aqa-test
+  labels:
+    app: test-aqa-web
+    kind: deployment
+    workload: test-aqa-web-deployment
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: test-aqa-web
+  template:
+    metadata:
+      labels:
+        app: test-aqa-web
+        kind: deployment
+        workload: test-aqa-web-deployment
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10000
+        runAsGroup: 10000
+        fsGroup: 10000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: registry.example.com/team/aqa-test/aqa-v2-web:REPLACE_TAG
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 400m
+              memory: 512Mi
+          imagePullPolicy: Always
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+      imagePullSecrets:
+        - name: lingji-docker
+  revisionHistoryLimit: 3

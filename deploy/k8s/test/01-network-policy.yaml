@@ -1,21 +1,24 @@
-# 沙箱命名空间默认全部拒绝，只放通 DNS、控制面（Provider Proxy / API）与白名单被测环境网段
+# 最后两条出站规则分别替换为平台 MySQL 和获准测试目标的实际网段及端口。
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: aqa-sandbox-default-deny
-  namespace: aqa-sandbox
+  namespace: aqa-sandbox-test
 spec:
   podSelector: {}
-  policyTypes: [Ingress, Egress]
+  policyTypes:
+    - Ingress
+    - Egress
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: aqa-sandbox-allow-dns
-  namespace: aqa-sandbox
+  namespace: aqa-sandbox-test
 spec:
   podSelector: {}
-  policyTypes: [Egress]
+  policyTypes:
+    - Egress
   egress:
     - to:
         - namespaceSelector:
@@ -34,40 +37,52 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: aqa-sandbox-allow-control-plane
-  namespace: aqa-sandbox
+  namespace: aqa-sandbox-test
 spec:
   podSelector: {}
-  policyTypes: [Egress]
+  policyTypes:
+    - Egress
   egress:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: aqa-control
+              kubernetes.io/metadata.name: aqa-test
+          podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - test-aqa-api
+                  - test-aqa-provider-proxy
       ports:
         - protocol: TCP
           port: 8790
         - protocol: TCP
           port: 4810
 ---
-# 按需修改为被测测试环境网段（例如公司内网测试集群 CIDR）
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: aqa-sandbox-allow-sut-template
-  namespace: aqa-sandbox
+  namespace: aqa-sandbox-test
 spec:
   podSelector: {}
-  policyTypes: [Egress]
+  policyTypes:
+    - Egress
   egress:
     - to:
         - ipBlock:
-            cidr: 192.0.2.0/24
+            cidr: 192.0.2.10/32
+      ports:
+        - protocol: TCP
+          port: 3306
+    - to:
+        - ipBlock:
+            cidr: 198.51.100.0/28
       ports:
         - protocol: TCP
           port: 80
         - protocol: TCP
           port: 443
-        - protocol: TCP
-          port: 3306
         - protocol: TCP
           port: 9000
