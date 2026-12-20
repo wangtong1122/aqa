@@ -3,7 +3,7 @@ import { ref, watch } from 'vue'
 import { runsApi } from '@/api'
 import type { ProjectVersion, RunHistoryItem } from '@/types/api'
 import { formatTime, versionLabel } from '@/utils/labels'
-import { runKinds, runStates, useRunHistory } from '@/utils/runHistory'
+import { runKindLabel, runStates, useRunHistory } from '@/utils/runHistory'
 import RunDetailDrawer from './RunDetailDrawer.vue'
 
 const props = defineProps<{ projectId: string; versions: ProjectVersion[] }>()
@@ -45,7 +45,7 @@ defineExpose({ load, loading })
           <template #default="{ row }">{{ versionName(row.version_id) }}</template>
         </el-table-column>
         <el-table-column label="测试类型" width="110">
-          <template #default="{ row }">{{ runKinds[row.kind] || row.kind }}</template>
+          <template #default="{ row }">{{ runKindLabel(row) }}</template>
         </el-table-column>
         <el-table-column label="发起人" prop="triggered_by" min-width="100" show-overflow-tooltip />
         <el-table-column label="执行状态" width="110">
@@ -55,12 +55,12 @@ defineExpose({ load, loading })
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="用例结果" min-width="210">
+        <el-table-column label="用例检查结果" min-width="210">
           <template #default="{ row: { summary } }">
             <div v-if="summary.total != null || summary.passed || summary.failed || summary.error || summary.errors || summary.skipped" class="counts num">
               <span v-if="summary.total != null">共 {{ summary.total }}</span>
               <span class="pass">通过 {{ summary.passed || 0 }}</span>
-              <span :class="{ fail: summary.failed }">失败 {{ summary.failed || 0 }}</span>
+              <span :class="{ fail: summary.failed }">未通过 {{ summary.failed || 0 }}</span>
               <span v-if="summary.error || summary.errors" class="warn">异常 {{ summary.error || summary.errors }}</span>
               <span v-if="summary.skipped">跳过 {{ summary.skipped }}</span>
             </div>

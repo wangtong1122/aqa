@@ -408,7 +408,7 @@ def get_cockpit(
         )
 
     recent_runs = [
-        {"id": r.id, "kind": r.kind, "status": r.status, "summary": r.summary or {},
+        {"id": r.id, "kind": r.kind, "source": (r.scope or {}).get("source"), "status": r.status, "summary": r.summary or {},
          "triggered_by": r.triggered_by, "started_at": r.started_at.isoformat()}
         for r in ctx["runs"][:10]
     ]

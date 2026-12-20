@@ -20,6 +20,7 @@ import {
 } from '@element-plus/icons-vue'
 import { defectsApi, requirementsApi, testCasesApi } from '@/api'
 import type { ExportColumnOption } from '@/api'
+import { verificationLabels } from '@/utils/runHistory'
 import { useAppStore } from '@/stores/app'
 import type {
   DefectEvidenceSummary,
@@ -978,10 +979,10 @@ async function submitCreate() {
             <div class="section-cap" style="margin-bottom: 0">修复复测记录（{{ verifications.length }} 条）</div>
           </div>
           <el-table v-if="verifications.length" :data="verifications" size="small" border>
-            <el-table-column label="状态" width="90" align="center">
+            <el-table-column label="验证结论" width="116" align="center">
               <template #default="{ row }">
                 <el-tag size="small" :type="row.status === 'passed' ? 'success' : row.status === 'failed' ? 'danger' : row.status === 'blocked' ? 'warning' : 'primary'">
-                  {{ row.status }}
+                  {{ verificationLabels[row.status] || row.status }}
                 </el-tag>
               </template>
             </el-table-column>

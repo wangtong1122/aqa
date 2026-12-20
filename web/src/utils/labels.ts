@@ -169,7 +169,7 @@ export const WORKFLOW_LABELS: Record<string, string> = {
 
 export const DIAGNOSIS_LABELS: Record<string, { label: string; pill: string }> = {
   product_defect: { label: '产品 Bug', pill: 'pill-danger' },
-  script_issue: { label: '脚本需修复（AI 自动重修）', pill: 'pill-primary' },
+  script_issue: { label: '脚本异常', pill: 'pill-primary' },
   env_issue: { label: '测试环境异常', pill: 'pill-warning' },
   expectation_outdated: { label: '预期标准可能已过期', pill: 'pill-warning' },
 }

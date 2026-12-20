@@ -74,3 +74,97 @@ def test_case_history_and_project_runs(tmp_path, monkeypatch):
     assert latest["items"][0]["kind"] == "regression"
     assert latest["items"][0]["result"]["outcome"] == "error"
     assert client.get(url + "&page=2").json()["items"][0]["result"] == result
+
+
+def test_run_conclusions_follow_the_target_parameter_and_verification(tmp_path, monkeypatch):
+    from aqa.db.tables import DefectObservationRow, DefectRow, DefectVerificationRow
+
+    client, headers = _setup_env(tmp_path, monkeypatch)
+    client.headers.update(headers)
+    base = "/api/v1/projects/tqg"
+    with session_scope() as db:
+        v = _make_version(db)
+        case = _make_case(db, v.id, "A", "满减")
+        adjacent = _make_case(db, v.id, "B", "相邻回归")
+        run = _make_run(db, v.id)
+        repro = _make_run(db, v.id, kind="repro")
+        fix = _make_run(db, v.id, kind="repro")
+        target = {"defect_id": "target", "defect_code": "D-1"}
+        repro.scope = {**target, "source": "defect_reproduce"}
+        fix.scope = {**target, "source": "fix_verify", "regression_case_ids": [adjacent.id]}
+        for did, code in [("target", "D-1"), ("other", "D-2")]:
+            db.add(
+                DefectRow(
+                    id=did,
+                    code=code,
+                    project_id="tqg",
+                    version_id=v.id,
+                    test_case_id=case.id,
+                    status="open",
+                    title="缺陷",
+                )
+            )
+        db.flush()
+        db.add(
+            DefectVerificationRow(
+                defect_id="target",
+                project_id="tqg",
+                version_id=v.id,
+                run_id=fix.id,
+                status="blocked",
+                retest_case_ids=[case.id],
+                regression_case_ids=[adjacent.id],
+            )
+        )
+        for batch, param, did, matched in [
+            (run, "a", "target", True),
+            (repro, "a", "target", True),
+            (repro, "b", "other", True),
+            (repro, "c", "target", False),
+        ]:
+            db.add(
+                Result(
+                    run_id=batch.id,
+                    test_case_id=case.id,
+                    param_key=param,
+                    diagnosis_category="product_defect",
+                    outcome="failed",
+                )
+            )
+            db.add(
+                DefectObservationRow(
+                    defect_id=did,
+                    test_case_id=case.id,
+                    run_id=batch.id,
+                    attempt_id=f"{batch.id}:pk:{param}:att:1",
+                    outcome="failed",
+                    matched_primary=matched,
+                    is_verified=True,
+                    source_kind="executable",
+                )
+            )
+        db.add_all(
+            [
+                Result(run_id=fix.id, test_case_id=case.id, outcome="passed"),
+                Result(run_id=fix.id, test_case_id=adjacent.id, outcome="error"),
+            ]
+        )
+
+    ver = f"{base}/versions/{v.id}"
+    details = client.get(f"{ver}/runs/{repro.id}").json()
+    by_param = {r["param_key"]: r for r in details["results"]}
+    assert by_param["a"]["defect_code"] == "D-1"
+    assert by_param["a"]["outcome"] == "failed"
+    assert "defect_code" not in by_param["b"] and "defect_code" not in by_param["c"]
+    items = client.get(f"{ver}/test-cases/{case.id}/runs").json()["items"]
+    assert next(i["result"] for i in items if i["kind"] == "requirement")["defect_status"] == "open"
+    assert next(i["result"] for i in items if i["result"]["id"] == by_param["a"]["id"]) == by_param["a"]
+    latest = client.get(f"{ver}/test-cases?summary=true&ids={case.id}").json()[0]["latest_run"]
+    assert latest["purpose"] == "fix_verify" and latest["verification_status"] == "blocked"
+    detail = client.get(f"{ver}/runs/{fix.id}").json()
+    assert detail["source"] == "fix_verify"
+    assert client.get(f"{base}/run-history").json()["items"][0]["source"] == "fix_verify"
+    results = {r["test_case_id"]: r for r in detail["results"]}
+    assert results[case.id]["verification_status"] == "blocked"
+    assert results[adjacent.id]["purpose"] == "regression"
+    assert "verification_status" not in results[adjacent.id]

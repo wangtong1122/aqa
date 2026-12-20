@@ -11,6 +11,7 @@ from aqa.db.tables import (
     DefectCaseLinkRow,
     DefectObservationRow,
     DefectRow,
+    DefectVerificationRow,
     TestCaseRow,
     TestResultRow,
     TestRunRow,
@@ -123,6 +124,69 @@ def case_results(project_id: str, scope: list[str] | None):
     return stmt
 
 
+def result_contexts(db: Session, project_id: str, results: Sequence[tuple]) -> dict[str, dict]:
+    """按执行记录还原复现目标、修复验证结论和缺陷证据，不使用用例历史关联数量推断。"""
+    contexts = {r.id: {"purpose": kind} for r, kind in results}
+    targets = {}
+    for ids in _batches(r.run_id for r, kind in results if kind == "repro"):
+        run, verification = TestRunRow, DefectVerificationRow
+        stmt = (
+            select(
+                run.id, run.scope["source"].as_string().label("source"),
+                run.scope["defect_id"].as_string().label("target"),
+                run.scope["defect_code"].as_string().label("code"),
+                run.scope["regression_case_ids"].label("regression_ids"),
+                verification.status, verification.retest_case_ids, verification.regression_case_ids,
+            )
+            .outerjoin(verification, (verification.run_id == run.id) & (verification.project_id == project_id))
+            .where(run.id.in_(ids), run.project_id == project_id)
+        )
+        for row in db.execute(stmt):
+            targets[row.id] = row
+
+    # 只看本次用例的主执行。后台诊断的额外重跑不能替代当前参数的结果。
+    observations = defaultdict(list)
+    obs = DefectObservationRow
+    for ids in _batches(r.run_id for r, _ in results if r.outcome == "failed"):
+        stmt = (
+            select(obs.run_id, obs.test_case_id, obs.attempt_id, obs.defect_id, obs.matched_primary,
+                   DefectRow.code, DefectRow.status)
+            .join(DefectRow, obs.defect_id == DefectRow.id)
+            .where(DefectRow.project_id == project_id, obs.run_id.in_(ids), obs.outcome == "failed",
+                   obs.is_verified.is_(True), obs.is_independent_repro.is_(False),
+                   obs.source_kind.in_(("executable", "regression", "repro")))
+            .order_by(obs.created_at, obs.id)
+        )
+        for row in db.execute(stmt):
+            param = row.attempt_id.partition(":pk:")[2].partition(":att:")[0] or "default"
+            observations[row.run_id, row.test_case_id, param].append(row)
+
+    for result, kind in results:
+        context = contexts[result.id]
+        target = targets.get(result.run_id)
+        if target and (target.source == "fix_verify" or target.status):
+            # 相邻回归用例有自己的结果，不能套用整个修复验证任务的结论。
+            if result.test_case_id in (target.regression_case_ids or target.regression_ids or []):
+                context["purpose"] = "regression"
+            else:
+                context.update(purpose="fix_verify", target_code=target.code)
+                if result.test_case_id in (target.retest_case_ids or []):
+                    context["verification_status"] = target.status
+                continue
+        elif target:
+            context["target_code"] = target.code
+        if result.outcome != "failed" or not result.test_case_id:
+            continue
+        for record in observations.get((result.run_id, result.test_case_id, result.param_key or "default"), []):
+            if context["purpose"] == "repro" and (
+                not target or not target.target or record.defect_id != target.target or not record.matched_primary
+            ):
+                continue
+            context.update(defect_code=record.code, defect_status=record.status)
+            break
+    return contexts
+
+
 def latest_case_runs(
     db: Session, project_id: str, scope: list[str] | None, case_ids: Iterable[str]
 ) -> dict[str, dict]:
@@ -139,13 +203,21 @@ def latest_case_runs(
             case_results(project_id, scope)
             .where(TestResultRow.test_case_id.in_(ids))
             .with_only_columns(
-                TestResultRow.test_case_id, TestRunRow.started_at, TestResultRow.outcome,
+                TestResultRow.id, TestResultRow.test_case_id, TestResultRow.run_id, TestResultRow.param_key,
+                TestRunRow.kind, TestRunRow.started_at, TestResultRow.outcome, TestResultRow.diagnosis_category,
+                TestResultRow.is_valid_for_gate, TestResultRow.healed_script_version,
                 TestResultRow.script_version, rank.label("rn"),
             )
             .subquery()
         )
-        for row in db.execute(select(ranked).where(ranked.c.rn == 1)):
+        rows = db.execute(select(ranked).where(ranked.c.rn == 1)).all()
+        contexts = result_contexts(db, project_id, [(row, row.kind) for row in rows])
+        for row in rows:
             latest[row.test_case_id] = {
+                **contexts[row.id],
+                "diagnosis_category": row.diagnosis_category,
+                "is_valid_for_gate": row.is_valid_for_gate,
+                "healed_script_version": row.healed_script_version,
                 "started_at": row.started_at.isoformat(),
                 "outcome": row.outcome,
                 "script_version": row.script_version,

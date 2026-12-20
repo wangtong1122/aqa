@@ -168,7 +168,10 @@ def project_run_history(
         filters.append(run.version_id == version_id)
     total = db.scalar(select(func.count()).select_from(run).where(*filters))
     rows = db.execute(
-        select(run.id, run.version_id, run.started_at, run.triggered_by, run.kind, run.status, run.summary)
+        select(
+            run.id, run.version_id, run.started_at, run.triggered_by, run.kind, run.status, run.summary,
+            run.scope["source"].as_string().label("source"),
+        )
         .where(*filters)
         .order_by(run.started_at.desc(), run.id.desc())
         .offset((page - 1) * page_size)

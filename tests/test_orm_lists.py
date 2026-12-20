@@ -353,7 +353,9 @@ def test_case_page_shows_latest_script_and_execution_without_loading_logs(client
     with queries() as sql:
         rows = client.get(path, params={"summary": True, "ids": ["c0", "c1", "c2"]}).json()
     assert rows[0]["latest_script"]["created_at"] == saved.isoformat()
-    assert rows[0]["latest_run"] == {"started_at": start.isoformat(), "outcome": "failed", "script_version": 1}
+    latest = rows[0]["latest_run"]
+    assert latest["started_at"] == start.isoformat() and latest["purpose"] == "regression"
+    assert latest["outcome"] == "failed" and latest["script_version"] == 1
     assert rows[1]["latest_script"] and rows[1]["latest_run"] is None
     assert rows[2]["latest_script"] is None and rows[2]["latest_run"] is None
     assert sum("FROM test_results" in s for s in sql) == 1

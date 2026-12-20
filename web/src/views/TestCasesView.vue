@@ -62,7 +62,7 @@ import {
   formatTime,
 } from '@/utils/labels'
 import CaseRunHistory from '@/components/CaseRunHistory.vue'
-import { outcomes } from '@/utils/runHistory'
+import { resultStatus } from '@/utils/runHistory'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
 const route = useRoute()
@@ -1682,12 +1682,12 @@ function compactRef(refStr: string): string {
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="最近执行" width="150">
+          <el-table-column label="最近执行" width="154">
             <template #default="{ row }">
-              <button v-if="row.latest_run" type="button" class="case-activity" :data-outcome="row.latest_run.outcome"
-                :aria-label="`查看 ${row.code} 的执行记录，最近执行 ${formatTime(row.latest_run.started_at)}，${outcomes[row.latest_run.outcome]?.label || row.latest_run.outcome}，脚本 v${row.latest_run.script_version}`"
+              <button v-if="row.latest_run" type="button" class="case-activity" :data-tone="resultStatus(row.latest_run).pill" :title="resultStatus(row.latest_run).note"
+                :aria-label="`查看 ${row.code} 的执行记录，最近执行 ${formatTime(row.latest_run.started_at)}，${resultStatus(row.latest_run).label}，脚本 v${row.latest_run.script_version}`"
                 @click.stop="openCaseDrawer(row, 'runs')">
-                <span>{{ outcomes[row.latest_run.outcome]?.label || row.latest_run.outcome }} · v{{ row.latest_run.script_version }}</span>
+                <span>{{ resultStatus(row.latest_run).label }} · v{{ row.latest_run.script_version }}</span>
                 <time class="num" :datetime="row.latest_run.started_at">{{ formatTime(row.latest_run.started_at) }}</time>
               </button>
               <span v-else class="muted-meta">未执行</span>
@@ -2652,10 +2652,10 @@ function compactRef(refStr: string): string {
   font-weight: 600;
   cursor: pointer;
 }
-.case-activity[data-outcome="passed"] { color: var(--success); }
-.case-activity[data-outcome="failed"] { color: var(--danger); }
-.case-activity[data-outcome="error"] { color: var(--warning); }
-.case-activity[data-outcome="skipped"] { color: var(--text-muted); }
+.case-activity[data-tone="pill-success"] { color: var(--success); }
+.case-activity[data-tone="pill-danger"] { color: var(--danger); }
+.case-activity[data-tone="pill-warning"] { color: var(--warning); }
+.case-activity[data-tone="pill-muted"] { color: var(--text-muted); }
 .case-activity time { font-size: 12px; font-weight: 400; white-space: nowrap; color: var(--text-muted); }
 .case-activity:hover span, .case-activity:focus-visible span { text-decoration: underline; text-underline-offset: 3px; }
 .script-checks { display: grid; justify-items: start; gap: 4px; margin-top: 4px; }

@@ -452,7 +452,7 @@ export interface TestCaseItem {
   review_feedback: Record<string, unknown> | null
   reviewed_by: string | null
   reviewed_at: string | null
-  latest_run: { started_at: string; outcome: string; script_version: number } | null
+  latest_run: (ResultContext & { started_at: string; script_version: number }) | null
   latest_script: TestScriptSummary | null
   created_at: string
 }
@@ -611,6 +611,7 @@ export interface RecordingMeta {
 }
 
 export interface TestRunSummary {
+  source?: string | null
   artifacts_meta?: RecordingMeta
   id: string
   project_id: string
@@ -637,7 +638,7 @@ export interface TestRunSummary {
 }
 
 export type RunHistoryItem = Pick<TestRunSummary,
-  'id' | 'version_id' | 'kind' | 'status' | 'summary' | 'triggered_by' | 'started_at'>
+  'id' | 'version_id' | 'kind' | 'source' | 'status' | 'summary' | 'triggered_by' | 'started_at'>
 
 export interface CaseRunEntry {
   kind: TestRunSummary['kind']
@@ -664,7 +665,20 @@ export interface CleanupResultItem {
   detail?: string
 }
 
-export interface TestResultDetail {
+export interface ResultContext {
+  purpose?: string
+  target_code?: string | null
+  defect_code?: string
+  defect_status?: DefectStatus
+  verification_status?: string | null
+  diagnosis_category: string | null
+  healed_script_version: number | null
+  // 原始执行结果和门禁证据独立于界面结论。
+  outcome: string
+  is_valid_for_gate?: boolean
+}
+
+export interface TestResultDetail extends ResultContext {
   test_case_title?: string
   artifacts?: Array<{ source: string; path: string }>
   id: string
@@ -676,17 +690,12 @@ export interface TestResultDetail {
   script_hash?: string
   param_key?: string
   manifest_item_id?: string | null
-  // 表示该结果可作为门禁证据，实际成败仍需读取 outcome。
-  is_valid_for_gate?: boolean
-  outcome: 'passed' | 'failed' | 'error' | 'skipped' | string
   duration_s: number
   expectation_results: ExpectationResultItem[]
   cleanup_results: CleanupResultItem[]
   evidence: Array<string | Record<string, unknown>>
   error_message: string
-  diagnosis_category: string | null
   diagnosis_reasoning: string | null
-  healed_script_version: number | null
 }
 
 export interface TestRunDetail extends TestRunSummary {
@@ -1067,6 +1076,7 @@ export interface CockpitData {
   top_risks?: RiskHotspot[]
   version_trend?: VersionTrendPoint[]
   recent_runs?: Array<{
+    source?: string | null
     id: string
     kind: string
     status: string

@@ -6,8 +6,8 @@ import RecordingPlayer from './RecordingPlayer.vue'
 import { runsApi } from '@/api'
 import type { CaseRunEntry, TestResultDetail, TestRunDetail } from '@/types/api'
 import CaseResultDialog from './CaseResultDialog.vue'
-import { outcomes, runKinds, runStates } from '@/utils/runHistory'
-import { DIAGNOSIS_LABELS, formatTime } from '@/utils/labels'
+import { outcomes, resultStatus, runKindLabel, runStates } from '@/utils/runHistory'
+import { formatTime } from '@/utils/labels'
 
 const props = defineProps<{
   modelValue: boolean
@@ -85,7 +85,7 @@ watch(
       <template v-if="detail">
         <div class="run-meta-card">
           <div class="run-meta-head">
-            <strong>{{ runKinds[detail.kind] || detail.kind }}</strong>
+            <strong>{{ runKindLabel(detail) }}</strong>
             <span class="status-pill pill-muted">{{ runStates[detail.status] || detail.status }}</span>
             <span class="num">{{ formatTime(detail.started_at) }} · {{ detail.triggered_by || '—' }}</span>
             <el-button size="small" :icon="Refresh" @click="loadDetail">刷新</el-button>
@@ -93,7 +93,8 @@ watch(
           <div class="meta">批次编号 {{ detail.id }} <span v-if="detail.build_id"> · 构建 {{ detail.build_id }}</span></div>
         </div>
         <div class="filter-group">
-          <el-radio-group v-model="filter" aria-label="按用例结果筛选">
+          <span>用例检查结果</span>
+          <el-radio-group v-model="filter" aria-label="按用例检查结果筛选">
             <el-radio-button value="">全部 {{ results.length }}</el-radio-button>
             <el-radio-button v-for="(info, key) in outcomes" :key="key" :value="key">
               {{ info.label }} {{ counts[key] || 0 }}
@@ -110,16 +111,19 @@ watch(
           <el-table-column label="用例名称" min-width="162">
             <template #default="{ row }">{{ row.test_case_title || '—' }}</template>
           </el-table-column>
-          <el-table-column label="结果" width="80" align="center">
+          <el-table-column label="检查结果" width="96" align="center">
             <template #default="{ row }">
-              <span class="status-pill" :class="outcomes[row.outcome]?.pill || 'pill-muted'">{{ outcomes[row.outcome]?.label || row.outcome }}</span>
+              {{ outcomes[row.outcome]?.label || row.outcome }}
+            </template>
+          </el-table-column>
+          <el-table-column label="执行结论" width="128" align="center">
+            <template #default="{ row }">
+              <span class="status-pill" :class="resultStatus(row, detail.kind).pill"
+                :title="resultStatus(row, detail.kind).note">{{ resultStatus(row, detail.kind).label }}</span>
             </template>
           </el-table-column>
           <el-table-column label="耗时" width="90" align="right">
             <template #default="{ row }"><span class="num">{{ Number(row.duration_s || 0).toFixed(2) }}s</span></template>
-          </el-table-column>
-          <el-table-column label="原因分类" min-width="110">
-            <template #default="{ row }">{{ DIAGNOSIS_LABELS[row.diagnosis_category]?.label || row.diagnosis_category || '—' }}</template>
           </el-table-column>
           <el-table-column label="操作" width="96" align="center">
             <template #default="{ row }">

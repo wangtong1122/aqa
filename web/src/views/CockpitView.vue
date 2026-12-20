@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import WorkspacePanel from '@/components/WorkspacePanel.vue'
+import { runKindLabel } from '@/utils/runHistory'
 import { chartColor } from '@/utils/theme'
 import { LayoutDashboard, Sparkles, Layers, ShieldCheck, Bug, CodeXml, TriangleAlert, ChevronRight } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
@@ -622,11 +623,11 @@ function handleRunRowClick(row: { id: string }) {
               <el-table-column label="批次类型" width="122">
                 <template #default="{ row }">
                   <span class="status-pill" :class="row.kind === 'regression' ? 'pill-primary' : 'pill-muted'">
-                    {{ row.kind === 'regression' ? '版本回归' : '需求执行' }}
+                    {{ runKindLabel(row) }}
                   </span>
                 </template>
               </el-table-column>
-              <el-table-column label="通过 / 失败" width="120">
+              <el-table-column label="检查通过 / 未通过" width="152">
                 <template #default="{ row }">
                   <span class="num" style="color: var(--success); font-weight: 600">{{ row.summary?.passed ?? 0 }}</span>
                   <span style="margin: 0 4px; color: var(--text-muted)">/</span>

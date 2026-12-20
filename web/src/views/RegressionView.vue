@@ -18,7 +18,8 @@ import {
 import { runsApi, testCasesApi } from '@/api'
 import { useAppStore } from '@/stores/app'
 import type { DiffSelectResp, CaseListItem, TestRunDetail, TestRunSummary } from '@/types/api'
-import { CASE_STATUS_MAP, DIAGNOSIS_LABELS, DIMENSION_LABELS, SCRIPT_VERIFICATION_MAP, VERSION_STATUS_MAP, formatTime } from '@/utils/labels'
+import { CASE_STATUS_MAP, DIMENSION_LABELS, SCRIPT_VERIFICATION_MAP, VERSION_STATUS_MAP, formatTime } from '@/utils/labels'
+import { diagnosisLabel, resultStatus, runStates } from '@/utils/runHistory'
 import RunDetailDrawer from '@/components/RunDetailDrawer.vue'
 import PageTaskWorkbench from '@/components/PageTaskWorkbench.vue'
 
@@ -583,10 +584,10 @@ function compactRef(refStr: string): string {
                   <el-table-column prop="test_case_code" label="用例编号" width="130">
                     <template #default="{ row: res }"><span class="mono" style="font-weight: 600">{{ res.test_case_code }}</span></template>
                   </el-table-column>
-                  <el-table-column label="执行结果" width="90" align="center">
+                  <el-table-column label="执行结论" width="128" align="center">
                     <template #default="{ row: res }">
-                      <span class="status-pill" :class="res.outcome === 'passed' ? 'pill-success' : 'pill-danger'">
-                        {{ res.outcome === 'passed' ? '通过' : '失败' }}
+                      <span class="status-pill" :class="resultStatus(res, row.kind).pill" :title="resultStatus(res, row.kind).note">
+                        {{ resultStatus(res, row.kind).label }}
                       </span>
                     </template>
                   </el-table-column>
@@ -609,11 +610,11 @@ function compactRef(refStr: string): string {
                       </span>
                     </template>
                   </el-table-column>
-                  <el-table-column label="AI 失败原因分析" min-width="300">
+                  <el-table-column label="原因分析" min-width="300">
                     <template #default="{ row: res }">
                       <div v-if="res.diagnosis_category" style="margin-bottom: 4px">
-                        <span class="status-pill" :class="DIAGNOSIS_LABELS[res.diagnosis_category]?.pill || 'pill-primary'">
-                          {{ DIAGNOSIS_LABELS[res.diagnosis_category]?.label || res.diagnosis_category }}
+                        <span class="status-pill" :class="diagnosisLabel(res)?.pill || 'pill-primary'">
+                          {{ diagnosisLabel(res)?.label || res.diagnosis_category }}
                         </span>
                       </div>
                       <div v-if="res.diagnosis_reasoning" style="font-size: 12px; color: var(--text-strong)">
@@ -639,15 +640,15 @@ function compactRef(refStr: string): string {
           <el-table-column :width="compactTable ? 86 : 100" label="状态" align="center">
             <template #default="{ row }">
               <span class="status-pill" :class="row.status === 'completed' ? 'pill-success' : 'pill-primary'">
-                {{ row.status === 'completed' ? '已完成' : row.status }}
+                {{ runStates[row.status] || row.status }}
               </span>
             </template>
           </el-table-column>
-          <el-table-column v-if="!compactTable" label="总计 / 通过 / 失败" width="180">
+          <el-table-column v-if="!compactTable" label="用例检查结果" width="218">
             <template #default="{ row }">
               <span class="num">总 {{ row.summary?.total ?? 0 }}</span>
-              <span class="num" style="margin-left: 10px; color: var(--success); font-weight: 600">过 {{ row.summary?.passed ?? 0 }}</span>
-              <span class="num" style="margin-left: 10px; color: var(--danger); font-weight: 600">败 {{ row.summary?.failed ?? 0 }}</span>
+              <span class="num" style="margin-left: 10px; color: var(--success); font-weight: 600">通过 {{ row.summary?.passed ?? 0 }}</span>
+              <span class="num" style="margin-left: 10px; color: var(--danger); font-weight: 600">未通过 {{ row.summary?.failed ?? 0 }}</span>
             </template>
           </el-table-column>
           <el-table-column v-if="!compactTable" prop="triggered_by" label="触发人" width="110" />

@@ -1,32 +1,35 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { CaseRunEntry } from '@/types/api'
-import { formatTime, DIAGNOSIS_LABELS } from '@/utils/labels'
-import { outcomes, runKinds } from '@/utils/runHistory'
+import { formatTime } from '@/utils/labels'
+import { diagnosisLabel, outcomes, resultStatus, runKinds } from '@/utils/runHistory'
 
 const props = defineProps<{ entry: CaseRunEntry }>()
 const result = computed(() => props.entry.result)
-const diagnosis = computed(() => DIAGNOSIS_LABELS[result.value.diagnosis_category || ''])
+const conclusion = computed(() => resultStatus(result.value, props.entry.kind))
+const purpose = computed(() => result.value.purpose || props.entry.kind)
+const diagnosis = computed(() => diagnosisLabel(result.value))
 const failedCheck = computed(() => result.value.expectation_results?.find(c => c.passed === false))
 </script>
 
 <template>
   <article>
     <div class="line">
-      <span class="status-pill" :class="outcomes[result.outcome]?.pill || 'pill-muted'">
-        {{ outcomes[result.outcome]?.label || result.outcome }}
-      </span>
+      <span class="status-pill" :class="conclusion.pill">{{ conclusion.label }}</span>
       <span class="num">{{ formatTime(entry.started_at) }} · 耗时 {{ Number(result.duration_s).toFixed(2) }}s</span>
-      <span>{{ runKinds[entry.kind] || entry.kind }}</span>
+      <span>{{ runKinds[purpose] || purpose }}</span>
+      <span v-if="result.target_code || result.defect_code" class="mono">{{ result.target_code || result.defect_code }}</span>
       <span v-if="result.param_key && result.param_key !== 'default'">参数 {{ result.param_key }}</span>
       <div class="action"><slot /></div>
     </div>
-    <div v-if="result.diagnosis_category || result.diagnosis_reasoning || result.healed_script_version" class="analysis">
+    <div v-if="conclusion.note || purpose === 'repro' || purpose === 'fix_verify' || result.outcome === 'failed'" class="reason">
+      <span>用例检查{{ outcomes[result.outcome]?.label || result.outcome }}</span>
+      <span v-if="conclusion.note">{{ conclusion.note }}</span>
+    </div>
+    <div v-if="result.outcome !== 'skipped' && (diagnosis || result.diagnosis_reasoning || result.healed_script_version)" class="analysis">
       <div class="line">
-        <strong>AI 原因分析</strong>
-        <span v-if="result.diagnosis_category" class="status-pill" :class="diagnosis?.pill || 'pill-muted'">
-          {{ diagnosis?.label || result.diagnosis_category }}
-        </span>
+        <strong>原因分析</strong>
+        <span v-if="diagnosis" class="status-pill" :class="diagnosis.pill">{{ diagnosis.label }}</span>
         <span v-if="result.healed_script_version" class="status-pill pill-success">已修复至脚本 v{{ result.healed_script_version }}</span>
       </div>
       <p v-if="result.diagnosis_reasoning">{{ result.diagnosis_reasoning }}</p>
@@ -45,7 +48,8 @@ article { padding: 14px 16px; border: 1px solid var(--border); border-radius: va
 strong { color: var(--text-strong); }
 .action { margin-left: auto; }
 p { margin: 8px 0 0; line-height: 1.65; white-space: pre-wrap; }
-.analysis, details { margin-top: 12px; font-size: 13px; }
+.reason { display: flex; flex-wrap: wrap; gap: 8px 14px; color: var(--text-muted); }
+.reason, .analysis, details { margin-top: 12px; font-size: 13px; }
 summary { color: var(--primary); cursor: pointer; width: fit-content; }
 pre { margin: 8px 0 0; padding: 12px; max-height: 260px; overflow: auto; white-space: pre-wrap; background: var(--bg-surface); border-radius: var(--radius-sm); font-size: 12px; line-height: 1.6; }
 </style>

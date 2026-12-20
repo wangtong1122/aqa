@@ -31,6 +31,7 @@ from aqa.db.repositories.lists import (
     DefectRelations,
     case_results,
     defect_relations,
+    result_contexts,
     scoped_rows,
 )
 from aqa.db.session import get_session, storage_root
@@ -152,6 +153,7 @@ def _run_view(r: TestRunRow) -> dict[str, Any]:
     return {
         "id": r.id, "project_id": r.project_id, "version_id": r.version_id, "kind": r.kind,
         "manifest_id": r.manifest_id, "build_id": r.build_id or "", "environment": r.environment or "default",
+        "source": (r.scope or {}).get("source"),
         "scope": r.scope or {}, "status": r.status, "model": r.model, "summary": r.summary or {},
         "artifacts_meta": r.artifacts_meta or {},
         "triggered_by": r.triggered_by, "started_at": r.started_at.isoformat(),
@@ -406,7 +408,7 @@ def trigger_run(
     }
 
 
-def _result_view(x: TestResultRow, title: str | None, exec_run_id: str) -> dict[str, Any]:
+def _result_view(x: TestResultRow, title: str | None, exec_run_id: str, context: dict) -> dict[str, Any]:
     # 只关联本条结果明确引用的证据。批次录像可能包含其他用例。
     paths: dict[tuple[str, str], None] = {}
     for ref in x.evidence or []:
@@ -422,6 +424,7 @@ def _result_view(x: TestResultRow, title: str | None, exec_run_id: str) -> dict[
             paths[(source[4:], rel)] = None
     return {
         "id": x.id, "test_case_id": x.test_case_id, "test_case_code": x.test_case_code,
+        **context,
         "test_case_title": title or "",
         "script_version": x.script_version, "test_case_version": x.test_case_version,
         "locked_hash": x.locked_hash or "", "script_hash": x.script_hash or "",
@@ -460,13 +463,14 @@ def case_run_history(
     rows = db.execute(
         stmt.order_by(TestRunRow.started_at.desc(), TestRunRow.id.desc(), TestResultRow.created_at.desc(), TestResultRow.id.desc())
         .offset((page - 1) * page_size).limit(page_size)
-    )
+    ).all()
+    contexts = result_contexts(db, project_id, [(r, kind) for r, _, kind, _ in rows])
     return {
         "total": total,
         "items": [
             {
                 "started_at": started, "kind": kind,
-                "result": _result_view(result, case.title, exec_id or ""),
+                "result": _result_view(result, case.title, exec_id or "", contexts[result.id]),
             }
             for result, started, kind, exec_id in rows
         ],
@@ -485,11 +489,12 @@ def get_run_detail(project_id: str, version_id: str, run_id: str, user: UserRow 
         .outerjoin(TestCaseRow, (TestCaseRow.id == TestResultRow.test_case_id) & (TestCaseRow.project_id == project_id))
         .where(TestResultRow.run_id == run_id)
         .order_by(TestResultRow.created_at, TestResultRow.id)
-    )
+    ).all()
+    contexts = result_contexts(db, project_id, [(res, r.kind) for res, _ in results])
     exec_run_id = (r.scope or {}).get("exec_run_id", "")
     return {
         **_run_view(r),
-        "results": [_result_view(result, title, exec_run_id) for result, title in results],
+        "results": [_result_view(result, title, exec_run_id, contexts[result.id]) for result, title in results],
     }
 
 
