@@ -1144,3 +1144,34 @@ def test_scope_completion_does_not_double_count_missing_scripts():
         "planned": 8, "executed": 4, "passed": 2, "failed": 2,
         "blocked": 2, "skipped": 1, "pending": 1,
     }
+
+
+def test_review_routes_ui_checks_and_rejects_descriptive_check_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _setup_env(tmp_path, monkeypatch)
+    with session_scope() as db:
+        vid = _make_version(db, "1.0").id
+        cid = _make_case(db, vid, "TP-TQG-0001", "页面校验", status="in_review").id
+    tool = _make_submit_review_tool(
+        task_id="review", project_id="tqg", project_code="TQG", version_id=vid,
+        requirement_id=None, checklist_id=None, alias="mock", workflow="case_review",
+        auto_fix=True, rule_code_to_id={}, default_module="", default_actor="",
+        existing_repo_paths=[], ctx_state={}, review_saved={}, allowed_case_ids={cid},
+    )
+    exp = {"id": "E1", "check": "无横向溢出", "text": "375px 视口下无横向滚动"}
+    data = {
+        "summary": "核对页面",
+        "items": [{"test_case_id": cid, "verdict": "needs_revision", "issues": [], "revised": {"expectations": [exp]}}],
+        "missing_scenarios": [{"title": "提交成功", "dimension": "functional", "priority": "P1",
+                               "kinds": ["api", "ui", "db"], "steps": ["点击提交"],
+                               "expectations": [{"id": "E1", "check": "ui", "text": "显示成功提示"}]}],
+    }
+    assert asyncio.run(tool.handler(data))["is_error"]
+    with session_scope() as db:
+        assert len(db.scalars(select(CaseRow)).all()) == 1
+        assert db.get(CaseRow, cid).regression_kind == "api"
+    exp["check"] = "ui"
+    assert not asyncio.run(tool.handler(data)).get("is_error")
+    with session_scope() as db:
+        cases = db.scalars(select(CaseRow)).all()
+        assert len(cases) == 2
+        assert all(c.regression_kind == "ui" and c.expectations[0]["check"] == "ui" for c in cases)

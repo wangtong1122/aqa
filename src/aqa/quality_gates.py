@@ -20,6 +20,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from aqa.case_modes import requires_browser
 from aqa.common import clip_str
 from aqa.db.tables import (
     DefectRow,
@@ -315,10 +316,16 @@ def select_executable_scripts(
         ]
         # 同名换内容只需重跑。新增或移除文件（包括回调配置）必须重新适配脚本。
         names = filenames(inputs.get(tc.id))
-        compatible = [s for s in matching if (s.created_by or {}).get("materials", []) == names]
+        material_matches = [s for s in matching if (s.created_by or {}).get("materials", []) == names]
+        # 即使旧的纯接口脚本版本和摘要都匹配，也无法覆盖页面交互。
+        browser = requires_browser(tc)
+        compatible = [s for s in material_matches if not browser or s.kind == "executable"]
         if not compatible:
             newest = candidates[0]
-            if matching:
+            if material_matches:
+                reason = "SCRIPT_STALE_KIND"
+                detail = f"用例 {tc.code} 需要页面自动化，请重新生成浏览器执行脚本"
+            elif matching:
                 reason = "SCRIPT_STALE_MATERIALS"
                 detail = f"用例 {tc.code} 的物料文件名已变更，请重新生成或适配脚本"
             elif same_ver:

@@ -13,12 +13,13 @@ from typing import Annotated, Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session, load_only
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, version_label, version_scope
+from aqa.case_modes import CHECK_KINDS, regression_kind, requires_browser
 from aqa.coordination.queue import enqueue_many
 from aqa.db.repositories.lists import CASE_COLUMNS, latest_scripts, scoped_rows
 from aqa.db.session import get_session, storage_root
@@ -86,6 +87,14 @@ class TestCaseIn(BaseModel):
     trace: dict[str, Any] = Field(default_factory=dict)
     rationale: str = ""
     regression_kind: str = Field(default="api", pattern="^(api|ui)$")
+
+    @model_validator(mode="after")
+    def validate_modes(self) -> TestCaseIn:
+        if any(e.get("check") not in CHECK_KINDS for e in self.expectations):
+            raise ValueError("检查点类型必须为 api、ui、db 或 permission")
+        if regression_kind(self.kinds, self.expectations, self.dimension) == "ui":
+            self.regression_kind = "ui"
+        return self
 
 
 class GenerateReq(BaseModel):
@@ -873,7 +882,7 @@ def inherit_regression_cases(
     project_id: str, version_id: str, body: InheritRegressionReq,
     user: UserRow = Depends(require_qa), db: Session = Depends(get_session),
 ) -> dict:
-    """将上一版本的 P0/P1 回归用例及最新接口自动化脚本继承到当前版本。"""
+    """将上一版本的 P0/P1 回归用例及匹配的自动化脚本继承到当前版本。"""
     assert_project_access(db, user, project_id)
     assert_writable_version(db, project_id, version_id)
     assert_writable_version(db, project_id, body.from_version_id)
@@ -882,10 +891,13 @@ def inherit_regression_cases(
     )
     prev_cases = db.scalars(
         select(TestCaseRow).where(
-            TestCaseRow.project_id == project_id, TestCaseRow.version_id == body.from_version_id, TestCaseRow.in_regression.is_(True)
+            TestCaseRow.project_id == project_id, TestCaseRow.version_id == body.from_version_id,
+            TestCaseRow.in_regression.is_(True), TestCaseRow.status == "approved",
         )
     ).all()
-    scripts = latest_scripts(db, (c.id for c in prev_cases if c.code not in existing_codes))
+    scripts = select_executable_scripts(
+        db, [c for c in prev_cases if c.code not in existing_codes], preferred_kind="regression_api"
+    ).runnable
     copied: list[str] = []
     for old in prev_cases:
         if old.code in existing_codes:
@@ -898,13 +910,13 @@ def inherit_regression_cases(
             preconditions=old.preconditions, setup_steps=old.setup_steps, steps=old.steps,
             teardown_steps=old.teardown_steps, expectations=old.expectations, rule_ids=old.rule_ids,
             trace=old.trace or {},
-            rationale=old.rationale, status="approved", in_regression=True, regression_kind=old.regression_kind,
+            rationale=old.rationale, status="approved", in_regression=True, regression_kind="ui" if requires_browser(old) else "api",
             version=old.version, locked_hash=old.locked_hash, reviewed_by=old.reviewed_by, reviewed_at=old.reviewed_at,
             created_by={"inherited_from_version": body.from_version_id},
         )
         db.add(new_tc)
         db.flush()
-        # 复制后的脚本从版本 1 开始，但仍绑定原脚本对应的用例版本和预期，便于识别继承前已过期的脚本。
+        # 复制后的脚本从版本 1 开始，保留用例版本和预期绑定。
         prev_script = scripts.get(old.id)
         if prev_script:
             db.add(
@@ -939,6 +951,8 @@ def toggle_case_regression(
         raise HTTPException(status_code=404, detail="测试用例不存在")
     tc.in_regression = body.in_regression
     if body.regression_kind:
+        if body.regression_kind == "api" and regression_kind(tc.kinds, tc.expectations, tc.dimension) == "ui":
+            raise HTTPException(422, "包含页面操作的用例不可切换为纯接口回归")
         tc.regression_kind = body.regression_kind
     db.commit()
     return _case_view(db, tc)
@@ -1410,6 +1424,8 @@ def save_manual_script(
     tc = db.get(TestCaseRow, case_id)
     if not tc or tc.project_id != project_id or not scope_contains(scope, tc.version_id):
         raise HTTPException(status_code=404, detail="测试用例不存在")
+    if body.kind == "regression_api" and requires_browser(tc):
+        raise HTTPException(422, "页面用例请保存为可执行的浏览器脚本")
     analysis = analyze_script(body.source_code, _case_to_test_point(tc))
     if not analysis.ok:
         raise HTTPException(status_code=422, detail={"message": "脚本未通过预期结果检查", "errors": analysis.errors})

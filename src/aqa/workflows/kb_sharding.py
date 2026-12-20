@@ -19,6 +19,7 @@ from sqlalchemy import func, select
 
 from aqa.agent import runner as _agent_runner
 from aqa.agent.runner import AgentResult, AgentTask
+from aqa.case_modes import check_errors, regression_kind
 from aqa.common import clip_str
 from aqa.config import ProjectConfig, RuntimeSettings, load_models
 from aqa.context.hub import knowledge_doc_filename
@@ -1302,6 +1303,7 @@ def _make_kb_case_save_tool(
         unknown_refs_all: list[str] = []
 
         for idx, raw in enumerate(raw_list):
+            errors.extend(check_errors(raw, f"test_cases[{idx}]"))
             title = str(raw.get("title") or "").strip()[:300]
             if not title:
                 errors.append(f"test_cases[{idx}]: title 不能为空")
@@ -1478,7 +1480,7 @@ def _make_kb_case_save_tool(
                     trace=trace_obj,
                     rationale=str(raw.get("rationale") or ""),
                     status="in_review",
-                    regression_kind=("ui" if kinds == ["ui"] else "api"),
+                    regression_kind=regression_kind(kinds, norm_exps_saved, dim),
                     created_by={
                         "task_id": task_id,
                         "workflow": "case_design",

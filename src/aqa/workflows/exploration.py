@@ -18,6 +18,7 @@ from sqlalchemy import select
 from aqa import exploration as _exploration_mod
 from aqa.agent import runner as _agent_runner
 from aqa.agent.runner import AgentTask
+from aqa.case_modes import check_errors, regression_kind
 from aqa.common import clip_str
 from aqa.config import RuntimeSettings, load_models
 from aqa.db.session import session_scope, storage_root
@@ -1402,6 +1403,8 @@ async def run_exploration(
                 if t_errs:
                     return _text({"accepted": False, "errors": t_errs}, is_error=True)
 
+            if errors := check_errors(args, "case"):
+                return _text({"accepted": False, "errors": errors}, is_error=True)
             script_code = (args.get("verified_script_code") or "").strip()
             actor_val = str(args.get("actor") or browser_session._current_actor or (actor or ""))
             kinds_val = args.get("kinds") or ["ui", "api"]
@@ -1436,7 +1439,7 @@ async def run_exploration(
                     rationale=args.get("rationale", "AI 自主探索沉淀"),
                     status="in_review",
                     version=1,
-                    regression_kind=("ui" if args["dimension"] == "ux" else "api"),
+                    regression_kind=regression_kind(kinds_val, norm_prop_exps, args["dimension"]),
                     created_by={"task_id": task_id, "workflow": "exploration", "model": alias, "session_id": session_id},
                 )
                 script_saved_ver: int | None = None
@@ -1457,7 +1460,7 @@ async def run_exploration(
                             test_case_version=tc.version,
                             expected_hash=effective_expected_hash(tc),
                             script_hash=compute_script_hash(script_code),
-                            kind="regression_api" if kinds_val == ["api"] else "executable",
+                            kind="regression_api" if tc.regression_kind == "api" else "executable",
                             version=1,
                             filename=f"test_{code.lower().replace('-', '_')}.py",
                             source_code=script_code,

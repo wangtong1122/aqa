@@ -131,6 +131,7 @@ class _Visitor(ast.NodeVisitor):
         self.func_stack: list[str] = []
         self.try_depth: list[ast.Try] = []
         self.check_details: list[_CheckDetail] = []
+        self.uses_browser = False
         self.func_uses_db: set[str] = set()
         self.func_db_sql_literals: dict[str, list[str]] = {}
         self._func_str_vars: dict[str, dict[str, list[str]]] = {}
@@ -268,6 +269,8 @@ class _Visitor(ast.NodeVisitor):
     # -- 调用
     def visit_Call(self, node: ast.Call) -> None:
         name = _func_name(node.func)
+        if name == "page_as":
+            self.uses_browser = True
         if (
             isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name)
@@ -358,6 +361,9 @@ def analyze_script(source: str, tp: TestPoint) -> ScriptAnalysis:
     tests = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")]
     if not tests:
         result.errors.append("脚本中没有 test_ 开头的测试函数")
+
+    if ("ui" in tp.kinds or any(e.check == "ui" for e in tp.expectations)) and not visitor.uses_browser:
+        result.errors.append("页面用例必须调用 page_as(...) 驱动浏览器，纯接口脚本无法验证页面操作")
 
     known = {e.id: e for e in tp.expectations}
     by_exp: dict[str, list[_CheckDetail]] = {}

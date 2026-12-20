@@ -267,13 +267,13 @@ function onRunExpandChange(row: TestRunSummary, expandedRows: TestRunSummary[]) 
   }
 }
 
-async function handleGenerateApiScripts() {
+async function handleGenerateRegressionScripts() {
   if (!store.activeProjectId || !baselineVersionId.value) return
   const targets = selectedCases.value.length
     ? selectedCases.value
-    : cases.value.filter((c) => c.regression_kind === 'api')
+    : cases.value
   if (!targets.length) {
-    ElMessage.warning('没有可生成接口自动化脚本的 P0 核心回归用例')
+    ElMessage.warning('没有可生成回归脚本的 P0 核心回归用例')
     return
   }
   generatingScripts.value = true
@@ -405,7 +405,7 @@ function compactRef(refStr: string): string {
         <div class="kpi-card">
           <div class="kpi-label">接口自动化 / 页面回归</div>
           <div class="kpi-value num">{{ apiCasesCount }} <span class="denom">/ {{ uiCasesCount }}</span></div>
-          <div class="kpi-sub">接口回归优先执行，速度更快</div>
+          <div class="kpi-sub">按用例的回归方式生成脚本</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">自动化脚本覆盖</div>
@@ -426,7 +426,7 @@ function compactRef(refStr: string): string {
         <h2 class="panel-title">核心回归用例列表（{{ cases.length }}）</h2>
         <div class="filter-group">
           <el-button :icon="Filter" :disabled="!cases.length" @click="openDiffDialog">按代码改动选择用例</el-button>
-          <el-button :icon="Cpu" :loading="generatingScripts" :disabled="!cases.length" @click="handleGenerateApiScripts">批量生成接口脚本</el-button>
+          <el-button :icon="Cpu" :loading="generatingScripts" :disabled="!cases.length" @click="handleGenerateRegressionScripts">批量生成回归脚本</el-button>
         </div>
         <div class="page-desc">生成脚本与执行范围 · {{ selectedCases.length ? '已选 ' + selectedCases.length : '全部 ' + cases.length }} 条用例</div>
       </div>

@@ -1000,6 +1000,11 @@ const scriptForm = reactive({
   source_code: '',
   change_reason: '手动修订脚本',
 })
+const requiresBrowser = computed(() => caseForm.kinds.includes('ui') || caseForm.expectations.some(e => e.check === 'ui'))
+watch([requiresBrowser, () => caseForm.regression_kind], ([required, mode]) => {
+  if (required) caseForm.regression_kind = 'ui'
+  if (required || mode === 'ui') scriptForm.kind = 'executable'
+})
 const savingScript = ref(false)
 const guardErrors = ref<string[]>([])
 
@@ -1070,10 +1075,11 @@ async function openCaseDrawer(item: CaseIndexItem) {
   }
   caseForm.rule_ids = [...(row.rule_ids || [])]
   caseForm.rationale = row.rationale || ''
-  caseForm.regression_kind = row.regression_kind || 'api'
+  caseForm.regression_kind = requiresBrowser.value ? 'ui' : row.regression_kind || 'api'
 
   scriptForm.filename = row.latest_script?.filename || `test_${row.code.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.py`
-  scriptForm.kind = row.latest_script?.kind || (row.baseline_regression || row.in_regression ? 'regression_api' : 'executable')
+  scriptForm.kind = caseForm.regression_kind === 'ui' ? 'executable'
+    : row.latest_script?.kind || (row.baseline_regression || row.in_regression ? 'regression_api' : 'executable')
   scriptForm.source_code = row.latest_script?.source_code || ''
   scriptForm.change_reason = '手动编辑脚本'
   guardErrors.value = []
@@ -2091,7 +2097,7 @@ function compactRef(refStr: string): string {
               </el-form-item>
               <el-form-item label="回归方式">
                 <el-select v-model="caseForm.regression_kind" style="width: 100%">
-                  <el-option label="接口自动化" value="api" />
+                  <el-option label="接口自动化" value="api" :disabled="requiresBrowser" />
                   <el-option label="页面自动化" value="ui" />
                 </el-select>
               </el-form-item>
@@ -2237,7 +2243,7 @@ function compactRef(refStr: string): string {
               <el-form-item label="脚本用途">
                 <el-select v-model="scriptForm.kind" style="width: 100%">
                   <el-option label="需求执行脚本" value="executable" />
-                  <el-option label="接口回归脚本" value="regression_api" />
+                  <el-option label="接口回归脚本" value="regression_api" :disabled="caseForm.regression_kind === 'ui'" />
                 </el-select>
               </el-form-item>
               <el-form-item label="修改原因">

@@ -47,7 +47,7 @@ def ensure_defaults(db: Session) -> list[str]:
                     {"id": "CK-3", "title": "预期结果客观可判定", "rule": "禁止出现“页面正常”“提示友好”等模糊描述，必须有明确状态码、数值、字段或文案及 key_values", "severity": "blocking", "enabled": True},
                     {"id": "CK-4", "title": "权限与多账号隔离覆盖", "rule": "敏感接口和跨部门/跨端功能必须包含无权限、越权或跨账号验证用例", "severity": "blocking", "enabled": True},
                     {"id": "CK-5", "title": "写操作数据准备与清理明确", "rule": "所有新增/修改/删除用例必须写明 setup_steps 和 teardown_steps，且命名含统一前缀", "severity": "blocking", "enabled": True},
-                    {"id": "CK-6", "title": "P0/P1 回归优先级合理", "rule": "P0/P1 将自动纳入接口自动化回归池，确保核心业务与安全红线不漏标、纯样式细节不误标 P0", "severity": "advisory", "enabled": True},
+                    {"id": "CK-6", "title": "P0/P1 回归优先级合理", "rule": "P0/P1 通过评审后自动纳入版本回归池，确保核心业务与安全红线不漏标、纯样式细节不误标 P0", "severity": "advisory", "enabled": True},
                 ],
             )
         )

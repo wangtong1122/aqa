@@ -1088,3 +1088,62 @@ async def test_cross_module_prompts_persona_and_responsive_layout_tool_wiring(
     finally:
         _teardown_test_env()
 
+
+
+async def test_mixed_regression_generates_and_selects_scripts_per_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """同一个 web 入口、同一个回归批次，脚本类型和浏览器要求必须按用例隔离。"""
+    from aqa.quality_gates import select_executable_scripts
+
+    _setup_test_env(tmp_path, monkeypatch)
+    try:
+        with session_scope() as db:
+            db.add(ProjectRow(id="shop", code="SHOP", name="商城", allowed_hosts=["127.0.0.1"]))
+            db.flush()
+            version = VersionRow(project_id="shop", name="1.0", status="active")
+            db.add(version)
+            db.flush()
+            db.add(AppSurfaceRow(project_id="shop", code="web", name="商城", kind="web", base_url="http://127.0.0.1:4821"))
+            task = AgentTaskRow(project_id="shop", version_id=version.id, workflow="script_generation", status="running")
+            db.add(task)
+            cases = [
+                CaseRow(
+                    project_id="shop", version_id=version.id, code=f"TP-SHOP-000{i}", title="订单核对",
+                    kinds=kinds, surfaces=["web"], steps=["检查订单"], status="approved",
+                    expectations=[{"id": "E1", "check": kinds[0], "text": "核对订单"}],
+                    regression_kind="api",  # 历史混合用例误标，仍应保护
+                )
+                for i, kinds in enumerate((["ui", "api", "db"], ["api", "db"]), 1)
+            ]
+            db.add_all(cases)
+            db.flush()
+            task_id, ids = task.id, [c.id for c in cases]
+            db.add(ScriptRow(test_case_id=ids[0], test_case_version=1, kind="regression_api", version=1,
+                             filename="test_old.py", source_code="def test_old(): pass", verification_status="passed"))
+            db.flush()
+            selection = select_executable_scripts(db, cases, preferred_kind="regression_api")
+            assert selection.stale[0].reason_code == "SCRIPT_STALE_KIND"
+            assert not selection.runnable
+
+        prompts = {}
+
+        async def generate(task: AgentTask, settings: RuntimeSettings) -> AgentResult:
+            ui = "TP-SHOP-0001" in task.label
+            prompts[ui] = task.prompt
+            save = next(t.handler for t in task.mcp_tools if t.name == "save_verified_script")
+            src = ('def test_ui(page_as):\n    page = page_as(None)\n    check("E1", page.title(), "==", "商城")'
+                   if ui else 'def test_api(api):\n    check("E1", api().get("/orders").status_code, "==", 200)')
+            result = await save({"source_code": src, "verdict": "unverified"})
+            assert not result.get("is_error"), result
+            return AgentResult(task_id=task.task_id, status="completed", model="glm-5.1")
+
+        monkeypatch.setattr(runner_mod, "run_agent", generate)
+        await workflows.run_script_generation(task_id, "shop", ids, "regression_api", None)
+        assert "Playwright" in prompts[True] and "不得启动浏览器" not in prompts[True]
+        assert "不得启动浏览器" in prompts[False] and "Playwright" not in prompts[False]
+        with session_scope() as db:
+            for preferred in (None, "regression_api"):
+                selection = select_executable_scripts(db, cases, preferred_kind=preferred)
+                assert selection.runnable[ids[0]].kind == "executable"
+                assert selection.runnable[ids[1]].kind == "regression_api"
+    finally:
+        _teardown_test_env()

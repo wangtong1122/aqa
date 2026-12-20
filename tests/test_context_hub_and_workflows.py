@@ -1638,6 +1638,15 @@ async def test_case_design_critic_stage_patches_rejects_and_materializes_missing
         tools = {t.name: t.handler for t in task.mcp_tools}
 
         if task.workflow == "case_design":
+            ui_case = {
+                "title": "核对页面", "dimension": "functional", "priority": "P1", "actor": "admin_a",
+                "kinds": ["ui", "api"], "steps": ["提交订单"],
+                "expectations": [{"id": "E1", "check": "ui", "text": "显示提交成功"}],
+            }
+            for invalid in ("页面视图", "api"):
+                bad = {**ui_case, "expectations": [{"id": "E1", "check": invalid, "text": "显示订单"}]}
+                rejected = await tools["save_test_cases"]({"test_cases": [ui_case, bad]})
+                assert rejected["is_error"] and "check" in rejected["content"][0]["text"]
             res = await tools["save_test_cases"](
                 {
                     "test_cases": [

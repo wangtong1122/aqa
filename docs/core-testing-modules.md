@@ -359,7 +359,7 @@ API 在业务事务中写入 `agent_tasks` 和 `task_outbox`。Worker 通过 `co
 
 **2. 端到端执行流程**
 1. 按 `asyncio.Semaphore(6)`（`scripting.py:79`）并发处理用例，单条异常隔离为 `skipped_invalid`。
-2. 写入 `target_case.json`，脚本命名 `test_{tp.id.lower().replace('-', '_')}.py`。若 `script_kind != "regression_api"` 且 `_is_web_ui_e2e_case` 为真，注入 `_build_web_ui_e2e_script_mandate`（禁纯 `api()` 偷换 UI）。
+2. 写入 `target_case.json`，脚本命名 `test_{tp.id.lower().replace('-', '_')}.py`。按用例分流。涉及 UI 的混合用例、UI 检查点、未指定执行类型的 UX 用例及指定页面回归的用例均使用 `executable` 并注入 Playwright 要求。批量回归请求中的其他用例使用 `regression_api`。
 3. 私有 `run_tests` 在 `actor_session_lock` 下跑隔离 pytest（`script_trial`），按源码哈希缓存 `RunRecord` 并拷贝证据到 `workdir/evidence/<run_id>/`。
 4. **三态门禁 `save_verified_script`**（`scripting.py:237-567`，所有分支均先过 `analyze_script` AST 校验）：
    - `passed`：要求连续 `script_idempotency_runs`（默认 2）次通过 `verify_runtime_execution`（第 1 轮可复用同哈希缓存，第 2 轮强制独立重跑），失败清缓存打回。
@@ -386,7 +386,7 @@ API 在业务事务中写入 `agent_tasks` 和 `task_outbox`。Worker 通过 `co
 - 关联回归路由：`POST .../regression/inherit`（`test_cases.py:830`）、`PATCH .../test-cases/{cid}/regression`（`L886`）、`POST .../regression/select-by-diff`（`L904`，按 `trace` ＞ `P0` ＞ 端面/关键词三级圈选；基线版本查 `baseline_regression`，子版本查 `in_regression`）。
 
 **2. 端到端执行流程与关键运行时机制**
-1. **统一脚本选版与清单对账**：`select_executable_scripts`（`src/aqa/quality_gates.py:257-339`，`regression` 优先 `regression_api`）严禁回退旧版本或预期哈希不匹配脚本；缺失/过期标 `blocked`；无可执行脚本直接 `failed` 并调用 `finalize_defect_verification` 收口。
+1. **统一脚本选版与清单对账**：`select_executable_scripts`（`src/aqa/quality_gates.py:257-339`，页面用例只接受 `executable`，其他回归用例优先 `regression_api`）严禁回退旧版本或预期哈希不匹配脚本；缺失/过期标 `blocked`；无可执行脚本直接 `failed` 并调用 `finalize_defect_verification` 收口。
 2. **隔离 pytest 执行**（`src/aqa/execution.py:18-110`）：对涉及 `actor` 排序后依次获取 `actor_session_lock` 防死锁；白名单 `PASS_THROUGH_ENV` 启动 `python -m pytest -p aqa.runtime.plugin ... --browser chromium`（默认 `900s`）。*注：未透传 `AQA_PROXY_URL` 与 `AQA_TASK_TOKEN_SECRET`。*
 3. **运行时鉴权与 `ai_auto` 自动登录**（`src/aqa/runtime/auth.py:369-814, 1070-1169`）：默认 `ai_auto`（兼容 `custom_plugin`/`json_login`/`static_token`/`phone_test_mode`/`phone_sms`（支持 AES-ECB）/ 声明式 `ui_login_steps`）。纯 Token 仅设请求头/Storage；否则无头 Chromium 打开登录页，挂载网络监听抓 Token 与租户头，关闭常见弹窗，执行最多 2 轮「`_LOGIN_SNAPSHOT_JS`（最多 60 控件，不含真实值）→ 仅传凭证键名给规划器（无明文外泄）→ 本地解密填充执行」。LLM 走 `ai_login`（`35s`），不可用时自动回退 `_plan_login_heuristic`；API 侧在独立单线程 `ThreadPoolExecutor(1)` 中复用 `_ai_auto_ui_login`。
 4. **插件夹具、并发与清理顺序**（`src/aqa/runtime/plugin.py:86-468`、`context.py:78-102`、`race.py:247-389`）：

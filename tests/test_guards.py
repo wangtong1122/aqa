@@ -79,6 +79,13 @@ def test_assertion_guard_accepts_good_script() -> None:
     assert len(res.assertions) == 2
 
 
+def test_ui_mix_cannot_substitute_a_pure_api_script() -> None:
+    point = _tp()
+    point.kinds.append("ui")
+    result = analyze_script(GOOD_SCRIPT + "\n# page_as(None)", point)
+    assert any("page_as" in error for error in result.errors)
+
+
 def test_assertion_guard_rejects_weakened_key_value() -> None:
     weakened = GOOD_SCRIPT.replace("403", "200")
     res = analyze_script(weakened, _tp())

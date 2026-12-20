@@ -2632,7 +2632,7 @@ watch(
                     <span class="autopilot-inline-label">脚本类型：</span>
                     <el-radio-group v-model="autopilotForm.script_kind" class="scope-options" size="small">
                       <el-radio-button value="executable">接口和页面测试脚本</el-radio-button>
-                      <el-radio-button value="regression_api">纯接口回归脚本</el-radio-button>
+                      <el-radio-button value="regression_api">按用例回归方式生成</el-radio-button>
                     </el-radio-group>
                   </div>
                 </div>

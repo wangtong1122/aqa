@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from aqa.agent import runner as _agent_runner
 from aqa.agent.runner import AgentTask
+from aqa.case_modes import check_errors, regression_kind
 from aqa.common import clip_str
 from aqa.config import RuntimeSettings, load_models
 from aqa.db.case_batch import CaseBatch
@@ -40,7 +41,6 @@ from aqa.workflows.runtime_bridge import (
     _compose_workflow_system_append,
     _finish_task,
     _make_context_setup,
-    _normalize_check_kind,
     _repair_case_expectations_in_memory,
     _resolve_rule_ids_from_codes,
     _set_task_model,
@@ -123,7 +123,10 @@ def _make_submit_review_tool(
                             "verdict": {"type": "string", "enum": ["pass", "needs_revision", "reject"]},
                             "issues": {"type": "array", "items": {"type": "string"}},
                             "suggestion": {"type": "string"},
-                            "revised": {"type": "object"},
+                            "revised": {
+                                "type": "object",
+                                "properties": _missing_scenario_schema["properties"],
+                            },
                         },
                         "required": ["test_case_id", "verdict", "issues"],
                     },
@@ -140,6 +143,19 @@ def _make_submit_review_tool(
         valid_db_tables: set[str] = ctx_state.get("valid_db_tables") or set()
         raw_items = args.get("items") or []
         raw_missing = args.get("missing_scenarios") or []
+
+        if auto_fix:
+            errors = []
+            for idx, item in enumerate(raw_items):
+                revised = item.get("revised")
+                if isinstance(revised, dict) and "expectations" in revised:
+                    errors.extend(check_errors(revised, f"items[{idx}].revised"))
+            if allow_missing_instantiation:
+                for idx, ms in enumerate(raw_missing):
+                    if isinstance(ms, dict):
+                        errors.extend(check_errors(ms, f"missing_scenarios[{idx}]"))
+            if errors:
+                return _text({"accepted": False, "errors": errors}, is_error=True)
 
         # 校验 revised 与 missing_scenarios 中提供的 trace 真实性（拒绝编造文件/库表）
         if auto_fix and (existing_repo_paths or valid_db_tables):
@@ -258,8 +274,8 @@ def _make_submit_review_tool(
                             changed_any = True
                         if "actor" in revised and revised["actor"] and "actors" not in revised:
                             tc.actors = [revised["actor"]]
-                        if "kinds" in revised and isinstance(revised["kinds"], list) and revised["kinds"]:
-                            tc.regression_kind = "ui" if revised["kinds"] == ["ui"] else "api"
+                        if changed_any and {"kinds", "expectations", "dimension"}.intersection(revised):
+                            tc.regression_kind = regression_kind(tc.kinds, tc.expectations, tc.dimension)
                         if changed_any:
                             updated += 1
 
@@ -300,13 +316,7 @@ def _make_submit_review_tool(
                     actor_val = str(ms.get("actor") or default_actor or "").strip()
                     actors_val = ms.get("actors") if isinstance(ms.get("actors"), list) and ms.get("actors") else ([actor_val] if actor_val else [])
                     steps_val = ms.get("steps") if isinstance(ms.get("steps"), list) and ms.get("steps") else [title]
-                    raw_exp_val = ms.get("expectations") if isinstance(ms.get("expectations"), list) and ms.get("expectations") else [
-                        {"id": "E1", "check": kinds[0], "text": str(ms.get("expected") or ms.get("rationale") or f"满足场景：{title}")}
-                    ]
-                    try:
-                        _, exp_val = _repair_case_expectations_in_memory(raw_exp_val)
-                    except Exception:  # noqa: BLE001
-                        exp_val = [{"id": "E1", "check": _normalize_check_kind(kinds[0]), "text": f"满足场景：{title}", "key_values": []}]
+                    _, exp_val = _repair_case_expectations_in_memory(ms["expectations"])
                     r_ids = list(ms.get("rule_ids") or [])
                     if not r_ids and ms.get("rule_codes"):
                         r_ids = _resolve_rule_ids_from_codes(ms.get("rule_codes"), rule_code_to_id)
@@ -348,7 +358,7 @@ def _make_submit_review_tool(
                         trace=trace_val,
                         rationale=str(ms.get("rationale") or "红蓝对抗评审自动补漏"),
                         status="in_review",
-                        regression_kind="ui" if kinds == ["ui"] else "api",
+                        regression_kind=regression_kind(kinds, exp_val, dim),
                         created_by={
                             "task_id": task_id,
                             "workflow": workflow,

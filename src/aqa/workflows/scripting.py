@@ -121,6 +121,9 @@ async def run_script_generation(
         async def _gen_one_body(idx: int, tc: TestCaseRow) -> None:
             cfg, extra_env = configs[tc.version_id]
             tp = _case_to_test_point(tc)
+            # 批量回归请求可能混有页面用例。每个协程单独确定脚本类型，保存和提示词共用。
+            browser = _is_web_ui_e2e_case(tc, tp, ui_surfaces)
+            case_script_kind = "executable" if browser else script_kind
             norm_exps_payload = [e.model_dump(mode="json") for e in tp.expectations]
             fname = f"test_{tp.id.lower().replace('-', '_')}.py"
             sub_task_id = f"{task_id}-{tp.id}"
@@ -148,7 +151,8 @@ async def run_script_generation(
                 "module": tc.module,
                 "dimension": tc.dimension,
                 "priority": tc.priority,
-                "kinds": tc.kinds or [],
+                "kinds": tp.kinds,
+                "script_kind": case_script_kind,
                 "surfaces": tc.surfaces or [],
                 "actor": tc.actor,
                 "actors": tc.actors or [],
@@ -374,7 +378,7 @@ async def run_script_generation(
                             test_case_version=_tc.version,
                             expected_hash=effective_expected_hash(_tc),
                             script_hash=compute_script_hash(src),
-                            kind=script_kind,
+                            kind=case_script_kind,
                             version=ver,
                             filename=_fn,
                             source_code=src,
@@ -493,7 +497,7 @@ async def run_script_generation(
                             test_case_version=_tc.version,
                             expected_hash=effective_expected_hash(_tc),
                             script_hash=compute_script_hash(src),
-                            kind=script_kind,
+                            kind=case_script_kind,
                             version=ver,
                             filename=_fn,
                             source_code=src,
@@ -571,7 +575,7 @@ async def run_script_generation(
                         test_case_version=_tc.version,
                         expected_hash=effective_expected_hash(_tc),
                         script_hash=compute_script_hash(src),
-                        kind=script_kind,
+                        kind=case_script_kind,
                         version=ver,
                         filename=_fn,
                         source_code=src,
@@ -588,12 +592,12 @@ async def run_script_generation(
 
             web_ui_script_mandate = (
                 _build_web_ui_e2e_script_mandate(tc, ui_surfaces)
-                if script_kind != "regression_api" and _is_web_ui_e2e_case(tc, tp, ui_surfaces)
+                if browser
                 else ""
             )
             mode_hint = (
                 "本脚本将纳入版本回归自动化接口池：请全部采用 pytest + httpx（api('别名') + db.query），不得启动浏览器，务必用 aqa.unique() 与 aqa.register_cleanup() 保证双跑幂等。"
-                if script_kind == "regression_api"
+                if case_script_kind == "regression_api"
                 else "请按用例维度生成完整可执行的 pytest 脚本（UI 用例先调 probe_ui_page 获取稳定定位器），写操作务必用 aqa.unique() 并通过 aqa.register_cleanup() 登记清理回调保证连续双跑幂等。"
             )
             prompt = f"""# 自动化脚本编写与实跑双跑验证

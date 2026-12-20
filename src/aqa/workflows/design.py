@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from aqa.agent import runner as _agent_runner
 from aqa.agent.runner import AgentResult, AgentTask
+from aqa.case_modes import check_errors, regression_kind
 from aqa.common import clip_str
 from aqa.config import RuntimeSettings, load_models
 from aqa.db.case_batch import CaseBatch
@@ -189,6 +190,7 @@ async def run_case_design(
             trace_errs: list[str] = []
             # 先汇总整批无效引用再返回，防止模型修正后重交整批时重复创建前半批用例。
             for idx, raw in enumerate(raw_list):
+                trace_errs.extend(check_errors(raw, f"test_cases[{idx}]"))
                 errs = _validate_trace_if_needed(
                     raw.get("trace"),
                     has_trace_key=("trace" in raw),
@@ -241,7 +243,7 @@ async def run_case_design(
                         trace=raw.get("trace") or {},
                         rationale=raw.get("rationale", ""),
                         status="in_review",
-                        regression_kind=("ui" if kinds == ["ui"] else "api"),
+                        regression_kind=regression_kind(kinds, norm_exps_saved, raw["dimension"]),
                         created_by={"task_id": task_id, "workflow": "case_design", "model": alias},
                     )
                     code = row.code

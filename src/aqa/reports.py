@@ -82,7 +82,7 @@ DEFAULT_REPORT_TEMPLATE = """# {{ project.name }} · {{ version.name }} 版本�
 | 纳入版本需求数 | {{ stats.requirements }} |
 | 生效业务规则数 | {{ stats.active_rules }} |
 | 测试用例总数（已通过生效 / 待评审） | {{ stats.cases_total }}（{{ stats.cases_approved }} / {{ stats.cases_in_review }}） |
-| 回归用例数（P0 / P1 接口自动化） | {{ stats.regression_total }} |
+| 回归用例数（接口和页面自动化） | {{ stats.regression_total }} |
 | P0 必测用例（已执行 / 总数，通过） | {{ stats.p0_summary.executed }} / {{ stats.p0_summary.total }}（通过 {{ stats.p0_summary.passed }}） |
 | 最新可执行用例执行覆盖 / 通过率 | {{ stats.exec_coverage }} · {{ stats.exec_pass_rate }} |
 | 最新回归用例执行覆盖 / 通过率 | {{ stats.reg_coverage }} · {{ stats.reg_pass_rate }} |

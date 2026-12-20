@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from aqa.agent import runner as _agent_runner
 from aqa.agent.runner import AgentResult, AgentTask
+from aqa.case_modes import check_errors, regression_kind
 from aqa.common import clip_str
 from aqa.config import ProjectConfig, RuntimeSettings, load_models
 from aqa.context import verify_asset_trace
@@ -462,6 +463,7 @@ async def run_imported_case_design(
                 trace_errs: list[str] = []
 
                 for idx, raw in enumerate(raw_list):
+                    trace_errs.extend(check_errors(raw, f"test_cases[{idx}]"))
                     raw_src = raw.get("source_legacy_codes") or []
                     if isinstance(raw_src, str):
                         raw_src = [raw_src]
@@ -604,7 +606,7 @@ async def run_imported_case_design(
                                 trace=trace_obj,
                                 rationale=str(raw.get("rationale") or ""),
                                 status="in_review",
-                                regression_kind=("ui" if kinds == ["ui"] else "api"),
+                                regression_kind=regression_kind(kinds, norm_exps_saved, dim_val),
                                 created_by={
                                     "task_id": task_id,
                                     "workflow": "case_import",

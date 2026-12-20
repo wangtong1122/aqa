@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from aqa.agent import prompts as _agent_prompts
 from aqa.agent.runner import AgentResult, _extract_usage_counts
 from aqa.agent.tools import unified_context_tools
+from aqa.case_modes import CHECK_KINDS, requires_browser
 from aqa.common import mcp_text
 from aqa.config import ProjectConfig
 from aqa.context import ProjectContextHub, verify_asset_trace
@@ -134,7 +135,10 @@ _EXPECTATION_ITEM_SCHEMA = {
     "type": "object",
     "properties": {
         "id": {"type": "string"},
-        "check": {"type": "string"},
+        "check": {
+            "type": "string", "enum": list(CHECK_KINDS),
+            "description": "按实际验证对象选择。页面交互或展示用 ui，接口响应用 api，库表核对用 db，权限用 permission。描述写入 text。",
+        },
         "text": {"type": "string"},
         "key_values": {"type": "array", "items": {"type": "string"}},
     },
@@ -432,12 +436,9 @@ def db_to_project_config(db: Session, project_id: str, version_id: str | None = 
     return cfg, extra_env
 
 
-_VALID_CHECK_KINDS = {"api", "ui", "db", "permission"}
-
-
 def _normalize_check_kind(raw: Any) -> str:
     val = str(raw or "api").strip().lower()
-    if val in _VALID_CHECK_KINDS:
+    if val in CHECK_KINDS:
         return val
     if any(k in val for k in ("ui", "page", "dom", "front", "web", "h5", "visual", "browser", "toast", "img")):
         return "ui"
@@ -532,6 +533,8 @@ def _case_to_test_point(tc: TestCaseRow) -> TestPoint:
 
     raw_kinds = tc.kinds or ["api"]
     norm_kinds = list(dict.fromkeys(_normalize_check_kind(k) for k in raw_kinds)) or ["api"]
+    if requires_browser(tc) and "ui" not in norm_kinds:
+        norm_kinds.append("ui")
     prio = str(tc.priority or "P1").upper()
     if prio not in _VALID_PRIORITIES:
         prio = "P1"
@@ -672,15 +675,14 @@ def _build_web_ui_e2e_design_mandate(
 
 def _is_web_ui_e2e_case(tc: TestCaseRow, tp: TestPoint, ui_surfaces: list[dict[str, str]]) -> bool:
     """判定某条已锁定用例在生成 executable 脚本时是否应强制使用真实 Playwright 浏览器页面驱动。"""
-    if not ui_surfaces:
-        return False
-    ui_codes = {s["code"].lower() for s in ui_surfaces}
-    if "ui" in (tp.kinds or []):
+    if "ui" in tp.kinds:
         return True
     if any(e.check == "ui" for e in (tp.expectations or [])):
         return True
-    if str(tc.dimension or "").strip().lower() == "ux":
-        return True
+    # 同一个 web 入口也可能承载 HTTP API，显式类型优先于入口或标题猜测。
+    if tc.kinds or not ui_surfaces:
+        return False
+    ui_codes = {s["code"].lower() for s in ui_surfaces}
     tc_surfaces = [str(s).strip().lower() for s in (tc.surfaces or []) if str(s).strip()]
     if tc_surfaces and tc_surfaces[0] in ui_codes and "api" not in tc_surfaces:
         return True
@@ -698,7 +700,7 @@ def _is_web_ui_e2e_case(tc: TestCaseRow, tp: TestPoint, ui_surfaces: list[dict[s
 
 def _build_web_ui_e2e_script_mandate(tc: TestCaseRow, ui_surfaces: list[dict[str, str]]) -> str:
     if not ui_surfaces:
-        return ""
+        return "\n本用例需要真实 Playwright 浏览器操作。缺少可用页面入口时报告阻塞，禁止改成纯接口脚本。\n"
     ui_codes = {s["code"]: s for s in ui_surfaces}
     picked_surface = ui_surfaces[0]["code"]
     for raw_s in tc.surfaces or []:
