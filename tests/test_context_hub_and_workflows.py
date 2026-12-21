@@ -492,6 +492,7 @@ def test_db_schema_collector_masking_enums_dicts_accounts_dirty_and_cache(
     assert len(res1) == 1
     info = res1[0]
     assert info["cache_hit"] is False
+    assert info["ttl_seconds"] == 1800
     assert info["tables_count"] == 3
     assert info["dictionaries_count"] >= 1
     assert info["dirty_rows_total"] >= 3
@@ -524,7 +525,9 @@ def test_db_schema_collector_masking_enums_dicts_accounts_dirty_and_cache(
     assert "[AQA-TEST]" in dirty_md
     assert "orders" in dirty_md
 
-    # 30 分钟缓存命中
+    # 撤销旧的 30 分钟配置后，已有缓存按当前默认的 7 天有效期判断。
+    monkeypatch.delenv("AQA_DB_SCHEMA_CACHE_TTL_S")
+    monkeypatch.setattr(time, "time", lambda: info["collected_ts"] + 604799)
     out2 = tmp_path / "db_out_2"
     res2 = collect_project_db_schemas(
         cfg=cfg,
@@ -534,6 +537,13 @@ def test_db_schema_collector_masking_enums_dicts_accounts_dirty_and_cache(
         force_refresh=False,
     )
     assert res2[0]["cache_hit"] is True
+    assert res2[0]["ttl_seconds"] == 604800
+    status = get_db_cache_status("proj-db", ["main"])[0]
+    assert status["ttl_seconds"] == 604800
+    assert status["stale"] is False
+    with monkeypatch.context() as clock:
+        clock.setattr(time, "time", lambda: info["collected_ts"] + 604800)
+        assert get_db_cache_status("proj-db", ["main"])[0]["stale"] is True
 
     # force_refresh=True 强制穿透刷新
     out3 = tmp_path / "db_out_3"
@@ -545,6 +555,7 @@ def test_db_schema_collector_masking_enums_dicts_accounts_dirty_and_cache(
         force_refresh=True,
     )
     assert res3[0]["cache_hit"] is False
+    assert res3[0]["ttl_seconds"] == 604800
 
     # 缓存状态查询
     cache_st = get_db_cache_status("proj-db", ["main"])

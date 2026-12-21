@@ -2,7 +2,7 @@
 
 特性：
 - 面向被测 MySQL 数据库（通过协程安全的 `ReadonlyDB(cfg, dsn_overrides=...)`），同时允许单测显式传入只读 SQLite（`mode=ro`）；
-- 缓存于 `workspace/context_cache/<project_id>/db/<db_name>/`，默认 TTL 1800s（`AQA_DB_SCHEMA_CACHE_TTL_S` 可配）；
+- 缓存于 `workspace/context_cache/<project_id>/db/<db_name>/`，默认缓存 7 天（`AQA_DB_SCHEMA_CACHE_TTL_S` 可配）；
 - 严格脱敏敏感列（password/token/phone/id_card/email 等非空值统一掩码为 `***MASKED***`）；
 - 自动生成 `README.md`、`meta.json`、`SUMMARY.md`、`tables/<table>.md`、`dictionaries/<table>.md`、`account_data_map.md`、`dirty_data_report.md`。
 """
@@ -51,13 +51,14 @@ DICT_MAX_ROWS = 1000
 SAMPLE_ROWS_LIMIT = 10
 ENUM_DISTINCT_LIMIT = 50
 MAX_TABLES_FOR_DEEP_SCAN = 500
+DEFAULT_CACHE_TTL_S = 7 * 24 * 60 * 60
 
 
 def _cache_ttl_s() -> int:
     try:
-        return max(0, int(os.environ.get("AQA_DB_SCHEMA_CACHE_TTL_S", "1800")))
+        return max(0, int(os.environ.get("AQA_DB_SCHEMA_CACHE_TTL_S", DEFAULT_CACHE_TTL_S)))
     except ValueError:
-        return 1800
+        return DEFAULT_CACHE_TTL_S
 
 
 def _safe_name(name: str) -> str:
@@ -527,7 +528,7 @@ def collect_database_schema(
             # 采集失败的记录仅供排查。即使仍在有效期内也允许重试，以便连接恢复后及时补齐画像。
             if not cached_meta.get("error") and (time.time() - collected_ts) < ttl:
                 _sync_dir(cache_dir, target_out)
-                return {**cached_meta, "cache_hit": True, "out_dir": str(target_out)}
+                return {**cached_meta, "ttl_seconds": ttl, "cache_hit": True, "out_dir": str(target_out)}
         except Exception as exc:  # noqa: BLE001
             logger.debug("ignore stale/corrupt db cache for %s: %s", db_name, exc)
 
@@ -980,7 +981,7 @@ def get_db_cache_status(project_id: str, db_names: list[str]) -> list[dict[str, 
                     "dialect": str(meta.get("dialect") or ""),
                     "collected_at": str(meta.get("collected_at") or ""),
                     "age_seconds": age,
-                    "ttl_seconds": int(meta.get("ttl_seconds") or ttl),
+                    "ttl_seconds": ttl,
                     "tables_count": int(meta.get("tables_count") or 0),
                     "views_count": int(meta.get("views_count") or 0),
                     "dictionaries_count": int(meta.get("dictionaries_count") or 0),
