@@ -1,6 +1,6 @@
 # AQA — AI 原生智能测试平台
 
-[手动接入三个示例项目](demos/README.md) · [半天上手指南](docs/half-day-guide.md) · [数据库初始化](docs/database-init.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
+[手动接入三个示例项目](demos/README.md) · [半天上手指南](docs/half-day-guide.md) · [数据库初始化](docs/database-init.md) · [数据库字典](docs/database.md) · [公司环境首次部署](deploy/k8s/README.md)
 
 任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，并在后台处理定时计划和异常恢复。Redis 负责事件唤醒、源码索引缓存和模型并发限流，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0015`。在「任务管理」查看队列与定时测试，在「项目管理 → 权限与审计」维护成员权限和查看审计记录，在「项目管理 → 质量协作」完成发布签核。顶栏「我的消息」汇总各项目的个人通知。
 
@@ -155,7 +155,7 @@ docker build -f sandbox/Dockerfile -t aqa-sandbox:latest .
 docker compose --profile preview up -d --build
 ```
 
-Kubernetes 由运维按[部署与回滚操作单](deploy/k8s/README.md)手动应用[测试清单](deploy/k8s/test/)或[生产清单](deploy/k8s/prod/)。测试与生产分别使用 `aqa-test`、`aqa-prod` 及各自的沙箱空间。
+Kubernetes 由运维按[首次部署操作单](deploy/k8s/README.md)手动应用[测试清单](deploy/k8s/test/)或[生产清单](deploy/k8s/prod/)。测试与生产分别使用 `aqa-test`、`aqa-prod` 及各自的沙箱空间。
 
 ---
 
