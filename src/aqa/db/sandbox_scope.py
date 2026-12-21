@@ -22,7 +22,7 @@ _OWNERS = {
     t.DefectCaseLinkRow: (t.DefectCaseLinkRow.defect_id, t.DefectRow),
 }
 _SHARED = {t.ReportTemplateRow, t.ReviewChecklistRow}
-_CONTROL = {t.ProjectMemberRow, t.AuditRow, t.ReleaseDecisionRow}
+_CONTROL = {t.ModelRequestRow, t.ProjectMemberRow, t.AuditRow, t.ReleaseDecisionRow}
 
 
 @lru_cache(maxsize=4)

@@ -7,7 +7,7 @@ AQA 的模型 Provider Proxy。沙箱里运行的 Claude Agent SDK / Claude Code
 2. 按 MySQL 的 `model_configs` 表中的 **模型别名** 路由到上游；
 3. 对 OpenAI Chat Completions 兼容上游（含公司 **苍穹** 网关的动态签名鉴权）做 **Anthropic ⇄ OpenAI Chat 协议转换**（流式 + 非流式）；
    对原生 Anthropic 上游 **原样透传**；
-4. 按任务记录 token **用量 JSONL**，可选写入 **脱敏 trace**。
+4. 将每次请求的 Token 用量和可选的脱敏追踪写入 MySQL。
 
 ```
 Claude Code / Agent SDK ──(Anthropic /v1/messages, model=<别名>, Bearer <任务 token>)──▶ provider-proxy
@@ -27,7 +27,7 @@ provider-proxy ──(openai_chat：翻译为 /chat/completions；anthropic_mess
 
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/ready` | 否 | 检查 Redis 连接，失败返回 503 |
+| GET | `/ready` | 否 | 检查 Redis 和 MySQL 用量表写入权限，失败返回 503 |
 | GET | `/health` | 否 | `{"ok":true}` |
 | GET | `/v1/models` | 是 | 已配置的模型别名列表（兼容 Anthropic / OpenAI 格式） |
 | POST | `/v1/messages`（也接受 `/messages`、`/api/v1/messages`） | 是 | 主路径；按模型协议翻译或透传 |
@@ -47,11 +47,10 @@ provider-proxy ──(openai_chat：翻译为 /chat/completions；anthropic_mess
 模型、供应商和路由由管理员在平台页面维护，代理按请求从 MySQL 的 `model_configs` 表加载。字段定义见 [config.ts](src/config.ts)。
 
 - 首次运行前准备好平台表。代理与 API 共用 MySQL 和 Redis。达到模型并发上限返回 429，无法获取 Redis 配额返回 503。
-- 启动只解析环境变量和默认监听配置，连接池在首次已鉴权的模型请求时建连。未配置模型时，模型清单为空，推理请求返回 503 并提示管理员新增模型。
-- 相对路径（`proxy.usage_log`、`proxy.trace.dir`）相对 `AQA_HOME`（未设置时为仓库根目录）解析。
+- 启动只解析环境变量和默认监听配置，连接池在就绪检查或首次已鉴权的模型请求时建连。未配置模型时，模型清单为空，推理请求返回 503 并提示管理员新增模型。
 - 苍穹使用代理内置的固定 AppID，每次请求动态生成 csid，无需 API Key。修改 AppID 后需要重新构建并重启代理。
 - OpenAI 兼容和已有的 Anthropic 模型优先使用本模型的 `api_key`，其次读取本模型 `api_key_env` 指定的环境变量。控制台保存的密钥由代理使用与 API 相同的 `AQA_SECRET_KEY` 解密。
-- 每个通过鉴权的请求读取主库中最新的模型、供应商和路由。读取或校验失败返回 503，避免继续使用已撤销的密钥。监听端口、任务鉴权和日志使用进程启动配置。
+- 每个通过鉴权的请求读取主库中最新的模型、供应商和路由。读取或校验失败返回 503，避免继续使用已撤销的密钥。监听端口和任务鉴权使用进程启动配置。
 
 Provider 类型：
 
@@ -73,8 +72,7 @@ Provider 类型：
 | `AQA_REDIS_HOST`、`AQA_REDIS_PORT` 或 `AQA_REDIS_CLUSTER_NODES` | 二选一 | 单一入口或逗号分隔的 `host:port` 集群节点 |
 | `AQA_REDIS_PASSWORD`、`AQA_PREFIX` | 必填 | Redis 密码与环境独立键前缀 |
 | `AQA_REDIS_TIMEOUT`、`AQA_MODEL_LIMITS` | `3s`、`{"*":8}` | 连接和命令超时、按模型别名控制的并发数 |
-| `AQA_PROXY_DATABASE_URL` | 同上 | 可选，代理专用只读账号连接串 |
-| `AQA_HOME` | 仓库根目录 | 相对路径解析基准（容器内为 `/data`） |
+| `AQA_PROXY_DATABASE_URL` | 同上 | 可选，代理账号需能查询 `model_configs` 并插入 `model_requests` |
 | `AQA_TASK_TOKEN_SECRET` | — | 任务 token HMAC 密钥（≥ 32 字符） |
 | `AQA_SECRET_KEY` | — | 解密 `enc:v1:` 密文 API Key 的主密钥（Base64，32 字节；与平台后端共用）。配置中没有密文时可不设 |
 | `LOCAL_OPENAI_API_KEY` / … | — | 具体模型 `api_key_env` 指定的密钥 |
@@ -139,24 +137,30 @@ Agent SDK 中同样通过 `env` 传入上述变量（或 `model: "glm-5.1"`）�
 
 ## 用量与 trace
 
-**用量 JSONL**（`proxy.usage_log`，每个模型请求一行）：
-
-```json
-{"ts":"...","request_id":"...","task_id":"t-001","project":"demo","workflow":"case_design",
- "model_alias":"glm-5.1","upstream_model":"GLM-5.1","provider":"cangqiong","endpoint":"messages",
- "stream":true,"status":200,"outcome":"completed","duration_ms":5321,"input_tokens":120,"output_tokens":35}
-```
+代理在响应结束后将每次请求写入平台库的 `model_requests`，以 `request_id` 为主键。API 按项目和模型汇总请求数、输入与输出 Token。匿名请求只参与平台总计。`ai_usage_records` 继续记录智能体会话，两个统计口径独立。
 
 - `status` 为返回给客户端的 HTTP 状态码；`outcome` 为 `completed | failed | cancelled`；失败时带 `error`。
 - 翻译流式响应：并行解析上游 OpenAI SSE chunk 的 `usage`（请求自动带 `stream_options.include_usage`）；非流式取 `body.usage`；
   Anthropic 透传解析 `message_start` / `message_delta` 的 usage（另记录 `cache_read_input_tokens` / `cache_creation_input_tokens`）。
 - count_tokens、401、404、400（别名错误）不写用量。
 
-**Trace**（`proxy.trace.enabled: true`）：`<trace.dir>/<YYYY-MM-DD>-provider.jsonl`（北京时间日期），每请求一行，包含脱敏的上游 URL（去掉 userinfo/查询参数）、
+默认关闭追踪。启用 `proxy.trace.enabled` 后，`model_requests.trace` 还会包含脱敏的上游 URL（去掉 userinfo/查询参数）、
 实际发送的请求体、上游请求头、上游状态码/响应头、响应前 `max_preview_bytes` 字节预览、耗时与结果。
-落盘前统一脱敏：`Authorization`、`x-api-key`、各类 key/token/secret 字段、苍穹 csid Base64 载荷、`aqa1.` 任务 token、Bearer/sk-/JWT 文本，图片 Base64 数据整体丢弃。
+写入前会脱敏以下信息，包括 `Authorization`、`x-api-key`、各类 key/token/secret 字段、苍穹 csid Base64 载荷、`aqa1.` 任务 token、Bearer/sk-/JWT 文本，图片 Base64 数据整体丢弃。
 
-控制台日志为单行 JSON，不包含密钥。
+如果写入失败，代理用同一请求 ID 仅重试用量，仍失败时输出错误日志。控制台日志不包含数据库报错原文。旧的 `proxy.usage_log` 和 `proxy.trace.dir` 配置会被忽略。
+
+## 历史用量导入
+
+先将目标库升级至 `0015`，确认连接指向原环境。停止旧代理写入后，在仓库根目录执行以下命令。K8s 环境可在能访问旧 NFS 和目标库的运维机上运行，替换为实际文件路径和环境变量。
+
+```bash
+npm --prefix services/provider-proxy ci
+npm --prefix services/provider-proxy run build
+node --env-file=.env services/provider-proxy/dist/cli/import-usage.js .aqa/usage/usage.jsonl
+```
+
+按请求 ID 跳过重复行，导入不会修改源文件。若存在旧追踪，可在命令末尾追加 `.aqa/traces/*-provider.jsonl`。导入追踪需额外的查询与更新权限，只补齐已存在且追踪为空的请求。格式错误时命令报告文件及行号，修复后可重跑。核验请求数和 Token 汇总后再按保留策略处理备份。
 
 ## Docker
 
@@ -164,8 +168,7 @@ Agent SDK 中同样通过 `env` 传入上述变量（或 `model: "glm-5.1"`）�
 docker compose --profile preview up -d --build provider-proxy
 ```
 
-镜像基于 `node:20-bookworm-slim` 多阶段构建，以 uid `10000` 非 root 运行，兼容 `readOnlyRootFilesystem`（只写挂载的 `/data`）；
-默认 `AQA_HOME=/data`，`HEALTHCHECK` 访问 `/health`。
+镜像基于 `node:20-bookworm-slim` 多阶段构建，以 uid `10000` 非 root 运行，兼容 `readOnlyRootFilesystem`，无需挂载数据卷。`HEALTHCHECK` 访问 `/health`。
 
 ## 与 data-agent 的行为差异
 

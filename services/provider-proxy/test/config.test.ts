@@ -1,17 +1,15 @@
 import { strict as assert } from "node:assert";
-import { join } from "node:path";
 import test from "node:test";
 import { buildLoadedConfig, ConfigError, resolveModelAlias } from "../src/config.js";
 import { baseRawConfig, TEST_SECRET } from "./helpers.js";
 
-const env = { AQA_TASK_TOKEN_SECRET: TEST_SECRET, NODE_ENV: "test", AQA_HOME: "/tmp/aqa-home" };
+const env = { AQA_TASK_TOKEN_SECRET: TEST_SECRET, NODE_ENV: "test" };
 
 test("empty database model list still has proxy defaults", () => {
   const loaded = buildLoadedConfig({ providers: {}, models: {} }, env);
   assert.deepEqual(loaded.config.models, {});
   assert.equal(loaded.port, 8790);
-  assert.equal(loaded.usageLogPath, "/tmp/aqa-home/.aqa/usage/usage.jsonl");
-  assert.equal(loaded.trace.dir, "/tmp/aqa-home/.aqa/traces");
+  assert.equal(loaded.trace.enabled, false);
 });
 
 test("legacy provider credentials are ignored by the proxy", () => {
@@ -94,12 +92,13 @@ test("route referencing unknown alias fails", () => {
   assert.throws(() => buildLoadedConfig(raw, env), /routes\.w9/);
 });
 
-test("absolute paths are kept, relative resolved against AQA_HOME; env overrides port/host", () => {
+test("legacy log paths are ignored; env overrides port/host", () => {
   const raw = baseRawConfig("http://u") as any;
-  raw.proxy.usage_log = "/var/log/aqa/usage.jsonl";
+  raw.proxy.usage_log = "/old/log";
+  raw.proxy.trace.dir = "traces";
   const loaded = buildLoadedConfig(raw, { ...env, AQA_PROXY_PORT: "9999", AQA_PROXY_HOST: "127.0.0.1" });
-  assert.equal(loaded.usageLogPath, "/var/log/aqa/usage.jsonl");
-  assert.equal(loaded.trace.dir, join("/tmp/aqa-home", "traces"));
+  assert.ok(!("usage_log" in loaded.config.proxy));
+  assert.ok(!("dir" in loaded.config.proxy.trace));
   assert.equal(loaded.port, 9999);
   assert.equal(loaded.host, "127.0.0.1");
 });

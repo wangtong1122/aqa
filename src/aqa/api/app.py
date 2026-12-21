@@ -93,6 +93,7 @@ def create_app() -> FastAPI:
             with get_engine().connect() as conn:
                 # LIMIT 0 仍会校验表和列是否存在，无需业务数据就能发现尚未应用的迁移。
                 conn.execute(text("SELECT scope FROM model_configs LIMIT 0"))
+                conn.execute(text("SELECT project_id, model_alias, input_tokens, output_tokens FROM model_requests LIMIT 0"))
                 conn.execute(text("SELECT id FROM source_snapshots LIMIT 0"))
                 conn.execute(text("SELECT agent_skills FROM projects LIMIT 0"))
                 conn.execute(text("SELECT id FROM ai_evaluations LIMIT 0"))

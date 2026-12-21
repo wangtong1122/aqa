@@ -1,9 +1,10 @@
-"""跨语言联调测试：Python 签发的任务 token + Anthropic 请求 <-> Node Provider Proxy <-> 假 OpenAI 上游 -> usage.jsonl 落盘校验。"""
+"""跨语言联调测试：Python 签发的任务 token + Anthropic 请求 <-> Node Provider Proxy <-> 假 OpenAI 上游 -> 用量记录校验。"""
 
 from __future__ import annotations
 
 import json
 import os
+import selectors
 import shutil
 import socket
 import subprocess
@@ -97,15 +98,13 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path, proxy_redis: str)
     # 2. 用内存快照启动真实 Node 代理，避免接触开发库
     proxy_port = _free_port()
     secret = "interop-secret-key-at-least-32-chars-long"
-    usage_rel = ".aqa/usage/usage.jsonl"
     cfg = {
         "proxy": {
             "host": "127.0.0.1",
             "port": proxy_port,
             "task_token_secret_env": "AQA_TASK_TOKEN_SECRET",
             "allow_unauthenticated": False,
-            "usage_log": usage_rel,
-            "trace": {"enabled": False, "dir": ".aqa/traces", "max_preview_bytes": 4096},
+            "trace": {"enabled": True, "max_preview_bytes": 4096},
         },
         "providers": {"local-openai": {"type": "openai"}},
         "models": {
@@ -120,14 +119,21 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path, proxy_redis: str)
         },
         "routes": {"default": "glm-5.1"},
     }
-    # 仅替换读取主库的回调，保留校验、转发、签名和用量记录。
+    # 指定隔离测试库时验证实际写入，默认通过管道检查代理提交的记录。
     launcher = """
-        import { databaseLoader } from "./database.js";
+        import { databaseLoader, openModelDatabase } from "./database.js";
         import { createProxyApp, createProxyContext } from "./proxy.js";
         import { silentLogger } from "./logger.js";
         const load = databaseLoader(process.env, async () => process.env.TEST_SNAPSHOT);
         const cfg = await load();
-        const ctx = createProxyContext(cfg, process.env, silentLogger);
+        const db = process.env.AQA_TEST_PROXY_MYSQL_URL
+          ? openModelDatabase({ AQA_PROXY_DATABASE_URL: process.env.AQA_TEST_PROXY_MYSQL_URL })
+          : undefined;
+        const recorder = db?.recorder ?? {
+          ready: async () => {},
+          record: async (entry, trace) => console.log(JSON.stringify({ ...entry, trace })),
+        };
+        const ctx = createProxyContext(cfg, process.env, silentLogger, recorder);
         ctx.loadModels = load;
         createProxyApp(ctx).server.listen(cfg.port, cfg.host);
     """
@@ -179,16 +185,39 @@ def test_python_to_node_provider_proxy_interop(tmp_path: Path, proxy_redis: str)
         assert _FakeOpenAIHandler.last_auth == "Bearer upstream-real-key"
         assert _FakeOpenAIHandler.last_body["model"] == "GLM-5.1"
 
-        # 4. 校验 Proxy 写入的 usage.jsonl 包含准确的 token 统计
-        usage_file = tmp_path / usage_rel
-        for _ in range(20):
-            if usage_file.exists() and usage_file.stat().st_size > 0:
-                break
-            time.sleep(0.05)
-        rows = [json.loads(line) for line in usage_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-        assert len(rows) == 1
-        rec = rows[0]
+        request_id = r.headers["x-aqa-request-id"]
+        if url := os.getenv("AQA_TEST_PROXY_MYSQL_URL"):
+            from sqlalchemy import create_engine, select
+            from sqlalchemy.orm import Session
+
+            from aqa.db.tables import ModelRequestRow
+
+            engine = create_engine(url)
+            try:
+                for _ in range(50):
+                    with Session(engine) as db:
+                        row = db.scalar(select(ModelRequestRow).where(ModelRequestRow.request_id == request_id))
+                        if row:
+                            rec = dict(vars(row))
+                            assert row.project_id == "finops"
+                            db.delete(row)
+                            db.commit()
+                            break
+                    time.sleep(0.1)
+                else:
+                    pytest.fail("未找到请求用量")
+            finally:
+                engine.dispose()
+        else:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                assert selector.select(timeout=5)
+                rec = json.loads(proc.stdout.readline())
+        assert rec["request_id"] == request_id
         assert rec["input_tokens"] == 321 and rec["output_tokens"] == 45
+        assert rec["trace"]["request_id"] == request_id
+        assert rec["trace"]["upstream_headers"]["authorization"] == "[REDACTED]"
+        assert not (tmp_path / ".aqa").exists()
     finally:
         proc.terminate()
         proc.wait(timeout=5)

@@ -9,7 +9,7 @@ import {
   type ResolvedModel,
 } from "./config.js";
 import type { Logger } from "./logger.js";
-import { TraceWriter, UsageRecorder, type RequestOutcome } from "./recorder.js";
+import { saveRequest, type RequestOutcome, type RequestRecorder, type TraceRecord, type UsageRecord } from "./recorder.js";
 import { cleanLogValue, sanitizeUrl } from "./redact.js";
 import { extractTaskToken, TASK_TOKEN_VERSION, verifyTaskToken } from "./task-token.js";
 import {
@@ -39,8 +39,7 @@ export type ProxyContext = {
   env: Env;
   limiter: ModelLimiter;
   logger: Logger;
-  usage: UsageRecorder;
-  trace: TraceWriter;
+  recorder: RequestRecorder;
   /** 单次上游请求（含流式响应全程）的总超时 */
   upstreamTimeoutMs: number;
   maxBodyBytes: number;
@@ -58,6 +57,7 @@ export function createProxyContext(
   loaded: LoadedConfig,
   env: Env,
   logger: Logger,
+  recorder: RequestRecorder,
   overrides: Partial<Pick<ProxyContext, "upstreamTimeoutMs" | "maxBodyBytes" | "fetchImpl" | "limiter">> = {}
 ): ProxyContext {
   return {
@@ -65,8 +65,7 @@ export function createProxyContext(
     env,
     logger,
     limiter: overrides.limiter ?? createModelLimiter(env),
-    usage: new UsageRecorder(loaded.usageLogPath, logger),
-    trace: new TraceWriter(loaded.trace, logger),
+    recorder,
     upstreamTimeoutMs:
       overrides.upstreamTimeoutMs ??
       readPositiveIntEnv(env, "AQA_PROXY_UPSTREAM_TIMEOUT_MS", DEFAULT_UPSTREAM_TIMEOUT_MS),
@@ -106,11 +105,10 @@ export function createProxyApp(ctx: ProxyContext): ProxyApp {
     server,
     handler,
     async idle() {
-      // 请求收尾时仍可能追加用量和追踪记录，先等处理函数全部退出，再等待两个写入队列清空。
+      // 请求处理包括响应结束后的数据库写入。
       while (inflight.size) {
         await Promise.allSettled([...inflight]);
       }
-      await Promise.all([ctx.usage.flush(), ctx.trace.flush()]);
     },
   };
 }
@@ -161,10 +159,10 @@ async function handleRequest(ctx: ProxyContext, req: IncomingMessage, res: Serve
 
   if (path === "ready" && (method === "GET" || method === "HEAD")) {
     try {
-      await ctx.limiter.ready();
+      await Promise.all([ctx.limiter.ready(), ctx.recorder.ready()]);
       sendJson(res, 200, { ok: true });
     } catch {
-      sendError(res, 503, "Model quota service unavailable");
+      sendError(res, 503, "Model proxy dependencies unavailable");
     }
     return;
   }
@@ -424,7 +422,7 @@ async function forward(ctx: ProxyContext, p: ForwardParams) {
     outcome: "failed",
     previewChunks: [],
     previewBytes: 0,
-    maxPreviewBytes: ctx.trace.maxPreviewBytes,
+    maxPreviewBytes: ctx.loaded.trace.enabled ? ctx.loaded.trace.maxPreviewBytes : 0,
     bodyBytes: 0,
     completionObserved: false,
     sseStarted: false,
@@ -531,7 +529,7 @@ async function forward(ctx: ProxyContext, p: ForwardParams) {
     res.off("close", onClose);
     // 配额覆盖完整的响应读取过程，不能在收到上游响应头时就释放长连接占用的名额。
     if (release) await release();
-    finalizeForward(ctx, p, state, {
+    await finalizeForward(ctx, p, state, {
       startedAt,
       upstreamUrl,
       bodyText,
@@ -767,7 +765,7 @@ function capturePreview(state: ForwardState, chunk: Buffer) {
   }
 }
 
-function finalizeForward(
+async function finalizeForward(
   ctx: ProxyContext,
   p: ForwardParams,
   state: ForwardState,
@@ -780,7 +778,7 @@ function finalizeForward(
   const ts = new Date().toISOString();
 
   // 流开始后 HTTP 状态码已固定。即使状态码为 200，也要单独记录流是否完整结束。
-  ctx.usage.record({
+  const record: UsageRecord = {
     ts,
     request_id: rc.requestId,
     task_id: rc.identity.taskId,
@@ -801,16 +799,17 @@ function finalizeForward(
       ? { cache_creation_input_tokens: usage.cacheCreationInputTokens }
       : {}),
     ...(state.error ? { error: cleanLogValue(state.error).slice(0, 2000) } : {}),
-  });
+  };
 
-  if (ctx.trace.enabled) {
+  let trace: TraceRecord | undefined;
+  if (ctx.loaded.trace.enabled) {
     let requestBody: unknown = meta.bodyText;
     try {
       requestBody = JSON.parse(meta.bodyText);
     } catch {
       // 保留原文本
     }
-    ctx.trace.write({
+    trace = {
       ts,
       request_id: rc.requestId,
       task_id: rc.identity.taskId,
@@ -837,8 +836,10 @@ function finalizeForward(
       duration_ms: durationMs,
       outcome: state.outcome,
       ...(state.error ? { error: state.error } : {}),
-    });
+    };
   }
+
+  await saveRequest(ctx.recorder, ctx.logger, record, trace);
 
   const log = state.outcome === "failed" ? ctx.logger.warn : ctx.logger.info;
   log("model request finished", {

@@ -1,8 +1,6 @@
-import { mkdtempSync, readFileSync, existsSync, rmSync } from "node:fs";
+import type { RequestRecorder, UsageRecord } from "../src/recorder.js";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { buildLoadedConfig, type Env } from "../src/config.js";
 import type { ModelLimiter } from "../src/limits.js";
 import { silentLogger } from "../src/logger.js";
@@ -16,6 +14,11 @@ export const testLimiter: ModelLimiter = {
   ready: async () => {},
   reserve: async () => async () => {},
   close: async () => {},
+};
+
+export const testRecorder: RequestRecorder = {
+  ready: async () => {},
+  record: async () => {},
 };
 
 export const TEST_DATA_RETURN_HEADERS = {
@@ -46,8 +49,7 @@ export function baseRawConfig(upstreamBase: string, extra: { trace?: boolean } =
     proxy: {
       task_token_secret_env: "AQA_TASK_TOKEN_SECRET",
       allow_unauthenticated: false,
-      usage_log: "usage/usage.jsonl",
-      trace: { enabled: extra.trace ?? false, dir: "traces", max_preview_bytes: 4096 },
+      trace: { enabled: extra.trace ?? false, max_preview_bytes: 4096 },
     },
     providers: {
       cangqiong: {
@@ -135,9 +137,8 @@ export async function startUpstream(
 export type RunningProxy = {
   baseUrl: string;
   app: ProxyApp;
-  home: string;
-  usagePath: string;
-  traceDir: string;
+  usage: UsageRecord[];
+  traces: any[];
   close(): Promise<void>;
 };
 
@@ -146,44 +147,39 @@ export async function startProxy(
   envExtra: Env = {},
   overrides: { upstreamTimeoutMs?: number; maxBodyBytes?: number; fetchImpl?: typeof fetch; limiter?: ModelLimiter } = {}
 ): Promise<RunningProxy> {
-  // 每个代理实例独占临时目录，避免并行测试读取对方的用量记录和追踪文件。
-  const home = mkdtempSync(join(tmpdir(), "aqa-proxy-test-"));
   const env: Env = {
     NODE_ENV: "test",
-    AQA_HOME: home,
     AQA_TASK_TOKEN_SECRET: TEST_SECRET,
     TEST_OPENAI_KEY: "sk-test-openai-key-1234567890",
     TEST_ANTHROPIC_KEY: "sk-ant-real-secret-1234567890",
     ...envExtra,
   };
   const loaded = buildLoadedConfig(raw, env);
-  const app = createProxyApp(createProxyContext(loaded, env, silentLogger, { limiter: testLimiter, ...overrides }));
+  const usage: UsageRecord[] = [];
+  const traces: unknown[] = [];
+  const recorder: RequestRecorder = {
+    ready: async () => {},
+    async record(entry, trace) {
+      usage.push(entry);
+      if (trace) traces.push(trace);
+    },
+  };
+  const app = createProxyApp(createProxyContext(loaded, env, silentLogger, recorder, { limiter: testLimiter, ...overrides }));
   await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));
   const { port } = app.server.address() as AddressInfo;
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     app,
-    home,
-    usagePath: loaded.usageLogPath,
-    traceDir: loaded.trace.dir,
+    usage,
+    traces,
     async close() {
-      // 客户端收到响应时，异步追加可能还没结束。等待写入完成再删除临时目录。
       await app.idle();
       await new Promise<void>((resolve) => {
         app.server.closeAllConnections();
         app.server.close(() => resolve());
       });
-      rmSync(home, { recursive: true, force: true });
     },
   };
-}
-
-export function readJsonl(path: string): any[] {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf8")
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((line) => JSON.parse(line));
 }
 
 export function parseSseOutput(raw: string) {

@@ -66,11 +66,8 @@ services:
       - .env
     environment:
       AQA_PROXY_HOST: 0.0.0.0
-      AQA_HOME: /data
       <<: *container-endpoints
       NODE_ENV: production
-    volumes:
-      - ./.aqa:/data/.aqa:rw
     read_only: true
     cap_drop:
       - ALL
@@ -107,7 +104,6 @@ services:
       - ./workspace:/data/workspace:rw
       - ./config:/opt/aqa/config:rw
       - ./skills:/opt/aqa/skills:rw
-      - ./.aqa:/opt/aqa/.aqa:ro
 
 volumes:
   aqa-mysql-data:

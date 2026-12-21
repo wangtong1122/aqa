@@ -1,11 +1,12 @@
 import { strict as assert } from "node:assert";
 import test from "node:test";
 import { databaseLoader, databaseOptions } from "../src/database.js";
-import { silentLogger } from "../src/logger.js";
+import { createLogger, silentLogger } from "../src/logger.js";
+import { saveRequest } from "../src/recorder.js";
 import { createProxyApp, createProxyContext } from "../src/proxy.js";
-import { baseRawConfig, makeToken, TEST_SECRET, testLimiter } from "./helpers.js";
+import { baseRawConfig, makeToken, TEST_SECRET, testLimiter, testRecorder } from "./helpers.js";
 
-test("proxy reads platform MySQL URLs and accepts a separate read-only account", () => {
+test("proxy reads platform MySQL URLs and accepts a separate proxy account", () => {
   const env = { AQA_DATABASE_URL: "mysql+pymysql://user:p%40ss%2Fword@db:3311/app?charset=utf8mb4" };
   const options = databaseOptions(env);
   assert.equal(options.host, "db");
@@ -41,7 +42,7 @@ test("authenticated requests see the latest database snapshot and never fall bac
     reads++;
     return stored;
   });
-  const ctx = createProxyContext(await load(), env, silentLogger, { limiter: testLimiter });
+  const ctx = createProxyContext(await load(), env, silentLogger, testRecorder, { limiter: testLimiter });
   ctx.loadModels = load;
   const app = createProxyApp(ctx);
   await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));
@@ -68,4 +69,30 @@ test("authenticated requests see the latest database snapshot and never fall bac
     app.server.close();
     await app.idle();
   }
+});
+
+test("failed trace insert retries usage with the same id and never logs SQL or credentials", async () => {
+  const logs: string[] = [];
+  const logger = createLogger({ write: (line) => logs.push(line) });
+  const calls: { id: string; trace: unknown }[] = [];
+  const usage = {
+    ts: new Date().toISOString(), request_id: "req-1", task_id: "task", project: "demo",
+    workflow: "test", model_alias: "model", upstream_model: "test", provider: "provider",
+    endpoint: "messages", stream: false, status: 200, outcome: "completed" as const,
+    duration_ms: 8, input_tokens: 300, output_tokens: 12,
+  };
+  await saveRequest({
+    ...testRecorder,
+    async record(row, trace) {
+      calls.push({ id: row.request_id, trace });
+      const code = trace ? "ETIMEDOUT" : "ER_DUP_ENTRY";
+      throw Object.assign(new Error("private SQL data"), { code });
+    },
+  }, logger, usage, { ...usage, upstream_url: "https://example.com", upstream_headers: {}, request_body: { password: "hidden" } });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].id, calls[1].id);
+  assert.ok(calls[0].trace && !JSON.stringify(calls[0].trace).includes("hidden"));
+  assert.equal(calls[1].trace, undefined);
+  assert.equal(logs.length, 1);
+  assert.ok(!logs[0].includes("private SQL data"));
 });

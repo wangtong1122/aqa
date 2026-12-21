@@ -1,12 +1,9 @@
 import { strict as assert } from "node:assert";
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
 import test from "node:test";
 import {
   baseRawConfig,
   makeToken,
   parseSseOutput,
-  readJsonl,
   startProxy,
   startUpstream,
   TEST_DATA_RETURN_HEADERS,
@@ -132,8 +129,9 @@ test("(1) openai_chat non-stream tool-call response -> Anthropic JSON with tool_
       assert.equal(sent.body.messages[0].role, "system");
 
       await proxy.app.idle();
-      const usage = readJsonl(proxy.usagePath);
+      const usage = proxy.usage;
       assert.equal(usage.length, 1);
+      assert.equal(proxy.traces.length, 0);
       assert.equal(usage[0].model_alias, "local-model");
       assert.equal(usage[0].upstream_model, "local-upstream-model");
       assert.equal(usage[0].provider, "local-openai");
@@ -149,7 +147,7 @@ test("(1) openai_chat non-stream tool-call response -> Anthropic JSON with tool_
   );
 });
 
-test("(2)+(3) cangqiong streaming text + tool_call + usage -> Anthropic SSE; auth headers; usage line", async () => {
+test("(2)+(3) cangqiong streaming text + tool_call + usage -> Anthropic SSE; auth headers; usage record", async () => {
   await withProxy(
     (_req, res) =>
       writeSse(res, [
@@ -217,7 +215,7 @@ test("(2)+(3) cangqiong streaming text + tool_call + usage -> Anthropic SSE; aut
       assert.deepEqual(sent.body.chat_template_kwargs, { enable_thinking: true });
 
       await proxy.app.idle();
-      const usage = readJsonl(proxy.usagePath);
+      const usage = proxy.usage;
       assert.equal(usage.length, 1);
       assert.equal(usage[0].task_id, "task-stream");
       assert.equal(usage[0].provider, "cangqiong");
@@ -264,7 +262,7 @@ test("(4) anthropic passthrough: model replaced, x-api-key injected, anthropic-*
       assert.equal("chat_template_kwargs" in sent.body, false);
 
       await proxy.app.idle();
-      const usage = readJsonl(proxy.usagePath);
+      const usage = proxy.usage;
       assert.equal(usage[0].input_tokens, 42);
       assert.equal(usage[0].output_tokens, 9);
       assert.equal(usage[0].cache_read_input_tokens, 5);
@@ -287,7 +285,7 @@ test("anthropic passthrough non-stream JSON and default anthropic-version", asyn
       assert.equal(((await res.json()) as any).id, "msg_native");
       assert.equal(upstream.requests[0]!.headers["anthropic-version"], "2023-06-01");
       await proxy.app.idle();
-      const usage = readJsonl(proxy.usagePath);
+      const usage = proxy.usage;
       assert.equal(usage[0].input_tokens, 3);
       assert.equal(usage[0].output_tokens, 4);
     }
@@ -388,10 +386,10 @@ test("upstream 4xx in translated mode is wrapped into an Anthropic error with up
       assert.equal(json.error.type, "invalid_request_error");
       assert.match(json.error.message, /Missing reasoning_content field/);
       await proxy.app.idle();
-      const usage = readJsonl(proxy.usagePath);
+      const usage = proxy.usage;
       assert.equal(usage[0].outcome, "failed");
       assert.equal(usage[0].status, 400);
-      assert.match(usage[0].error, /upstream HTTP 400/);
+      assert.match(usage[0].error!, /upstream HTTP 400/);
     }
   );
 });
@@ -404,7 +402,7 @@ test("upstream unreachable -> 502 anthropic error; usage records failure", async
     const json = (await res.json()) as any;
     assert.equal(json.error.type, "api_error");
     await proxy.app.idle();
-    const usage = readJsonl(proxy.usagePath);
+    const usage = proxy.usage;
     assert.equal(usage[0].outcome, "failed");
     assert.ok(usage[0].error);
   } finally {
@@ -451,7 +449,7 @@ test("client abort mid-stream cancels the upstream request and records cancelled
       controller.abort();
       await upstreamClosedPromise; // 上游连接被 Proxy 取消
       await proxy.app.idle();
-      const usage = readJsonl(proxy.usagePath);
+      const usage = proxy.usage;
       assert.equal(usage[0].outcome, "cancelled");
     }
   );
@@ -479,7 +477,7 @@ test("POST /v1/chat/completions passthrough with alias mapping, thinking injecti
       assert.deepEqual(sent.body.chat_template_kwargs, { enable_thinking: true });
       assert.ok(sent.headers.x_systemname);
       await proxy.app.idle();
-      const usage = readJsonl(proxy.usagePath);
+      const usage = proxy.usage;
       assert.equal(usage[0].endpoint, "chat_completions");
       assert.equal(usage[0].input_tokens, 8);
       assert.equal(usage[0].output_tokens, 2);
@@ -510,7 +508,7 @@ test("body size limit -> 413; invalid JSON -> 400", async () => {
   }
 });
 
-test("trace: redacted JSONL per day with sanitized URL, no secrets and no base64 image data", async () => {
+test("trace: redacted request details with sanitized URL, no secrets and no base64 image data", async () => {
   await withProxy(
     (_req, res) =>
       writeJson(res, { choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }),
@@ -536,10 +534,8 @@ test("trace: redacted JSONL per day with sanitized URL, no secrets and no base64
       );
       assert.equal(res.status, 200);
       await proxy.app.idle();
-      const files = readdirSync(proxy.traceDir);
-      assert.equal(files.length, 1);
-      assert.match(files[0]!, /^\d{4}-\d{2}-\d{2}-provider\.jsonl$/);
-      const raw = readJsonl(join(proxy.traceDir, files[0]!));
+      const raw = proxy.traces;
+      assert.equal(raw[0].request_id, proxy.usage[0].request_id);
       assert.equal(raw.length, 1);
       const text = JSON.stringify(raw[0]);
       assert.ok(!text.includes("iVBORw0KGgo"), "image data must be dropped");

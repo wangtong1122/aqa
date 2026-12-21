@@ -2,7 +2,7 @@
 
 [手动接入三个示例项目](demos/README.md) · [半天上手指南](docs/half-day-guide.md) · [数据库初始化](docs/database-init.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
 
-任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，Scheduler 负责定时计划和异常恢复。Redis 负责事件唤醒、源码索引缓存和模型并发限流，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0014`。在「任务管理」查看队列与定时测试，在「项目管理 → 权限与审计」维护成员权限和查看审计记录，在「项目管理 → 质量协作」完成发布签核。顶栏「我的消息」汇总各项目的个人通知。
+任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，Scheduler 负责定时计划和异常恢复。Redis 负责事件唤醒、源码索引缓存和模型并发限流，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0015`。在「任务管理」查看队列与定时测试，在「项目管理 → 权限与审计」维护成员权限和查看审计记录，在「项目管理 → 质量协作」完成发布签核。顶栏「我的消息」汇总各项目的个人通知。
 
 从「项目管理 → 版本目录 → 源码包 / ZIP」上传不同子版本的同名仓库，即可查看文件增删改并进入全自动测试。上传只提供分析材料，点击测试需另配已部署的测试入口。
 
@@ -88,7 +88,9 @@ cat docs/sql/dev_users.sql docs/sql/init_data.sql | docker compose exec -T mysql
 
 模型和路由只保存在 MySQL 的 `model_configs` 表。空表可以启动服务，首次在「AI 模型」页面保存时创建全局记录。API 和模型代理启动不查询模型配置，保存后新请求立即生效。
 
-升级时先停止旧版服务，保留原配置，执行迁移并重新构建代理。API、Worker 和代理需要连接同一个平台库。代理可通过 `AQA_PROXY_DATABASE_URL` 单独使用仅有 `model_configs` 查询权限的账号。备份数据库时请另外保管 `AQA_SECRET_KEY` 和供应商环境变量。保存内联密钥时需要有效的主密钥。
+升级时先停止旧版服务，保留原配置，执行迁移并重新构建代理。API、Worker 和代理需要连接同一个平台库。代理可通过 `AQA_PROXY_DATABASE_URL` 使用独立账号，需有 `model_configs` 的 SELECT 和 `model_requests` 的 INSERT 权限。备份数据库时请另外保管 `AQA_SECRET_KEY` 和供应商环境变量。保存内联密钥时需要有效的主密钥。
+
+模型请求用量和可选的脱敏追踪保存在 MySQL 的 `model_requests` 表。升级旧环境时，请按[历史用量导入说明](services/provider-proxy/README.md#历史用量导入)迁移已有记录。
 
 模型使用各自的 API Key 或环境变量引用，苍穹使用代理内置 AppID。供应商共享密钥不会被读取或迁移。
 
@@ -180,7 +182,7 @@ uv run pytest -q
 
 # 数据库迁移（离线导出 SQL 交由运维手动执行，或直接调用原生 alembic）
 uv run aqa db sql              # 离线输出全量 MySQL 8.0 建表 DDL（不连库）
-uv run aqa db sql 0013:0014    # 离线输出增量迁移 DDL
+uv run aqa db sql 0014:0015    # 离线输出增量迁移 DDL
 
 # 离线加密敏感配置为 enc:v1:...（需设置 AQA_SECRET_KEY）
 uv run aqa secret encrypt "your-api-key"

@@ -59,8 +59,6 @@ spec:
               value: production
             - name: AQA_PROXY_HOST
               value: 0.0.0.0
-            - name: AQA_HOME
-              value: /data
           envFrom:
             - configMapRef:
                 name: aqa-config
@@ -72,10 +70,6 @@ spec:
             capabilities:
               drop:
                 - ALL
-          volumeMounts:
-            - name: data
-              mountPath: /data/.aqa
-              subPath: .aqa
           livenessProbe:
             httpGet:
               path: /health
@@ -97,10 +91,6 @@ spec:
               cpu: 500m
               memory: 512Mi
           imagePullPolicy: Always
-      volumes:
-        - name: data
-          persistentVolumeClaim:
-            claimName: aqa-data-pvc
       imagePullSecrets:
         - name: cmic-harbor
   revisionHistoryLimit: 3

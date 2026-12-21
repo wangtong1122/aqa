@@ -113,7 +113,7 @@ kubectl --context "$CTX" -n "$NS" get secret aqa-secrets -o name
 | `AQA_SECRET_KEY` | 32 字节主密钥的 Base64 值，新环境可用 `openssl rand -base64 32`。存量环境沿用原值，随数据库备份单独保管 |
 | `AQA_TASK_TOKEN_SECRET`、`AQA_JWT_SECRET` | 分别独立执行 `openssl rand -hex 32`，每项至少 32 字符 |
 
-升级时移除旧的 `AQA_DATABASE_URL` 和 `AQA_REDIS_URL`，保留上版 Secret 备份供回滚使用。可选 `AQA_PROXY_DATABASE_URL` 为代理连接同一库的只读账号，至少可查 `model_configs`。模型表可为空，管理员登录后在「AI 模型」配置模型和路由。供应商环境变量按模型引用单独注入。沙箱任务需要数据库和部分任务密钥，仅运行受信任的测试任务。
+升级时移除旧的 `AQA_DATABASE_URL` 和 `AQA_REDIS_URL`，保留上版 Secret 备份供回滚使用。可选 `AQA_PROXY_DATABASE_URL` 指向同一平台库。代理账号需要 `model_configs` 的 SELECT 和 `model_requests` 的 INSERT 权限。模型表可为空，管理员登录后在「AI 模型」配置模型和路由。供应商环境变量按模型引用单独注入。沙箱任务需要数据库和部分任务密钥，仅运行受信任的测试任务。
 
 ### 数据库初始化或升级
 
@@ -123,8 +123,8 @@ kubectl --context "$CTX" -n "$NS" get secret aqa-secrets -o name
 |---|---|
 | 首次部署，数据库尚不存在 | 准备 AQA 专用空库和可用账号 → 迁移建表 → 初始化基础数据 → 核验 → 05 预检 |
 | 已有空库 | 跳过建库，从迁移建表开始 |
-| 已有表，版本低于 `0014` | 按第 4 节停发、排空并备份 → 迁移到目标版本 → 核验 → 05 预检。无需重放基础数据 |
-| 已是 `0014` | 可跳过迁移。若刚建完表还未初始化，先完成基础数据初始化 |
+| 已有表，版本低于 `0015` | 按第 4 节停发、排空并备份 → 迁移到目标版本 → 核验 → 05 预检。无需重放基础数据 |
+| 已是 `0015` | 可跳过迁移。若刚建完表还未初始化，先完成基础数据初始化 |
 | 已有业务表但查不到迁移版本，或版本高于镜像要求 | 停止发布，由 DBA 核对目标库、迁移历史和镜像版本，不要按空库处理 |
 
 #### 首次建库与连接检查
@@ -159,7 +159,7 @@ kubectl --context "$CTX" -n "$NS" get secret aqa-secrets "$PULL" -o name
 
 #### 方式一 · 手动创建迁移 Job（推荐）
 
-[测试清单](test/aqa-migrate-job.yaml)和[生产清单](prod/aqa-migrate-job.yaml)中的 `aqa-migrate-job` 均运行在 AQA 控制面，只迁移 AQA 平台库。使用与本次 API 相同的镜像，执行 `alembic upgrade head`，当前目标版本为 `0014`。空库建表，已有库执行待应用的迁移，已达目标则不重复执行。
+[测试清单](test/aqa-migrate-job.yaml)和[生产清单](prod/aqa-migrate-job.yaml)中的 `aqa-migrate-job` 均运行在 AQA 控制面，只迁移 AQA 平台库。使用与本次 API 相同的镜像，执行 `alembic upgrade head`，当前目标版本为 `0015`。空库建表，已有库执行待应用的迁移，已达目标则不重复执行。
 
 Job 从 `aqa-config` 逐项读取 MySQL 地址、端口、库名和用户名，从 `aqa-secrets` 只读取 `AQA_DATABASE_PASSWORD`，无需 Redis、NFS、模型或沙箱权限。确认连接指向正确的环境和数据库，迁移账号需要相应的 DDL 和数据读写权限。若应用账号无 DDL 权限，单独下发包含同名键的迁移 Secret，修改迁移清单中的 `secretKeyRef.name`，用户名不同时将 `AQA_DATABASE_USERNAME` 指到迁移账号。运行账号与迁移账号必须指向同一库。
 
@@ -192,18 +192,20 @@ kubectl --context "$CTX" -n "$NS" logs job/aqa-migrate-job
 
 ```bash
 # 空库
-uv run --locked aqa db sql 0014 > init.sql
-# 已有库从 0013 升级
-uv run --locked aqa db sql 0013:0014 > upgrade-from-0013.sql
+uv run --locked aqa db sql 0015 > init.sql
+# 已有库从 0014 升级
+uv run --locked aqa db sql 0014:0015 > upgrade-from-0014.sql
 ```
 
 #### 迁移后核验与基础数据
 
-两种迁移方式完成后，均需在目标库执行以下查询，确认库名正确且版本为 `0014`。若结果不符，停止发布。
+两种迁移方式完成后，均需在目标库执行以下查询，确认库名正确且版本为 `0015`。若结果不符，停止发布。
 
 ```sql
 SELECT DATABASE() AS db_name, version_num FROM alembic_version;
 ```
+
+**旧库升级至 0015** 后，模型代理直接写入 `model_requests`，无需挂载共享盘。若要保留历史统计，在旧代理停止写入后，从同一环境的 NFS 目录读取 `.aqa/usage/usage.jsonl`，按[历史用量导入说明](../../services/provider-proxy/README.md#历史用量导入)执行。新代理的 `/ready` 会检查写入权限。
 
 **新库首次初始化**使用 [init_data.sql](../../docs/sql/init_data.sql)。该脚本创建缺失的 `admin` 账号，并补齐默认评审清单、报告模板和全局配额。已有管理员的密码不会重置。共享测试环境和生产环境均不要导入 `dev_users.sql`。
 
@@ -367,7 +369,7 @@ kubectl --context "$CTX" -n "$SB" get events --sort-by=.metadata.creationTimesta
 | 现象 | 检查 |
 |---|---|
 | ImagePullBackOff | 当前空间的仓库 Secret、仓库项目、标签与节点架构 |
-| 预检失败或 API 503 | Job 日志、密钥格式、数据库连接及 0014 表结构、NFS 目录写权限 |
+| 预检失败或 API 503 | Job 日志、密钥格式、数据库连接及 0015 表结构、NFS 目录写权限 |
 | 任务连不上数据库 | 平台库检查 aqa-config 和 aqa-secrets。被测库检查项目内的只读连接、账号权限和沙箱出站规则 |
 | 沙箱创建 403 或 Pending | 跨空间 RoleBinding、Job/Secret 权限、配额、PVC 和调度事件 |
 | 任务启动后访问超时 | DNS 标签、NetworkPolicy 目标 IP 与端口、平台库地址、模型代理 |
@@ -382,7 +384,7 @@ export REGISTRY=registry.example.com/team/aqa-test
 export TAG="${imageversion:-$(git rev-parse --short=12 HEAD)}"
 bash scripts/k8s-images.sh build
 mkdir -p dist
-uv run --locked aqa db sql 0014 > dist/init.sql
+uv run --locked aqa db sql 0015 > dist/init.sql
 API_IMAGE="$REGISTRY/aqa-api:$TAG" PROXY_IMAGE="$REGISTRY/aqa-provider-proxy:$TAG" \
   WEB_IMAGE="${WEB_REGISTRY:-$REGISTRY}/aqa-web:$TAG" \
   bash scripts/smoke_enterprise.sh dist/init.sql
@@ -394,7 +396,7 @@ bash scripts/k8s-images.sh push
 
 ## 6. 物料与外部通知接入
 
-按第 2 节升级至 `0014` 后，字段注释已补齐，模型配置保存在 `model_configs`。 `case_materials` 保存历史文件原文，`callback_tickets` 保存收件状态和短时密文。数据库和备份按项目数据要求管理。MySQL 的 `max_allowed_packet` 需容纳 8 MiB 文件和插入语句，网关需允许 multipart 开销。为沙箱按一批用例的生效文件总量预留临时盘，账号互斥会为每个执行中的 pytest 批次占用一个专用 MySQL 连接。
+按第 2 节升级至 `0015` 后，字段注释已补齐，模型配置保存在 `model_configs`。 `case_materials` 保存历史文件原文，`callback_tickets` 保存收件状态和短时密文。数据库和备份按项目数据要求管理。MySQL 的 `max_allowed_packet` 需容纳 8 MiB 文件和插入语句，网关需允许 multipart 开销。为沙箱按一批用例的生效文件总量预留临时盘，账号互斥会为每个执行中的 pytest 批次占用一个专用 MySQL 连接。
 
 通知功能默认关闭。需要时在 `aqa-secrets` 设置以下值，重启读取配置的 API 和 Worker，再启动新任务。
 

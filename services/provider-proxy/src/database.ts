@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createPool, type PoolOptions, type RowDataPacket } from "mysql2/promise";
 import { buildLoadedConfig, ConfigError, type Env, type LoadedConfig } from "./config.js";
+import { mysqlRecorder } from "./recorder.js";
 
 function databaseConnection(env: Env): PoolOptions {
   const dsn = env.AQA_PROXY_DATABASE_URL?.trim() || (!env.AQA_DATABASE_HOST && env.AQA_DATABASE_URL?.trim());
@@ -80,5 +81,5 @@ export function openModelDatabase(env: Env) {
     });
     return rows[0]?.config_json;
   });
-  return { load, close: () => pool.end() };
+  return { load, recorder: mysqlRecorder(pool), close: () => pool.end() };
 }

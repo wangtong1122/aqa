@@ -12,10 +12,9 @@ RUN npm run build && npm prune --omit=dev --no-audit --no-fund
 
 FROM node:20-bookworm-slim AS runtime
 ENV NODE_ENV=production \
-    AQA_HOME=/data \
     AQA_PROXY_PORT=8790
 WORKDIR /app
-# 应用文件归 root 所有且只读；进程以非 root uid 10000 运行，仅写入挂载的 /data（usage / trace）。
+# 应用文件归 root 所有且只读；进程以非 root uid 10000 运行，模型用量写入平台 MySQL。
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./

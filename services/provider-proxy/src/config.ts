@@ -1,11 +1,4 @@
-import { dirname, isAbsolute, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
-
-/** 服务根目录（services/provider-proxy）；src/ 与 dist/ 下的本文件都位于其下一层。 */
-export const SERVICE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-/** 仓库根目录（aqa）。容器内该推导无意义，应显式设置 AQA_HOME。 */
-export const REPO_ROOT = resolve(SERVICE_ROOT, "..", "..");
 
 export class ConfigError extends Error {
   override name = "ConfigError";
@@ -31,7 +24,6 @@ const headerNameSchema = z
 
 const traceSchema = z.object({
   enabled: z.boolean().default(false),
-  dir: z.string().min(1).default(".aqa/traces"),
   max_preview_bytes: z.number().int().min(0).max(16 * 1024 * 1024).default(65536),
 });
 
@@ -40,7 +32,6 @@ const proxySchema = z.object({
   port: z.number().int().min(1).max(65535).default(8790),
   task_token_secret_env: envNameSchema.default("AQA_TASK_TOKEN_SECRET"),
   allow_unauthenticated: z.boolean().default(false),
-  usage_log: z.string().min(1).default(".aqa/usage/usage.jsonl"),
   // zod 4 中 default 不会再解析默认值，嵌套默认值需要 prefault。
   trace: traceSchema.prefault({}),
 });
@@ -138,17 +129,14 @@ export type ModelConfig = Omit<ParsedModelConfig, "supports_vision"> & {
   supports_vision?: boolean;
 };
 
-/** 运行期配置：校验后的配置 + 解析后的路径与密钥。 */
+/** 运行期配置：校验后的配置 + 解析后的密钥。 */
 export type LoadedConfig = {
   /** 配置来源（主库或 "<inline>"）。 */
   source: string;
   config: ModelsConfig;
-  /** 相对路径的解析基准（AQA_HOME 或仓库根目录）。 */
-  home: string;
   host: string;
   port: number;
-  usageLogPath: string;
-  trace: { enabled: boolean; dir: string; maxPreviewBytes: number };
+  trace: { enabled: boolean; maxPreviewBytes: number };
   /** 任务 token 的 HMAC 密钥；仅在 allowUnauthenticated 时允许缺失。 */
   taskTokenSecret?: string;
   allowUnauthenticated: boolean;
@@ -158,7 +146,7 @@ export type LoadedConfig = {
 
 export type Env = Record<string, string | undefined>;
 
-/** 校验数据库快照，解析路径与密钥。 */
+/** 校验数据库快照，解析密钥。 */
 export function buildLoadedConfig(raw: unknown, env: Env = process.env, source = "<inline>"): LoadedConfig {
   const parsed = modelsConfigSchema.safeParse(raw);
   if (!parsed.success) {
@@ -200,9 +188,6 @@ export function buildLoadedConfig(raw: unknown, env: Env = process.env, source =
     }
   }
 
-  const home = resolve(env.AQA_HOME?.trim() || REPO_ROOT);
-  const resolvePath = (value: string) => (isAbsolute(value) ? value : resolve(home, value));
-
   const port = env.AQA_PROXY_PORT ? Number(env.AQA_PROXY_PORT) : config.proxy.port;
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new ConfigError(`AQA_PROXY_PORT 非法：${env.AQA_PROXY_PORT}`);
@@ -211,13 +196,10 @@ export function buildLoadedConfig(raw: unknown, env: Env = process.env, source =
   return {
     source,
     config,
-    home,
     host: env.AQA_PROXY_HOST?.trim() || config.proxy.host,
     port,
-    usageLogPath: resolvePath(config.proxy.usage_log),
     trace: {
       enabled: config.proxy.trace.enabled,
-      dir: resolvePath(config.proxy.trace.dir),
       maxPreviewBytes: config.proxy.trace.max_preview_bytes,
     },
     taskTokenSecret,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, Float, ForeignKey, Integer, String
+from sqlalchemy import JSON, BigInteger, Boolean, Float, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aqa.db.models.common import MEDIUM_TEXT, UTCDateTime, _now, _table_args, _uuid
@@ -24,6 +24,39 @@ class ModelConfigRow(Base):
     updated_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), default=_now, onupdate=_now, comment="最后更新时间"
     )
+
+
+class ModelRequestRow(Base):
+    """代理每次转发一条，独立于按智能体会话统计的 UsageRow。"""
+
+    __tablename__ = "model_requests"
+    __table_args__ = _table_args(
+        Index("ix_model_requests_project_id_model_alias", "project_id", "model_alias"),
+        Index("ix_model_requests_model_alias", "model_alias"),
+        Index("ix_model_requests_task_id", "task_id"),
+        Index("ix_model_requests_created_at", "created_at"),
+        comment="模型代理请求明细",
+    )
+
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True, comment="请求唯一标识")
+    project_id: Mapped[str] = mapped_column(String(64), comment="所属项目标识，匿名请求为空字符串")
+    task_id: Mapped[str] = mapped_column(String(160), comment="任务标识")
+    workflow: Mapped[str] = mapped_column(String(64), comment="工作流")
+    model_alias: Mapped[str] = mapped_column(String(255), comment="模型别名")
+    provider: Mapped[str] = mapped_column(String(255), comment="供应商名称")
+    upstream_model: Mapped[str] = mapped_column(MEDIUM_TEXT, comment="上游模型名称")
+    endpoint: Mapped[str] = mapped_column(String(64), comment="代理接口")
+    stream: Mapped[bool] = mapped_column(Boolean(), comment="是否流式响应")
+    status: Mapped[int] = mapped_column(Integer(), comment="客户端 HTTP 状态码")
+    outcome: Mapped[str] = mapped_column(String(16), comment="调用结果（completed、failed 或 cancelled）")
+    duration_ms: Mapped[int] = mapped_column(BigInteger(), comment="请求耗时（毫秒）")
+    input_tokens: Mapped[int] = mapped_column(BigInteger(), comment="输入 Token 数")
+    output_tokens: Mapped[int] = mapped_column(BigInteger(), comment="输出 Token 数")
+    cache_read_input_tokens: Mapped[int | None] = mapped_column(BigInteger(), comment="读取缓存的输入 Token 数")
+    cache_creation_input_tokens: Mapped[int | None] = mapped_column(BigInteger(), comment="创建缓存的输入 Token 数")
+    error: Mapped[str | None] = mapped_column(MEDIUM_TEXT, comment="脱敏后的错误信息")
+    trace: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), comment="按需记录的脱敏请求与响应预览")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), comment="请求结束时间（UTC）")
 
 
 class AuditRow(Base):

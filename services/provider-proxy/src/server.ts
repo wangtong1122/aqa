@@ -17,7 +17,7 @@ async function main() {
     database = openModelDatabase(process.env);
     // 启动只解析进程配置。连接池按需建连，模型在鉴权后的请求中读取。
     loaded = buildLoadedConfig({ providers: {}, models: {} }, process.env, "environment");
-    ctx = createProxyContext(loaded, process.env, logger);
+    ctx = createProxyContext(loaded, process.env, logger, database.recorder);
     ctx.loadModels = database.load;
     app = createProxyApp(ctx);
   } catch (error) {
@@ -42,9 +42,7 @@ async function main() {
       host: loaded.host,
       port: loaded.port,
       config: "mysql:model_configs",
-      usage_log: loaded.usageLogPath,
-      trace_enabled: loaded.trace.enabled,
-      trace_dir: loaded.trace.enabled ? loaded.trace.dir : undefined,
+      usage: "mysql:model_requests",
       allow_unauthenticated: loaded.allowUnauthenticated,
     });
   });

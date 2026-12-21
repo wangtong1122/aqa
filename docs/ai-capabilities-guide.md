@@ -68,7 +68,7 @@ flowchart TB
 - **统一模型协议代理（[proxy.ts](../services/provider-proxy/src/proxy.ts) · [anthropic-chat-translator.ts](../services/provider-proxy/src/translator/anthropic-chat-translator.ts)）**  
   - **密钥不出代理**：Agent 子进程与业务请求不持上游真实 API Key，仅持由 [secrets.py](../src/aqa/secrets.py) 签发的短效 HMAC-SHA256 令牌 `aqa1.<payload>.<sig>`。
   - **协议互转与苍穹签名**：验证令牌并解析别名路由后，透明完成 **Anthropic ⇄ OpenAI** 互转（覆盖非流式与流式 SSE 状态机、`thinking`/`reasoning_content`、`tool_calls`、以及按模型 `supports_vision` 开关分流 `tool_result` 图片）；对苍穹平台动态生成 `csid` 与 Base64 数据回流头。
-  - **密文热重载与用量追踪**：支持 `enc:v1:`（AES-256-GCM）加密模型独立 Key 与平台共享 Key 实时解密、每次请求前从 MySQL 的 `model_configs` 表读取配置、旁路记录脱敏 Token 用量至 `.aqa/usage/usage.jsonl`。
+  - **密文热重载与用量追踪**：支持 `enc:v1:`（AES-256-GCM）加密模型独立 Key 与平台共享 Key 实时解密、每次请求前从 MySQL 的 `model_configs` 表读取配置、旁路记录脱敏 Token 用量至 MySQL 的 `model_requests` 表。
   - **分环节独立模型路由（[config.py](../src/aqa/config.py)）**：支持 `default`、`rule_extraction`、`case_design`、`case_import`、`case_review`、`script_generation`、`failure_triage`、`exploration`、`ai_login`、`vision`、`full_auto`，单次发起任务时亦可临时覆盖模型。
 
 ### 2. AI 的“眼睛”：ContextHub 全量原生上下文物化（`.aqa-context/`）

@@ -110,7 +110,9 @@ def test_workloads_and_services(manifests):
         if role in ("preflight", "api", "provider-proxy", "worker", "scheduler"):
             assert {"configMapRef": {"name": "aqa-config"}} in container["envFrom"]
             assert {"secretRef": {"name": "aqa-secrets"}} in container["envFrom"]
+        assert all(m.get("subPath") != ".aqa" for m in container.get("volumeMounts", []))
         if role == "provider-proxy":
+            assert "volumes" not in pod
             assert container["readinessProbe"]["httpGet"]["path"] == "/ready"
             assert container["livenessProbe"]["httpGet"]["path"] == "/health"
         if doc["kind"] == "Job":

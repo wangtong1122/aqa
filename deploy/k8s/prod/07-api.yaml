@@ -71,10 +71,6 @@ spec:
             - name: data
               mountPath: /opt/aqa/skills
               subPath: skills
-            - name: data
-              mountPath: /opt/aqa/.aqa
-              subPath: .aqa
-              readOnly: true
           livenessProbe:
             httpGet:
               path: /api/v1/health

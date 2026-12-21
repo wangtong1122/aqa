@@ -112,7 +112,7 @@ flowchart TB
 | :--- | :--- |
 | `aqa-api` | FastAPI 接口、SSE 实时流、本地账号与项目权限管理、AI 测试规范（Skills）在线编辑、版本报告（MD/HTML/Word）与提测 Webhook |
 | `aqa-web` | Vue 3 + Element Plus + ECharts 控制台（11 页完整工作台，全站通俗化中文表达，见 §7） |
-| `aqa-provider-proxy` | 模型协议转换代理（Node，复用 `data-agent`）：Anthropic ⇄ OpenAI、苍穹签名、`enc:v1:` 加密 API Key 解密、配置文件热重载、用量与脱敏 trace |
+| `aqa-provider-proxy` | 模型协议转换代理（Node，复用 `data-agent`）：Anthropic ⇄ OpenAI、苍穹签名、`enc:v1:` 加密 API Key 解密、从 MySQL 加载配置、向 MySQL 写入用量与脱敏追踪 |
 | `aqa-ingest` | 多格式文档与原型图解析（`doc/docx/xlsx/md/csv/pdf/png/jpg/webp/html`），支持附件重新解析 |
 | `aqa-sandbox-driver` | Worker 领取 MySQL 任务后启动沙箱（`docker` / `kubernetes`）、`aqa worker-exec` 容器内执行入口、MySQL 事件游标补读 与任务强制终止销毁容器 |
 | `aqa-agent` | Claude Agent SDK 封装：按工作流配置 Prompt、5 套 Skills、工具白名单、Hooks；全过程事件落盘并写入任务遥测（供页面任务工作台展示推理/工具轨迹、提示词与 Token 统计） |

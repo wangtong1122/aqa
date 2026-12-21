@@ -1,43 +1,7 @@
-import { appendFile, mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import type { Pool } from "mysql2/promise";
 import type { Logger } from "./logger.js";
-import { redactData } from "./redact.js";
+import { cleanLogValue, redactData } from "./redact.js";
 
-/**
- * 串行追加 JSONL 的写入器：同一进程内保证行顺序，写失败只告警不抛出。
- * flush() 供优雅退出和测试等待所有挂起写入完成。
- */
-export class JsonlAppender {
-  private chain: Promise<void> = Promise.resolve();
-  private readonly createdDirs = new Set<string>();
-
-  constructor(private readonly logger: Logger, private readonly label: string) {}
-
-  append(filePath: string, record: unknown) {
-    const line = `${JSON.stringify(record)}\n`;
-    // 同一写入器按入队顺序追加整行。单次写入失败在链内处理，避免后续记录也被跳过。
-    this.chain = this.chain.then(async () => {
-      try {
-        const dir = dirname(filePath);
-        if (!this.createdDirs.has(dir)) {
-          await mkdir(dir, { recursive: true });
-          this.createdDirs.add(dir);
-        }
-        await appendFile(filePath, line, "utf8");
-      } catch (error) {
-        this.logger.warn(`${this.label} 写入失败`, {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    });
-  }
-
-  flush(): Promise<void> {
-    return this.chain;
-  }
-}
-
-/** 按任务记录的用量行（usage JSONL）。 */
 export type UsageRecord = {
   ts: string;
   request_id: string;
@@ -62,22 +26,6 @@ export type UsageRecord = {
 };
 
 export type RequestOutcome = "completed" | "failed" | "cancelled";
-
-export class UsageRecorder {
-  private readonly appender: JsonlAppender;
-
-  constructor(private readonly filePath: string, logger: Logger) {
-    this.appender = new JsonlAppender(logger, "usage 日志");
-  }
-
-  record(entry: UsageRecord) {
-    this.appender.append(this.filePath, entry);
-  }
-
-  flush() {
-    return this.appender.flush();
-  }
-}
 
 export type TraceRecord = {
   ts: string;
@@ -104,40 +52,56 @@ export type TraceRecord = {
   error?: string;
 };
 
-/**
- * 请求 trace 写入器：<dir>/<YYYY-MM-DD>-provider.jsonl（日期按北京时间）。
- * 落盘前统一脱敏（Authorization / x-api-key / token / csid / 图片 Base64 等）。
- */
-export class TraceWriter {
-  private readonly appender: JsonlAppender;
+export interface RequestRecorder {
+  ready(): Promise<void>;
+  record(usage: UsageRecord, trace?: unknown): Promise<void>;
+}
 
-  constructor(
-    private readonly options: { enabled: boolean; dir: string; maxPreviewBytes: number },
-    logger: Logger
-  ) {
-    this.appender = new JsonlAppender(logger, "trace");
-  }
-
-  get enabled() {
-    return this.options.enabled;
-  }
-
-  get maxPreviewBytes() {
-    return this.options.enabled ? this.options.maxPreviewBytes : 0;
-  }
-
-  write(entry: TraceRecord) {
-    if (!this.options.enabled) return;
-    const file = join(this.options.dir, `${formatChinaDate(new Date())}-provider.jsonl`);
-    this.appender.append(file, redactData(entry));
-  }
-
-  flush() {
-    return this.appender.flush();
+/** 响应已结束。用相同的请求 ID 重试一次，避免超大的追踪数据影响用量入库。 */
+export async function saveRequest(recorder: RequestRecorder, logger: Logger, usage: UsageRecord, trace?: TraceRecord) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await recorder.record(usage, attempt === 0 && trace ? redactData(trace) : undefined);
+      return;
+    } catch (error) {
+      // 首次写入已提交但确认超时时，重试可能遇到相同的主键。
+      const code = (error as { code?: string })?.code;
+      if (code === "ER_DUP_ENTRY") return;
+      const fields = { request_id: usage.request_id, code };
+      if (attempt === 0) logger.warn("模型请求写入失败，仅重试用量", fields);
+      else logger.error("模型用量写入失败", fields);
+    }
   }
 }
 
-export function formatChinaDate(date: Date) {
-  const china = new Date(date.getTime() + 8 * 60 * 60 * 1000);
-  return china.toISOString().slice(0, 10);
+const INSERT = `INSERT INTO model_requests (
+  request_id, project_id, task_id, workflow, model_alias, provider, upstream_model,
+  endpoint, stream, status, outcome, duration_ms, input_tokens, output_tokens,
+  cache_read_input_tokens, cache_creation_input_tokens, error, trace, created_at
+)`;
+
+export function mysqlRecorder(pool: Pool): RequestRecorder {
+  return {
+    async ready() {
+      // 校验表结构与 INSERT 权限，探针不产生任何用量记录。
+      await pool.query({
+        sql: `${INSERT} SELECT '', '', '', '', '', '', '', '', 0, 0, '', 0, 0, 0, NULL, NULL, NULL, NULL, UTC_TIMESTAMP() WHERE FALSE`,
+        timeout: 3000,
+      });
+    },
+    async record(r, trace) {
+      const values = [
+        r.request_id, r.project, r.task_id, r.workflow, r.model_alias, r.provider, r.upstream_model,
+        r.endpoint, r.stream, r.status, r.outcome, r.duration_ms, r.input_tokens, r.output_tokens,
+        r.cache_read_input_tokens ?? null, r.cache_creation_input_tokens ?? null,
+        r.error ? cleanLogValue(r.error).slice(0, 2000) : null, trace == null ? null : JSON.stringify(trace),
+        new Date(r.ts).toISOString().slice(0, 23).replace("T", " "),
+      ];
+      await pool.execute({
+        sql: `${INSERT} VALUES (${values.map(() => "?").join(",")})`,
+        values,
+        timeout: 5000,
+      });
+    },
+  };
 }

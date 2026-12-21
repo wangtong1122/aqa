@@ -56,6 +56,7 @@ from aqa.db.tables import (
     DefectRow,
     ExplorationSessionRow,
     ModelConfigRow,
+    ModelRequestRow,
     ProjectMemberRow,
     ProjectRow,
     QuotaRow,
@@ -428,7 +429,7 @@ def get_cockpit(
         "top_risks": top_risks,
         "version_trend": version_trend,
         "recent_runs": recent_runs,
-        "usage": _aggregate_usage(project_id),
+        "usage": _aggregate_usage(db, project_id),
     }
 
 
@@ -821,29 +822,22 @@ def _public_models(config: ModelsConfig) -> dict[str, Any]:
     return {"providers": providers, "models": models, "routes": config.routes}
 
 
-def _aggregate_usage(project_id: str | None = None) -> dict[str, Any]:
-    usage_file = aqa_home() / ".aqa" / "usage" / "usage.jsonl"
-    by_model: dict[str, dict[str, int]] = {}
-    total_in = total_out = total_reqs = 0
-    if usage_file.exists():
-        for line in usage_file.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if project_id and rec.get("project") and rec.get("project") != project_id:
-                continue
-            m = rec.get("model_alias") or "unknown"
-            entry = by_model.setdefault(m, {"requests": 0, "input_tokens": 0, "output_tokens": 0})
-            entry["requests"] += 1
-            entry["input_tokens"] += int(rec.get("input_tokens") or 0)
-            entry["output_tokens"] += int(rec.get("output_tokens") or 0)
-            total_reqs += 1
-            total_in += int(rec.get("input_tokens") or 0)
-            total_out += int(rec.get("output_tokens") or 0)
-    return {"requests": total_reqs, "input_tokens": total_in, "output_tokens": total_out, "by_model": by_model}
+def _aggregate_usage(db: Session, project_id: str | None = None) -> dict[str, Any]:
+    stmt = select(
+        ModelRequestRow.model_alias,
+        func.count(),
+        func.sum(ModelRequestRow.input_tokens),
+        func.sum(ModelRequestRow.output_tokens),
+    ).group_by(ModelRequestRow.model_alias)
+    if project_id is not None:
+        stmt = stmt.where(ModelRequestRow.project_id == project_id)
+
+    by_model = {
+        alias: {"requests": count, "input_tokens": int(inputs), "output_tokens": int(outputs)}
+        for alias, count, inputs, outputs in db.execute(stmt)
+    }
+    totals = {key: sum(row[key] for row in by_model.values()) for key in ("requests", "input_tokens", "output_tokens")}
+    return {**totals, "by_model": by_model}
 
 
 @router.get("/models")
@@ -859,7 +853,7 @@ def get_models_config(
         proxy_ok = False
     return {
         "proxy_url": settings.proxy_url, "proxy_healthy": proxy_ok,
-        **_public_models(cfg), "usage": _aggregate_usage(),
+        **_public_models(cfg), "usage": _aggregate_usage(db),
     }
 
 

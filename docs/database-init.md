@@ -22,7 +22,7 @@ uv run --locked aqa db sql > init.sql
 mysql -h HOST -u USER -p --default-character-set=utf8mb4 aqa_platform < init.sql
 ```
 
-下文的 `HOST`、`USER` 和 `aqa_platform` 按环境替换。已建库时查询 `SELECT version_num FROM alembic_version;`，只执行与起始版本匹配的增量脚本。例如从 `0013` 升至 `0014` 时可用 `uv run --locked aqa db sql 0013:0014` 导出。切勿在已有库重放全量 DDL。
+下文的 `HOST`、`USER` 和 `aqa_platform` 按环境替换。已建库时查询 `SELECT version_num FROM alembic_version;`，只执行与起始版本匹配的增量脚本。例如从 `0014` 升至 `0015` 时可用 `uv run --locked aqa db sql 0014:0015` 导出。切勿在已有库重放全量 DDL。
 
 ## 2. 生产或共享环境
 

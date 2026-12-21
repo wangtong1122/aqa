@@ -52,10 +52,6 @@ spec:
             - name: data
               mountPath: /opt/aqa/skills
               subPath: skills
-            - name: data
-              mountPath: /opt/aqa/.aqa
-              subPath: .aqa
-              readOnly: true
           resources:
             requests:
               cpu: 250m

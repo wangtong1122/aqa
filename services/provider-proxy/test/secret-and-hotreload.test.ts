@@ -1,8 +1,5 @@
 import { strict as assert } from "node:assert";
 import { createCipheriv, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 import { databaseLoader } from "../src/database.js";
 import { createLogger } from "../src/logger.js";
@@ -10,7 +7,7 @@ import { createProxyApp, createProxyContext } from "../src/proxy.js";
 import { decryptSecretValue } from "../src/secret.js";
 import { signTaskToken } from "../src/task-token.js";
 import { buildForwardHeaders } from "../src/upstream.js";
-import { TEST_SECRET, testLimiter } from "./helpers.js";
+import { TEST_SECRET, testLimiter, testRecorder } from "./helpers.js";
 
 function encryptLikePython(plain: string, keyB64: string): string {
   const key = Buffer.from(keyB64, "base64");
@@ -106,11 +103,10 @@ test("model keys are isolated and Cangqiong always uses its fixed AppID", () => 
 });
 
 test("empty database starts and picks up the first encrypted model without a restart", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "aqa-hotreload-"));
   const keyB64 = randomBytes(32).toString("base64");
   const encKey = encryptLikePython("sk-reloaded-777", keyB64);
 
-  const env = { AQA_TASK_TOKEN_SECRET: TEST_SECRET, AQA_SECRET_KEY: keyB64, AQA_HOME: dir, NODE_ENV: "test" };
+  const env = { AQA_TASK_TOKEN_SECRET: TEST_SECRET, AQA_SECRET_KEY: keyB64, NODE_ENV: "test" };
   let stored: string | undefined;
   const load = databaseLoader(env, async () => stored);
   const loaded = await load();
@@ -128,7 +124,7 @@ test("empty database starts and picks up the first encrypted model without a res
     );
   };
 
-  const ctx = createProxyContext(loaded, env, createLogger({ level: "error" }), { fetchImpl: fakeFetch, limiter: testLimiter });
+  const ctx = createProxyContext(loaded, env, createLogger({ level: "error" }), testRecorder, { fetchImpl: fakeFetch, limiter: testLimiter });
   ctx.loadModels = load;
   const app = createProxyApp(ctx);
   await new Promise<void>((r) => app.server.listen(0, "127.0.0.1", r));
@@ -160,6 +156,5 @@ test("empty database starts and picks up the first encrypted model without a res
   } finally {
     app.server.close();
     await app.idle();
-    rmSync(dir, { recursive: true, force: true });
   }
 });
