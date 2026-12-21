@@ -259,7 +259,7 @@ class RuntimeSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="AQA_", extra="ignore")
 
-    proxy_url: str = "http://127.0.0.1:8790"
+    proxy_url: str = "http://127.0.0.1:4810/proxy"
     task_token_secret: str = ""
     claude_cli_path: str | None = None
     max_turns_rule_extraction: int = 240

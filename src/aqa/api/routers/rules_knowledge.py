@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version
@@ -181,13 +182,16 @@ async def import_history_files(
     assert_project_access(db, user, project_id)
     dest_dir = storage_root() / project_id / "knowledge"
     dest_dir.mkdir(parents=True, exist_ok=True)
-    v_url, v_tok, v_model = _vision_params(project_id)
+    # 识图会同步调用本进程的 /proxy，解析期间必须让出事件循环。
+    v_url, v_tok, v_model = await run_in_threadpool(_vision_params, project_id)
     imported = []
     for uf in files:
         fname = safe_upload_filename(uf.filename, fallback=f"upload-{uuid.uuid4().hex[:6]}.txt")
         saved = dest_dir / f"{uuid.uuid4().hex[:8]}_{fname}"
         saved.write_bytes(await uf.read())
-        parsed = parse_file(saved, vision_endpoint=v_url, vision_token=v_tok, vision_model=v_model)
+        parsed = await run_in_threadpool(
+            parse_file, saved, vision_endpoint=v_url, vision_token=v_tok, vision_model=v_model
+        )
         row = KnowledgeDocRow(
             project_id=project_id, title=clip_str(fname, 200), category=clip_str(category, 48, default="history_req"),
             content_md=parsed.markdown or f"解析失败：{parsed.error}",

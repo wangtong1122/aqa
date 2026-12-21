@@ -53,10 +53,7 @@ spec:
                 operator: In
                 values:
                   - test-aqa-api
-                  - test-aqa-provider-proxy
       ports:
-        - protocol: TCP
-          port: 8790
         - protocol: TCP
           port: 4810
 ---

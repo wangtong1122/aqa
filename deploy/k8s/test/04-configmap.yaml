@@ -13,7 +13,7 @@ data:
   AQA_REDIS_TIMEOUT: 3s
   AQA_PREFIX: aqa_test
   AQA_MODEL_LIMITS: '{"*":8}'
-  AQA_PROXY_URL: http://aqa-provider-proxy.aqa-test.svc:8790
+  AQA_PROXY_URL: http://aqa-api.aqa-test.svc:4810/proxy
   AQA_PROFILE: production
   AQA_EXECUTION_MODE: kubernetes
   AQA_SANDBOX_IMAGE: registry.example.com/team/aqa-test/aqa-sandbox:REPLACE_TAG

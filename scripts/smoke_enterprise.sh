@@ -6,7 +6,7 @@ sql="${1:?请传入离线导出的 init.sql 路径}"
 test -s "$sql" || { echo "找不到建库脚本 $sql" >&2; exit 1; }
 network="aqa-smoke-$(openssl rand -hex 6)"
 cleanup() {
-    for id in "${web:-}" "${api:-}" "${proxy:-}" "${redis_id:-}" "${db:-}"; do
+    for id in "${web:-}" "${api:-}" "${redis_id:-}" "${db:-}"; do
         if [[ -n "$id" ]]; then docker rm -f -v "$id" >/dev/null 2>&1 || true; fi
     done
     docker network rm "$network" >/dev/null
@@ -56,14 +56,12 @@ with session_scope() as db:
     ensure_defaults(db)
 '
 api=$(docker run -d "${common[@]}" --network-alias aqa-api -e AQA_PROFILE=production -e AQA_ADMIN_PASSWORD \
-    -e AQA_PROXY_URL=http://proxy:8790 \
+    -e AQA_PROXY_URL=http://127.0.0.1:4810/proxy \
     "${API_IMAGE:-aqa-api:enterprise}")
 for ((n=0; n<60; n++)); do
     if docker exec "$api" python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4810/api/v1/ready')" >/dev/null 2>&1; then break; fi
     sleep 1
 done
-proxy=$(docker run -d "${common[@]}" --network-alias proxy -e AQA_PROXY_HOST=0.0.0.0 \
-    "${PROXY_IMAGE:-aqa-provider-proxy:enterprise}")
 # 可选 Web 验收，按 K8s 的 UID、只读根文件系统与服务 DNS 运行。
 if [[ -n ${WEB_IMAGE:-} ]]; then
     web=$(docker run -d --network "$network" --network-alias web --read-only --tmpfs /tmp \

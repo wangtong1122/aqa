@@ -74,16 +74,17 @@ def test_namespaces_rbac_and_storage(manifests):
         ports = {int(config["AQA_REDIS_PORT"])}
     assert config["AQA_K8S_SANDBOX_NAMESPACE"] == sandbox
     assert config["AQA_K8S_DATA_PVC"] == "aqa-data-pvc"
-    assert config["AQA_PROXY_URL"] == f"http://aqa-provider-proxy.{control}.svc:8790"
+    assert config["AQA_PROXY_URL"] == f"http://aqa-api.{control}.svc:4810/proxy"
     policies = {p["metadata"]["name"]: p["spec"] for p in resources("NetworkPolicy")}
     assert set(policies["aqa-sandbox-default-deny"]["policyTypes"]) == {"Ingress", "Egress"}
     peer = policies["aqa-sandbox-allow-control-plane"]["egress"][0]["to"][0]
     assert peer["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] == control
     assert set(peer["podSelector"]["matchExpressions"][0]["values"]) == {
-        svc["spec"]["selector"]["app"]
-        for svc in resources("Service")
-        if svc["metadata"]["name"] in ("aqa-api", "aqa-provider-proxy")
+        svc["spec"]["selector"]["app"] for svc in resources("Service") if svc["metadata"]["name"] == "aqa-api"
     }
+    assert policies["aqa-sandbox-allow-control-plane"]["egress"][0]["ports"] == [
+        {"protocol": "TCP", "port": 4810}
+    ]
     egress = policies["aqa-sandbox-allow-sut-template"]["egress"]
     assert ports.isdisjoint({p["port"] for rule in egress for p in rule["ports"]})
     for rule in egress:
@@ -107,14 +108,10 @@ def test_workloads_and_services(manifests):
         role = container["name"]
         images[role] = container["image"]
         assert pod["imagePullSecrets"] == [{"name": pull}]
-        if role in ("preflight", "api", "provider-proxy", "worker", "scheduler"):
+        if role in ("preflight", "api", "worker", "scheduler"):
             assert {"configMapRef": {"name": "aqa-config"}} in container["envFrom"]
             assert {"secretRef": {"name": "aqa-secrets"}} in container["envFrom"]
         assert all(m.get("subPath") != ".aqa" for m in container.get("volumeMounts", []))
-        if role == "provider-proxy":
-            assert "volumes" not in pod
-            assert container["readinessProbe"]["httpGet"]["path"] == "/ready"
-            assert container["livenessProbe"]["httpGet"]["path"] == "/health"
         if doc["kind"] == "Job":
             assert pod["automountServiceAccountToken"] is False
             if role == "preflight":
@@ -127,7 +124,9 @@ def test_workloads_and_services(manifests):
                 assert container["command"] == ["alembic", "upgrade", "head"]
                 assert "envFrom" not in container
                 fields = {item["name"]: item["valueFrom"] for item in container["env"]}
-                assert set(fields) == {"AQA_DATABASE_" + n for n in ("HOST", "PORT", "NAME", "USERNAME", "PASSWORD")}
+                assert set(fields) == {
+                    "AQA_DATABASE_" + n for n in ("HOST", "PORT", "NAME", "USERNAME", "PASSWORD")
+                }
                 for name, ref in fields.items():
                     if name.endswith("_PASSWORD"):
                         assert ref == {"secretKeyRef": {"name": "aqa-secrets", "key": name}}
@@ -156,18 +155,17 @@ def test_workloads_and_services(manifests):
         "api",
         "worker",
         "scheduler",
-        "provider-proxy",
         "web",
     }
     assert (
         images["api"] == images["worker"] == images["scheduler"] == images["preflight"] == images["migrate"]
     )
     assert len({image.rsplit(":", 1)[-1] for image in images.values()}) == 1
-    for component in ("api", "web", "sandbox", "provider-proxy"):
+    for component in ("api", "web", "sandbox"):
         assert images[component].rsplit("/", 1)[-1].split(":")[0] == f"aqa-{component}"
-    assert len(deployments) == 5
+    assert len(deployments) == 4
     services = [d["spec"] for d in docs if d["kind"] == "Service"]
-    assert len(services) == 3
+    assert len(services) == 2
     for service in services:
         container = deployments[service["selector"]["app"]]
         port = container["ports"][0]

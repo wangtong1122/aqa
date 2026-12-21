@@ -8,9 +8,8 @@ dist/
 build/
 *.egg-info/
 
-# Node (services/provider-proxy & web)
+# Node (web)
 node_modules/
-services/provider-proxy/dist/
 web/dist/
 
 # 运行期产物与本地密钥配置

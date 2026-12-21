@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,6 +35,7 @@ from aqa.config import aqa_home
 from aqa.coordination.dedup import TaskConflict
 from aqa.coordination.redis_client import cache, redis_environment
 from aqa.db.session import get_engine
+from aqa.provider_proxy import proxy, records, upstream
 
 
 @asynccontextmanager
@@ -42,7 +44,10 @@ async def _lifespan(_app: FastAPI):
     load_dotenv(aqa_home() / ".env", override=False)
     redis_environment()
     get_engine()
-    yield
+    _app.state.proxy_settings = upstream.Settings()
+    async with httpx.AsyncHTTPTransport(trust_env=False) as transport:
+        _app.state.proxy_transport = transport
+        yield
 
 
 def create_app() -> FastAPI:
@@ -78,6 +83,9 @@ def create_app() -> FastAPI:
         from starlette.concurrency import run_in_threadpool
         # 先执行路由，审计才能读取鉴权和项目检查写入的请求上下文，以及最终响应状态码。
         response = await call_next(request)
+        # 模型请求有独立的 model_requests 记录，无需写入管理操作审计表。
+        if request.scope.get("endpoint") is proxy.proxy:
+            return response
         if request.method in {"POST", "PUT", "DELETE", "PATCH"}:
             await run_in_threadpool(operations.audit_request, request, response.status_code)
         return response
@@ -93,7 +101,7 @@ def create_app() -> FastAPI:
             with get_engine().connect() as conn:
                 # LIMIT 0 仍会校验表和列是否存在，无需业务数据就能发现尚未应用的迁移。
                 conn.execute(text("SELECT scope FROM model_configs LIMIT 0"))
-                conn.execute(text("SELECT project_id, model_alias, input_tokens, output_tokens FROM model_requests LIMIT 0"))
+                records.check_store(conn)
                 conn.execute(text("SELECT id FROM source_snapshots LIMIT 0"))
                 conn.execute(text("SELECT agent_skills FROM projects LIMIT 0"))
                 conn.execute(text("SELECT id FROM ai_evaluations LIMIT 0"))
@@ -106,6 +114,7 @@ def create_app() -> FastAPI:
         cache().ping()
         return {"ok": True}
 
+    app.include_router(proxy.router)
     prefix = "/api/v1"
     for r in (benchmarks.router, callbacks.router, inputs.router, quality.router, operations.router, auth.router, projects.router, project_skills.router, sources.router, rules_knowledge.router, requirements.router,
               test_cases.router, runs_defects.router, explorations.router, cockpit_evolution.router):

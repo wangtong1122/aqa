@@ -60,7 +60,7 @@ class KubernetesSandboxDriver(SandboxDriver):
     def build_secret_manifest(self, spec: TaskLaunchSpec, name: str) -> dict[str, Any]:
         data: dict[str, str] = {
             **sandbox_environment(spec),
-            "AQA_PROXY_URL": spec.proxy_url or os.environ.get("AQA_PROXY_URL", "http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790"),
+            "AQA_PROXY_URL": spec.proxy_url or os.environ.get("AQA_PROXY_URL", "http://aqa-api.aqa-control.svc.cluster.local:4810/proxy"),
             "AQA_SANDBOX": "1",
             "TZ": os.environ.get("TZ", "UTC"),
         }

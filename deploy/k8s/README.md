@@ -9,17 +9,18 @@
 | [test](test/) | `aqa-test` | `aqa-sandbox-test` | `lingji-docker` | `test-aqa-web-deployment` |
 | [prod](prod/) | `aqa-prod` | `aqa-sandbox-prod` | `cmic-harbor` | `aqa-web-deployment` |
 
-测试环境每个常驻服务 1 副本。生产环境的 API、Worker、Provider Proxy、Web 各 2 副本，每个滚动更新的服务预留 1 个额外副本的资源。Scheduler 单副本，采用 Recreate。各环境使用独立数据库、Redis 键前缀、共享目录和密钥，避免两套调度器操作同一队列。
+测试环境每个常驻服务 1 副本。生产环境的 API、Worker、Web 各 2 副本，每个滚动更新的服务预留 1 个额外副本的资源。Scheduler 单副本，采用 Recreate。各环境使用独立数据库、Redis 键前缀、共享目录和密钥，避免两套调度器操作同一队列。
+
+**从独立代理升级**时，先暂停任务调度，等旧沙箱结束再收紧网络策略。按[接入与升级](../../docs/provider-proxy.md#接入与升级)更新配置和 API，确认新地址 `http://aqa-api.<控制面命名空间>.svc:4810/proxy/ready` 可达。更新所有调用方并验证模型连通后，下线旧代理的 Deployment 和 Service。应用新 YAML 不会自动移除旧资源。回滚旧版本时一并恢复原代理、地址和网络策略。
 
 ## 1. 准备镜像和环境参数
 
-由构建流水线推送下表的四个镜像。运维拿到完整镜像地址后，在 YAML 里直接填写。镜像已就绪时无需在运维机运行构建命令。
+由构建流水线推送下表的三个镜像。运维拿到完整镜像地址后，在 YAML 里直接填写。镜像已就绪时无需在运维机运行构建命令。
 
 | 镜像 | 构建入口 | 用途与入口 |
 |---|---|---|
 | `aqa-web` | `deploy/Dockerfile.web` | Web 服务 80 → Nginx 8080，`/healthz` |
-| `aqa-api` | `deploy/Dockerfile.api` | API 服务 `aqa-api:4810`，Worker、Scheduler、迁移和预检 Job 复用 |
-| `aqa-provider-proxy` | `services/provider-proxy/Dockerfile` | 内部模型代理 `aqa-provider-proxy:8790`，存活 `/health`、就绪 `/ready` |
+| `aqa-api` | `deploy/Dockerfile.api` | API 服务 `aqa-api:4810`（含内部模型代理 `/proxy`），Worker、Scheduler、迁移和预检 Job 复用 |
 | `aqa-sandbox` | `sandbox/Dockerfile` | Worker 每次执行创建临时 Secret 与 Job，无常驻服务 |
 
 | 文件 | 上线前需核对的值 |
@@ -28,7 +29,7 @@
 | `01-network-policy.yaml` | 将 `192.0.2.10/32` 替换为平台 MySQL 地址，`198.51.100.0/28` 替换为获准测试网段，分别核对 TCP 端口。保持默认拒绝。使用 NodeLocal DNS 或集群内数据库时按实际 DNS、命名空间及 Pod 标签调整规则 |
 | `03-storage.yaml` | 两个 PV 的 `storage.example.com` 和导出路径。两份 PV 必须指向同一份环境专用 NFS 目录。若已有同源 PVC，跳过整个文件 |
 | `04-configmap.yaml` | 替换 MySQL、Redis 示例地址，核对库名和用户名。`AQA_SANDBOX_IMAGE` 填本次沙箱镜像，核对沙箱空间、PVC、代理地址及 `AQA_K8S_PULL_SECRET` |
-| `aqa-migrate-job.yaml`、`05-preflight-job.yaml`、`06` 到 `10` | 替换所有 `registry.example.com/team/...` 及 `REPLACE_TAG`，使四个镜像使用同一固定版本。迁移、预检、API、Worker、Scheduler 共用同一个 API 镜像。检查每份 `imagePullSecrets` |
+| `aqa-migrate-job.yaml`、`05-preflight-job.yaml`、`07` 到 `10` | 替换所有 `registry.example.com/team/...` 及 `REPLACE_TAG`，使三个镜像使用同一固定版本。迁移、预检、API、Worker、Scheduler 共用同一个 API 镜像。检查每份 `imagePullSecrets` |
 | `10-web.yaml` | 默认 ClusterIP。若要求 NodePort，只将 Web Service 改为 NodePort，并在 `spec.ports[0]` 写入分配的 `nodePort`。不要直接暴露代理和数据库 |
 
 集群 CNI 须支持 NetworkPolicy。控制面能访问 Kubernetes API、MySQL、Redis 和模型服务。沙箱需要访问AQA 平台库及任务获准访问的被测业务库。控制面使用 Redis Cluster 时，种子节点和拓扑返回地址都要可达。所有相关节点支持 NFS，UID/GID 10000 对共享目录有读写权限。静态 PV 使用 RWX、50Gi、Retain，实际配额由存储端管理。两个空间各有一个 `aqa-data-pvc`，分别申请两块独立动态盘会导致任务找不到源码和证据。
@@ -74,7 +75,7 @@ kubectl --context "$CTX" -n "$NS" get pvc aqa-data-pvc
 kubectl --context "$CTX" -n "$SB" get pvc aqa-data-pvc
 ```
 
-确认两个 PVC 都是 `Bound`。API、Worker 和 Scheduler 使用 `aqa-orchestrator` 管理沙箱 Job 和临时 Secret，沙箱将进度写入项目任务事件表。Web、代理、预检及沙箱 Pod 不挂载服务账号令牌。
+确认两个 PVC 都是 `Bound`。API、Worker 和 Scheduler 使用 `aqa-orchestrator` 管理沙箱 Job 和临时 Secret，沙箱将进度写入项目任务事件表。Web、预检及沙箱 Pod 不挂载服务账号令牌。
 
 ### 配置 MySQL 和 Redis
 
@@ -113,7 +114,7 @@ kubectl --context "$CTX" -n "$NS" get secret aqa-secrets -o name
 | `AQA_SECRET_KEY` | 32 字节主密钥的 Base64 值，新环境可用 `openssl rand -base64 32`。存量环境沿用原值，随数据库备份单独保管 |
 | `AQA_TASK_TOKEN_SECRET`、`AQA_JWT_SECRET` | 分别独立执行 `openssl rand -hex 32`，每项至少 32 字符 |
 
-升级时移除旧的 `AQA_DATABASE_URL` 和 `AQA_REDIS_URL`，保留上版 Secret 备份供回滚使用。可选 `AQA_PROXY_DATABASE_URL` 指向同一平台库。代理账号需要 `model_configs` 的 SELECT 和 `model_requests` 的 INSERT 权限。模型表可为空，管理员登录后在「AI 模型」配置模型和路由。供应商环境变量按模型引用单独注入。沙箱任务需要数据库和部分任务密钥，仅运行受信任的测试任务。
+升级时移除旧的 `AQA_DATABASE_URL` 和 `AQA_REDIS_URL`，保留上版 Secret 备份供回滚使用。移除旧的 `AQA_PROXY_DATABASE_URL`，API 账号需能查询模型配置和用量并写入 `model_requests`。模型表可为空，管理员登录后在「AI 模型」配置模型和路由。供应商环境变量按模型引用单独注入。沙箱任务需要数据库和部分任务密钥，仅运行受信任的测试任务。
 
 ### 数据库初始化或升级
 
@@ -205,7 +206,7 @@ uv run --locked aqa db sql 0014:0015 > upgrade-from-0014.sql
 SELECT DATABASE() AS db_name, version_num FROM alembic_version;
 ```
 
-**旧库升级至 0015** 后，模型代理直接写入 `model_requests`，无需挂载共享盘。若要保留历史统计，在旧代理停止写入后，从同一环境的 NFS 目录读取 `.aqa/usage/usage.jsonl`，按[历史用量导入说明](../../services/provider-proxy/README.md#历史用量导入)执行。新代理的 `/ready` 会检查写入权限。
+**旧库升级至 0015** 后，模型代理直接写入 `model_requests`，无需挂载共享盘。若要保留历史统计，在旧代理停止写入后，从同一环境的 NFS 目录读取 `.aqa/usage/usage.jsonl`，按[历史用量导入说明](../../docs/provider-proxy.md#历史用量导入)执行。API 的 `/proxy/ready` 会检查写入权限。
 
 **新库首次初始化**使用 [init_data.sql](../../docs/sql/init_data.sql)。该脚本创建缺失的 `admin` 账号，并补齐默认评审清单、报告模板和全局配额。已有管理员的密码不会重置。共享测试环境和生产环境均不要导入 `dev_users.sql`。
 
@@ -296,7 +297,7 @@ kubectl --context "$CTX" -n "$SB" get pods -l app.kubernetes.io/name=aqa-sandbox
 在对应环境目录执行。确认服务端校验无误后创建 Job。每次使用 `generateName` 获得独立任务名，记录本次输出以便查日志。
 
 ```bash
-kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f 06-provider-proxy.yaml -f 07-api.yaml -f 08-worker.yaml -f 09-scheduler.yaml -f 10-web.yaml
+kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f 07-api.yaml -f 08-worker.yaml -f 09-scheduler.yaml -f 10-web.yaml
 kubectl --context "$CTX" -n "$NS" create --dry-run=server -f 05-preflight-job.yaml
 JOB=$(kubectl --context "$CTX" -n "$NS" create -f 05-preflight-job.yaml -o name)
 echo "$JOB"
@@ -311,9 +312,6 @@ kubectl --context "$CTX" -n "$NS" logs "$JOB"
 以下每组命令确认 rollout 成功后再进行下一组。Worker 和 Scheduler 无 HTTP 入口，上线后还需核对任务领取和调度日志。
 
 ```bash
-kubectl --context "$CTX" -n "$NS" apply -f 06-provider-proxy.yaml
-kubectl --context "$CTX" -n "$NS" rollout status "deployment/${PREFIX}provider-proxy${SUFFIX}" --timeout=600s
-
 kubectl --context "$CTX" -n "$NS" apply -f 07-api.yaml
 kubectl --context "$CTX" -n "$NS" rollout status "deployment/${PREFIX}api${SUFFIX}" --timeout=600s
 
@@ -329,7 +327,7 @@ kubectl --context "$CTX" -n "$NS" rollout status "deployment/${PREFIX}web${SUFFI
 
 ### 核验
 
-核对五个工作负载的镜像版本、可用副本和沙箱镜像。网关将站点根路径转发到 Web Service 的 80 端口，TLS 在网关终止。放行 110 MiB 请求体，关闭 SSE 缓冲，保留 Range 头并配置长连接超时。Web 保留 `/api/` 前缀转发给 API，页面刷新回退到 index.html。
+核对四个工作负载的镜像版本、可用副本和沙箱镜像。网关将站点根路径转发到 Web Service 的 80 端口，TLS 在网关终止。放行 110 MiB 请求体，关闭 SSE 缓冲，保留 Range 头并配置长连接超时。Web 保留 `/api/` 前缀转发给 API，页面刷新回退到 index.html。
 
 ```bash
 kubectl --context "$CTX" -n "$NS" get deployment,svc,pods -o wide
@@ -385,7 +383,7 @@ export TAG="${imageversion:-$(git rev-parse --short=12 HEAD)}"
 bash scripts/k8s-images.sh build
 mkdir -p dist
 uv run --locked aqa db sql 0015 > dist/init.sql
-API_IMAGE="$REGISTRY/aqa-api:$TAG" PROXY_IMAGE="$REGISTRY/aqa-provider-proxy:$TAG" \
+API_IMAGE="$REGISTRY/aqa-api:$TAG" \
   WEB_IMAGE="${WEB_REGISTRY:-$REGISTRY}/aqa-web:$TAG" \
   bash scripts/smoke_enterprise.sh dist/init.sql
 # 验收通过后由有权限的流水线推送

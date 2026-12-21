@@ -32,7 +32,7 @@ flowchart TB
     end
 
     subgraph Model["5. 统一模型通道 (provider-proxy)"]
-        Proxy["Provider Proxy (:8790)<br/>aqa1 任务 Token 验签 | Anthropic ⇄ OpenAI 互转<br/>苍穹动态 csid 签名 | 加密 Key 热重载 | 用量统计"]
+        Proxy["FastAPI 内置代理 (:4810/proxy)<br/>aqa1 任务 Token 验签 | Anthropic ⇄ OpenAI 互转<br/>苍穹动态 csid 签名 | 加密 Key 热重载 | 用量统计"]
         LLM["上游大模型 (按环节独立路由)<br/>主力推理 / 快速登录 / 专用多模态 VL"]
     end
 
@@ -65,10 +65,10 @@ flowchart TB
   3. Agent 主动调用 `mcp__aqa__inspect_image` 看图或双图比对；
   4. 控制台一键模型连通性探测（`POST /api/v1/models/test`）。
 
-- **统一模型协议代理（[proxy.ts](../services/provider-proxy/src/proxy.ts) · [anthropic-chat-translator.ts](../services/provider-proxy/src/translator/anthropic-chat-translator.ts)）**  
+- **统一模型协议代理（[proxy.py](../src/aqa/provider_proxy/proxy.py) · [translate.py](../src/aqa/provider_proxy/translate.py)）**
   - **密钥不出代理**：Agent 子进程与业务请求不持上游真实 API Key，仅持由 [secrets.py](../src/aqa/secrets.py) 签发的短效 HMAC-SHA256 令牌 `aqa1.<payload>.<sig>`。
   - **协议互转与苍穹签名**：验证令牌并解析别名路由后，透明完成 **Anthropic ⇄ OpenAI** 互转（覆盖非流式与流式 SSE 状态机、`thinking`/`reasoning_content`、`tool_calls`、以及按模型 `supports_vision` 开关分流 `tool_result` 图片）；对苍穹平台动态生成 `csid` 与 Base64 数据回流头。
-  - **密文热重载与用量追踪**：支持 `enc:v1:`（AES-256-GCM）加密模型独立 Key 与平台共享 Key 实时解密、每次请求前从 MySQL 的 `model_configs` 表读取配置、旁路记录脱敏 Token 用量至 MySQL 的 `model_requests` 表。
+  - **密文热重载与用量追踪**：支持 `enc:v1:`（AES-256-GCM）加密模型独立 Key 实时解密、每次请求前从 MySQL 的 `model_configs` 表读取配置、旁路记录脱敏 Token 用量至 MySQL 的 `model_requests` 表。
   - **分环节独立模型路由（[config.py](../src/aqa/config.py)）**：支持 `default`、`rule_extraction`、`case_design`、`case_import`、`case_review`、`script_generation`、`failure_triage`、`exploration`、`ai_login`、`vision`、`full_auto`，单次发起任务时亦可临时覆盖模型。
 
 ### 2. AI 的“眼睛”：ContextHub 全量原生上下文物化（`.aqa-context/`）
@@ -249,4 +249,4 @@ flowchart TB
 | **三大确定性专项引擎（Trace / 并发 / 越权）** | [trace_dissector.py](../src/aqa/runtime/trace_dissector.py) · [race.py](../src/aqa/runtime/race.py) · [diff_replay.py](../src/aqa/security/diff_replay.py) |
 | **确定性硬守卫（Hooks / SQL AST / 断言锁）** | [hooks.py](../src/aqa/guard/hooks.py) · [sql.py](../src/aqa/guard/sql.py) · [assertions.py](../src/aqa/guard/assertions.py) |
 | **一次性容器调度与 pytest 运行时插件** | [dispatcher.py](../src/aqa/sandbox_driver/dispatcher.py) · [plugin.py](../src/aqa/runtime/plugin.py) · [execution.py](../src/aqa/execution.py) |
-| **模型协议代理、苍穹签名与加密热重载** | [proxy.ts](../services/provider-proxy/src/proxy.ts) · [anthropic-chat-translator.ts](../services/provider-proxy/src/translator/anthropic-chat-translator.ts) · [cangqiong-auth.ts](../services/provider-proxy/src/cangqiong-auth.ts) |
+| **模型协议代理、苍穹签名与加密热重载** | [proxy.py](../src/aqa/provider_proxy/proxy.py) · [translate.py](../src/aqa/provider_proxy/translate.py) · [upstream.py](../src/aqa/provider_proxy/upstream.py) |

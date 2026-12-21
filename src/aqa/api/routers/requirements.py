@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from aqa.api.deps import assert_project_access, get_current_user, require_qa
 from aqa.api.version_scope import assert_writable_version, scope_contains, version_scope
@@ -181,7 +182,8 @@ async def _parse_files(
 ) -> list[RequirementFileRow]:
     dest_dir = storage_root() / project_id / version_id / "requirements"
     dest_dir.mkdir(parents=True, exist_ok=True)
-    v_url, v_tok, v_model = _vision_params(project_id)
+    # 识图会同步调用本进程的 /proxy，解析期间必须让出事件循环。
+    v_url, v_tok, v_model = await run_in_threadpool(_vision_params, project_id)
     added = []
     for uf in files:
         fname = safe_upload_filename(uf.filename, fallback=f"file-{uuid.uuid4().hex[:6]}.txt")
@@ -189,7 +191,9 @@ async def _parse_files(
         # 原始文件名供展示，存储路径单独加前缀，避免同名附件相互覆盖或影响历史文件重解析。
         saved = dest_dir / f"{uuid.uuid4().hex[:8]}_{fname}"
         saved.write_bytes(raw)
-        pr = parse_file(saved, vision_endpoint=v_url, vision_token=v_tok, vision_model=v_model)
+        pr = await run_in_threadpool(
+            parse_file, saved, vision_endpoint=v_url, vision_token=v_tok, vision_model=v_model
+        )
         frow = RequirementFileRow(
             filename=clip_str(fname, 256), file_role=clip_str(file_role, 32, default="prd"),
             ext=clip_str(saved.suffix.lower(), 16), content_type=clip_str(uf.content_type, 128),

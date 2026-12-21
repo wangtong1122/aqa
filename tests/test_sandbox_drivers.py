@@ -55,7 +55,7 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
         workflow="exploration",
         repo_paths=[repo],
         secret_env={"AQA_TASK_TOKEN_SECRET": "sec-123", "AQA_DB_MAIN_DSN": "mysql+pymysql://u:p@127.0.0.1:3306/app?charset=utf8mb4"},
-        proxy_url="http://127.0.0.1:8790",
+        proxy_url="http://127.0.0.1:4810/proxy",
     )
     cname, cmd = drv.build_command(spec)
 
@@ -77,7 +77,7 @@ def test_docker_driver_build_command_hardened(tmp_path: Path, monkeypatch: pytes
     inputs = tmp_path / "storage/finops"
     assert f"{inputs}:{inputs}:ro" in cmd
     assert "AQA_REWRITE_LOCALHOST=host.docker.internal" in cmd
-    assert "AQA_PROXY_URL=http://host.docker.internal:8790" in cmd
+    assert "AQA_PROXY_URL=http://host.docker.internal:4810/proxy" in cmd
     assert "AQA_DATABASE_HOST=host.docker.internal" in cmd and "AQA_DATABASE_PORT=3309" in cmd
     assert "AQA_DATABASE_USERNAME=aqa" in cmd and "AQA_DATABASE_NAME=aqa_platform" in cmd
     assert "AQA_DATABASE_PASSWORD" in cmd and not any("AQA_REDIS" in arg for arg in cmd)
@@ -169,7 +169,7 @@ async def test_k8s_driver_lifecycle_and_cancel(tmp_path: Path, monkeypatch: pyte
             project_id="finops",
             workflow="exploration",
             secret_env={"AQA_TASK_TOKEN_SECRET": "k8s-secret"},
-            proxy_url="http://aqa-provider-proxy.aqa-control.svc.cluster.local:8790",
+            proxy_url="http://aqa-api.aqa-control.svc.cluster.local:4810/proxy",
         )
         ref = await drv.run_task(spec)
         assert ref.startswith("aqa-sandbox/aqa-task-")

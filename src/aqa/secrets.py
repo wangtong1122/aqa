@@ -2,7 +2,7 @@
 
 - 凭证密文格式：enc:v1:<base64(nonce12 + ciphertext)>；主密钥来自环境变量 AQA_SECRET_KEY
   （base64 编码的 32 字节）。M1 中主密钥改为 K8s Secret 挂载，密文存数据库。
-- 任务 token 与 services/provider-proxy 的校验逻辑完全一致：
+- 任务 token 由运行器签发、模型代理校验：
   token = "aqa1." + b64url(payload) + "." + b64url(HMAC_SHA256(secret, "aqa1." + b64url(payload)))
 """
 
@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 
@@ -89,13 +90,21 @@ def sign_task_token(
 
 def verify_task_token(secret: str, token: str) -> dict:
     parts = token.split(".")
-    if len(parts) != 3 or parts[0] != TOKEN_PREFIX:
+    if len(secret) < 32 or not re.fullmatch(r"aqa1\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+", token):
         raise SecretError("token 格式错误")
     signing_input = f"{parts[0]}.{parts[1]}"
     expected = hmac.new(secret.encode("utf-8"), signing_input.encode("utf-8"), hashlib.sha256).digest()
-    if not hmac.compare_digest(expected, _b64url_decode(parts[2])):
+    if not hmac.compare_digest(_b64url(expected), parts[2]):
         raise SecretError("token 签名无效")
     payload = json.loads(_b64url_decode(parts[1]))
-    if int(payload.get("exp", 0)) < time.time():
+    if (
+        not isinstance(payload, dict)
+        or not all(isinstance(payload.get(k), str) for k in ("tid", "prj", "wf"))
+        or not payload["tid"].strip()
+        or (payload.get("mdl") is not None and not isinstance(payload["mdl"], str))
+        or type(payload.get("exp")) is not int
+    ):
+        raise SecretError("token 内容无效")
+    if payload["exp"] < time.time():
         raise SecretError("token 已过期")
     return payload

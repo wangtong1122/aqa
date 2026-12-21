@@ -19,7 +19,7 @@
 
 ### 1.1 代码基线（`1cbc6ad`）
 
-- 平台基于 **Claude Agent SDK**（`pyproject.toml:10` 声明 `claude-agent-sdk>=0.1.0`，运行时经 `ClaudeSDKClient` 驱动 Claude Code CLI 子进程，`src/aqa/agent/runner.py:584`）运行有状态智能体任务，并通过 `services/provider-proxy` 统一转发 Anthropic `/v1/messages` 请求（支持 `openai_chat` 协议翻译与 `anthropic_messages` 透传）。
+- 平台基于 **Claude Agent SDK**（`pyproject.toml:10` 声明 `claude-agent-sdk>=0.1.0`，运行时经 `ClaudeSDKClient` 驱动 Claude Code CLI 子进程，`src/aqa/agent/runner.py:584`）运行有状态智能体任务，并通过 `src/aqa/provider_proxy` 统一转发 Anthropic `/v1/messages` 请求（支持 `openai_chat` 协议翻译与 `anthropic_messages` 透传）。
 - 沙箱执行仅支持 `docker`（默认）与 `kubernetes` 两种模式，`LocalSandboxDriver` 已在 `1cbc6ad` 移除（`src/aqa/sandbox_driver/base.py:21, 40, 59-65`）；容器内入口为 `aqa worker-exec --task-id <id>`（`src/aqa/cli.py:65-73`），分发 8 个 `agent_tasks.workflow` 标识（`src/aqa/sandbox_driver/dispatcher.py:133-197`）。
 - 除 **16 处** `AgentTask` 调用点外，全仓另存在 **4 处**单轮直连 `/v1/messages` 调用（`parser.py`、`tools.py`、`runtime/auth.py`、`cockpit_evolution.py`），其余上下文采集、历史用例解析、质量门禁、分层覆盖率、报告渲染、跨账号差分回放、章程推荐与 Autopilot 编排主控均为确定性代码。
 
@@ -276,7 +276,7 @@ flowchart TD
     end
 
     CLI["ClaudeSDKClient 会话\nrunner.py:528-584"]
-    PROXY["services/provider-proxy\nPOST /v1/messages"]
+    PROXY["src/aqa/provider_proxy\nPOST /v1/messages"]
 
     WF_BASE --> COMPOSE
     COMPOSE -- "是 (6 处)" --> PREF_CONST
@@ -455,7 +455,7 @@ flowchart TD
 - **关键原文摘录**（`L425`）：
   > `绝不允许顺从有缺陷的源码改弱预期（例如源码漏写 @PreAuthorize 时绝不能把预期写成 200）。`
 
-> **补充（非提示词载体）**：`src/aqa/context/hub.py:1761-1789` 生成静态导航 `.aqa-context/INDEX.md`（含真值优先级铁律与阅读顺序）；`services/provider-proxy/src/translator/anthropic-chat-translator.ts:662-671` 在主模型 `supports_vision=false` 时将 `tool_result` 图片替换为 `"[image omitted in tool result: 当前主模型未开启 supports_vision，请调用 mcp__aqa__inspect_image 查看或比对该图片]"`。
+> **补充（非提示词载体）**：`src/aqa/context/hub.py:1761-1789` 生成静态导航 `.aqa-context/INDEX.md`（含真值优先级铁律与阅读顺序）；`src/aqa/provider_proxy/translate.py` 在主模型 `supports_vision=false` 时将 `tool_result` 图片替换为 `"[image omitted in tool result: 当前主模型未开启 supports_vision，请调用 mcp__aqa__inspect_image 查看或比对该图片]"`。
 
 ---
 

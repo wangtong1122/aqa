@@ -25,12 +25,12 @@ AQA 是一套以**强 Agent + 可信工具与硬守卫 + 版本化测试资产�
 | 2 | 北极星指标 | 每版本 AI 发现并确认的缺陷数；**误报率 < 20%**；需求到可执行用例的人时下降 |
 | 3 | 模型定位 | 强模型为主路径，以大模型推理为核心，不设静态离线规则引擎约束 |
 | 4 | 人工关卡 | ① 评审并锁定用例预期；② 确认缺陷（中间生成、执行、自愈、诊断全自动） |
-| 5 | 技术栈 | 后端与 Agent **Python**；前端 **Vue 3**；模型协议代理复用 **Node/TS** |
+| 5 | 技术栈 | 后端与 Agent **Python**；前端 **Vue 3**；模型协议代理内置于 **FastAPI** |
 | 6 | 测试资产形态 | **双层**：自然语言“测试用例 + 预期”是事实来源（评审后锁定）；pytest 代码是可重放执行资产，AI 可自愈“怎么做”，严禁改“测什么” |
 | 7 | 理解被测系统 | 像编码 Agent 一样**按需读代码** + 平台维护的**项目知识库与业务规则中心**；不做重型知识图谱和向量库 |
 | 8 | Agent 框架 | **Claude Agent SDK**（后台自动化）+ **Claude Code**（QA 交互入口），共用 MCP 工具与 Skills |
 | 9 | 存储 | **全部存平台数据库**（MySQL 8.0 + Alembic 迁移 + 对象存储） |
-| 10 | 模型通道 | 复用 `data-agent` 的 **Provider Proxy**（Anthropic ⇄ OpenAI 转换 + 苍穹动态签名）；先做 PoC 对比 **GLM-5.1 / GLM-5.2 / MiniMax-M2.7 / DeepSeek-V4-Flash**，成本只统计不硬限制 |
+| 10 | 模型通道 | 内置 **Provider Proxy**（Anthropic ⇄ OpenAI 转换 + 苍穹动态签名）；先做 PoC 对比 **GLM-5.1 / GLM-5.2 / MiniMax-M2.7 / DeepSeek-V4-Flash**，成本只统计不硬限制 |
 | 11 | 部署与安全 | K8s 多项目部署，项目级隔离 + 本地账号；每任务独立 K8s Pod 沙箱（非 root `10000`、只读根文件系统、出口白名单）；测试账号密码加密存库，Agent 拿不到明文；数据库连接始终只读 |
 | 12 | 运维经验 | 复用 `data-agent` 的容器加固、环境变量白名单、PreToolUse 守卫、双命名空间最小 RBAC、默认拒绝 NetworkPolicy、流式事件与请求追踪（见 §11） |
 
@@ -75,7 +75,7 @@ flowchart TB
     end
 
     subgraph Model["4. 模型通道"]
-        Proxy["aqa-provider-proxy（Node，复用 data-agent）<br/>Anthropic ⇄ OpenAI 转换 / 苍穹签名 / 密钥注入 / 按任务用量"]
+        Proxy["aqa-api 内置 /proxy<br/>Anthropic ⇄ OpenAI 转换 / 苍穹签名 / 密钥注入 / 按任务用量"]
         GW["模型后端<br/>主力文本（GLM/MiniMax）+ 便宜档（DeepSeek-Flash）+ 原型识图（VL）"]
     end
 
@@ -112,7 +112,7 @@ flowchart TB
 | :--- | :--- |
 | `aqa-api` | FastAPI 接口、SSE 实时流、本地账号与项目权限管理、AI 测试规范（Skills）在线编辑、版本报告（MD/HTML/Word）与提测 Webhook |
 | `aqa-web` | Vue 3 + Element Plus + ECharts 控制台（11 页完整工作台，全站通俗化中文表达，见 §7） |
-| `aqa-provider-proxy` | 模型协议转换代理（Node，复用 `data-agent`）：Anthropic ⇄ OpenAI、苍穹签名、`enc:v1:` 加密 API Key 解密、从 MySQL 加载配置、向 MySQL 写入用量与脱敏追踪 |
+| `aqa-api /proxy` | 模型协议转换代理（Python）：Anthropic ⇄ OpenAI、苍穹签名、`enc:v1:` 加密 API Key 解密、从 MySQL 加载配置、向 MySQL 写入用量与脱敏追踪 |
 | `aqa-ingest` | 多格式文档与原型图解析（`doc/docx/xlsx/md/csv/pdf/png/jpg/webp/html`），支持附件重新解析 |
 | `aqa-sandbox-driver` | Worker 领取 MySQL 任务后启动沙箱（`docker` / `kubernetes`）、`aqa worker-exec` 容器内执行入口、MySQL 事件游标补读 与任务强制终止销毁容器 |
 | `aqa-agent` | Claude Agent SDK 封装：按工作流配置 Prompt、5 套 Skills、工具白名单、Hooks；全过程事件落盘并写入任务遥测（供页面任务工作台展示推理/工具轨迹、提示词与 Token 统计） |
@@ -368,15 +368,15 @@ erDiagram
 
 | 经验 | data-agent 出处 | 在 AQA 中怎么用 |
 | :--- | :--- | :--- |
-| **Anthropic ⇄ OpenAI 协议转换与苍穹签名** | `apps/api/src/modules/agent/provider-proxy/anthropic-chat-translator.ts`、`cangqiong-openai-auth.ts` | 已抽出为独立服务 `services/provider-proxy`（含完整单测），替代 LiteLLM |
+| **Anthropic ⇄ OpenAI 协议转换与苍穹签名** | `apps/api/src/modules/agent/provider-proxy/anthropic-chat-translator.ts`、`cangqiong-openai-auth.ts` | Python 实现见 `src/aqa/provider_proxy`，随 FastAPI 一起部署 |
 | **模型供应商密钥隔离** | Provider Proxy 动态注入 | 沙箱复用平台库连接，ORM 按项目过滤。被测库使用项目配置的只读账号，沙箱接收任务签名与解密所需密钥，模型调用使用代理和短效 token。详见[沙箱数据库访问](../deploy/k8s/README.md#沙箱数据库访问) |
 | **子进程环境变量白名单** | `deploy/coding-runtime/src/env-sanitizer.ts` | 白名单透传；封死所有模型档位到当前路由；关闭遥测与自动升级 |
 | **PreToolUse 安全守卫** | `deploy/coding-runtime/hooks/pre-tool-guard.mjs` | 已改写为 Python Hook（`aqa/guard/hooks.py`），叠加禁止写库、禁止直接跑 pytest、禁止越界读写 |
 | **镜像加固** | `deploy/coding-runtime/Dockerfile` | 非 root `10000:10000`、`readOnlyRootFilesystem`、`capabilities.drop: [ALL]`、移除 `curl`/`wget`、锁定 CLI 版本 |
-| **双命名空间 + 最小 RBAC + 默认拒绝网络策略** | `deploy/k8s/prod/runtime-manager-rbac.yaml`、`lui-api-network-policy.yaml` | 控制面与沙箱分命名空间；沙箱默认拒绝全部出入站，仅放通 DNS、API、Proxy、AQA 平台库 及被测环境网段 |
+| **双命名空间 + 最小 RBAC + 默认拒绝网络策略** | `deploy/k8s/prod/runtime-manager-rbac.yaml`、`lui-api-network-policy.yaml` | 控制面与沙箱分命名空间；沙箱默认拒绝全部出入站，仅放通 DNS、API、AQA 平台库 及被测环境网段 |
 | **配额与默认限制** | `deploy/k8s/prod/runtime-storage-policy.yaml` | 沙箱命名空间配 `ResourceQuota` + `LimitRange`（带浏览器 Pod 建议 2 CPU / 2 GiB） |
 | **独立容器驱动 + 实时事件转发** | `runtime/*-runtime.driver.ts`、`sse-protocol.ts` | 已实现 `src/aqa/sandbox_driver/`（`docker` / `kubernetes`），沙箱内执行 `aqa worker-exec --task-id <id>`，通过项目内的任务事件追加进度，控制台按 MySQL 事件游标接收 SSE 实时进度，支持任务取消即刻销毁容器与临时 Secret |
-| **模型请求追踪** | Provider trace JSONL | Proxy 支持按日输出脱敏 JSONL，M0 排障与模型对比必开 |
+| **模型请求追踪** | Provider trace JSONL | 在 `model_requests.trace` 中按需保存脱敏追踪，默认关闭 |
 
 ---
 

@@ -8,7 +8,7 @@ import subprocess
 from typing import Any
 
 from aqa.common import rewrite_loopback_url, sandbox_resource_name
-from aqa.config import aqa_home, workspace_root
+from aqa.config import RuntimeSettings, aqa_home, workspace_root
 from aqa.db.session import storage_root
 from aqa.sandbox_driver.access import sandbox_environment
 from aqa.sandbox_driver.base import DEFAULT_IMAGE, SandboxConfig, SandboxDriver, TaskLaunchSpec
@@ -57,7 +57,7 @@ class DockerSandboxDriver(SandboxDriver):
         if connections.get("AQA_DATABASE_HOST") in ("localhost", "127.0.0.1", "::1"):
             connections["AQA_DATABASE_HOST"] = "host.docker.internal"
 
-        proxy = _rewrite_loopback(spec.proxy_url or os.environ.get("AQA_PROXY_URL", "http://127.0.0.1:8790"))
+        proxy = _rewrite_loopback(spec.proxy_url or RuntimeSettings().proxy_url)
 
         cmd = [
             "docker", "run", "--rm",

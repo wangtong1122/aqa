@@ -39,7 +39,7 @@
 | **Platform API** | `http://127.0.0.1:4810` | FastAPI + SSE（Swagger 文档：`/api/v1/docs`） |
 | **Worker** | 无监听端口 | 每 0.5 秒轮询 MySQL，领取任务并执行，支持多副本 |
 | **Scheduler** | 无监听端口 | 触发定时测试、恢复过期租约并清理过期回调 |
-| **模型连接服务（Provider Proxy）** | `http://127.0.0.1:8790` | Node 协议转换代理（复用 `data-agent`，Anthropic ⇄ OpenAI + 苍穹签名 + 用量统计） |
+| **内置模型代理** | `http://127.0.0.1:4810/proxy` | 随 FastAPI 启动，提供协议转换、苍穹签名和用量统计 |
 | **Redis 7.4** | `127.0.0.1:6379` | 必需，按 `AQA_PREFIX` 隔离键空间，任务队列和事件正文保存在 MySQL |
 | **MySQL 8.0（平台主库）** | `127.0.0.1:3311` | 平台唯一主数据库（`InnoDB` + `utf8mb4` + `Alembic` 迁移，Docker Compose 一键拉起；单元测试可显式传入 SQLite URL） |
 
@@ -47,17 +47,16 @@
 
 ## 3. 快速启动（本地开发）
 
-环境要求：Python >= 3.11、`uv`、Node.js >= 22、Docker。
+环境要求：Python >= 3.11、`uv`、Node.js >= 22（仅前端）、Docker。
 
 ### 首次准备
 
 ```bash
 git clone git@github.com:wangtong1122/aqa.git && cd aqa
 
-# 1. 安装后端、代理与前端依赖
+# 1. 安装后端与前端依赖
 uv sync --locked
 uv run playwright install chromium
-(cd services/provider-proxy && npm ci && npm run build)
 (cd web && npm ci)
 
 # 2. 复制配置并替换占位符。密钥可用 openssl rand -base64 32 生成
@@ -86,11 +85,11 @@ cat docs/sql/dev_users.sql docs/sql/init_data.sql | docker compose exec -T mysql
   sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --default-character-set=utf8mb4 -u"$MYSQL_USER" "$MYSQL_DATABASE"'
 ```
 
-模型和路由只保存在 MySQL 的 `model_configs` 表。空表可以启动服务，首次在「AI 模型」页面保存时创建全局记录。API 和模型代理启动不查询模型配置，保存后新请求立即生效。
+模型和路由只保存在 MySQL 的 `model_configs` 表。空表可以启动服务，首次在「AI 模型」页面保存时创建全局记录。API 启动不查询模型配置，保存后新请求立即生效。
 
-升级时先停止旧版服务，保留原配置，执行迁移并重新构建代理。API、Worker 和代理需要连接同一个平台库。代理可通过 `AQA_PROXY_DATABASE_URL` 使用独立账号，需有 `model_configs` 的 SELECT 和 `model_requests` 的 INSERT 权限。备份数据库时请另外保管 `AQA_SECRET_KEY` 和供应商环境变量。保存内联密钥时需要有效的主密钥。
+升级时将 `AQA_PROXY_URL` 改为 `http://127.0.0.1:4810/proxy`，远程部署使用对应 API 地址。代理复用平台库连接，按[升级说明](docs/provider-proxy.md#接入与升级)切换调用方并下线旧进程。备份数据库时请另外保管 `AQA_SECRET_KEY` 和供应商环境变量。保存内联密钥时需要有效的主密钥。
 
-模型请求用量和可选的脱敏追踪保存在 MySQL 的 `model_requests` 表。升级旧环境时，请按[历史用量导入说明](services/provider-proxy/README.md#历史用量导入)迁移已有记录。
+模型请求用量和可选的脱敏追踪保存在 MySQL 的 `model_requests` 表。升级旧环境时，请按[历史用量导入说明](docs/provider-proxy.md#历史用量导入)迁移已有记录。
 
 模型使用各自的 API Key 或环境变量引用，苍穹使用代理内置 AppID。供应商共享密钥不会被读取或迁移。
 
@@ -104,25 +103,19 @@ cat docs/sql/dev_users.sql docs/sql/init_data.sql | docker compose exec -T mysql
 uv run aqa serve --host 127.0.0.1 --port 4810
 ```
 
-**终端 2 · 模型代理（8790）**
-
-```bash
-node --env-file=.env services/provider-proxy/dist/server.js
-```
-
-**终端 3 · Worker，领取并执行任务**
+**终端 2 · Worker，领取并执行任务**
 
 ```bash
 uv run python -m aqa.coordination.service worker
 ```
 
-**终端 4 · Scheduler，处理定时计划和过期租约**
+**终端 3 · Scheduler，处理定时计划和过期租约**
 
 ```bash
 uv run python -m aqa.coordination.service scheduler
 ```
 
-**终端 5 · 前端开发服务器（4811）**
+**终端 4 · 前端开发服务器（4811）**
 
 ```bash
 npm --prefix web run dev -- --host 127.0.0.1 --port 4811
@@ -141,11 +134,11 @@ npm --prefix web run dev -- --host 127.0.0.1 --port 4811
 ```bash
 docker compose ps
 docker compose exec -T redis redis-cli ping  # PONG
-curl -fsS http://127.0.0.1:8790/ready
+curl -fsS http://127.0.0.1:4810/proxy/ready
 curl -fsS http://127.0.0.1:4810/api/v1/ready
 ```
 
-API、Worker 和 Scheduler 自动读取根目录的 `.env`，共用 MySQL 和 Redis。Redis 故障时 API 和代理就绪检查返回 503，Worker 对待领取任务保留 MySQL 排队状态。若任务一直排队，请检查 Redis 和终端 3 的 Worker 日志。
+API、Worker 和 Scheduler 自动读取根目录的 `.env`，共用 MySQL 和 Redis。Redis 故障时 API 和代理就绪检查返回 503，Worker 对待领取任务保留 MySQL 排队状态。若任务一直排队，请检查 Redis 和终端 2 的 Worker 日志。
 
 停机或升级前先暂停定时计划，等待任务执行完毕。在各服务终端按 `Ctrl+C` 退出，最后执行 `docker compose stop mysql redis`。
 
@@ -162,7 +155,7 @@ docker build -f sandbox/Dockerfile -t aqa-sandbox:latest .
 # 2. 本地/单机保持 AQA_EXECUTION_MODE=docker 并启动平台 API
 # （生产集群设为 AQA_EXECUTION_MODE=kubernetes，详见 deploy/k8s/README.md）
 
-# Compose 预览启动 MySQL、Redis、API 和模型代理。控制台另按第 3 节终端 5 启动。
+# Compose 预览启动 MySQL、Redis 和内置模型代理的 API。控制台另按第 3 节终端 4 启动。
 # 预览不启动 Worker 和 Scheduler，完整测试请用第 3 节。
 docker compose --profile preview up -d --build
 ```
@@ -188,7 +181,7 @@ uv run aqa db sql 0014:0015    # 离线输出增量迁移 DDL
 uv run aqa secret encrypt "your-api-key"
 
 # 模型连接服务（Provider Proxy）测试（含加密 API Key 解密与配置热重载）
-(cd services/provider-proxy && npm run typecheck && npm test)
+uv run pytest -q tests/test_proxy_interop.py
 
 # Vue 3 前端测试、类型检查与生产构建
 (cd web && npm test && npm run typecheck && npm run build)
@@ -213,7 +206,7 @@ uv run --locked python scripts/export_handbook.py  # 输出 dist/aqa-handbook.ht
 - [AI 用例生成与核心回归](docs/ai-gen-and-core-regression.md)
 - [缺陷与测试用例自定义批量导出（xlsx）](docs/custom-xlsx-export.md)
 - [知识库文档分片全量生成与覆盖率台账](docs/kb-doc-sharding-coverage.md)
-- [模型连接服务（Provider Proxy）技术说明](services/provider-proxy/README.md)
+- [模型连接服务（Provider Proxy）技术说明](docs/provider-proxy.md)
 - [Kubernetes 生产部署指南](deploy/k8s/README.md)
 - [核心测试模块功能、流程与智能体指南](docs/core-testing-modules.md)
 - [核心测试技能（Skills）与提示词设计手册](docs/core-testing-skills-and-prompts.md)

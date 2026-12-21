@@ -49,38 +49,6 @@ services:
       timeout: 3s
       retries: 10
 
-  provider-proxy:
-    profiles: ["preview"]
-    build:
-      context: ./services/provider-proxy
-      dockerfile: Dockerfile
-    restart: unless-stopped
-    depends_on:
-      redis:
-        condition: service_healthy
-      platform-api:
-        condition: service_healthy
-    ports:
-      - "${AQA_PROXY_PORT:-8790}:8790"
-    env_file:
-      - .env
-    environment:
-      AQA_PROXY_HOST: 0.0.0.0
-      <<: *container-endpoints
-      NODE_ENV: production
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    tmpfs:
-      - /tmp:size=64m
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8790/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-
   platform-api:
     profiles: ["preview"]
     build:
@@ -98,7 +66,7 @@ services:
       - .env
     environment:
       <<: *container-endpoints
-      AQA_PROXY_URL: http://provider-proxy:8790
+      AQA_PROXY_URL: http://127.0.0.1:4810/proxy
       AQA_STORAGE_DIR: /data/workspace/storage
     volumes:
       - ./workspace:/data/workspace:rw
