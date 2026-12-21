@@ -16,7 +16,6 @@ data:
   AQA_MODEL_LIMITS: '{"*":8}'
   AQA_PROXY_URL: http://aqa-provider-proxy.aqa-prod.svc:8790
   AQA_PROFILE: production
-  AQA_CONFIG_DIR: /data/config
   AQA_EXECUTION_MODE: kubernetes
   AQA_SANDBOX_IMAGE: registry.example.com/team/aqa-prod/aqa-sandbox:REPLACE_TAG
   AQA_K8S_SANDBOX_NAMESPACE: aqa-sandbox-prod

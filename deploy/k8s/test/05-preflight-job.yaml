@@ -36,8 +36,8 @@ spec:
           args:
             - |
               python -m aqa.coordination.preflight
-              mkdir -p /data/storage/_sources /data/workspace /data/config /data/.aqa /data/skills
-              for dir in storage storage/_sources workspace config .aqa skills; do
+              mkdir -p /data/storage/_sources /data/workspace /data/.aqa /data/skills
+              for dir in storage storage/_sources workspace .aqa skills; do
                 probe=$(mktemp "/data/$dir/.aqa-check.XXXXXX")
                 rm "$probe"
               done
