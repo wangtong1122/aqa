@@ -92,7 +92,7 @@ flowchart TB
     Hook --> API
     CC --> MCP
     API --> Ingest --> OBJ
-    Scheduler -->|定时入队与租约恢复| DB
+    Worker -->|定时入队与租约恢复| DB
     DB -->|轮询领取| Worker --> Orch
     Orch -->|"创建 Job"| Sandbox
     SDK --> MCP

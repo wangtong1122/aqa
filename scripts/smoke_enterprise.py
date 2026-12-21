@@ -4,12 +4,71 @@ import io
 import os
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from zipfile import ZipFile
 
 import httpx
+from sqlalchemy import text
+
+from aqa.coordination.service import scheduler_lock_name
+from aqa.db.session import get_engine, session_scope
+from aqa.db.tables import AgentTaskRow, AttemptRow, OutboxRow
+
+
+@contextmanager
+def worker(number):
+    with open(f"/tmp/worker-{number}.log", "w") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "aqa.coordination.service", "worker"], stdout=log, stderr=log
+        )
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+
+
+def wait_for_leader(previous=None):
+    engine = get_engine()
+    name = scheduler_lock_name(engine.url.database)
+    for _ in range(30):
+        with engine.connect() as conn:
+            owner = conn.scalar(text("SELECT IS_USED_LOCK(:name)"), {"name": name})
+        if owner is not None and owner != previous:
+            return owner
+        time.sleep(0.5)
+    raise TimeoutError("未发现新的调度锁持有者")
+
+
+def check_takeover(version_id):
+    # 模拟领取后、开始执行前退出。剩余 Worker 须恢复租约并重新领取报告。
+    with session_scope() as db:
+        task = AgentTaskRow(
+            project_id="orders",
+            version_id=version_id,
+            workflow="report",
+            status="running",
+            created_by="admin",
+            payload={"title": "Takeover"},
+        )
+        db.add(task)
+        db.flush()
+        db.add(OutboxRow(task_id=task.id, state="leased"))
+        db.add(AttemptRow(task_id=task.id, generation=1, worker="stopped"))
+    for _ in range(20):
+        with session_scope() as db:
+            item = db.get(OutboxRow, task.id)
+            if item.state == "done":
+                assert item.generation == 2 and db.get(AgentTaskRow, task.id).status == "completed"
+                print("Worker 接管调度、恢复过期租约并完成报告")
+                return
+        time.sleep(0.5)
+    raise TimeoutError("Worker 未恢复过期任务")
 
 
 def wait_ready(url: str):
@@ -95,7 +154,8 @@ if __name__ == "__main__":
         base = "http://web:8080/api/v1/"
         print("Web 页面回退、API 代理与 404 透传通过")
     wait_ready(base + "ready")
-    with httpx.Client(base_url=base) as api:
+    with worker(1) as leader, httpx.Client(base_url=base) as api:
+        owner = wait_for_leader()
         credentials = {"username": "admin", "password": os.environ["AQA_ADMIN_PASSWORD"]}
         token = api.post("auth/login", json=credentials).raise_for_status().json()["access_token"]
         api.headers["Authorization"] = "Bearer " + token
@@ -103,14 +163,20 @@ if __name__ == "__main__":
         versions = "projects/orders/versions"
         created = api.post(versions, json={"name": "build-1"}).raise_for_status().json()
         path = versions + "/" + created["id"]
-        check_history(api, path)
-        check_reports(api, path)
-        for _ in range(10):
-            ops = api.get("projects/orders/operations").raise_for_status().json()
-            assert ops["mode"] == "mysql" and len(ops["tasks"]) == 31
-            if all(t["status"] == "completed" and t["state"] == "done" for t in ops["tasks"]):
-                print("31 个任务全部完成，MySQL 租约已释放")
-                break
-            time.sleep(1)
-        else:
-            raise AssertionError("仍有任务未正常结束")
+        with worker(2):
+            check_history(api, path)
+            check_reports(api, path)
+            for _ in range(10):
+                ops = api.get("projects/orders/operations").raise_for_status().json()
+                assert ops["mode"] == "mysql" and len(ops["tasks"]) == 31
+                if all(t["status"] == "completed" and t["state"] == "done" for t in ops["tasks"]):
+                    print("31 个任务全部完成，MySQL 租约已释放")
+                    break
+                time.sleep(1)
+            else:
+                raise AssertionError("仍有任务未正常结束")
+            assert wait_for_leader() == owner
+            leader.terminate()
+            leader.wait(timeout=10)
+            wait_for_leader(owner)
+            check_takeover(created["id"])

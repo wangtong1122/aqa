@@ -53,8 +53,8 @@ flowchart TB
     A -->|SSE 进度| W
     A --> D[(MySQL 业务记录)]
     A --> F[(共享存储)]
-    S[Scheduler] -->|定时入队与租约恢复| D
     D -->|轮询领取| WK[Worker]
+    WK -->|定时入队与租约恢复| D
     WK -->|每任务容器或 Job| P[七阶段工作流]
     P --> D
     P --> F
@@ -172,7 +172,7 @@ sequenceDiagram
     S-->>T: 校验冻结字段，交给脚本核对单号
 ```
 
-- 收到通知时即使脚本还在等待下单响应，也会暂存。相同编号和相同字节的重送会去重，同编号不同正文返回 409。超时或关闭返回 410。执行中断时调度器定期清理过期密文。
+- 收到通知时即使脚本还在等待下单响应，也会暂存。相同编号和相同字节的重送会去重，同编号不同正文返回 409。超时或关闭返回 410。执行中断时 Worker 定期清理过期密文。
 - 在用例详情刷新「最近 30 次回调」。已取件仅表示正文已交给校验流程，最终判断要看执行断言。漏调等待、超时、状态错误或单号不符均不能通过。
 - 无法传通知地址时，用 `aqa.callback_id()` 获取本次编号传给业务系统，由固定入口接收。若外部系统既不能原样透传编号又不能签名，需接一层适配，按业务主键与本次编号做可靠关联。不要按「最近一笔订单」猜测归属。具体签名见[部署操作单](../deploy/k8s/README.md)。
 
@@ -348,6 +348,7 @@ flowchart TB
     subgraph CTRL[aqa-prod]
         WEB[Web Nginx 8080]
         API[aqa-api 双副本 4810]
+        W[Worker 双副本]
         PVC1[控制面 PVC]
     end
     subgraph SB[aqa-sandbox-prod]
@@ -355,8 +356,8 @@ flowchart TB
         PVC2[执行面 PVC]
     end
     GW --> WEB -->|API SSE 视频| API
-    SCH[Scheduler] -->|定时入队与租约恢复| DB
-    DB -->|轮询领取| W[Worker] -->|创建与跟踪| JOB
+    W -->|定时入队与租约恢复| DB
+    DB -->|轮询领取| W -->|创建与跟踪| JOB
     W --> R[(Redis)] --> API
     API --> DB[(平台 MySQL)]
     JOB --> DB
@@ -370,7 +371,7 @@ flowchart TB
 
 沿用工作号项目的 Deployment、ClusterIP、探针和资源配置方式，参考招采卫士相关工程的独立配置与共享文件部署。上图为生产环境。网关把站点转给 Web 服务，Web 内的 Nginx 将 `/api/` 转给 API。任务统一通过 MySQL 排队，任务状态和事件保存在 MySQL，Redis 负责跨实例唤醒、模型限流与小型源码索引缓存。两个命名空间各有 PVC，底层必须指到同一目录。平台 MySQL 存管理和测试记录，被测业务数据库另配只读访问。
 
-- **本地开发**　按[根目录启动步骤](../README.md)启动 MySQL 和 Redis，在宿主机运行 API、Worker、Scheduler 和 Web，由 Worker 调用宿主 Docker 启动沙箱。Compose 默认启动 MySQL 和 Redis，`preview` 配置可额外启动内置模型代理的 API，控制台仍需单独启动，其 API 容器没有连接宿主 Docker，无法直接启动测试容器。
+- **本地开发**　按[根目录启动步骤](../README.md)启动 MySQL 和 Redis，在宿主机运行 API、Worker 和 Web，由 Worker 调用宿主 Docker 启动沙箱。Compose 默认启动 MySQL 和 Redis，`preview` 配置可额外启动内置模型代理的 API，控制台仍需单独启动，其 API 容器没有连接宿主 Docker，无法直接启动测试容器。
 - **公司测试环境**　按[部署操作单](../deploy/k8s/README.md)准备三个固定版本镜像、共享盘、模型配置及密钥。按[数据库初始化说明](database-init.md)选择迁移 Job 或 DBA 离线 SQL，完成后再运行预检。运维核对[测试环境 YAML](../deploy/k8s/test/) 后，用 kubectl 依次部署到 `aqa-test` 和 `aqa-sandbox-test`。
 - **发布验收**　先核对健康和就绪接口，再测模型连通。建两个测试版本，上传带一个变化的包，跑一条有明确业务断言的用例和一次探索。确认任务容器退出后仍能看视频、截图、清单和报告。最后验证已知失败不会变成绿色成功。
 

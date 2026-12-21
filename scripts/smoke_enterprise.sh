@@ -67,12 +67,9 @@ if [[ -n ${WEB_IMAGE:-} ]]; then
     web=$(docker run -d --network "$network" --network-alias web --read-only --tmpfs /tmp \
         --user 10000:10000 --cap-drop ALL "$WEB_IMAGE")
 fi
-# 两个独立 Worker 竞争同一批任务，验证数据库租约可防止重复执行。
-for role in worker-1 worker-2 scheduler; do
-    docker exec -d "$api" sh -c "python -m aqa.coordination.service ${role%-*} >/tmp/$role.log 2>&1"
-done
+# 验收进程启动两个 Worker，并在任务完成后停止持锁者以验证接管。
 if ! docker exec -i -e "CHECK_WEB=${WEB_IMAGE:+1}" "$api" python - < scripts/smoke_enterprise.py; then
-    docker exec "$api" sh -c 'tail -n 20 /tmp/worker-*.log /tmp/scheduler.log' || true
+    docker exec "$api" sh -c 'tail -n 20 /tmp/worker-*.log' || true
     if [[ -n ${web:-} ]]; then docker logs --tail 20 "$web"; fi
     docker logs --tail 20 "$api"
     exit 1

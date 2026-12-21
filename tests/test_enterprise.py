@@ -91,6 +91,94 @@ def test_worker_polls_only_due_tasks_once(client):
         assert db.get(AgentTaskRow, "later").status == "queued"
 
 
+def test_worker_runs_scheduling_in_background(client, monkeypatch):
+    import threading
+    from datetime import UTC, datetime
+    from unittest.mock import Mock
+
+    import pytest
+
+    from aqa.coordination import service
+    from aqa.db.tables import ScheduleRow, VersionRow
+
+    with session_scope() as db:
+        db.add(VersionRow(id="v", project_id="orders", name="v1"))
+        db.flush()
+        db.add(
+            ScheduleRow(
+                id="plan", version_id="v", cron="0 9 * * *", created_by="admin", next_run=datetime.now(UTC)
+            )
+        )
+
+    started = threading.Event()
+    resume = threading.Event()
+    cleanup = Mock()
+    run = Mock()
+    poll_tasks, due = service.poll_tasks, service.due
+    monkeypatch.setattr(service, "run", run)
+    monkeypatch.setattr(service, "expire_tickets", cleanup)
+
+    def recover(tid, gen):
+        started.set()
+        resume.wait(5)
+
+    def poll(pool):
+        # 模拟耗时的沙箱查询。此时主线程仍能领取定时计划刚创建的任务。
+        if resume.is_set():
+            pytest.fail("首次领取失败，Worker 进入重试")
+        try:
+            if not started.wait(5):
+                pytest.fail("调度线程未开始恢复任务")
+            poll_tasks(pool)
+        finally:
+            resume.set()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(service, "due", lambda state: [("expired", 1)] if state == "leased" else due(state))
+    monkeypatch.setattr(service, "recover", recover)
+    monkeypatch.setattr(service, "poll_tasks", poll)
+    with pytest.raises(KeyboardInterrupt):
+        service.main("worker")
+    cleanup.assert_called_once_with()
+    with session_scope() as db:
+        task = db.get(AgentTaskRow, db.get(ScheduleRow, "plan").last_task)
+        assert task.workflow == "full_auto" and task.status == "running"
+        run.assert_called_once_with(task.id, 1)
+
+
+def test_scheduler_skips_busy_lock_and_stops_on_lock_loss(monkeypatch):
+    from unittest.mock import MagicMock, Mock
+
+    import pytest
+
+    from aqa.coordination import service
+
+    engine = MagicMock()
+    engine.dialect.name = "mysql"
+    engine.url.database = "aqa_test"
+    conn = engine.connect.return_value.__enter__.return_value
+    # 首次竞争失败，第二次成功并持锁两轮，第三轮已丢锁。
+    conn.scalar.side_effect = [0, 1, 1, 1, 0]
+    stop = Mock()
+    stop.is_set.return_value = False
+    schedule, cleanup = Mock(), Mock()
+    monkeypatch.setattr(service, "get_engine", lambda: engine)
+    monkeypatch.setattr(service, "schedule", schedule)
+    monkeypatch.setattr(service, "expire_tickets", cleanup)
+    monkeypatch.setattr(service, "due", lambda state: [])
+
+    service._schedule_while_leader(stop)
+    schedule.assert_not_called()
+    cleanup.assert_not_called()
+    conn.detach.assert_not_called()
+    with pytest.raises(RuntimeError, match="已失去"):
+        service._schedule_while_leader(stop)
+    conn.detach.assert_called_once_with()
+    assert schedule.call_count == 2
+    cleanup.assert_called_once_with()
+    assert engine.connect.return_value.__exit__.call_count == 2
+
+
 def test_operation_counts_cover_the_whole_project(client):
     from aqa.db.tables import AgentTaskRow, OutboxRow
 

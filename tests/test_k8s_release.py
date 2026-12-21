@@ -108,7 +108,7 @@ def test_workloads_and_services(manifests):
         role = container["name"]
         images[role] = container["image"]
         assert pod["imagePullSecrets"] == [{"name": pull}]
-        if role in ("preflight", "api", "worker", "scheduler"):
+        if role in ("preflight", "api", "worker"):
             assert {"configMapRef": {"name": "aqa-config"}} in container["envFrom"]
             assert {"secretRef": {"name": "aqa-secrets"}} in container["envFrom"]
         assert all(m.get("subPath") != ".aqa" for m in container.get("volumeMounts", []))
@@ -136,17 +136,15 @@ def test_workloads_and_services(manifests):
         labels = spec["template"]["metadata"]["labels"]
         assert spec["selector"]["matchLabels"].items() <= labels.items()
         deployments[labels["app"]] = container
-        assert spec["replicas"] == (1 if directory.name == "test" or role == "scheduler" else 2)
+        assert spec["replicas"] == (1 if directory.name == "test" else 2)
         if role == "web":
             assert "envFrom" not in container
-        if role in ("worker", "scheduler", "api"):
+        if role in ("worker", "api"):
             assert {"configMapRef": {"name": "aqa-config"}} in container["envFrom"]
             assert pod["serviceAccountName"] == "aqa-orchestrator"
-        if role in ("scheduler", "worker"):
+        if role == "worker":
             assert container["command"] == ["python", "-m", "aqa.coordination.service", role]
             assert "livenessProbe" not in container
-        if role == "scheduler":
-            assert spec["strategy"]["type"] == "Recreate"
 
     assert set(images) == {
         "sandbox",
@@ -154,16 +152,13 @@ def test_workloads_and_services(manifests):
         "preflight",
         "api",
         "worker",
-        "scheduler",
         "web",
     }
-    assert (
-        images["api"] == images["worker"] == images["scheduler"] == images["preflight"] == images["migrate"]
-    )
+    assert images["api"] == images["worker"] == images["preflight"] == images["migrate"]
     assert len({image.rsplit(":", 1)[-1] for image in images.values()}) == 1
     for component in ("api", "web", "sandbox"):
         assert images[component].rsplit("/", 1)[-1].split(":")[0] == f"aqa-{component}"
-    assert len(deployments) == 4
+    assert len(deployments) == 3
     services = [d["spec"] for d in docs if d["kind"] == "Service"]
     assert len(services) == 2
     for service in services:

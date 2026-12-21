@@ -1,9 +1,11 @@
-"""Scheduler 处理定时计划和过期租约，Worker 从 MySQL 领取到期任务。"""
+"""各 Worker 从 MySQL 领取任务，其中一个 Worker 在后台调度并恢复过期租约。"""
 
 import asyncio
+import hashlib
 import logging
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -12,13 +14,14 @@ from zoneinfo import ZoneInfo
 import httpx
 from croniter import croniter
 from dotenv import load_dotenv
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
+from aqa.callbacks import expire_tickets
 from aqa.config import aqa_home
 from aqa.coordination.dedup import active_pipeline_id
 from aqa.coordination.queue import claim, due, enqueue, heartbeat
 from aqa.coordination.redis_client import cache, redis_environment
-from aqa.db.session import session_scope
+from aqa.db.session import get_engine, session_scope
 from aqa.db.tables import (
     AgentTaskRow,
     AttemptRow,
@@ -222,35 +225,78 @@ def poll_tasks(pool):
             pool.submit(run, tid, gen)
 
 
+def scheduler_lock_name(database: str) -> str:
+    # MySQL 命名锁在整个实例内共享，名称最长 64 字符。
+    return hashlib.sha256(f"aqa:scheduler:{database}".encode()).hexdigest()
+
+
+def _schedule_while_leader(stop: threading.Event) -> None:
+    engine = get_engine()
+    mysql = engine.dialect.name == "mysql"
+    with engine.connect() as conn:
+        if mysql:
+            params = {"name": scheduler_lock_name(engine.url.database)}
+            acquired = conn.scalar(text("SELECT GET_LOCK(:name, 0)"), params)
+            if acquired == 0:
+                return
+            if acquired != 1:
+                raise RuntimeError("无法获取 MySQL 调度锁")
+            # 命名锁绑定物理连接。脱离连接池后，退出上下文会断开连接并释放锁，
+            # 即使调度中途出错也不会把持锁连接归还给其他任务。
+            conn.detach()
+        log.info("Worker 已接管定时计划、租约恢复和回调清理")
+        next_cleanup = 0.0
+        while not stop.is_set():
+            if mysql and conn.scalar(text("SELECT IS_USED_LOCK(:name) = CONNECTION_ID()"), params) != 1:
+                raise RuntimeError("已失去 MySQL 调度锁")
+            if time.monotonic() >= next_cleanup:
+                expire_tickets()
+                next_cleanup = time.monotonic() + 60
+            schedule()
+            for pair in due("leased"):
+                if stop.is_set():
+                    return
+                try:
+                    recover(*pair)
+                except (httpx.HTTPError, subprocess.SubprocessError, OSError):
+                    log.exception("暂时无法查询沙箱 %s，保留原租约", pair[0])
+            stop.wait(1)
+
+
+def _scheduler_loop(stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            _schedule_while_leader(stop)
+        except Exception:
+            log.exception("后台调度失败，稍后重新获取调度锁")
+            stop.wait(3)
+        else:
+            stop.wait(1)
+
+
 def main(role):
+    if role != "worker":
+        raise SystemExit("调度已合并到 Worker，请使用 python -m aqa.coordination.service worker")
     load_dotenv(aqa_home() / ".env")
-    if role not in ("worker", "scheduler"):
-        raise SystemExit("请选择 worker 或 scheduler")
     redis_environment()
+    stop = threading.Event()
+    scheduler = threading.Thread(target=_scheduler_loop, args=(stop,), name="scheduler")
     with ThreadPoolExecutor(max_workers=32) as pool:
-        last_cleanup = 0.0
-        while True:
-            try:
-                if role == "worker":
+        scheduler.start()
+        try:
+            while True:
+                try:
                     poll_tasks(pool)
                     time.sleep(0.5)
-                    continue
-                if time.monotonic() - last_cleanup > 60:
-                    from aqa.callbacks import expire_tickets
-
-                    expire_tickets()
-                    last_cleanup = time.monotonic()
-                schedule()
-                for pair in due("leased"):
-                    try:
-                        recover(*pair)
-                    except (httpx.HTTPError, subprocess.SubprocessError, OSError):
-                        log.exception("暂时无法查询沙箱 %s，保留原租约", pair[0])
-                time.sleep(1)
-            except Exception:
-                log.exception("调度暂时失败，稍后重试")
-                time.sleep(3)
+                except Exception:
+                    log.exception("任务领取失败，稍后重试")
+                    time.sleep(3)
+        finally:
+            stop.set()
+            scheduler.join()
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    logging.basicConfig()
+    log.setLevel(logging.INFO)
+    main(sys.argv[1] if len(sys.argv) == 2 else None)

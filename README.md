@@ -2,7 +2,7 @@
 
 [手动接入三个示例项目](demos/README.md) · [半天上手指南](docs/half-day-guide.md) · [数据库初始化](docs/database-init.md) · [数据库字典](docs/database.md) · [公司环境部署与回滚](deploy/k8s/README.md)
 
-任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，Scheduler 负责定时计划和异常恢复。Redis 负责事件唤醒、源码索引缓存和模型并发限流，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0015`。在「任务管理」查看队列与定时测试，在「项目管理 → 权限与审计」维护成员权限和查看审计记录，在「项目管理 → 质量协作」完成发布签核。顶栏「我的消息」汇总各项目的个人通知。
+任务统一通过 MySQL 排队。API 提交任务，Worker 领取执行，并在后台处理定时计划和异常恢复。Redis 负责事件唤醒、源码索引缓存和模型并发限流，详见[部署和故障恢复](deploy/k8s/README.md)。数据库目标版本为 `0015`。在「任务管理」查看队列与定时测试，在「项目管理 → 权限与审计」维护成员权限和查看审计记录，在「项目管理 → 质量协作」完成发布签核。顶栏「我的消息」汇总各项目的个人通知。
 
 从「项目管理 → 版本目录 → 源码包 / ZIP」上传不同子版本的同名仓库，即可查看文件增删改并进入全自动测试。上传只提供分析材料，点击测试需另配已部署的测试入口。
 
@@ -37,8 +37,7 @@
 | :--- | :--- | :--- |
 | **Web 控制台（开发模式）** | `http://127.0.0.1:4811` | Vue 3 + Element Plus + ECharts（自动代理 `/api` 到 `:4810`） |
 | **Platform API** | `http://127.0.0.1:4810` | FastAPI + SSE（Swagger 文档：`/api/v1/docs`） |
-| **Worker** | 无监听端口 | 每 0.5 秒轮询 MySQL，领取任务并执行，支持多副本 |
-| **Scheduler** | 无监听端口 | 触发定时测试、恢复过期租约并清理过期回调 |
+| **Worker** | 无监听端口 | 每 0.5 秒轮询 MySQL 领取任务，支持多副本。其中一个副本负责定时测试、租约恢复和过期回调清理 |
 | **内置模型代理** | `http://127.0.0.1:4810/proxy` | 随 FastAPI 启动，提供协议转换、苍穹签名和用量统计 |
 | **Redis 7.4** | `127.0.0.1:6379` | 必需，按 `AQA_PREFIX` 隔离键空间，任务队列和事件正文保存在 MySQL |
 | **MySQL 8.0（平台主库）** | `127.0.0.1:3311` | 平台唯一主数据库（`InnoDB` + `utf8mb4` + `Alembic` 迁移，Docker Compose 一键拉起；单元测试可显式传入 SQLite URL） |
@@ -103,19 +102,15 @@ cat docs/sql/dev_users.sql docs/sql/init_data.sql | docker compose exec -T mysql
 uv run aqa serve --host 127.0.0.1 --port 4810
 ```
 
-**终端 2 · Worker，领取并执行任务**
+**终端 2 · Worker，调度并执行任务**
 
 ```bash
 uv run python -m aqa.coordination.service worker
 ```
 
-**终端 3 · Scheduler，处理定时计划和过期租约**
+升级旧环境时，先停止原来的独立 Scheduler，再启动新版 Worker。多个 Worker 通过 MySQL 命名锁选出一个负责调度，持锁连接断开后其他副本自动接管。
 
-```bash
-uv run python -m aqa.coordination.service scheduler
-```
-
-**终端 4 · 前端开发服务器（4811）**
+**终端 3 · 前端开发服务器（4811）**
 
 ```bash
 npm --prefix web run dev -- --host 127.0.0.1 --port 4811
@@ -138,7 +133,7 @@ curl -fsS http://127.0.0.1:4810/proxy/ready
 curl -fsS http://127.0.0.1:4810/api/v1/ready
 ```
 
-API、Worker 和 Scheduler 自动读取根目录的 `.env`，共用 MySQL 和 Redis。Redis 故障时 API 和代理就绪检查返回 503，Worker 对待领取任务保留 MySQL 排队状态。若任务一直排队，请检查 Redis 和终端 2 的 Worker 日志。
+API 和 Worker 自动读取根目录的 `.env`，共用 MySQL 和 Redis。Redis 故障时 API 和代理就绪检查返回 503，Worker 对待领取任务保留 MySQL 排队状态。若任务一直排队，请检查 Redis 和终端 2 的 Worker 日志。
 
 停机或升级前先暂停定时计划，等待任务执行完毕。在各服务终端按 `Ctrl+C` 退出，最后执行 `docker compose stop mysql redis`。
 
@@ -155,8 +150,8 @@ docker build -f sandbox/Dockerfile -t aqa-sandbox:latest .
 # 2. 本地/单机保持 AQA_EXECUTION_MODE=docker 并启动平台 API
 # （生产集群设为 AQA_EXECUTION_MODE=kubernetes，详见 deploy/k8s/README.md）
 
-# Compose 预览启动 MySQL、Redis 和内置模型代理的 API。控制台另按第 3 节终端 4 启动。
-# 预览不启动 Worker 和 Scheduler，完整测试请用第 3 节。
+# Compose 预览启动 MySQL、Redis 和内置模型代理的 API。控制台另按第 3 节终端 3 启动。
+# 预览不启动 Worker，完整测试请用第 3 节。
 docker compose --profile preview up -d --build
 ```
 

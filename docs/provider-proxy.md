@@ -6,7 +6,7 @@ FastAPI 在 `/proxy` 下提供[模型接口](../src/aqa/provider_proxy/proxy.py)
 
 1. 将平台库迁移到 `0015` 或更新版本，确认 API 账号可读取 `model_configs` 并读写 `model_requests`。将模型引用的环境变量及原有的 `AQA_SECRET_KEY`、`AQA_TASK_TOKEN_SECRET` 提供给 API。
 2. 将调用方的 `AQA_PROXY_URL` 改为 API 基地址加 `/proxy`。本地默认 `http://127.0.0.1:4810/proxy`，Kubernetes 使用 `http://aqa-api.<控制面命名空间>.svc:4810/proxy`。SDK 的 `ANTHROPIC_BASE_URL` 使用同一地址，末尾不加 `/v1`。Docker 沙箱使用宿主机网关访问 API，确保网关可达 API 监听地址。
-3. 先启动 API，检查 `/proxy/ready` 和控制台「AI 模型」中的连通性，再更新 Worker 和 Scheduler。旧任务仍使用启动时下发的地址，等这些任务结束后再撤下独立代理。旧的 `AQA_PROXY_HOST`、`AQA_PROXY_PORT`、`AQA_PROXY_DATABASE_URL` 不再使用。Web 网关只转发 `/api/`，模型接口供内部调用。
+3. 先启动 API，检查 `/proxy/ready` 和控制台「AI 模型」中的连通性，再更新 Worker。旧任务仍使用启动时下发的地址，等这些任务结束后再撤下独立代理。旧的 `AQA_PROXY_HOST`、`AQA_PROXY_PORT`、`AQA_PROXY_DATABASE_URL` 不再使用。Web 网关只转发 `/api/`，模型接口供内部调用。
 
 ## 接口
 

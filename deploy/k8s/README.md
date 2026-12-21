@@ -9,7 +9,7 @@
 | [test](test/) | `aqa-test` | `aqa-sandbox-test` | `lingji-docker` | `test-aqa-web-deployment` |
 | [prod](prod/) | `aqa-prod` | `aqa-sandbox-prod` | `cmic-harbor` | `aqa-web-deployment` |
 
-测试环境每个常驻服务 1 副本。生产环境的 API、Worker、Web 各 2 副本，每个滚动更新的服务预留 1 个额外副本的资源。Scheduler 单副本，采用 Recreate。各环境使用独立数据库、Redis 键前缀、共享目录和密钥，避免两套调度器操作同一队列。
+测试环境每个常驻服务 1 副本。生产环境的 API、Worker、Web 各 2 副本，每个滚动更新的服务预留 1 个额外副本的资源。所有 Worker 都能领取任务，其中一个通过 MySQL 命名锁负责调度。各环境使用独立数据库、Redis 键前缀、共享目录和密钥，避免两套调度器操作同一队列。
 
 **从独立代理升级**时，先暂停任务调度，等旧沙箱结束再收紧网络策略。按[接入与升级](../../docs/provider-proxy.md#接入与升级)更新配置和 API，确认新地址 `http://aqa-api.<控制面命名空间>.svc:4810/proxy/ready` 可达。更新所有调用方并验证模型连通后，下线旧代理的 Deployment 和 Service。应用新 YAML 不会自动移除旧资源。回滚旧版本时一并恢复原代理、地址和网络策略。
 
@@ -20,7 +20,7 @@
 | 镜像 | 构建入口 | 用途与入口 |
 |---|---|---|
 | `aqa-web` | `deploy/Dockerfile.web` | Web 服务 80 → Nginx 8080，`/healthz` |
-| `aqa-api` | `deploy/Dockerfile.api` | API 服务 `aqa-api:4810`（含内部模型代理 `/proxy`），Worker、Scheduler、迁移和预检 Job 复用 |
+| `aqa-api` | `deploy/Dockerfile.api` | API 服务 `aqa-api:4810`（含内部模型代理 `/proxy`），Worker、迁移和预检 Job 复用 |
 | `aqa-sandbox` | `sandbox/Dockerfile` | Worker 每次执行创建临时 Secret 与 Job，无常驻服务 |
 
 | 文件 | 上线前需核对的值 |
@@ -29,7 +29,7 @@
 | `01-network-policy.yaml` | 将 `192.0.2.10/32` 替换为平台 MySQL 地址，`198.51.100.0/28` 替换为获准测试网段，分别核对 TCP 端口。保持默认拒绝。使用 NodeLocal DNS 或集群内数据库时按实际 DNS、命名空间及 Pod 标签调整规则 |
 | `03-storage.yaml` | 两个 PV 的 `storage.example.com` 和导出路径。两份 PV 必须指向同一份环境专用 NFS 目录。若已有同源 PVC，跳过整个文件 |
 | `04-configmap.yaml` | 替换 MySQL、Redis 示例地址，核对库名和用户名。`AQA_SANDBOX_IMAGE` 填本次沙箱镜像，核对沙箱空间、PVC、代理地址及 `AQA_K8S_PULL_SECRET` |
-| `aqa-migrate-job.yaml`、`05-preflight-job.yaml`、`07` 到 `10` | 替换所有 `registry.example.com/team/...` 及 `REPLACE_TAG`，使三个镜像使用同一固定版本。迁移、预检、API、Worker、Scheduler 共用同一个 API 镜像。检查每份 `imagePullSecrets` |
+| `aqa-migrate-job.yaml`、`05-preflight-job.yaml`、`07-api.yaml`、`08-worker.yaml`、`10-web.yaml` | 替换所有 `registry.example.com/team/...` 及 `REPLACE_TAG`，使三个镜像使用同一固定版本。迁移、预检、API、Worker 共用同一个 API 镜像。检查每份 `imagePullSecrets` |
 | `10-web.yaml` | 默认 ClusterIP。若要求 NodePort，只将 Web Service 改为 NodePort，并在 `spec.ports[0]` 写入分配的 `nodePort`。不要直接暴露代理和数据库 |
 
 集群 CNI 须支持 NetworkPolicy。控制面能访问 Kubernetes API、MySQL、Redis 和模型服务。沙箱需要访问AQA 平台库及任务获准访问的被测业务库。控制面使用 Redis Cluster 时，种子节点和拓扑返回地址都要可达。所有相关节点支持 NFS，UID/GID 10000 对共享目录有读写权限。静态 PV 使用 RWX、50Gi、Retain，实际配额由存储端管理。两个空间各有一个 `aqa-data-pvc`，分别申请两块独立动态盘会导致任务找不到源码和证据。
@@ -75,7 +75,7 @@ kubectl --context "$CTX" -n "$NS" get pvc aqa-data-pvc
 kubectl --context "$CTX" -n "$SB" get pvc aqa-data-pvc
 ```
 
-确认两个 PVC 都是 `Bound`。API、Worker 和 Scheduler 使用 `aqa-orchestrator` 管理沙箱 Job 和临时 Secret，沙箱将进度写入项目任务事件表。Web、预检及沙箱 Pod 不挂载服务账号令牌。
+确认两个 PVC 都是 `Bound`。API 和 Worker 使用 `aqa-orchestrator` 管理沙箱 Job 和临时 Secret，沙箱将进度写入项目任务事件表。Web、预检及沙箱 Pod 不挂载服务账号令牌。
 
 ### 配置 MySQL 和 Redis
 
@@ -297,7 +297,7 @@ kubectl --context "$CTX" -n "$SB" get pods -l app.kubernetes.io/name=aqa-sandbox
 在对应环境目录执行。确认服务端校验无误后创建 Job。每次使用 `generateName` 获得独立任务名，记录本次输出以便查日志。
 
 ```bash
-kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f 07-api.yaml -f 08-worker.yaml -f 09-scheduler.yaml -f 10-web.yaml
+kubectl --context "$CTX" -n "$NS" apply --dry-run=server -f 07-api.yaml -f 08-worker.yaml -f 10-web.yaml
 kubectl --context "$CTX" -n "$NS" create --dry-run=server -f 05-preflight-job.yaml
 JOB=$(kubectl --context "$CTX" -n "$NS" create -f 05-preflight-job.yaml -o name)
 echo "$JOB"
@@ -309,7 +309,15 @@ kubectl --context "$CTX" -n "$NS" logs "$JOB"
 
 ### 依次更新服务
 
-以下每组命令确认 rollout 成功后再进行下一组。Worker 和 Scheduler 无 HTTP 入口，上线后还需核对任务领取和调度日志。
+以下每组命令确认 rollout 成功后再进行下一组。Worker 无 HTTP 入口，上线后还需核对任务领取和调度日志。
+
+**从独立 Scheduler 升级时**，先暂停定时计划和新任务，排空队列和沙箱，保存上版部署清单。旧进程不参与调度锁竞争，必须先停止它再启动新版 Worker。应用新清单不会自动删除旧资源。仅旧环境执行以下命令，确认旧 Pod 已退出后继续。
+
+```bash
+kubectl --context "$CTX" -n "$NS" delete deployment "${PREFIX}scheduler${SUFFIX}" --cascade=foreground --wait=true
+```
+
+如需回滚到独立调度版本，先让所有 Worker 回到旧版，再用备份的清单恢复原 Scheduler。
 
 ```bash
 kubectl --context "$CTX" -n "$NS" apply -f 07-api.yaml
@@ -318,16 +326,13 @@ kubectl --context "$CTX" -n "$NS" rollout status "deployment/${PREFIX}api${SUFFI
 kubectl --context "$CTX" -n "$NS" apply -f 08-worker.yaml
 kubectl --context "$CTX" -n "$NS" rollout status "deployment/${PREFIX}worker${SUFFIX}" --timeout=600s
 
-kubectl --context "$CTX" -n "$NS" apply -f 09-scheduler.yaml
-kubectl --context "$CTX" -n "$NS" rollout status "deployment/${PREFIX}scheduler${SUFFIX}" --timeout=600s
-
 kubectl --context "$CTX" -n "$NS" apply -f 10-web.yaml
 kubectl --context "$CTX" -n "$NS" rollout status "deployment/${PREFIX}web${SUFFIX}" --timeout=600s
 ```
 
 ### 核验
 
-核对四个工作负载的镜像版本、可用副本和沙箱镜像。网关将站点根路径转发到 Web Service 的 80 端口，TLS 在网关终止。放行 110 MiB 请求体，关闭 SSE 缓冲，保留 Range 头并配置长连接超时。Web 保留 `/api/` 前缀转发给 API，页面刷新回退到 index.html。
+核对三个 Deployment 的镜像版本、可用副本和沙箱镜像。在 Worker 日志中确认有一个副本输出“Worker 已接管定时计划、租约恢复和回调清理”。网关将站点根路径转发到 Web Service 的 80 端口，TLS 在网关终止。放行 110 MiB 请求体，关闭 SSE 缓冲，保留 Range 头并配置长连接超时。Web 保留 `/api/` 前缀转发给 API，页面刷新回退到 index.html。
 
 ```bash
 kubectl --context "$CTX" -n "$NS" get deployment,svc,pods -o wide
@@ -348,16 +353,16 @@ Web 返回 `ok`，API 的两个 JSON 响应均应包含 `"ok":true`。浏览器�
 ## 4. 日常发布、回滚与故障处理
 
 - **升级**　暂停计划与新任务，排空旧队列和沙箱，备份 MySQL、NFS、密钥及上版实际应用的 YAML。涉及不兼容迁移时先停旧进程。旧消息队列迁移须先核对 `task_outbox` 中的 sending、sent、dead。按第 2 节选择迁移 Job 或离线 SQL，核验完成后执行第 3 节。已定制技能需单独对比发布。
-- **仅变更配置**　更新 ConfigMap 或 Secret 后，对引用它的 Deployment 逐一执行 `kubectl --context "$CTX" -n "$NS" rollout restart deployment/<名称>` 并等待就绪。只改沙箱镜像时也要重启 API、Worker 和 Scheduler。任务进行中不要轮换密钥。
+- **仅变更配置**　更新 ConfigMap 或 Secret 后，对引用它的 Deployment 逐一执行 `kubectl --context "$CTX" -n "$NS" rollout restart deployment/<名称>` 并等待就绪。只改沙箱镜像时也要重启 API 和 Worker。任务进行中不要轮换密钥。
 - **回滚**　停发、排空任务，核对上一版要求的库版本。迁移 Job 仅支持升级，不能用于降级。若不兼容，由 DBA 按恢复方案处理数据和版本，禁止直接改版本号。回到 0012 或更早时还需恢复旧版模型 YAML。核对密钥和共享目录，先恢复上版 ConfigMap 和 Secret，再按上版流程预检、发布整组服务并验收。网关和网络策略按变更单恢复。不要删除 PVC、PV 或命名空间。
-- **队列**　Worker 从 MySQL 每 0.5 秒领取任务，租约 60 秒，每 15 秒续租。Scheduler 恢复过期租约并触发计划。已有容器引用会先查原任务，未确认被测系统状态前避免重复下发。默认全局并发 4、单项目 2。监控最老排队时间、任务心跳、代理 429/503、MySQL、Redis 和 NFS 容量。
+- **队列**　Worker 从 MySQL 每 0.5 秒领取任务，租约 60 秒，每 15 秒续租。每个 Worker 的后台线程每秒尝试获取或检查当前数据库对应的 MySQL 命名锁。持锁副本额外占用一个数据库连接，负责恢复过期租约并触发计划。连接断开后其他副本可接管。已有容器引用会先查原任务，未确认被测系统状态前避免重复下发。默认全局并发 4、单项目 2。监控最老排队时间、任务心跳、代理 429/503、MySQL、Redis 和 NFS 容量。
 - **Redis 故障**　API 和代理就绪探针返回 503，存活探针独立。Worker 在领取前检查 Redis，故障期间待领取任务保留在 MySQL。恢复后检查队列和运行中任务，按 MySQL 游标续读进度。代理额度耗尽返回 429，无法取得额度返回 503。
 - **容量**　沙箱默认 2 核、2 GiB、临时盘上限 2 GiB、普通任务 1800 秒、全自动任务至少 7200 秒。可在控制面配置中调整 `AQA_SANDBOX_CPU`、`AQA_SANDBOX_MEMORY`、`AQA_SANDBOX_TIMEOUT_S` 和 `AQA_AUTOPILOT_TIMEOUT_S`，同步复核配额及限额。
 
 ```bash
 kubectl --context "$CTX" -n "$NS" get pods,jobs,pvc
 kubectl --context "$CTX" -n "$NS" logs "$JOB"
-kubectl --context "$CTX" -n "$NS" logs "deployment/${PREFIX}worker${SUFFIX}" --tail=100
+kubectl --context "$CTX" -n "$NS" logs -l "app=${PREFIX}worker" --prefix --tail=100
 kubectl --context "$CTX" -n "$SB" get jobs,pods,pvc
 export SANDBOX_POD=your-sandbox-pod
 kubectl --context "$CTX" -n "$SB" describe pod "$SANDBOX_POD"
@@ -390,7 +395,7 @@ API_IMAGE="$REGISTRY/aqa-api:$TAG" \
 bash scripts/k8s-images.sh push
 ```
 
-脚本在独立 Docker 内网使用临时 MySQL、Redis 和独立凭据，验证发布预检、Redis 读写及代理就绪，检查 Web 页面回退与 API 转发，上传带 Git 历史的源码，通过两个 Worker 处理一次索引和 30 份报告，核对结果和租约释放。退出时清理临时容器和网络。模型调用、真实集群网络和沙箱调度仍需上线验收。
+脚本在独立 Docker 内网使用临时 MySQL、Redis 和独立凭据，验证发布预检、Redis 读写及代理就绪，检查 Web 页面回退与 API 转发，上传带 Git 历史的源码，通过两个 Worker 处理一次索引和 30 份报告，核对结果和租约释放，再停止持锁 Worker，验证另一副本接管调度并完成一份租约过期的报告。退出时清理临时容器和网络。模型调用、真实集群网络和沙箱调度仍需上线验收。
 
 ## 6. 物料与外部通知接入
 
@@ -429,4 +434,4 @@ def signed_notification(ticket, event):
 
 验收时分别发送正常通知、完全相同的重送、冲突正文和迟到通知。检查 HTTP 200、200、409、410。时间或签名不符返回 401。回调到达与业务断言分开，HTTP 200 仅说明已收件或已去重。平台当前使用一套环境级签名密钥，对接多个供应商时建议由公司网关分别完成供应商验签和路由，再由网关统一签名转交。外部服务只使用固定地址且不能透传编号时，适配层须在发起业务之前建立唯一关联关系。
 
-企业模式 Scheduler 每分钟检查一次，回调到期 15 分钟后清除意外中断任务残留的正文。正常取件、任务取消和沙箱正常结束会主动清除。单机模式如未启用 Scheduler，可在平台环境定时执行 `python -c 'from aqa.callbacks import expire_tickets; expire_tickets()'`。
+负责调度的 Worker 每分钟检查一次，回调到期 15 分钟后清除意外中断任务残留的正文。正常取件、任务取消和沙箱正常结束会主动清除。
