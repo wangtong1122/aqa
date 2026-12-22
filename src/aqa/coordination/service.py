@@ -299,4 +299,5 @@ def main(role):
 if __name__ == "__main__":
     logging.basicConfig()
     log.setLevel(logging.INFO)
+    logging.getLogger("aqa.sandbox_driver").setLevel(logging.INFO)
     main(sys.argv[1] if len(sys.argv) == 2 else None)

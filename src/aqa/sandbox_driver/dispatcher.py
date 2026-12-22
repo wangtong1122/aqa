@@ -7,6 +7,7 @@ Worker 领取沙箱任务后调用 `dispatch_task(task_id, generation=...)`，�
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,6 +36,7 @@ from aqa.sandbox_driver.base import SUPPORTED_EXECUTION_MODES, SandboxConfig, Sa
 from aqa.sandbox_driver.docker_driver import DockerSandboxDriver
 from aqa.sandbox_driver.k8s_driver import KubernetesSandboxDriver
 
+log = logging.getLogger(__name__)
 _driver_singleton: tuple[str, SandboxDriver] | None = None
 
 
@@ -119,16 +121,22 @@ async def dispatch_task(task_id: str, *, generation: int) -> None:
     """核验 Worker 的 MySQL 租约后，按 AQA_EXECUTION_MODE 启动沙箱。"""
     from aqa.workflows import finish_task as _finish_task
 
+    stage = "load_config"
     try:
         # 镜像配置、任务参数解析也可能失败，必须走同一套失败收尾逻辑。
         drv = get_sandbox_driver()
+        stage = "check_lease"
         with session_scope() as db:
             lease = db.get(OutboxRow, task_id, with_for_update=True)
             if not lease or lease.state != "leased" or lease.generation != generation:
+                log.info("跳过沙箱派发 task_id=%s generation=%s reason=stale_lease", task_id, generation)
                 return
             row = db.get(AgentTaskRow, task_id, with_for_update=True)
             if not row or row.status != "running":
+                log.info("跳过沙箱派发 task_id=%s generation=%s reason=task_inactive", task_id, generation)
                 return
+            stage = "build_spec"
+            log.info("准备沙箱 task_id=%s generation=%s mode=%s workflow=%s", task_id, generation, drv.mode, row.workflow)
             spec = _build_launch_spec(db, row)
             # 启动前先提交可预测的容器引用。Worker 中途退出时，调度器据此查找原沙箱，避免重复执行。
             row.execution_mode = drv.mode
@@ -141,7 +149,9 @@ async def dispatch_task(task_id: str, *, generation: int) -> None:
 
                 row.container_ref = f"{SandboxConfig().k8s_namespace}/{_job_name(task_id)}"
 
+        stage = "run_task"
         ref = await drv.run_task(spec)
+        stage = "save_ref"
         with session_scope() as db:
             row = db.get(AgentTaskRow, task_id)
             if row and not row.container_ref:
@@ -149,6 +159,8 @@ async def dispatch_task(task_id: str, *, generation: int) -> None:
     except asyncio.CancelledError:
         _finish_task(task_id, "cancelled", {}, error="任务已手动取消")
     except Exception as exc:  # noqa: BLE001
+        log.error("沙箱派发失败 task_id=%s generation=%s stage=%s error=%s",
+                  task_id, generation, stage, type(exc).__name__)
         _fail_dispatch(task_id, generation, f"{type(exc).__name__}: {exc}")
 
 
@@ -287,6 +299,7 @@ async def _execute_workflow(task_id: str) -> None:
         if not row:
             raise KeyError(f"任务不存在: {task_id}")
         if row.status != "running":
+            log.warning("沙箱跳过任务 task_id=%s status=%s", task_id, row.status)
             return
         if os.getenv("AQA_SANDBOX") == "1" and (
             row.id != os.getenv("AQA_SANDBOX_TASK_ID") or row.project_id != os.getenv("AQA_SANDBOX_PROJECT_ID")
@@ -298,6 +311,7 @@ async def _execute_workflow(task_id: str) -> None:
         model = row.model or None
         p = dict(row.payload or {})
 
+    log.info("沙箱开始执行 task_id=%s project=%s workflow=%s", task_id, pid, wf)
     if wf == "rule_extraction":
         await run_rule_extraction(task_id, pid, p.get("knowledge_doc_ids") or [], bool(p.get("scan_repos", True)), model)
     elif wf == "case_design":

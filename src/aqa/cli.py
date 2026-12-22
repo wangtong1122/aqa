@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -105,10 +106,18 @@ def cmd_worker_exec(
     task_id: str = typer.Option(..., "--task-id", help="数据库中的 `agent_tasks.id`"),
 ) -> None:
     """沙箱容器内部入口：根据 `task_id` 从数据库读取任务并执行，流式输出事件。"""
+    logging.basicConfig()
+    log = logging.getLogger("aqa.sandbox_driver")
+    log.setLevel(logging.INFO)
+    log.info("沙箱进程启动 task_id=%s", task_id)
     from aqa.sandbox_driver.dispatcher import execute_task_in_process
 
-    get_engine()
-    asyncio.run(execute_task_in_process(task_id))
+    try:
+        get_engine()
+        asyncio.run(execute_task_in_process(task_id))
+    except Exception as exc:
+        log.error("沙箱进程异常 task_id=%s error=%s", task_id, type(exc).__name__)
+        raise
 
 
 if __name__ == "__main__":

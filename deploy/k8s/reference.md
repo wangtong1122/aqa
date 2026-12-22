@@ -108,6 +108,25 @@ kubectl --context "$CTX" -n "$SB" describe pod "$SANDBOX_POD"
 kubectl --context "$CTX" -n "$SB" get events --sort-by=.metadata.creationTimestamp
 ```
 
+### 按任务 ID 排查沙箱启动
+
+沿用[操作单](README.md)中的环境变量，填入完整任务 ID。Worker 有多个副本时用标签查询。Job 默认在结束 120 秒后清理，建议复现时同步查看。
+
+```bash
+TASK_ID=your-task-id
+kubectl --context "$CTX" -n "$NS" logs -l "app=${PREFIX}worker" --prefix --timestamps --since=30m --tail=-1 | grep -F "task_id=$TASK_ID"
+kubectl --context "$CTX" -n "$SB" get jobs,pods -l "aqa.task_id=$TASK_ID" -o wide
+kubectl --context "$CTX" -n "$SB" describe job -l "aqa.task_id=$TASK_ID"
+kubectl --context "$CTX" -n "$SB" describe pod -l "aqa.task_id=$TASK_ID"
+kubectl --context "$CTX" -n "$SB" logs -l "aqa.task_id=$TASK_ID" -c sandbox --timestamps --tail=100
+```
+
+- `stage=prepare_mounts` 失败时，按 `mount` 检查 Worker 的共享目录和权限。`create_secret` 或 `create_job` 失败时，查看 HTTP 状态、`reason` 和校验字段。
+- 已创建 Job 仅代表集群接受了请求。Worker 在 Job 状态变化时记录一次，持续等待时每分钟记录一次。没有 Pod 时查 Job 事件，Pod 长期未就绪时查 Pod 事件中的调度、挂载和镜像拉取错误。Worker 的角色没有 Pod 读取权限，以上查询需使用有权限的运维账号。
+- Pod 日志中出现“沙箱进程启动”说明已进入 `worker-exec`。出现“沙箱开始执行”说明已读取任务并通过沙箱授权检查。
+
+### 运行环境
+
 使用 Redis Cluster 时，应用必须能访问种子节点和集群返回的全部地址。使用 NodeLocal DNS 或集群内数据库时，按实际 DNS、命名空间和 Pod 标签调整网络策略。保持沙箱默认拒绝规则。
 
 - **队列**　Worker 从 MySQL 每 0.5 秒领取任务，租约 60 秒，每 15 秒续租。每个 Worker 的后台线程每秒尝试获取或检查当前数据库对应的 MySQL 命名锁。持锁副本额外占用一个数据库连接，负责恢复过期租约并触发计划。连接断开后其他副本可接管。已有容器引用会先查原任务，未确认被测系统状态前避免重复下发。默认全局并发 4、单项目 2。监控最老排队时间、任务心跳、代理 429/503、MySQL、Redis 和 NFS 容量。

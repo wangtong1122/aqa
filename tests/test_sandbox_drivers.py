@@ -382,3 +382,119 @@ async def test_dispatch_configuration_failure_ends_task(tmp_path, monkeypatch):
             assert task.finished_at and "不支持的沙箱执行模式" in task.error
     finally:
         reset_engine()
+
+
+@pytest.fixture
+def k8s_run(tmp_path, monkeypatch, caplog):
+    import logging
+
+    import httpx
+
+    from aqa import workflows
+
+    caplog.set_level(logging.INFO, logger="aqa.sandbox_driver")
+    monkeypatch.setenv("AQA_WORKSPACE", str(tmp_path / "workspace"))
+    monkeypatch.setenv("AQA_DATABASE_URL", f"sqlite:///{tmp_path / 'db'}")
+    monkeypatch.setattr(workflows, "emit_task_event", lambda *args: None)
+    spec = TaskLaunchSpec("diag-task", "demo", "benchmark", secret_env={"AQA_SECRET_KEY": "private-value"})
+    client = httpx.AsyncClient
+
+    async def run(handler, **settings):
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
+        cfg = SandboxConfig(
+            mode="kubernetes", k8s_api_url="https://cluster", k8s_token="private-token",
+            k8s_namespace="sandbox", k8s_data_pvc="shared-data", k8s_ca_file="", **settings,
+        )
+        return await KubernetesSandboxDriver(cfg).run_task(spec)
+
+    return run
+
+
+@pytest.mark.parametrize("resource", ["secret", "job"])
+async def test_k8s_creation_error_is_safe(k8s_run, caplog, resource):
+    import httpx
+
+    deleted = []
+
+    def handler(request):
+        if request.method == "DELETE":
+            deleted.append(request.url.path)
+            return httpx.Response(200)
+        if request.url.path.endswith(f"/{resource}s"):
+            return httpx.Response(403, json={
+                "reason": "Forbidden", "message": "private-value",
+                "details": {"causes": [{"field": "metadata.labels", "reason": "FieldValueInvalid",
+                                        "message": "private-token"}]},
+            })
+        return httpx.Response(201, json={"stringData": {"key": "private-value"}})
+
+    with pytest.raises(RuntimeError, match="HTTP 403") as exc:
+        await k8s_run(handler)
+    assert bool(deleted) == (resource == "job")
+    assert "task_id=diag-task job=sandbox/aqa-task-diagtask" in caplog.text
+    assert f"stage=create_{resource} error=HTTP 403 reason=Forbidden" in caplog.text
+    assert "metadata.labels=FieldValueInvalid" in caplog.text
+    assert "private-" not in caplog.text + str(exc.value)
+
+
+async def test_k8s_poll_logs_changes_and_preserves_failure(k8s_run, caplog, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    responses = iter([
+        httpx.Response(503, text="private-value"),
+        httpx.Response(200, json={"status": {"active": 1, "ready": 0}}),
+        httpx.Response(200, json={"status": {"active": 1, "ready": 0}}),
+        httpx.Response(200, json={"status": {"failed": 1, "conditions": [
+            {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded", "message": "private-value"},
+        ]}}),
+    ])
+
+    def handler(request):
+        if request.method == "GET":
+            return next(responses)
+        if request.method == "DELETE":
+            return httpx.Response(403, json={"reason": "Forbidden"})
+        return httpx.Response(201)
+
+    with pytest.raises(RuntimeError, match="执行失败"):
+        await k8s_run(handler)
+    assert "HTTP 503" in caplog.text
+    assert caplog.text.count("active=1 ready=0") == 1
+    assert "Failed:BackoffLimitExceeded" in caplog.text
+    assert "清理 K8s 临时 Secret 失败" in caplog.text
+    assert "private-" not in caplog.text
+
+
+async def test_k8s_timeout_logs_before_cleanup(k8s_run, caplog):
+    import httpx
+
+    deleted = []
+
+    def handler(request):
+        if request.method == "DELETE":
+            assert "K8s Job 超时" in caplog.text
+            deleted.append(request.url.path)
+            return httpx.Response(200)
+        return httpx.Response(201)
+
+    with pytest.raises(RuntimeError, match="超时"):
+        await k8s_run(handler, timeout_s=0)
+    assert len(deleted) == 2 and "/jobs/" in deleted[0] and "/secrets/" in deleted[1]
+
+
+async def test_k8s_connection_error_identifies_stage_without_credentials(k8s_run, caplog):
+    import ssl
+
+    import httpx
+
+    def handler(request):
+        raise httpx.ConnectError("private-value") from ssl.SSLCertVerificationError("private-token")
+
+    with pytest.raises(httpx.ConnectError):
+        await k8s_run(handler)
+    assert "stage=create_secret error=ConnectError cause=SSLCertVerificationError" in caplog.text
+    assert "private-" not in caplog.text
